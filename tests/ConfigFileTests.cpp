@@ -43,7 +43,7 @@ protected:
 		                        "KYTY_AUTO_PAUSE_WAIT_WORDS", "KYTY_AUTO_PAUSE_DRAW_WORDS",
 		                        "KYTY_AUTO_PAUSE_SUM_WORDS", "KYTY_AUTO_PAUSE_SKIP",
 		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU",
-		                        "KYTY_BACKGROUND_SHADERS"}) {
+		                        "KYTY_BACKGROUND_SHADERS", "KYTY_PIPELINES_ON_DEMAND"}) {
 			SetVariable(name, "");
 		}
 	}
@@ -98,7 +98,7 @@ TEST_F(ConfigFile, FullExample) {
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false },
   "shaders": {
-    "cache": true, "list": true, "background": false, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -125,6 +125,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(config.keymap, (Config::Keymap {"Square=Mouse:Left", "Pad:Square=West", "MouseLook=On"}));
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
+	EXPECT_FALSE(config.pipelines_on_demand);
 	EXPECT_EQ(Variable("KYTY_ASYNC_COMPUTE"), "0");
 	EXPECT_EQ(Variable("KYTY_SHADER_THREADS"), "8");
 	EXPECT_EQ(Variable("KYTY_READ_AHEAD"), "1");
@@ -135,8 +136,8 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_ASYNC_SKIP_NONPAUSING"), "1");
 	EXPECT_EQ(Variable("KYTY_PERF_LOG"), "0");
 
-	ASSERT_EQ(Launch({"--background-shaders"}), 0);
-	EXPECT_TRUE(g_run->config.background_shaders_enabled);
+	ASSERT_EQ(Launch({"--background-shaders", "--pipelines-on-demand"}), 0);
+	EXPECT_TRUE(g_run->config.background_shaders_enabled && g_run->config.pipelines_on_demand);
 }
 
 TEST_F(ConfigFile, LaterSourcesWin) {

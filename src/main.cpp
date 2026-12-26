@@ -102,6 +102,9 @@ static void PrintUsage() {
 	::printf("  --no-background-shaders              After an update keep the shaders of the older build. Without\n"
 	         "                                       this, new ones are built while you play and used from the\n"
 	         "                                       next start on.\n");
+	::printf("  --no-pipelines-on-demand             Load every cached pipeline at the start and keep it, which takes\n"
+	         "                                       several GB of memory. Without this, one is loaded when the\n"
+	         "                                       game needs it.\n");
 	::printf("  --pause-on-compile                   Hold the game while shaders compile, so no scene is missed.\n");
 	::printf("  --auto-pause-on-compile              Hold the game only for large shaders. Small ones\n"
 	         "                                       compile while it runs, and objects can show up\n"
@@ -249,6 +252,7 @@ static constexpr Flag FLAGS[] = {
     {"--shader-cache", &ConfigOptions::shader_cache_enabled},
     {"--shader-list", &ConfigOptions::shader_list_enabled},
     {"--background-shaders", &ConfigOptions::background_shaders_enabled},
+    {"--pipelines-on-demand", &ConfigOptions::pipelines_on_demand},
     {"--pause-on-compile", &ConfigOptions::pause_on_compile_enabled},
     {"--auto-pause-on-compile", &ConfigOptions::auto_pause_on_compile},
     {"--tessellation", &ConfigOptions::tessellation_enabled},

@@ -141,6 +141,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <psapi.h>
 #undef min
 #undef max
 #endif
@@ -936,15 +937,15 @@ struct PipelineCacheTestAccess {
   static uint32_t RecreateGraphicsPipelines(PipelineCache &cache) {
     cache.FinishBuilds();
     const auto modules = cache.MapModules();
-    auto &device = cache.m_graphics.device;
     uint32_t count = 0;
     for (auto &[key, pipeline] : cache.m_graphics_pipelines) {
       PipelineCache::Pipeline recreated;
       // Test-owned modules are not in the cache.
-      if (!cache.CreateGraphicsPipeline(recreated, key, modules)) continue;
-      device.destroyPipeline(pipeline.pipeline, nullptr);
-      device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-      device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+      const auto stages = PipelineCache::FindStages(key, modules);
+      if (!stages) continue;
+      CreatePipelineLayouts(cache.m_graphics, recreated, *stages);
+      CreatePipelineInternal(cache.m_graphics, recreated, key, *stages, cache.m_driver_cache);
+      cache.DestroyPipeline(pipeline);
       pipeline = recreated;
       count++;
     }
@@ -1017,9 +1018,17 @@ struct PipelineCacheTestAccess {
     cache.m_store.Post(std::move(job));
   }
 
-  // Gives the cache an empty driver cache saved to `path`.
+  // Gives the cache a driver cache saved to `path`, with what is there already.
   static void UseDriverCache(PipelineCache &cache, const std::filesystem::path &path) {
-    const vk::PipelineCacheCreateInfo create{};
+    std::vector<uint8_t> bytes;
+    if (std::filesystem::exists(path)) {
+      bytes.resize(std::filesystem::file_size(path));
+      std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(bytes.data()), std::ssize(bytes));
+      // A line that names the driver, and the hash of the rest.
+      bytes.erase(bytes.begin(), std::ranges::find(bytes, uint8_t{'\n'}) + 1 + sizeof(uint64_t));
+    }
+    const vk::PipelineCacheCreateInfo create{.initialDataSize = bytes.size(), .pInitialData = bytes.data()};
+    cache.m_driver_cache_size = bytes.size();
     EXIT_IF(cache.m_driver_cache != nullptr ||
             cache.m_graphics.device.createPipelineCache(&create, nullptr, &cache.m_driver_cache) !=
                 vk::Result::eSuccess);
@@ -1076,6 +1085,72 @@ struct PipelineCacheTestAccess {
   // The pipeline of the last draw.
   static PipelineCache::Pipeline &LastPipeline(PipelineCache &cache) {
     return cache.m_last_pipeline->second;
+  }
+
+  struct OnDemand {
+    uint32_t baked = 0; // Made at the start and not kept.
+    uint32_t loads = 0; // Of known pipelines during play, from the driver cache or not.
+    bool operator==(const OnDemand &) const = default;
+  };
+  static OnDemand Loads(PipelineCache &cache) {
+    cache.FinishBuilds();
+    return {cache.m_baked, cache.m_load_stats.loads + cache.m_load_stats.misses};
+  }
+
+  // Loads each known pipeline as the game would, one after the other, and frees it again.
+  static void MeasureLoads(PipelineCache &cache) {
+    struct Load {
+      double ms = 0;
+      uint64_t words = 0, shader = 0;
+      bool compute = false;
+    };
+    const auto modules = cache.MapModules();
+    std::vector<Load> loads;
+    double reading = 0, layouts = 0;
+    uint32_t misses = 0;
+    const auto load = [&](const GraphicsPipelineKey *key, const std::array<const ShaderModule *, 4> &stages) {
+      const auto start = std::chrono::steady_clock::now();
+      const auto passed = [&] {
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      };
+      PipelineCache::Pipeline pipeline;
+      CreatePipelineLayouts(cache.m_graphics, pipeline, stages);
+      const auto layout = passed();
+      PipelineCache::Stages copies(cache, stages);
+      copies.Load();
+      const auto read = passed();
+      misses += cache.CreatePipeline(pipeline, key, copies.Get(), true) ? 0u : 1u;
+      auto &result = loads.emplace_back(passed(), 0, (stages[3] != nullptr ? stages[3] : stages[0])->info.shader_hash,
+                                        key == nullptr);
+      layouts += layout;
+      reading += read - layout;
+      for (const auto *stage : stages) result.words += stage != nullptr ? stage->spirv_words : 0;
+      cache.DestroyPipeline(pipeline);
+    };
+    for (const auto &key : cache.m_known_graphics)
+      if (const auto stages = PipelineCache::FindStages(key, modules)) load(&key, *stages);
+    for (const auto id : cache.m_known_compute) load(nullptr, {modules.at(id)});
+    if (loads.empty()) return;
+    std::ranges::sort(loads, {}, &Load::ms);
+    std::printf("Loaded %zu pipelines one by one, %u were not in the driver cache; of each %.3f ms for layouts and "
+                "%.3f ms for the SPIR-V\n",
+                loads.size(), misses, layouts / loads.size(), reading / loads.size());
+    const auto print = [&](const char *name, const auto &has) {
+      std::vector<double> ms;
+      for (const auto &result : loads)
+        if (has(result)) ms.push_back(result.ms);
+      if (ms.empty()) return;
+      std::printf("  %-24s %5zu, median %.2f ms, 95 %% %.2f ms, longest %.2f ms\n", name, ms.size(),
+                  ms[ms.size() / 2], ms[ms.size() * 95 / 100], ms.back());
+    };
+    print("graphics", [](const Load &result) { return !result.compute; });
+    print("compute", [](const Load &result) { return result.compute; });
+    print("up to 20,000 words", [](const Load &result) { return result.words <= 20'000; });
+    print("up to 200,000 words", [](const Load &result) { return result.words > 20'000 && result.words <= 200'000; });
+    print("over 200,000 words", [](const Load &result) { return result.words > 200'000; });
+    for (const auto &result : std::span(loads).last(std::min<size_t>(loads.size(), 10)))
+      std::printf("  slow: %.2f ms, %s 0x%016llx, %llu words\n", result.ms, result.compute ? "compute" : "graphics",
+                  static_cast<unsigned long long>(result.shader), static_cast<unsigned long long>(result.words));
   }
 
   static std::array<size_t, 2> Pipelines(const PipelineCache &cache) {
@@ -31898,6 +31973,7 @@ public:
 
 private:
   bool m_unused_attachments = false;
+  bool m_pipeline_cache_control = false;
   bool m_rasterization_supported = true;
   u32   m_skipped_cases          = 0;
 
@@ -31947,6 +32023,7 @@ private:
     m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.unused_attachments_enabled = m_unused_attachments;
+    m_runtime_context.pipeline_cache_control_enabled = m_pipeline_cache_control;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
     const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info{
@@ -32250,6 +32327,8 @@ private:
     device_features13.dynamicRendering = true;
     device_features13.synchronization2 = true;
     device_features13.subgroupSizeControl = s_replay && available_features13.subgroupSizeControl;
+    device_features13.pipelineCreationCacheControl = available_features13.pipelineCreationCacheControl;
+    m_pipeline_cache_control = available_features13.pipelineCreationCacheControl;
     vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR derivatives{};
     derivatives.pNext = &device_features13;
     derivatives.computeDerivativeGroupQuads = true;
@@ -60150,11 +60229,17 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     u32 output = 0;
     bool operator==(const Session &) const = default;
   };
+  PipelineCacheTestAccess::OnDemand on_demand; // Of the last run.
   // Dispatches the compute program and creates the graphics pipeline.
-  const auto run = [&](const std::filesystem::path &store, const std::filesystem::path &list = {}) {
+  const auto run = [&](const std::filesystem::path &store, const std::filesystem::path &list = {},
+                       const std::filesystem::path &driver_cache = {}) {
     std::memset(mapped, 0, allocation_size);
-    RenderContext context(vulkan.RuntimeContext(), store, true, list);
+    RenderContext context(vulkan.RuntimeContext(), store, driver_cache.empty(), list);
     auto &pipelines = context.GetPipelineCache();
+    if (!driver_cache.empty()) {
+      PipelineCacheTestAccess::UseDriverCache(pipelines, driver_cache);
+      pipelines.RunWarmUp();
+    }
     Session session{.prewarmed = PipelineCacheTestAccess::Pipelines(pipelines)};
     // A lookup by a wrong hash still finds a module that serves the variant, only later.
     const auto check_hashes = [&](const char *which) {
@@ -60204,6 +60289,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     check_hashes("variant hashes");
     session.compiled = PipelineCacheTestAccess::Compiled(pipelines);
     session.pipelines = PipelineCacheTestAccess::Pipelines(pipelines);
+    on_demand = PipelineCacheTestAccess::Loads(pipelines);
     return session;
   };
   const auto flip = [&](uint64_t offset) {
@@ -60399,6 +60485,113 @@ void CheckShaderStore(VulkanHarness &vulkan) {
             "modules of another contract were used or not built anew");
     g_shader_build = build;
   }
+  // With a driver cache a start only loads what the last sessions used, and the game the rest.
+  {
+    using OnDemand = PipelineCacheTestAccess::OnDemand;
+    const auto lazy = store.parent_path() / "LAZY00000.shaders";
+    const auto lazy_list = store.parent_path() / "LAZY00000.v1.shaderlist";
+    const auto used = store.parent_path() / "LAZY00000.shaders.used";
+    const auto driver_cache = store.parent_path() / "LAZY00000.bin";
+    const auto write_used = [&](std::string_view bytes) {
+      std::ofstream(used, std::ios::binary).write(bytes.data(), std::ssize(bytes));
+    };
+    auto nothing_loaded = warm;
+    nothing_loaded.prewarmed = {};
+    Require(name, "on demand, first start",
+            run(lazy, lazy_list, driver_cache) == cold && on_demand == OnDemand{0, 0} &&
+                std::filesystem::exists(driver_cache),
+            "a start without a store loaded something, or saved no driver cache");
+    Require(name, "on demand, used lately",
+            run(lazy, lazy_list, driver_cache) == warm && on_demand == OnDemand{0, 0},
+            "a start did not load what the last session used, or made other pipelines");
+    std::filesystem::remove(used);
+    Require(name, "on demand, uses unknown",
+            run(lazy, lazy_list, driver_cache) == nothing_loaded && on_demand == OnDemand{2, 2},
+            "a start that knows of no use did not check every pipeline, or kept one");
+    Require(name, "on demand, noted uses",
+            run(lazy, lazy_list, driver_cache) == warm && on_demand == OnDemand{0, 0},
+            "the use of a pipeline that was loaded during play was not noted");
+    // The format's name and the mark that the driver cache has everything.
+    constexpr std::string_view Baked("\x75\x73\x65\x73\x31\0\0\0\1\0\0\0\0\0\0\0", 16);
+    write_used(Baked);
+    const auto lazy_size = std::filesystem::file_size(lazy);
+    Require(name, "on demand, all baked",
+            run(lazy, lazy_list, driver_cache) == nothing_loaded && on_demand == OnDemand{0, 2} &&
+                std::filesystem::file_size(lazy) == lazy_size,
+            "a start touched pipelines that nobody used lately, or one that was loaded was stored again");
+    write_used(Baked);
+    g_shader_build.pretend_missing = true;
+    Require(name, "on demand, missing during play",
+            run(lazy, lazy_list, driver_cache) == nothing_loaded && on_demand == OnDemand{0, 2} &&
+                std::filesystem::file_size(lazy) == lazy_size,
+            "a known pipeline that the driver cache lacks was not compiled, or stored again");
+    // Now the last session used both. One of them alone is enough to look at the other.
+    std::filesystem::resize_file(used, 4 * sizeof(uint64_t));
+    Require(name, "on demand, missing at the start",
+            [&] {
+              const auto session = run(lazy, lazy_list, driver_cache);
+              return session.prewarmed[0] + session.prewarmed[1] == 1 && session.output == value &&
+                     on_demand == OnDemand{1, 1};
+            }(),
+            "a start that missed a pipeline in the driver cache did not check the others");
+    g_shader_build.pretend_missing = false;
+    // What is saved after such a start replaces the file, so it has to have everything.
+    write_used(Baked);
+    std::filesystem::remove(driver_cache);
+    Require(name, "on demand, driver cache lost",
+            run(lazy, lazy_list, driver_cache) == nothing_loaded && on_demand == OnDemand{2, 2} &&
+                std::filesystem::exists(driver_cache),
+            "a new driver cache was begun without the pipelines that nobody used lately");
+    write_used("damaged file!");
+    Require(name, "on demand, damaged uses",
+            run(lazy, lazy_list, driver_cache) == nothing_loaded && on_demand == OnDemand{2, 2},
+            "a damaged file of uses was believed");
+    std::filesystem::remove(lazy);
+    Require(name, "on demand, store lost",
+            run(lazy, lazy_list, driver_cache) == warm && on_demand == OnDemand{0, 0} && run(lazy) == warm,
+            "the shader list did not bring back a store for pipelines on demand");
+    // The background work changes the pixel shader alone, so its pipeline needs the vertex module, which is
+    // only in the store.
+    const auto build = g_shader_build;
+    const auto background = [&] {
+      RenderContext context(vulkan.RuntimeContext(), lazy, false, lazy_list);
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::UseDriverCache(cache, driver_cache);
+      cache.RunWarmUp();
+      const auto modules = PipelineCacheTestAccess::Modules(cache);
+      Require(name, "on demand, modules freed",
+              modules.size() == 3 && std::ranges::all_of(modules, [](const ShaderModule *module) {
+                return module->module == nullptr;
+              }),
+              "a module that the store has stayed in memory");
+      std::array<uint64_t, 2> hashes{};
+      for (const auto *module : modules)
+        if (module->info.stage != ShaderType::Compute)
+          hashes[module->info.stage == ShaderType::Pixel] = module->info.shader_hash;
+      // Divides the hash of the pixel shader alone, or 0.
+      u32 divisor = 2;
+      while (divisor != 0 && (hashes[1] % divisor != 0 || hashes[0] % divisor == 0)) divisor++;
+      const auto renewed = PipelineCacheTestAccess::WaitForRenewal(cache, std::chrono::seconds(60));
+      return std::pair{divisor, renewed};
+    };
+    g_shader_build.pretend_changed = background().first;
+    g_shader_build.code++;
+    const auto renewed = background().second;
+    Require(name, "on demand, background work",
+            renewed.shaders == 3 && renewed.added >= 1 && renewed.added < 3 && renewed.pipelines >= 1,
+            "a pipeline with a module that was freed could not be renewed");
+    Require(name, "on demand, renewed modules",
+            run(lazy, lazy_list, driver_cache) == warm && on_demand == OnDemand{0, 0},
+            "the next start did not use the renewed modules on demand");
+    g_shader_build = build;
+    Config::Load({.pipelines_on_demand = false, .printf_direction = Config::LogDirection::Silent});
+    std::filesystem::remove(used);
+    Require(name, "on demand off",
+            run(lazy, lazy_list, driver_cache) == warm && on_demand == OnDemand{0, 0} &&
+                !std::filesystem::exists(used),
+            "a start without the option did not load every pipeline");
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+  }
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
   const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -60483,8 +60676,8 @@ void CheckShaderStore(VulkanHarness &vulkan) {
 // .shaders: builds the pipelines of the store. The line "Shader cache: loaded" has the time, which a
 // second start has to cut to seconds. As with --native-rt and --shader-list on request, then of
 // <title>.rt.shaders and <title>.v1.shaderlist. With wait_seconds it also gives the background work that
-// long, which the game has while it runs.
-void WarmStart(const char *title, bool native_rt, bool shader_list, uint32_t wait_seconds) {
+// long, which the game has while it runs. load_times: measures how long it takes to load each pipeline.
+void WarmStart(const char *title, bool native_rt, bool shader_list, uint32_t wait_seconds, bool load_times) {
   const auto param = std::filesystem::temp_directory_path() / "kyty_warm_start.json";
   std::ofstream(param) << fmt::format(R"({{"titleId":"{}"}})", title);
   Loader::SystemContentLoadParamSfo(param);
@@ -60517,6 +60710,13 @@ void WarmStart(const char *title, bool native_rt, bool shader_list, uint32_t wai
     std::printf("Background: %u shaders ready, %u modules the same, %u new, %u pipelines built\n",
                 renewed.shaders, renewed.kept, renewed.added, renewed.pipelines);
   }
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  PROCESS_MEMORY_COUNTERS memory{};
+  GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory));
+  std::printf("Memory after the start: %.0f MB, at most %.0f MB\n", memory.PagefileUsage / 1048576.0,
+              memory.PeakPagefileUsage / 1048576.0);
+#endif
+  if (load_times) PipelineCacheTestAccess::MeasureLoads(context.GetPipelineCache());
   context.GetPipelineCache().Save();
 }
 
@@ -68408,7 +68608,7 @@ int main(int argc, char **argv) {
     g_shader_build.code += number("--code");
     g_shader_build.pretend_changed = number("--changed-every");
     g_shader_build.contract += number("--contract");
-    WarmStart(argv[2], has("--native-rt"), has("--shader-list"), number("--wait"));
+    WarmStart(argv[2], has("--native-rt"), has("--shader-list"), number("--wait"), has("--load-times"));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--bvh-mirror-only") == 0) {

@@ -207,6 +207,10 @@ bool BackgroundShadersEnabled() {
 	return g_config->background_shaders_enabled;
 }
 
+bool PipelinesOnDemandEnabled() {
+	return g_config->pipelines_on_demand;
+}
+
 bool PauseOnCompileEnabled() {
 	return g_config->pause_on_compile_enabled;
 }

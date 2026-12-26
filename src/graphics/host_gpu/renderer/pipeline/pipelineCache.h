@@ -167,9 +167,11 @@ struct ShaderBuild {
 	std::vector<bool (*)(const ShaderModule& module)> fixes;
 	// For tests: shaders whose hash this divides get other SPIR-V that does the same. 0 for none.
 	uint64_t pretend_changed = 0;
-	// For tests: opcodes that have other numbers, and a driver that refuses renewed pipelines.
+	// For tests: opcodes that have other numbers, a driver that refuses renewed pipelines, and a driver
+	// cache that lacks what it should have.
 	bool     pretend_opcodes = false;
 	bool     pretend_refused = false;
+	bool     pretend_missing = false;
 };
 extern ShaderBuild g_shader_build;
 
@@ -232,12 +234,22 @@ public:
 	// Whether the store is open.
 	explicit operator bool() const { return !m_file.IsInvalid(); }
 	// Compresses `record` and appends it on the store thread, in call order.
-	void Append(std::vector<uint8_t>&& record);
+	// With a module id, ReadSpirv finds the module in the record from then on.
+	void Append(std::vector<uint8_t>&& record, uint64_t module = 0);
 	// The same for a record that is compressed already.
 	void AppendPacked(std::vector<uint8_t>&& packed);
 	void Post(Common::UniqueFunction<void>&& job);
+	// Waits for what was posted before.
+	void Flush();
 	// Runs the queued jobs and stops the thread; jobs posted later never run. Safe to call again.
 	void Finish() { m_thread = {}; }
+
+	// Any thread may call these. They need no open store, but one to read.
+	[[nodiscard]] bool OpenToRead(const std::filesystem::path& path);
+	void               NotePlace(uint64_t module, uint64_t offset, size_t size);
+	[[nodiscard]] bool Holds(uint64_t module) const;
+	// The SPIR-V of a module of so many words. Empty if the store lacks it, or it cannot be read.
+	[[nodiscard]] std::vector<uint32_t> ReadSpirv(uint64_t module, uint64_t words) const;
 
 private:
 	friend struct PipelineCacheTestAccess;
@@ -246,6 +258,13 @@ private:
 	std::mutex                               m_mutex;
 	std::condition_variable_any              m_ready;
 	std::queue<Common::UniqueFunction<void>> m_jobs;
+	struct Place {
+		uint64_t offset = 0;
+		size_t   size   = 0; // With its frame.
+	};
+	mutable std::mutex                       m_read_mutex; // For the next two.
+	mutable Common::File                     m_read_file;
+	std::unordered_map<uint64_t, Place>      m_places; // Of the records of modules.
 	// Declared last, so it drains the queue and joins before the rest is destroyed.
 	std::jthread m_thread;
 };
@@ -292,6 +311,8 @@ public:
 		// Of a live build, for PipelineCache::Await and to decide whether its draws may be left out.
 		bool                    awaited               = false;
 		bool                    left_out              = false;
+		bool                    loading               = false; // Taken from the driver cache: no draw is left out.
+		bool                    used                  = false; // PipelineCache::NoteUse
 		uint64_t                left_out_since        = 0; // The frame of the first such draw.
 		uint64_t                compile               = 0; // GuestPause::BeginCompile
 		uint64_t                words                 = 0; // Of all stages; 0 if unknown.
@@ -653,6 +674,29 @@ private:
 	// The entry of the last draw.
 	std::pair<const GraphicsPipelineKey, Pipeline>*                            m_last_pipeline = nullptr;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
+	// Pipelines are created when the game first needs them, see Config::PipelinesOnDemandEnabled. Needs a
+	// driver cache and a store. The modules in the store are freed then.
+	bool                                                                       m_on_demand = false;
+	// What there was before the game started. With m_on_demand not all of it is in the maps above; an
+	// entry there always has its pipeline, or a worker that makes it.
+	std::unordered_set<GraphicsPipelineKey, GraphicsPipelineKeyHash>           m_known_graphics;
+	std::unordered_set<uint64_t>                                               m_known_compute; // By module id.
+	std::unordered_set<uint64_t>                                               m_new_modules; // Until the warm-up is done.
+	// Which pipelines the last sessions used, in <store>.used. Only a hint: without it a start makes sure
+	// that the driver cache has all of them, and the game loads each when it needs it.
+	struct UsedPipelines {
+		static constexpr size_t            Sessions = 4; // Of those that used any. More make the start longer and need memory, fewer give more loads during play.
+		std::vector<std::vector<uint64_t>> sessions;     // Ids as for NoteUse.
+		bool                               baked = false; // The driver cache was seen to have all.
+		Common::File                       file; // Of the store thread once the warm-up is done.
+	};
+	UsedPipelines                                                              m_uses;
+	struct LoadStats {
+		std::atomic<uint32_t> loads {0}, misses {0};
+		std::atomic<uint64_t> ns {0}, longest_ns {0};
+	};
+	LoadStats                                                                  m_load_stats;
+	uint32_t                                                                   m_baked = 0; // At the start, and not kept.
 	// Dispatches of a few shaders take turns. The program of the last one with these registers, in a
 	// slot picked by the shader's address.
 	struct RecentProgram {
@@ -680,8 +724,10 @@ private:
 	std::unique_ptr<ShaderCompilePool> m_compile_pool;
 	// Builds the pipelines that the warm-up lacked; null until there is one.
 	std::unique_ptr<ShaderCompilePool> m_build_pool;
+	// The same for pipelines that the driver cache has, which never wait for a compile.
+	std::unique_ptr<ShaderCompilePool> m_load_pool;
 	// Pipelines a worker finished that are not stored yet; null for a compute pipeline, whose module
-	// is stored.
+	// is stored, and for a known one.
 	std::mutex                              m_built_mutex;
 	std::vector<const GraphicsPipelineKey*> m_built;
 	std::atomic<bool>                       m_any_built {false};
@@ -725,10 +771,39 @@ private:
 	void ListModule(const ShaderParams& params, const InputInfo& input_info,
 	                ShaderRecompiler::IR::PushData::Window push_data, const Program& program,
 	                const ShaderModule& module);
+	// Copies of a pipeline's stages. Load makes the modules that were freed again, from the store, and
+	// they go with the copies.
+	class Stages {
+	public:
+		Stages(const PipelineCache& cache, const std::array<const ShaderModule*, 4>& stages);
+		~Stages();
+		KYTY_CLASS_NO_COPY(Stages);
+		void Load();
+		[[nodiscard]] std::array<const ShaderModule*, 4> Get() const;
+
+	private:
+		const PipelineCache&                       m_cache;
+		std::array<std::optional<ShaderModule>, 4> m_stages;
+		std::array<vk::ShaderModule, 4>            m_loaded {};
+	};
+	// Makes the handle of a module that was freed. False if it cannot be read.
+	[[nodiscard]] bool RestoreModule(ShaderModule& module) const;
+	// Frees the modules that can be read again. Warm-up only: nothing may be using them.
+	void ReleaseStoredModules();
 	// Creates the layouts of a new pipeline and has a worker build the rest from copies of the stages.
 	// key is null for a compute pipeline, else the key in m_graphics_pipelines.
+	// known: the driver cache should have it, so it is not a compile that can pause the game.
 	void BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
-	                   const std::array<const ShaderModule*, 4>& stages);
+	                   const std::array<const ShaderModule*, 4>& stages, bool known);
+	// missed: the driver cache lacks a known pipeline.
+	void CompilePipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
+	                     std::unique_ptr<Stages> stages, bool missed);
+	// Any thread, once the layouts exist. False only with only_cached.
+	bool CreatePipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
+	                    const std::array<const ShaderModule*, 4>& stages, bool only_cached) const;
+	void DestroyPipeline(const Pipeline& pipeline) const;
+	// Has the next starts load the pipeline. id: GraphicsPipelineKeyHash, or that of a compute module.
+	void NoteUse(Pipeline& pipeline, uint64_t id);
 	// Stores what the workers finished since the last call.
 	void StoreBuilt();
 	// Waits for the workers, too.
@@ -751,7 +826,8 @@ private:
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path, std::stop_token stop = {});
-	bool LoadRecord(std::span<const uint8_t>& records);
+	// offset: where the records are in the file.
+	bool LoadRecord(std::span<const uint8_t>& records, uint64_t offset);
 	// The program of the shader that has this saved plan, which is added if there is none. Null if the
 	// plan is damaged.
 	ProgramEntry* ProgramWithPlan(ProgramKey key, std::span<const uint8_t> plan);
@@ -806,9 +882,12 @@ private:
 	void SaveRenewal(Renewal& renewal);
 	// Every module by id, with id 0 naming an absent stage.
 	[[nodiscard]] ModuleMap MapModules() const;
-	// False when a stage id of the key is not in `modules`.
-	bool CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
-	                            const ModuleMap& modules);
+	// Nothing when a stage id of the key is not in `modules`.
+	[[nodiscard]] static std::optional<std::array<const ShaderModule*, 4>>
+	FindStages(const GraphicsPipelineKey& key, const ModuleMap& modules);
+	// The file of UsedPipelines.
+	void ReadUses(const std::filesystem::path& path);
+	void WriteUses(const std::filesystem::path& path);
 };
 
 // The shader store of the running title; empty unless --shader-cache is on in a Release build
@@ -829,12 +908,15 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 void CreatePipelineLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                            std::span<const ShaderModule* const> stages);
 // Build and publish the pipeline once its layouts exist. Any thread may call these.
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+// With only_cached they return false instead of compiling. That needs
+// GraphicContext::pipeline_cache_control_enabled.
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache);
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache);
+                            vk::PipelineCache driver_cache, bool only_cached = false);
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                            const ShaderModule& module, vk::PipelineCache driver_cache,
+                            bool only_cached = false);
 
 } // namespace Libs::Graphics
 

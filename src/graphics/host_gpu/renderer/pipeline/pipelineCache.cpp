@@ -1189,6 +1189,7 @@ void PipelineCache::RunWarmUp(std::stop_token stop) {
 	}
 	m_stored.clear();
 	m_list_bytes = {};
+	m_new_modules.clear();
 }
 
 PipelineCache::~PipelineCache() {
@@ -1196,15 +1197,8 @@ PipelineCache::~PipelineCache() {
 	m_compile_pool.reset();
 	Save();
 	m_renewal.reset();
-	auto destroy = [this](const auto& pipelines) {
-		for (const auto& pipeline: pipelines | std::views::values) {
-			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-			m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-			m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
-		}
-	};
-	destroy(m_graphics_pipelines);
-	destroy(m_compute_pipelines);
+	for (const auto& pipeline: m_graphics_pipelines | std::views::values) DestroyPipeline(pipeline);
+	for (const auto& pipeline: m_compute_pipelines | std::views::values) DestroyPipeline(pipeline);
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
@@ -1360,6 +1354,13 @@ void PipelineCache::CheckpointDriverCache() {
 
 void PipelineCache::Save() {
 	FinishBuilds();
+	if (const auto loads = m_load_stats.loads.exchange(0), misses = m_load_stats.misses.exchange(0);
+	    loads + misses != 0) {
+		PipelineCacheLog("Shader cache: {} pipelines were loaded when the game needed them, {:.2f} ms on "
+		                 "average and {:.1f} ms at most; the driver cache lacked {} more",
+		                 loads, static_cast<double>(m_load_stats.ns.exchange(0)) / std::max(loads, 1u) / 1e6,
+		                 static_cast<double>(m_load_stats.longest_ns.exchange(0)) / 1e6, misses);
+	}
 	if (m_renewal != nullptr) {
 		// A pipeline can keep its driver for minutes, so nobody waits: the thread only stops writing.
 		m_renewal->stop.request_stop();
@@ -2302,6 +2303,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	m_last_pipeline       = &*iter;
+	if (!pipeline.used) [[unlikely]] {
+		NoteUse(pipeline, GraphicsPipelineKeyHash {}(key));
+	}
 	if (!inserted) [[likely]] {
 		return pipeline;
 	}
@@ -2313,59 +2317,157 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	BuildPipeline(pipeline, &iter->first, stages);
+	BuildPipeline(pipeline, &iter->first, stages, m_on_demand && m_known_graphics.contains(key));
 	return pipeline;
 }
 
+PipelineCache::Stages::Stages(const PipelineCache&                      cache,
+                              const std::array<const ShaderModule*, 4>& stages)
+    : m_cache(cache) {
+	for (size_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) m_stages[i] = *stages[i];
+	}
+}
+
+PipelineCache::Stages::~Stages() {
+	for (const auto module: m_loaded) {
+		m_cache.m_graphics.device.destroyShaderModule(module, nullptr);
+	}
+}
+
+void PipelineCache::Stages::Load() {
+	for (size_t i = 0; i < m_stages.size(); i++) {
+		if (m_stages[i] && m_stages[i]->module == nullptr) {
+			if (!m_cache.RestoreModule(*m_stages[i])) {
+				EXIT("Shader cache: cannot read module %016" PRIx64 " in the shader store\n", m_stages[i]->id);
+			}
+			m_loaded[i] = m_stages[i]->module;
+		}
+	}
+}
+
+std::array<const ShaderModule*, 4> PipelineCache::Stages::Get() const {
+	std::array<const ShaderModule*, 4> stages {};
+	for (size_t i = 0; i < stages.size(); i++) {
+		stages[i] = m_stages[i] ? &*m_stages[i] : nullptr;
+	}
+	return stages;
+}
+
+bool PipelineCache::RestoreModule(ShaderModule& module) const {
+	const auto spirv = m_store.ReadSpirv(module.id, module.spirv_words);
+	if (spirv.empty()) {
+		return false;
+	}
+	module.module = CompileSPV(spirv, m_graphics.device);
+	return true;
+}
+
+void PipelineCache::ReleaseStoredModules() {
+	m_store.Flush();
+	for (const auto& program: m_program_cache | std::views::values) {
+		for (const auto& module: program.modules) {
+			if (m_store.Holds(module.id)) ReleaseComputeModule(module);
+		}
+	}
+}
+
+bool PipelineCache::CreatePipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
+                                   const std::array<const ShaderModule*, 4>& stages,
+                                   bool                                      only_cached) const {
+	if (only_cached && g_shader_build.pretend_missing) [[unlikely]] {
+		return false;
+	}
+	return key != nullptr
+	           ? CreatePipelineInternal(m_graphics, pipeline, *key, stages, m_driver_cache, only_cached)
+	           : CreatePipelineInternal(m_graphics, pipeline, *stages[0], m_driver_cache, only_cached);
+}
+
+void PipelineCache::DestroyPipeline(const Pipeline& pipeline) const {
+	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+}
+
+void PipelineCache::NoteUse(Pipeline& pipeline, uint64_t id) {
+	pipeline.used = true;
+	if (m_on_demand) {
+		m_store.Post([this, id] {
+			if (!m_uses.file.IsInvalid()) m_uses.file.Write(&id, sizeof(id));
+		});
+	}
+}
+
 void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
-                                  const std::array<const ShaderModule*, 4>& stages) {
+                                  const std::array<const ShaderModule*, 4>& stages, bool known) {
 	CreatePipelineLayouts(m_graphics, pipeline, stages);
+	const auto threads = static_cast<uint32_t>(Common::PipelineBuildThreads());
 	if (m_build_pool == nullptr) {
-		m_build_pool = std::make_unique<ShaderCompilePool>(
-		    static_cast<uint32_t>(Common::PipelineBuildThreads()));
+		m_build_pool = std::make_unique<ShaderCompilePool>(threads);
 	}
 	// Modules move when their program gets another one.
-	std::array<std::optional<ShaderModule>, 4> copies;
-	for (size_t i = 0; i < stages.size(); i++) {
-		if (stages[i] != nullptr) copies[i] = *stages[i];
+	auto copies = std::make_unique<Stages>(*this, stages);
+	if (!known) {
+		CompilePipeline(pipeline, key, std::move(copies), false);
+		return;
 	}
+	if (m_load_pool == nullptr) {
+		m_load_pool = std::make_unique<ShaderCompilePool>(threads);
+	}
+	pipeline.loading = true;
+	(void)m_load_pool->Submit([this, &pipeline, key, copies = std::move(copies)]() mutable {
+		const auto start = std::chrono::steady_clock::now();
+		copies->Load();
+		const bool loaded = CreatePipeline(pipeline, key, copies->Get(), true);
+		const auto ns     = static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count());
+		if (loaded) [[likely]] {
+			m_load_stats.loads++;
+			m_load_stats.ns += ns;
+			auto longest = m_load_stats.longest_ns.load();
+			while (longest < ns && !m_load_stats.longest_ns.compare_exchange_weak(longest, ns)) {
+			}
+		} else {
+			m_load_stats.misses++;
+			CompilePipeline(pipeline, key, std::move(copies), true);
+		}
+		return loaded;
+	});
+}
+
+void PipelineCache::CompilePipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
+                                    std::unique_ptr<Stages> stages, bool missed) {
 	const bool track_live = !IsShaderWarmUpActive();
 	uint64_t   words      = 0; // Nothing limits the warm-up.
 	std::string stages_built;
 	if (track_live) {
-		for (const auto& stage: copies) {
-			if (stage) {
+		for (const auto* stage: stages->Get()) {
+			if (stage != nullptr) {
 				words += stage->spirv_words;
 				stages_built += fmt::format("{} {:016x} ", ShaderRecompiler::StageName(stage->info.stage),
 				                            stage->info.shader_hash);
 			}
 		}
+		// The GPU thread does not look at these of a pipeline that is loading.
 		pipeline.words   = words;
-		pipeline.compile = Common::GuestPause::BeginCompile(words, key != nullptr, stages_built);
+		pipeline.compile = Common::GuestPause::BeginCompile(words, key != nullptr && !missed, stages_built);
 		BeginLiveShaderCompile();
 	}
-	const bool optional = words != 0 && key != nullptr && Common::GuestPause::LeavesOutDraws();
-	(void)m_build_pool->Submit([this, &pipeline, key, track_live, words, compile = pipeline.compile,
-	                            stages_built = std::move(stages_built), copies = std::move(copies)] {
+	const bool optional =
+	    words != 0 && key != nullptr && !missed && Common::GuestPause::LeavesOutDraws();
+	(void)m_build_pool->Submit([this, &pipeline, key, track_live, words, missed, compile = pipeline.compile,
+	                            stages_built = std::move(stages_built), stages = std::move(stages)] {
 		const auto start = std::chrono::steady_clock::now();
 		{
 			Common::DebugCounters::ScopedTimer timer(
 			    Common::DebugCounters::Counter::PipelinesCreated,
 			    Common::DebugCounters::Counter::PipelineCreateNs,
 			    Common::DebugCounters::Peak::PipelineCreateNs);
-			if (key != nullptr) {
-				std::array<const ShaderModule*, 4> modules {};
-				for (size_t i = 0; i < modules.size(); i++) {
-					modules[i] = copies[i] ? &*copies[i] : nullptr;
-				}
-				CreatePipelineInternal(m_graphics, pipeline, *key, modules, m_driver_cache);
-			} else {
-				CreatePipelineInternal(m_graphics, pipeline, *copies[0], m_driver_cache);
-			}
+			stages->Load();
+			(void)CreatePipeline(pipeline, key, stages->Get(), false);
 		}
 		{
 			std::scoped_lock lock(m_built_mutex);
-			m_built.push_back(key);
+			m_built.push_back(missed ? nullptr : key);
 		}
 		m_any_built.store(true, std::memory_order_release);
 		const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2408,7 +2510,9 @@ void PipelineCache::StoreBuilt() {
 }
 
 void PipelineCache::FinishBuilds() {
-	m_build_pool.reset(); // Its workers do every job first.
+	// Their workers do every job first, and one that loads can pass it on.
+	m_load_pool.reset();
+	m_build_pool.reset();
 	StoreBuilt();
 }
 
@@ -2434,6 +2538,9 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 	auto [iter, inserted] = m_compute_pipelines.try_emplace(module.id);
 	auto& pipeline        = iter->second;
 	recent                = &*iter;
+	if (!pipeline.used) [[unlikely]] {
+		NoteUse(pipeline, module.id);
+	}
 	if (!inserted) [[likely]] {
 		if (module.module != nullptr && pipeline.Ready() != nullptr) [[unlikely]] {
 			ReleaseComputeModule(module);
@@ -2445,7 +2552,7 @@ PipelineCache::Pipeline& PipelineCache::GetComputePipeline(const ShaderComputeIn
 		ShaderDbgDumpInputInfo(input_info);
 	}
 
-	BuildPipeline(pipeline, nullptr, {&module});
+	BuildPipeline(pipeline, nullptr, {&module}, m_on_demand && m_known_compute.contains(module.id));
 	return pipeline;
 }
 } // namespace Libs::Graphics

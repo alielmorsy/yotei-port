@@ -57,6 +57,7 @@ constexpr Key KEYS[] = {
     {"shaders.cache", Kind::Flag, "--shader-cache"},
     {"shaders.list", Kind::Flag, "--shader-list"},
     {"shaders.background", Kind::Flag, "KYTY_BACKGROUND_SHADERS"},
+    {"shaders.onDemand", Kind::Flag, "KYTY_PIPELINES_ON_DEMAND"},
     {"shaders.threads", Kind::Number, "KYTY_SHADER_THREADS"},
     {"shaders.readAhead", Kind::Flag, "KYTY_READ_AHEAD"},
     {"shaders.pauseOnCompile.auto.waitWords", Kind::Number, "KYTY_AUTO_PAUSE_WAIT_WORDS"},

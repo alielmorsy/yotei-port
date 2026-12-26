@@ -21,6 +21,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <new>
@@ -274,7 +275,7 @@ std::vector<uint8_t> ModuleRecord(const Key& key, const ShaderRecompiler::IR::Re
 	IoKey(record, key);
 	IoAll(record, ShaderRecompiler::IR::SaveResourcePlan(plan));
 	IoModule(record, module);
-	IoAll(record, spirv);
+	IoAll(record, spirv); // Last, for ShaderStoreWriter::ReadSpirv.
 	return std::move(record.bytes);
 }
 
@@ -437,6 +438,10 @@ void ForEachInBackground(size_t count, const std::stop_token& stop, const Job& j
 	work();
 }
 
+// The file of UsedPipelines: 64-bit words. The first names the format; SessionMark begins a session,
+// BakedMark says that the driver cache has every pipeline, and any other is the id of a pipeline.
+constexpr uint64_t UsesFormat = 0x31'73'65'73'75ull, SessionMark = 0, BakedMark = 1;
+
 constexpr auto RenewalSaveInterval = std::chrono::minutes {15}; // It is gigabytes.
 
 void LogDriverCacheFull() {
@@ -479,12 +484,62 @@ ShaderStoreWriter::ShaderStoreWriter() {
 	});
 }
 
-void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
-	Post([this, record = std::move(record)] {
-		const auto bytes = Pack(record);
+void ShaderStoreWriter::Append(std::vector<uint8_t>&& record, uint64_t module) {
+	Post([this, module, record = std::move(record)] {
+		const auto bytes  = Pack(record);
+		const auto offset = m_file.Tell();
+		uint32_t   size   = 0;
 		// A failed write leaves a partial record; the next run drops it and everything after it.
-		m_file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()));
+		m_file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()), &size);
+		if (module != 0 && size == bytes.size()) NotePlace(module, offset, size);
 	});
+}
+
+void ShaderStoreWriter::Flush() {
+	std::promise<void> done;
+	Post([&done] { done.set_value(); });
+	done.get_future().wait();
+}
+
+bool ShaderStoreWriter::OpenToRead(const std::filesystem::path& path) {
+	const std::scoped_lock lock(m_read_mutex);
+	return !m_read_file.IsInvalid() || m_read_file.Open(path, Common::File::Mode::Read);
+}
+
+void ShaderStoreWriter::NotePlace(uint64_t module, uint64_t offset, size_t size) {
+	const std::scoped_lock lock(m_read_mutex);
+	m_places.insert_or_assign(module, Place {offset, size});
+}
+
+bool ShaderStoreWriter::Holds(uint64_t module) const {
+	const std::scoped_lock lock(m_read_mutex);
+	return !m_read_file.IsInvalid() && m_places.contains(module);
+}
+
+std::vector<uint32_t> ShaderStoreWriter::ReadSpirv(uint64_t module, uint64_t words) const {
+	std::vector<uint8_t> packed, record;
+	{
+		const std::scoped_lock lock(m_read_mutex);
+		const auto             place = m_places.find(module);
+		if (place == m_places.end() || m_read_file.IsInvalid()) {
+			return {};
+		}
+		packed.resize(place->second.size);
+		uint32_t size = 0;
+		m_read_file.Seek(place->second.offset);
+		m_read_file.Read(packed.data(), static_cast<uint32_t>(packed.size()), &size);
+		packed.resize(size);
+	}
+	const auto bytes = words * sizeof(uint32_t);
+	if (bytes == 0 || ReadFrame(packed, record) == 0 || record.size() < bytes) {
+		return {};
+	}
+	std::vector<uint32_t> spirv(words);
+	std::memcpy(spirv.data(), record.data() + record.size() - bytes, bytes); // See ModuleRecord.
+	if (spirv[0] != spv::MagicNumber) {
+		return {};
+	}
+	return spirv;
 }
 
 void ShaderStoreWriter::AppendPacked(std::vector<uint8_t>&& packed) {
@@ -543,11 +598,14 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			    g_shader_build.contract));
 		}
 		m_store_readable = MeanTheSame(Version20Opcodes);
+		m_on_demand = Config::PipelinesOnDemandEnabled() && m_driver_cache != nullptr &&
+		              m_graphics.pipeline_cache_control_enabled &&
+		              (!reusable || m_store.OpenToRead(path));
 		if (reusable) {
 			SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
 			records              = records.subspan(header.size());
 			uint32_t record_step = 0;
-			while (!stop.stop_requested() && LoadRecord(records)) {
+			while (!stop.stop_requested() && LoadRecord(records, bytes.size() - records.size())) {
 				if ((++record_step & 31u) == 0u) {
 					SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
 					                            record_step);
@@ -560,6 +618,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		}
 		// A damaged record ends the store; the records before it stay.
 		m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
+		m_on_demand = m_on_demand && m_store.OpenToRead(path);
 	}
 	std::vector<const GraphicsPipelineKey*> listed_pipelines;
 	if (!m_shader_list_path.empty()) {
@@ -589,55 +648,122 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			    id, ms));
 		}
 	};
-	std::vector<Common::UniqueFunction<void>> jobs;
-	jobs.reserve(m_graphics_pipelines.size() + modules.size());
-	for (auto& node: m_graphics_pipelines) {
-		jobs.emplace_back([this, &modules, &node, &log_slow] {
-			const auto job_start = std::chrono::steady_clock::now();
-			if (CreateGraphicsPipeline(node.second, node.first, modules)) {
-				const auto* last = modules.at(node.first.stage_ids.back());
-				log_slow(job_start, "graphics", last != nullptr ? last->info.shader_hash : 0,
-				         node.first.stage_ids.back());
-			}
-		});
+	// Everything is made sure to be in the driver cache, but only what was used lately stays. Without its
+	// file that takes all of them, or the next save would leave out the rest.
+	const auto uses_path = WithSuffix(path, ".used");
+	bool       bake      = m_on_demand;
+	std::unordered_set<uint64_t> used;
+	if (m_on_demand) {
+		ReleaseStoredModules();
+		ReadUses(uses_path);
+		if (m_driver_cache_size == 0) m_uses.baked = false;
+		bake = !m_uses.baked;
+		WriteUses(uses_path);
+		for (const auto& session: m_uses.sessions) used.insert(session.begin(), session.end());
 	}
+	struct Job {
+		const GraphicsPipelineKey*         key = nullptr; // Null for a compute pipeline.
+		std::array<const ShaderModule*, 4> stages {};
+		Pipeline*                          kept  = nullptr; // Null for one that goes again.
+		bool                               fresh = false; // Not in the driver cache, as far as known.
+		bool                               made  = false;
+	};
+	const std::unordered_set<const GraphicsPipelineKey*> listed(listed_pipelines.begin(),
+	                                                            listed_pipelines.end());
+	std::vector<Job>                                     jobs, others;
+	const auto add = [&](const GraphicsPipelineKey* key, const std::array<const ShaderModule*, 4>& stages) {
+		const auto id = key != nullptr ? GraphicsPipelineKeyHash {}(*key) : stages[0]->id;
+		Job        job {.key = key, .stages = stages};
+		job.fresh = listed.contains(key) || std::ranges::any_of(stages, [&](const ShaderModule* stage) {
+			            return stage != nullptr && m_new_modules.contains(stage->id);
+		            });
+		if (!m_on_demand || used.contains(id)) {
+			job.kept = key != nullptr ? &m_graphics_pipelines[*key] : &m_compute_pipelines[id];
+		}
+		(job.kept != nullptr || job.fresh || bake ? jobs : others).push_back(job);
+	};
+	// A key with a stage missing from the store has no pipeline.
+	std::erase_if(m_known_graphics, [&](const GraphicsPipelineKey& key) {
+		const auto stages = FindStages(key, modules);
+		if (stages) add(&key, *stages);
+		return !stages;
+	});
 	// A compute pipeline depends only on its module.
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
-			jobs.emplace_back([this, module, &log_slow,
-			                   &pipeline = m_compute_pipelines[module->id]] {
-				const auto job_start = std::chrono::steady_clock::now();
-				CreatePipelineLayouts(m_graphics, pipeline, {&module, 1});
-				CreatePipelineInternal(m_graphics, pipeline, *module, m_driver_cache);
-				log_slow(job_start, "compute", module->info.shader_hash, module->id);
-			});
+			m_known_compute.insert(module->id);
+			add(nullptr, {module});
 		}
 	}
-	SetShaderWarmUpPhase(ShaderWarmUpPhase::CompilingPipelines);
-	SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(jobs.size()));
-	Common::ParallelFor(jobs.size(), [&](size_t i) {
-		if (stop.stop_requested()) {
-			return;
-		}
-		jobs[i]();
-		IncrementShaderWarmUpPipelinesDone();
-	});
+	std::atomic_uint32_t missed = 0;
+	const auto           run    = [&] {
+		SetShaderWarmUpPhase(ShaderWarmUpPhase::CompilingPipelines);
+		SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(jobs.size()));
+		Common::ParallelFor(jobs.size(), [&](size_t i) {
+			auto& job = jobs[i];
+			if (stop.stop_requested()) {
+				return;
+			}
+			if (job.made) {
+				IncrementShaderWarmUpPipelinesDone();
+				return;
+			}
+			const auto job_start = std::chrono::steady_clock::now();
+			Pipeline   unused;
+			auto&      pipeline = job.kept != nullptr ? *job.kept : unused;
+			Stages     stages(*this, job.stages);
+			stages.Load();
+			CreatePipelineLayouts(m_graphics, pipeline, job.stages);
+			const bool cached = m_on_demand && !bake && !job.fresh;
+			if (!cached || !CreatePipeline(pipeline, job.key, stages.Get(), true)) {
+				missed += cached ? 1u : 0u;
+				(void)CreatePipeline(pipeline, job.key, stages.Get(), false);
+			}
+			DestroyPipeline(unused);
+			job.made         = true;
+			const auto* last = job.key != nullptr ? job.stages.back() : job.stages[0];
+			log_slow(job_start, job.key != nullptr ? "graphics" : "compute",
+			         last != nullptr ? last->info.shader_hash : 0, last != nullptr ? last->id : 0);
+			IncrementShaderWarmUpPipelinesDone();
+		});
+	};
+	run();
+	if (missed != 0 && !stop.stop_requested()) {
+		// The driver's own files are gone, or a crash came before they were written.
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: the driver cache lacks {} pipelines, so all are checked\n", missed.load()));
+		bake         = true;
+		m_uses.baked = false;
+		WriteUses(uses_path);
+		jobs.insert(jobs.end(), others.begin(), others.end());
+		run();
+	}
+	m_baked = static_cast<uint32_t>(
+	    std::ranges::count_if(jobs, [](const Job& job) { return job.made && job.kept == nullptr; }));
+	if (bake && !stop.stop_requested()) {
+		m_store.Post([this] {
+			if (!m_uses.file.IsInvalid()) m_uses.file.Write(&BakedMark, sizeof(BakedMark));
+		});
+	}
 	for (const auto* module: modules | std::views::values) {
-		if (module != nullptr && module->info.stage == ShaderType::Compute &&
-		    m_compute_pipelines[module->id].pipeline != nullptr) {
-			ReleaseComputeModule(*module);
+		if (module != nullptr && module->info.stage == ShaderType::Compute) {
+			if (const auto pipeline = m_compute_pipelines.find(module->id);
+			    pipeline != m_compute_pipelines.end() && pipeline->second.pipeline != nullptr) {
+				ReleaseComputeModule(*module);
+			}
 		}
 	}
-	for (const auto* key: listed_pipelines) {
-		if (m_graphics_pipelines.at(*key).pipeline != nullptr) {
-			StorePipeline(*key);
+	for (const auto& job: jobs) {
+		if (job.made && listed.contains(job.key)) {
+			StorePipeline(*job.key);
 		}
 	}
-	// A key with a stage missing from the store keeps no pipeline.
+	// After a cancelled start.
 	std::erase_if(m_graphics_pipelines,
 	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
-	if (!stop.stop_requested() &&
-	    (!m_graphics_pipelines.empty() || !m_compute_pipelines.empty())) {
+	std::erase_if(m_compute_pipelines,
+	              [](const auto& entry) { return entry.second.pipeline == nullptr; });
+	if (!stop.stop_requested() && !jobs.empty()) {
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::SavingCache);
 		// Everything was built anew, which can take many minutes: a crash must not cost that again.
 		if (m_driver_cache_size == 0) m_next_driver_cache_save = {};
@@ -650,13 +776,16 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	    ShaderRecompiler::Spirv::SplitsWaves() ? "on" : "off", Common::PathToString(path),
 	    m_split_waves.size(), split_waves));
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader cache: {} {} programs, {} modules, {} pipelines in {} ms\n",
+	    "Shader cache: {} {} programs, {} modules, {} pipelines in {} ms, {} more are loaded when the game "
+	    "needs them\n",
 	    stop.stop_requested() ? "cancelled after" : "loaded",
 	    m_program_cache.size(), modules.size() - 1,
 	    m_graphics_pipelines.size() + m_compute_pipelines.size(),
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
-	        .count()));
+	        .count(),
+	    m_known_graphics.size() + m_known_compute.size() - m_graphics_pipelines.size() -
+	        m_compute_pipelines.size()));
 }
 
 std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_token stop) {
@@ -774,7 +903,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		Log::WriteToConsoleAndLog(fmt::format("Shader list: cannot write {}\n", name));
 	}
 	// Modules from the store join on their first use, which has their guest code.
-	for (const auto& key: m_graphics_pipelines | std::views::keys) {
+	for (const auto& key: m_known_graphics) {
 		ListPipeline(key);
 	}
 	for (const auto& [key, layout]: m_tess_layouts) {
@@ -833,9 +962,9 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			if (const auto module = current.find(identity->second); module != current.end()) id = module->second;
 		}
 		if (m_names_motion_target) key.NameMotionTarget();
-		const auto [entry, inserted] = m_graphics_pipelines.try_emplace(key);
+		const auto [entry, inserted] = m_known_graphics.insert(key);
 		if (inserted) {
-			pipelines.push_back(&entry->first);
+			pipelines.push_back(&*entry);
 		} else {
 			cached++;
 		}
@@ -880,11 +1009,12 @@ void PipelineCache::AddRebuilt(RebuiltModule&& rebuilt) {
 	auto*      entry = ProgramWithPlan(std::move(rebuilt.key), plan);
 	EXIT_IF(entry == nullptr);
 	auto& compiled = rebuilt.compiled;
+	m_new_modules.insert(compiled.module.id);
 	StoreModule(entry->first, entry->second, compiled.module, compiled.spirv);
 	entry->second.modules.push_back(std::move(compiled.module));
 }
 
-bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
+bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, uint64_t offset) {
 	std::vector<uint8_t> raw;
 	const auto           size = ReadFrame(records, raw);
 	if (size == 0) {
@@ -923,7 +1053,11 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			}
 			(old ? m_old_modules : m_current_modules)++;
 			entry->second.outdated |= old;
-			module.module = CompileSPV(spirv, m_graphics.device);
+			if (m_on_demand) {
+				m_store.NotePlace(module.id, offset, size);
+			} else {
+				module.module = CompileSPV(spirv, m_graphics.device);
+			}
 			NoteSplitWaves(module, spirv);
 			entry->second.modules.push_back(std::move(module));
 			break;
@@ -948,8 +1082,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			if (m_names_motion_target) key.NameMotionTarget();
-			// WarmUp creates the pipeline once every record is loaded.
-			m_graphics_pipelines.try_emplace(key);
+			m_known_graphics.insert(key);
 			break;
 		}
 		case Record::TessellationLayout: {
@@ -992,7 +1125,7 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 		return;
 	}
 	StoreCode();
-	m_store.Append(ModuleRecord(key, program.resource_plan, module, spirv));
+	m_store.Append(ModuleRecord(key, program.resource_plan, module, spirv), module.id);
 }
 
 void PipelineCache::StoreCode() {
@@ -1215,9 +1348,7 @@ void PipelineCache::StartRenewal() {
 	}
 	renewal->writer.Append(CodeRecord(m_code));
 	renewal->list = std::move(m_list_bytes);
-	for (const auto& key: m_graphics_pipelines | std::views::keys) {
-		renewal->pipelines.push_back(key);
-	}
+	renewal->pipelines.assign(m_known_graphics.begin(), m_known_graphics.end());
 	// Those of compute programs change once the game runs.
 	renewal->modules = MapModules();
 	std::erase_if(renewal->modules, [](const auto& entry) {
@@ -1427,9 +1558,7 @@ bool PipelineCache::BuildRenewed(Renewal& renewal, Pipeline& pipeline, const Cre
 		create();
 		if (g_shader_build.pretend_refused) [[unlikely]] EXIT("refused by a test\n");
 	});
-	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	DestroyPipeline(pipeline);
 	if (failed) {
 		Log::WriteToConsoleAndLog("Shader cache: the driver failed to build a renewed pipeline\n");
 		return false;
@@ -1498,6 +1627,17 @@ bool PipelineCache::RenewGraphicsPipelines(Renewal&                             
 				stages[stage] = &loaded[stage];
 			} else if (const auto used = renewal.modules.find(ids[stage]); used != renewal.modules.end()) {
 				stages[stage] = used->second; // Null for an absent stage.
+				if (stages[stage] != nullptr && stages[stage]->module == nullptr) {
+					{
+						const std::shared_lock lock {m_readers}; // For ShaderModule::listed.
+						loaded[stage] = *stages[stage];
+					}
+					bool restored = false;
+					if (Common::FailedCheck([&] { restored = RestoreModule(loaded[stage]); }) || !restored) {
+						failed = true;
+					}
+					stages[stage] = &loaded[stage];
+				}
 			} else {
 				complete = false; // The next start cannot use this pipeline either.
 			}
@@ -1597,19 +1737,67 @@ PipelineCache::ModuleMap PipelineCache::MapModules() const {
 	return modules;
 }
 
-bool PipelineCache::CreateGraphicsPipeline(Pipeline& pipeline, const GraphicsPipelineKey& key,
-                                           const ModuleMap& modules) {
+std::optional<std::array<const ShaderModule*, 4>>
+PipelineCache::FindStages(const GraphicsPipelineKey& key, const ModuleMap& modules) {
 	std::array<const ShaderModule*, 4> stages {};
 	for (size_t i = 0; i < stages.size(); i++) {
 		const auto found = modules.find(key.stage_ids[i]);
 		if (found == modules.end()) {
-			return false;
+			return {};
 		}
 		stages[i] = found->second;
 	}
-	CreatePipelineLayouts(m_graphics, pipeline, stages);
-	CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
-	return true;
+	return stages;
+}
+
+void PipelineCache::ReadUses(const std::filesystem::path& path) {
+	std::vector<uint8_t> bytes;
+	(void)ReadBytes(path, bytes);
+	std::vector<uint64_t> words(bytes.size() / sizeof(uint64_t));
+	std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint64_t));
+	m_uses.sessions.clear();
+	m_uses.baked = false;
+	if (words.empty() || words[0] != UsesFormat) {
+		return;
+	}
+	for (const auto word: std::span(words).subspan(1)) {
+		if (word == BakedMark) {
+			m_uses.baked = true;
+		} else if (word == SessionMark || m_uses.sessions.empty()) {
+			m_uses.sessions.emplace_back();
+		} else {
+			m_uses.sessions.back().push_back(word);
+		}
+	}
+	std::erase_if(m_uses.sessions, [](const auto& session) { return session.empty(); });
+	const auto old = m_uses.sessions.size() - std::min(m_uses.sessions.size(), UsedPipelines::Sessions);
+	m_uses.sessions.erase(m_uses.sessions.begin(), m_uses.sessions.begin() + static_cast<ptrdiff_t>(old));
+}
+
+void PipelineCache::WriteUses(const std::filesystem::path& path) {
+	std::vector<uint64_t> words {UsesFormat};
+	if (m_uses.baked) words.push_back(BakedMark);
+	for (const auto& session: m_uses.sessions) {
+		words.push_back(SessionMark);
+		words.insert(words.end(), session.begin(), session.end());
+	}
+	words.push_back(SessionMark); // Of this session.
+	m_uses.file.Close();
+	const auto      temp_path = WithSuffix(path, ".tmp");
+	const auto      bytes     = static_cast<uint32_t>(words.size() * sizeof(uint64_t));
+	uint32_t        written   = 0;
+	std::error_code error;
+	Common::File    file;
+	if (file.Create(temp_path)) {
+		file.Write(words.data(), bytes, &written);
+		file.Close();
+	}
+	if (written == bytes) std::filesystem::rename(temp_path, path, error);
+	if (written != bytes || error) {
+		std::filesystem::remove(path, error); // It could say that everything is baked.
+	} else if (m_uses.file.Open(path, Common::File::Mode::ReadWrite)) {
+		m_uses.file.Seek(bytes);
+	}
 }
 
 } // namespace Libs::Graphics

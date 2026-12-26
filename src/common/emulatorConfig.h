@@ -59,6 +59,12 @@ inline bool BackgroundShadersByDefault() {
 	return env == nullptr || std::string_view(env) != "0";
 }
 
+// The same for KYTY_PIPELINES_ON_DEMAND.
+inline bool PipelinesOnDemandByDefault() {
+	const char* env = std::getenv("KYTY_PIPELINES_ON_DEMAND");
+	return env == nullptr || std::string_view(env) != "0";
+}
+
 struct ConfigOptions {
 	uint32_t               screen_width                = 1280;
 	uint32_t               screen_height               = 720;
@@ -100,6 +106,7 @@ struct ConfigOptions {
 	bool                   shader_cache_enabled        = false;
 	bool                   shader_list_enabled         = false;
 	bool                   background_shaders_enabled  = BackgroundShadersByDefault();
+	bool                   pipelines_on_demand         = PipelinesOnDemandByDefault();
 	bool                   pause_on_compile_enabled    = false;
 	bool                   auto_pause_on_compile       = false;
 	LogDirection           shader_log_direction        = LogDirection::Silent;
@@ -185,6 +192,7 @@ bool                   ShaderValidationEnabled();
 bool                   ShaderCacheEnabled();
 bool                   ShaderListEnabled();
 bool                   BackgroundShadersEnabled();
+bool                   PipelinesOnDemandEnabled();
 bool                   PauseOnCompileEnabled();
 bool                   AutoPauseOnCompileEnabled(); // Before PauseOnCompileEnabled.
 LogDirection           GetShaderLogDirection();

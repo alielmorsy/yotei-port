@@ -223,10 +223,10 @@ static vk::Format InputFormat(uint8_t raw_format, uint32_t used_components) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
-                            vk::PipelineCache                          driver_cache) {
+                            vk::PipelineCache driver_cache, bool only_cached) {
 	const auto& rendering     = key.rendering;
 	const auto& vertex_input  = key.vertex_input;
 	const auto& static_params = key.static_params;
@@ -422,20 +422,29 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	pipeline_info.pColorBlendState    = &color_blending;
 	pipeline_info.pDynamicState       = &dynamic_state;
 	pipeline_info.layout              = pipeline.pipeline_layout;
+	if (only_cached) {
+		pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
 
 	vk::Pipeline built;
 	const auto   result =
 	    graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr, &built);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess &&
+	                     !(only_cached && result == vk::Result::ePipelineCompileRequired));
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
 	graphics.device.destroyShaderModule(task_module, nullptr);
+	if (result != vk::Result::eSuccess) {
+		return false;
+	}
 	pipeline.Publish(built);
+	return true;
 }
 
-void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
-                            const ShaderModule& module, vk::PipelineCache driver_cache) {
+bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+                            const ShaderModule& module, vk::PipelineCache driver_cache,
+                            bool only_cached) {
 	vk::PipelineShaderStageCreateInfo                     comp_shader_stage_info {};
 	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo comp_subgroup_size {};
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
@@ -452,13 +461,20 @@ void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (module.info.info.uses_gds) {
 		info.flags |= vk::PipelineCreateFlagBits::eDispatchBase;
 	}
+	if (only_cached) {
+		info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
 
 	vk::Pipeline built;
 	const auto   result = graphics.device.createComputePipelines(driver_cache, 1, &info, nullptr, &built);
+	if (only_cached && result == vk::Result::ePipelineCompileRequired) {
+		return false;
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	pipeline.Publish(built);
+	return true;
 }
 
 } // namespace Libs::Graphics

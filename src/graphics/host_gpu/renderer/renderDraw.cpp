@@ -1706,7 +1706,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	m_pass.number = m_pass.plain ? buffer.OpenPass() : 0;
 	m_pass.epoch  = m_context.GetResolveCache().Epoch();
-	if (pipeline.Ready() == nullptr && Common::GuestPause::LeavesOutDraws()) [[unlikely]] {
+	if (pipeline.Ready() == nullptr && !pipeline.loading && Common::GuestPause::LeavesOutDraws())
+	    [[unlikely]] {
 		// The pass, its clears, barriers and all state are recorded, and the next draw binds its own
 		// pipeline.
 		if (LeavesOut(buffer, draw, state, emit, pipeline, static_cast<bool>(shader_write_stages))) {

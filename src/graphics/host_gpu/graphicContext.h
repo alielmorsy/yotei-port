@@ -38,6 +38,7 @@ struct GraphicContext {
 	bool                               attachment_feedback_loop_enabled      = false;
 	// A pipeline may name color targets that a draw does not bind.
 	bool                               unused_attachments_enabled            = false;
+	bool                               pipeline_cache_control_enabled        = false;
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               maintenance8_enabled                  = false;
 	bool                               robust_buffer_access_enabled          = false;
