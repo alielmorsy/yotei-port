@@ -1034,6 +1034,43 @@ struct PipelineCacheTestAccess {
 
   static const auto &TessLayouts(const PipelineCache &cache) { return cache.m_tess_layouts; }
 
+  // Of the store: current ones, those of an older build, rebuilt before the start, left out for a fix.
+  static std::array<uint32_t, 4> LoadedModules(const PipelineCache &cache) {
+    return {cache.m_current_modules, cache.m_old_modules, cache.m_rebuilt_now, cache.m_broken_modules};
+  }
+
+  struct Renewed {
+    uint32_t shaders = 0, kept = 0, added = 0, pipelines = 0;
+    bool operator==(const Renewed &) const = default;
+  };
+  // Waits for the background work. What it made, all 0 if there is none.
+  static Renewed WaitForRenewal(PipelineCache &cache, std::chrono::seconds limit) {
+    auto *renewal = cache.m_renewal.get();
+    if (renewal == nullptr) return {};
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (true) {
+      {
+        const bool finished = renewal->finished;
+        const std::scoped_lock lock(renewal->mutex);
+        if (finished || std::chrono::steady_clock::now() >= deadline)
+          return {renewal->ready, renewal->kept, renewal->added, renewal->built};
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  }
+
+  static bool HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache) {
+    return PipelineCache::HasLeftovers(size, compact, disk_cache);
+  }
+
+  static void SetDriverCacheLimit(PipelineCache &cache, uint64_t bytes) { cache.m_driver_cache_limit = bytes; }
+
+  // As if another build, which makes other plans, had stored the programs there are.
+  static void PretendOtherPlans(PipelineCache &cache) {
+    for (auto &[key, program] : cache.m_program_cache) program.plan_hash = 1;
+  }
+  static size_t Programs(const PipelineCache &cache) { return cache.m_program_cache.size(); }
+
   static auto &LastPixel(PipelineCache &cache) { return cache.m_last_pixel; }
 
   // The pipeline of the last draw.
@@ -59893,6 +59930,38 @@ void CheckGraphicsPushDataModules(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// A program that another build stored with another plan keeps its modules. A new variant gets a program
+// of its own.
+void CheckOtherPlans(VulkanHarness &vulkan) {
+  constexpr const char *name = "OtherPlans";
+  // v_mov_b32 v0, 0; buffer_load_dword v1, v0, s[0:3] idxen; exp v1, v1, v1, v1
+  const std::vector<u32> code{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, true, false),
+                              EncodeMubuf1(1, 0, 0), EncodeExp0(0x00, 0xf), EncodeExp1(1, 1, 1, 1),
+                              EncodeSopp(0x01)};
+  PipelineCache cache(vulkan.RuntimeContext(), nullptr);
+  const auto lookup = [&](u32 stride) {
+    ShaderParams params{.code = code, .user_data_count = 4, .hash = 1};
+    const ShaderBufferResource buffer{{0x10000u, stride << 16u, 64,
+        DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+    std::copy_n(buffer.fields, 4, params.user_data.begin());
+    ShaderPixelInputInfo input{};
+    return PipelineCacheTestAccess::GetProgram(cache, params, input);
+  };
+  const auto *old = lookup(4);
+  PipelineCacheTestAccess::PretendOtherPlans(cache);
+  Require(name, "old variant", lookup(4) == old && PipelineCacheTestAccess::Programs(cache) == 1,
+          "a stored variant was compiled again");
+  const auto *added = lookup(8);
+  const auto compiled = PipelineCacheTestAccess::Compiled(cache);
+  Require(name, "new variant",
+          added != old && added->id != old->id && PipelineCacheTestAccess::Programs(cache) == 2,
+          "a variant of another plan joined the stored program");
+  Require(name, "both", lookup(8) == added && lookup(4) == old &&
+                            PipelineCacheTestAccess::Compiled(cache) == compiled,
+          "a known variant was not found in the program that has it");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // The module of a second variant serves later ones in pixel and vertex programs as in compute.
 void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
   constexpr const char *name = "SharedGraphicsModules";
@@ -60219,6 +60288,117 @@ void CheckShaderStore(VulkanHarness &vulkan) {
                 PipelineCacheTestAccess::RebuildsListed(cache, compute, 1),
             "a listed variant without the buffer of its shader was built, or a fitting one was not");
   }
+  // A store of another code is used as it is. Meanwhile its modules are made again, and the next
+  // start uses those. Nothing is left to do after that.
+  {
+    using Renewed = PipelineCacheTestAccess::Renewed;
+    using Loaded = std::array<uint32_t, 4>;
+    const auto build = g_shader_build;
+    const auto aged = store.parent_path() / "AGED00000.shaders";
+    const auto renewed_file = store.parent_path() / "AGED00000.shaders.new";
+    Loaded loaded{};
+    std::array<size_t, 2> prewarmed{};
+    const auto renew = [&] {
+      RenderContext context(vulkan.RuntimeContext(), aged, true, list);
+      auto &cache = context.GetPipelineCache();
+      loaded = PipelineCacheTestAccess::LoadedModules(cache);
+      prewarmed = PipelineCacheTestAccess::Pipelines(cache);
+      return PipelineCacheTestAccess::WaitForRenewal(cache, std::chrono::seconds(60));
+    };
+    Require(name, "store from list", renew() == Renewed{} && loaded == Loaded{0, 0, 3, 0},
+            "a store without modules did not get those of the shader list");
+    Require(name, "current store", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
+            "a store of this code was renewed");
+    g_shader_build.code++;
+    Require(name, "same modules from other code",
+            renew() == Renewed{3, 3, 0, 0} && loaded == Loaded{0, 3, 0, 0} &&
+                prewarmed == cold.pipelines,
+            "modules of another code were not used, or equal ones went to the driver");
+    Require(name, "same modules are current", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
+            "modules that came out the same were looked at again");
+    g_shader_build.code++;
+    g_shader_build.pretend_changed = 1;
+    Require(name, "other modules from other code",
+            renew() == Renewed{3, 0, 3, 2} && loaded == Loaded{0, 3, 0, 0} &&
+                prewarmed == cold.pipelines,
+            "changed modules held up the start, or were not built in the background");
+    Require(name, "new modules are current",
+            renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0} && prewarmed == cold.pipelines &&
+                run(aged, list) == warm,
+            "the next start did not use the renewed modules");
+    g_shader_build.code++;
+    Require(name, "new modules are stored", renew() == Renewed{3, 3, 0, 0},
+            "the store does not hold the renewed modules");
+    // A crash before anything was ready: what was made is not used, and the store is as before.
+    g_shader_build.code++;
+    g_shader_build.pretend_changed = 0;
+    (void)renew();
+    std::filesystem::resize_file(renewed_file, std::filesystem::file_size(renewed_file) / 4);
+    Require(name, "torn renewal", renew() == Renewed{3, 0, 3, 2} && loaded == Loaded{0, 3, 0, 0},
+            "a cut file of renewed modules was used, or cost the store");
+    // Only what a change mends is built before the start.
+    g_shader_build.code++;
+    g_shader_build.fixes.push_back(
+        [](const ShaderModule &module) { return module.info.stage == ShaderType::Compute; });
+    (void)renew();
+    Require(name, "mended modules", loaded == Loaded{0, 2, 1, 1} && prewarmed == cold.pipelines,
+            "a module that a change mends was used, or others were built anew with it");
+    Require(name, "mended modules are current",
+            renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0} && run(aged, list) == warm,
+            "a mended module was left out again");
+    // A pipeline that the driver refuses keeps the old modules, or the next start would end there.
+    g_shader_build.code++;
+    g_shader_build.pretend_changed = 1;
+    g_shader_build.pretend_refused = true;
+    Require(name, "refused pipelines", renew() == Renewed{} && loaded == Loaded{0, 3, 0, 0},
+            "modules count as renewed though the driver refused their pipelines");
+    g_shader_build.pretend_refused = false;
+    Require(name, "after refused pipelines",
+            renew() == Renewed{3, 0, 3, 2} && loaded == Loaded{0, 3, 0, 0} && prewarmed == cold.pipelines,
+            "a start took over modules whose pipelines the driver had refused");
+    // A driver cache that a start would soon discard gets nothing more.
+    g_shader_build.code++;
+    g_shader_build.pretend_changed = 0;
+    {
+      RenderContext context(vulkan.RuntimeContext(), aged, false, list);
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::UseDriverCache(cache, store.parent_path() / "AGED00000.bin");
+      PipelineCacheTestAccess::SetDriverCacheLimit(cache, 1);
+      cache.RunWarmUp();
+      Require(name, "full driver cache",
+              PipelineCacheTestAccess::WaitForRenewal(cache, std::chrono::seconds(60)) == Renewed{} &&
+                  PipelineCacheTestAccess::LoadedModules(cache) == Loaded{0, 3, 0, 0},
+              "shaders were renewed into a full driver cache");
+    }
+    Require(name, "after a full driver cache",
+            renew() == Renewed{3, 0, 3, 2} && loaded == Loaded{0, 3, 0, 0},
+            "a full driver cache cost modules");
+    // A run with a switch that changes the SPIR-V leaves nothing behind that counts as current.
+    Require(name, "before the switch", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
+            "a store of this code was renewed");
+    {
+      ScopedEnv other("KYTY_ALIGNED_BDA", "0");
+      Require(name, "with a switch", renew() == Renewed{3, 3, 0, 0} && loaded == Loaded{0, 3, 0, 0},
+              "modules made without a switch count as current with it");
+    }
+    Require(name, "without the switch", renew() == Renewed{3, 3, 0, 0} && loaded == Loaded{0, 3, 0, 0},
+            "modules made with a switch count as current without it");
+    Require(name, "after the switch", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
+            "a store of this code was renewed");
+    // Stored plans have the numbers of opcodes.
+    Require(name, "opcodes of version 20", MeanTheSame(Version20Opcodes),
+            "stores of version 20 cannot be read any more: an opcode is not at the end, or changed");
+    g_shader_build.pretend_opcodes = true;
+    Require(name, "other opcodes", renew() == Renewed{} && loaded == Loaded{0, 0, 3, 0},
+            "plans with other opcode numbers were read");
+    g_shader_build.pretend_opcodes = false;
+    Require(name, "after other opcodes", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
+            "a store that was built anew was not used");
+    g_shader_build.contract++;
+    Require(name, "other contract", renew() == Renewed{} && loaded == Loaded{0, 0, 3, 0},
+            "modules of another contract were used or not built anew");
+    g_shader_build = build;
+  }
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
   const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
@@ -60268,6 +60448,18 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     cache.Save();
     Require(name, "queued driver cache", std::filesystem::exists(driver_cache),
             "Save() returned before a queued driver cache write ran");
+    // The first save of a cache that began empty is the size that its growth is measured by.
+    uint64_t compact = 0;
+    std::ifstream(store.parent_path() / "TEST00000.bin.compact") >> compact;
+    Require(name, "compact size", compact != 0 && compact < std::filesystem::file_size(driver_cache),
+            "a new driver cache did not note its size");
+    constexpr uint64_t MB = 1u << 20u;
+    constexpr auto leftovers = PipelineCacheTestAccess::HasLeftovers;
+    Require(name, "driver cache leftovers",
+            leftovers(2400 * MB, 0, 1400 * MB) && leftovers(1100 * MB, 500 * MB, 300 * MB) &&
+                !leftovers(1000 * MB, 0, 1400 * MB) && !leftovers(1100 * MB, 600 * MB, 1400 * MB) &&
+                !leftovers(2400 * MB, 0, 0) && !leftovers(2400 * MB, 500 * MB, 500 * MB),
+            "a driver cache was made anew too early, too late or without the driver's disk cache");
     std::filesystem::remove(driver_cache);
     PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/false);
     cache.Save();
@@ -60290,8 +60482,9 @@ void CheckShaderStore(VulkanHarness &vulkan) {
 // A start of the emulator in the current folder, a copy of a game's with _PipelineCache/<title>.bin and
 // .shaders: builds the pipelines of the store. The line "Shader cache: loaded" has the time, which a
 // second start has to cut to seconds. As with --native-rt and --shader-list on request, then of
-// <title>.rt.shaders and <title>.v1.shaderlist.
-void WarmStart(const char *title, bool native_rt, bool shader_list) {
+// <title>.rt.shaders and <title>.v1.shaderlist. With wait_seconds it also gives the background work that
+// long, which the game has while it runs.
+void WarmStart(const char *title, bool native_rt, bool shader_list, uint32_t wait_seconds) {
   const auto param = std::filesystem::temp_directory_path() / "kyty_warm_start.json";
   std::ofstream(param) << fmt::format(R"({{"titleId":"{}"}})", title);
   Loader::SystemContentLoadParamSfo(param);
@@ -60318,6 +60511,12 @@ void WarmStart(const char *title, bool native_rt, bool shader_list) {
                         true,
                         shader_list ? fmt::format("_PipelineCache/{}.v{}.shaderlist", title, kShaderListVersion)
                                     : std::string());
+  if (wait_seconds != 0) {
+    const auto renewed = PipelineCacheTestAccess::WaitForRenewal(context.GetPipelineCache(),
+                                                                 std::chrono::seconds(wait_seconds));
+    std::printf("Background: %u shaders ready, %u modules the same, %u new, %u pipelines built\n",
+                renewed.shaders, renewed.kept, renewed.added, renewed.pipelines);
+  }
   context.GetPipelineCache().Save();
 }
 
@@ -67163,6 +67362,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
+    CheckOtherPlans(vulkan);
     CheckGraphicsPushDataModules(vulkan);
     CheckSharedGraphicsModules(vulkan);
     return 0;
@@ -68197,7 +68397,18 @@ int main(int argc, char **argv) {
       return std::ranges::find(options, option, [](const char *arg) { return std::string_view(arg); }) !=
              options.end();
     };
-    WarmStart(argv[2], has("--native-rt"), has("--shader-list"));
+    // A number after the option, 0 without it.
+    const auto number = [&](std::string_view option) -> uint32_t {
+      for (size_t i = 0; i + 1 < options.size(); i++)
+        if (option == options[i]) return static_cast<uint32_t>(std::atoi(options[i + 1]));
+      return 0;
+    };
+    // Pretended changes: other code, of which the shaders with a hash that is a multiple of a number
+    // give other SPIR-V, and another contract.
+    g_shader_build.code += number("--code");
+    g_shader_build.pretend_changed = number("--changed-every");
+    g_shader_build.contract += number("--contract");
+    WarmStart(argv[2], has("--native-rt"), has("--shader-list"), number("--wait"));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--bvh-mirror-only") == 0) {
@@ -68683,6 +68894,7 @@ int main(int argc, char **argv) {
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
+  CheckOtherPlans(vulkan);
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckNullStorageBufferDescriptor();

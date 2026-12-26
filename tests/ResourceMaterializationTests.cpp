@@ -1948,6 +1948,33 @@ void TestRuntimeStrideSharesModule() {
   Shape formatted = four;
   formatted.descriptor_format = Prospero::BufferFormat::k32Float;
   Check(merge(eight, formatted).buffers[0] == formatted, "shapes of two formats were merged");
+  // Two variants that differ only in strides get one module, which keeps the shapes they share.
+  {
+    ResourcePlan two;
+    two.stage = ShaderType::Compute;
+    two.descriptor_sources.resize(1u);
+    two.info.buffers = {plan.info.buffers[0], plan.info.buffers[0]};
+    const Shape null{.descriptor_swizzle = 0u, .zero_stride_oob = true};
+    const auto strides = [&](Shape a, Shape b, Shape c, Shape d, ResourceSpecialization &result) {
+      result = {.buffers = {a, b}};
+      return MergeStrides(two, {.buffers = {c, d}}, result);
+    };
+    ResourceSpecialization one;
+    Check(strides(eight, null, four, null, one) &&
+              one.buffers == std::vector{Shape{.packed_stride = BufferResource::RuntimeStride}, null} &&
+              ServesSpecialization(two, one, {.buffers = {eight, null}}, nullptr) &&
+              ServesSpecialization(two, one, {.buffers = {four, null}}, nullptr),
+          "two variants with other strides stayed apart");
+    // A buffer that one variant leaves empty, other addressing and other images are more work or
+    // another result.
+    for (const Shape &other : {null, formatted, Shape{.packed_stride = swizzled}}) {
+      Check(!strides(eight, eight, four, other, one) && one.buffers == std::vector{eight, eight},
+            "variants that differ in more than strides were merged");
+    }
+    ResourceSpecialization image{.buffers = {eight, eight}, .images = {ResourceSpecialization::Image{}}};
+    Check(!MergeStrides(two, {.buffers = {four, eight}}, image) && image.buffers[0] == eight,
+          "variants with other images were merged");
+  }
   plan.descriptor_sources[0].indirect_descriptor.emplace();
   Check(merge(eight, four).buffers[0] == four &&
             !ServesSpecialization(plan, merged, {.buffers = {four}}, &snapshot),

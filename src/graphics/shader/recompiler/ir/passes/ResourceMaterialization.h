@@ -161,6 +161,11 @@ void MergeSpecializations(const ResourcePlan& program,
                           const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,
                           bool stand_ins = false);
 
+// Takes the strides that differ between two variants at runtime, if plain strides are all that
+// differs. False, and nothing changes, if there is more. The module does the same work as before.
+bool MergeStrides(const ResourcePlan& program, const ResourceSpecialization& other,
+                  ResourceSpecialization& specialization);
+
 // Applies an already-derived specialization to native IR before layout and emission.
 void ApplyResourceSpecialization(Program& program, const ResourceSpecialization& specialization);
 

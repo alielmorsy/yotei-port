@@ -150,6 +150,39 @@ struct ShaderModule {
 	mutable bool                                 listed = false;
 };
 
+// What this build makes of guest shaders. Every start compares it with what the store was made by.
+struct ShaderBuild {
+	// Stored modules of another contract cannot be used at all, so every shader is built anew before
+	// the game starts, which takes many minutes. Another layout of the records changes it by itself.
+	// Change it by hand when the emulator would use a stored module wrong though all records read the
+	// same: another meaning of the resource plan, the descriptor bindings, the push data or the
+	// specialization, or a variant that ServesSpecialization gives only to modules made anew.
+	uint64_t contract = 0;
+	// Names the sources that make modules. Those of another code are used as they are, and the
+	// background work replaces what differs. Nobody has to change this by hand.
+	uint64_t code = 0;
+	// One line for each change without which a stored module gives a wrong picture: which modules it
+	// mends. Those are built anew before the game starts. Only append; the store has the number of
+	// lines there were.
+	std::vector<bool (*)(const ShaderModule& module)> fixes;
+	// For tests: shaders whose hash this divides get other SPIR-V that does the same. 0 for none.
+	uint64_t pretend_changed = 0;
+	// For tests: opcodes that have other numbers, and a driver that refuses renewed pipelines.
+	bool     pretend_opcodes = false;
+	bool     pretend_refused = false;
+};
+extern ShaderBuild g_shader_build;
+
+// Stored plans have the numbers of opcodes, so they can be read as long as the first ones, as many as
+// there were, are the same. New ones at the end do no harm.
+struct StoredOpcodes {
+	uint32_t count = 0;
+	uint64_t hash  = 0;
+};
+[[nodiscard]] bool MeanTheSame(const StoredOpcodes& stored);
+// Of the stores that were written as version 20.
+constexpr StoredOpcodes Version20Opcodes {355, 0x86f75fffb110177eull};
+
 // A draw's depth target and its first color_count color targets.
 struct DrawTargets {
 	RenderDepthInfo depth;
@@ -200,6 +233,8 @@ public:
 	explicit operator bool() const { return !m_file.IsInvalid(); }
 	// Compresses `record` and appends it on the store thread, in call order.
 	void Append(std::vector<uint8_t>&& record);
+	// The same for a record that is compressed already.
+	void AppendPacked(std::vector<uint8_t>&& packed);
 	void Post(Common::UniqueFunction<void>&& job);
 	// Runs the queued jobs and stops the thread; jobs posted later never run. Safe to call again.
 	void Finish() { m_thread = {}; }
@@ -393,6 +428,11 @@ private:
 		size_t                                       next_served = 0;
 		std::vector<uint32_t>                        serving_inputs; // Scratch.
 		size_t                                       last_module = 0; // Found last by its own variant.
+		uint64_t                                     plan_hash = 0; // Of the saved plan if it was stored.
+		bool                                         outdated = false; // Another build made a module.
+		// The program of the same shader whose plan comes from another build. It has the variants that
+		// are missing here.
+		ProgramEntry*                                newer = nullptr;
 		// Any thread: the module for a specialization and its hash if that is known, with the snapshot
 		// made to fit it. inputs is scratch.
 		template <bool HasCalls>
@@ -421,6 +461,9 @@ private:
 		uint64_t              hash            = 0;
 		uint32_t              user_data_count = 0;
 		std::vector<uint32_t> static_state;
+		// Modules of one program share its plan. 0 for the first program of a shader, else the hash of
+		// the plan.
+		uint64_t              plan = 0;
 
 		bool operator==(const ProgramKey&) const = default;
 	};
@@ -515,6 +558,63 @@ private:
 		CompiledModule                     compiled;
 	};
 
+	// What the store and the list had of a shader before the game started, whatever its plan.
+	struct StoredProgram {
+		struct Module {
+			uint64_t id     = 0;
+			uint64_t record = 0; // Checksum of its record.
+			uint64_t plan   = 0; // Program::plan_hash
+			bool     broken = false; // See ShaderBuild::fixes.
+		};
+		std::vector<Module>                    modules;
+		std::vector<std::pair<size_t, size_t>> listed; // Offset and size of the records in the list.
+		bool                                   outdated = false;
+	};
+
+	// Makes what another build stored with this one, while the game runs on the old modules. What is
+	// new goes to a file beside the store, which the next start takes over, see WorkInRenewed.
+	struct Renewal {
+		struct Shader {
+			ProgramKey    key;
+			StoredProgram stored;
+		};
+		using Record = std::vector<uint8_t>;
+		// The outcome for one shader.
+		struct Result {
+			std::vector<uint64_t> kept;    // Records of the store that this build makes as well.
+			std::vector<uint64_t> dropped; // Records of the store that go.
+			// Records that come instead, by module id.
+			std::vector<std::pair<uint64_t, Record>>   added;
+			std::vector<std::pair<uint64_t, uint64_t>> renamed; // Module ids, old and new.
+			std::vector<ShaderModule>                  build;   // Compute modules the driver has not seen.
+		};
+
+		std::vector<Shader>              graphics, compute;
+		std::vector<uint8_t>             list; // The shader list's bytes.
+		std::vector<GraphicsPipelineKey> pipelines;
+		ModuleMap                        modules; // The graphics modules in use.
+		ShaderStoreWriter                writer;
+		std::stop_source                 stop;
+		std::atomic_bool                 finished {false}; // Also when it was stopped.
+
+		// Everything below, the writer and the store thread's jobs.
+		std::mutex                            mutex;
+		bool                                  stopped  = false; // Nothing more may be written.
+		uint32_t                              results  = 0; // Written.
+		uint32_t                              ready    = 0; // Of these, with all pipelines built.
+		uint32_t                              built    = 0; // Pipelines.
+		uint32_t                              saved    = 0; // Of these, in the driver cache's file.
+		uint32_t                              kept     = 0; // Modules.
+		uint32_t                              added    = 0;
+		std::chrono::steady_clock::time_point next_save, next_size_check;
+
+		std::jthread thread; // Last, so that it ends before the rest is destroyed.
+
+		Renewal() = default;
+		~Renewal() { stop.request_stop(); }
+		KYTY_CLASS_NO_COPY(Renewal);
+	};
+
 	GraphicContext&                        m_graphics;
 	const ShaderRecompiler::Spirv::Profile m_profile;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
@@ -531,6 +631,20 @@ private:
 	std::filesystem::path         m_shader_store_path;
 	std::filesystem::path         m_shader_list_path;
 	std::vector<ListedSource>     m_listed_sources; // Compute programs, until the warm-up is done.
+	std::unordered_map<ProgramKey, StoredProgram, ProgramKeyHash> m_stored; // Until then, too.
+	std::vector<uint8_t>          m_list_bytes;     // The same, for StoredProgram::listed.
+	// Of the modules loaded, for the log.
+	uint32_t                      m_current_modules = 0;
+	uint32_t                      m_old_modules     = 0;
+	uint32_t                      m_broken_modules  = 0;
+	uint32_t                      m_rebuilt_now     = 0;
+	uint64_t                      m_code            = 0; // ShaderBuild::code with KYTY_SHADER_SWITCHES.
+	// What made the records that are read next, or that were written last.
+	uint64_t                      m_store_code      = 0;
+	uint32_t                      m_store_fixes     = 0;
+	bool                          m_store_readable  = false; // MeanTheSame
+	// A start discards a driver cache of this size, see InitializeDriverCache.
+	uint64_t                      m_driver_cache_limit = 0;
 	std::chrono::steady_clock::time_point m_next_driver_cache_save;
 	bool                          m_driver_cache_dirty = false;
 	bool                          m_names_motion_target = false;
@@ -571,6 +685,7 @@ private:
 	std::mutex                              m_built_mutex;
 	std::vector<const GraphicsPipelineKey*> m_built;
 	std::atomic<bool>                       m_any_built {false};
+	std::unique_ptr<Renewal>                m_renewal; // Null without background work.
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
@@ -621,12 +736,29 @@ private:
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
 	void CheckpointDriverCache();
-	void WriteDriverCache();
-	void WriteMappedDriverCache();
+	// False if the file does not hold the whole cache now.
+	bool WriteDriverCache();
+	bool WriteMappedDriverCache();
+	void NoteDriverCacheSaved(uint64_t size);
+	// Whether most of a driver cache of this size is likely to be of pipelines that nobody needs, and the
+	// driver's own cache on the disk has the others, so that making it anew takes seconds. compact is its
+	// size after that was done last, 0 if unknown.
+	[[nodiscard]] static bool HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache);
+	// Whether the next start might discard the driver cache for its size alone if more were added.
+	[[nodiscard]] bool IsDriverCacheFull() const;
+	// Whether a worker of a pool builds something for the running game, or is about to.
+	[[nodiscard]] static bool IsCompilingLive();
 
 	// pipelineSerialization.cpp
 	void WarmUp(const std::filesystem::path& path, std::stop_token stop = {});
 	bool LoadRecord(std::span<const uint8_t>& records);
+	// The program of the shader that has this saved plan, which is added if there is none. Null if the
+	// plan is damaged.
+	ProgramEntry* ProgramWithPlan(ProgramKey key, std::span<const uint8_t> plan);
+	// Adds a module that the store lacks.
+	void AddRebuilt(RebuiltModule&& rebuilt);
+	// Appends which code makes the modules that follow, unless the store says so already.
+	void StoreCode();
 	// Opens the shader list and rebuilds its modules that are not loaded. Returns the keys it added
 	// to the graphics pipelines.
 	std::vector<const GraphicsPipelineKey*> LoadShaderList(std::stop_token stop);
@@ -642,9 +774,36 @@ private:
 	// Compiles one module for the listed variants of a compute program that differ only in what a
 	// module can serve together.
 	void MergeListedModules(std::stop_token stop);
+	[[nodiscard]] std::vector<ModuleInputs> MergeVariants(const Program&      program,
+	                                                      const ModuleInputs& inputs) const;
 	// Forgets the compute modules that another one of their program serves, so that they need no
 	// pipeline. They stay in the shader store and the shader list.
 	void DropServedModules();
+	uint32_t DropServedModules(Program& program) const;
+	// Whether another module of the program serves this one's variant.
+	[[nodiscard]] static bool IsServed(const Program& program, const ShaderModule& module);
+
+	// Starts the background work if there is any.
+	void StartRenewal();
+	void Renew(Renewal& renewal, const std::stop_token& stop);
+	[[nodiscard]] std::optional<Renewal::Result> RenewShader(const Renewal&         renewal,
+	                                                         const Renewal::Shader& shader,
+	                                                         std::stop_token        stop) const;
+	// Has the driver build the graphics pipelines with added modules. False without all of them.
+	bool RenewGraphicsPipelines(Renewal&                                           renewal,
+	                            const std::vector<std::optional<Renewal::Result>>& results,
+	                            const std::stop_token&                             stop);
+	bool RenewComputePipeline(Renewal& renewal, const ShaderModule& module, const std::stop_token& stop);
+	// Runs create, which makes the pipeline, and frees it: it stays in the driver cache. False if the
+	// driver failed, which is no reason to end the game.
+	template <typename Create>
+	bool BuildRenewed(Renewal& renewal, Pipeline& pipeline, const Create& create);
+	// Until the driver can compile this many words without the game noticing, 0 for a translation.
+	// False if it was stopped.
+	static bool WaitForRoom(uint64_t words, const std::stop_token& stop);
+	// With the mutex held.
+	void WriteResult(Renewal& renewal, const Renewal::Result& result);
+	void SaveRenewal(Renewal& renewal);
 	// Every module by id, with id 0 naming an absent stage.
 	[[nodiscard]] ModuleMap MapModules() const;
 	// False when a stage id of the key is not in `modules`.

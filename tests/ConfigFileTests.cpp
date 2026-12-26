@@ -42,7 +42,8 @@ protected:
 		for (const char* name: {"KYTY_ASYNC_COMPUTE", "KYTY_SHADER_THREADS", "KYTY_READ_AHEAD",
 		                        "KYTY_AUTO_PAUSE_WAIT_WORDS", "KYTY_AUTO_PAUSE_DRAW_WORDS",
 		                        "KYTY_AUTO_PAUSE_SUM_WORDS", "KYTY_AUTO_PAUSE_SKIP",
-		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU"}) {
+		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU",
+		                        "KYTY_BACKGROUND_SHADERS"}) {
 			SetVariable(name, "");
 		}
 	}
@@ -97,7 +98,7 @@ TEST_F(ConfigFile, FullExample) {
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false },
   "shaders": {
-    "cache": true, "list": true, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "background": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -122,6 +123,8 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_TRUE(config.skip_notice_screen && !config.splash_enabled && config.trophy_enabled);
 	EXPECT_TRUE(config.auto_pause_on_compile && !config.hdr_enabled);
 	EXPECT_EQ(config.keymap, (Config::Keymap {"Square=Mouse:Left", "Pad:Square=West", "MouseLook=On"}));
+	EXPECT_FALSE(config.background_shaders_enabled);
+	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_EQ(Variable("KYTY_ASYNC_COMPUTE"), "0");
 	EXPECT_EQ(Variable("KYTY_SHADER_THREADS"), "8");
 	EXPECT_EQ(Variable("KYTY_READ_AHEAD"), "1");
@@ -131,6 +134,9 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_AUTO_PAUSE_SKIP"), "1");
 	EXPECT_EQ(Variable("KYTY_ASYNC_SKIP_NONPAUSING"), "1");
 	EXPECT_EQ(Variable("KYTY_PERF_LOG"), "0");
+
+	ASSERT_EQ(Launch({"--background-shaders"}), 0);
+	EXPECT_TRUE(g_run->config.background_shaders_enabled);
 }
 
 TEST_F(ConfigFile, LaterSourcesWin) {

@@ -436,6 +436,22 @@ TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 		EXPECT_TRUE(off.TryStart(Giant));
 	}
 	EXPECT_GT(Common::FreeCommitBytes(), 0u);
+	EXPECT_GT(Common::FreeMemoryBytes(), 0u);
+	EXPECT_LT(CompileLimit::BackgroundBytes(1000), CompileLimit::BackgroundBytes(100'000));
+	EXPECT_EQ(CompileLimit::BackgroundBytes(400'000), 2ull << 30u);
+
+	// A giant in the background does not hold back what the game waits for.
+	CompileLimit game(true, free_commit);
+	g_free_commit = CompileLimit::KeepFree + 2 * CompileLimit::Bytes(Large);
+	EXPECT_TRUE(game.TryStart(Large));
+	g_free_commit -= CompileLimit::BackgroundBytes(Large);
+	EXPECT_FALSE(game.TryStart(Large));
+	{
+		const CompileLimit::InBackground background(Large);
+		EXPECT_TRUE(game.TryStart(Large));
+		game.Finish(Large);
+	}
+	EXPECT_FALSE(game.TryStart(Large));
 }
 
 } // namespace

@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <mutex>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1664,6 +1666,34 @@ void RewriteWalk(Program& program, Walk& w) {
 	w.leave->SetArg(0, leave(Op::SelectU1, {valid, leave(Op::LogicalNot, {any}), w.leave->Arg(0)}));
 }
 
+// Why a loop that no matcher took stays as it is.
+std::string_view Refusal(std::span<Inst* const> intersections, const Inst& bvh) {
+	// A ray query needs a TLAS, whose address the shader's data holds. Cloth and particles pick one
+	// collision mesh after the other instead and walk its BLAS alone.
+	const auto on_tlas = [](const Inst* other) {
+		const auto* words = Producer(other->Arg(0), ValueOpcode::CompositeConstructU32x4);
+		const auto* tlas  = words != nullptr ? DescriptorAddress(*words) : nullptr;
+		return tlas != nullptr && Slot(tlas->Arg(0)) && Slot(tlas->Arg(1));
+	};
+	if (bvh.Flags<uint32_t>() == 1u && std::ranges::none_of(intersections, on_tlas)) {
+		return "rays against single meshes, no TLAS for a ray query";
+	}
+	return "no known form of walk";
+}
+
+// Once per shader, whose variants and loops would repeat it. Any thread.
+void Report(uint64_t shader_hash, std::string_view reason) {
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> seen;
+	{
+		const std::scoped_lock lock {mutex};
+		if (!seen.insert(shader_hash).second) return;
+	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("ShaderRecompiler BVH traversal left to emulation: hash=0x{:016x}, {}\n",
+	                shader_hash, reason));
+}
+
 } // namespace
 
 uint32_t TraceTraversalsWithRayQueries(Program& program) {
@@ -1695,9 +1725,8 @@ uint32_t TraceTraversalsWithRayQueries(Program& program) {
 			program.info.ray_query_tlas = tlas;
 			++traced;
 		} else if (EnclosingLoop(program, bvh->Parent()) != nullptr) {
-			Log::WriteToConsoleAndLog(
-			    fmt::format("ShaderRecompiler BVH traversal left to emulation: hash=0x{:016x}\n",
-				            program.shader_hash));
+			Report(program.shader_hash, matched || walked ? "another TLAS than the shader's first walk"
+			                                              : Refusal(intersections, *bvh));
 		}
 	}
 	return traced;

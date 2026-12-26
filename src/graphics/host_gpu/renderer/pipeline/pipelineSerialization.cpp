@@ -1,20 +1,29 @@
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 
+#include "common/compileLimit.h"
 #include "common/logging/log.h"
+#include "common/mappedOutput.h"
 #include "common/parallelFor.h"
 #include "common/stringUtils.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "shaderCode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <functional>
+#include <iterator>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <ranges>
 #include <spirv/unified1/spirv.hpp>
@@ -28,15 +37,71 @@
 // Records are only appended, so a store cut short by a crash keeps every complete record.
 // The shader list has the same records without a header, but holds what modules are compiled from
 // instead of the modules, so it outlives changes to the recompiler and to the store.
+//
+// After a change of the recompiler the game starts with the stored modules all the same. Meanwhile a
+// thread makes them again from the shader list and compares. What came out the same is kept, the rest
+// goes to the driver and then to <store>.new, which the next start works into the store.
 namespace Libs::Graphics {
 
+// KYTY_SHADER_LAYOUT of the records of contract 20. Another one gives another contract by itself. Put
+// the new value from shaderCode.h here only if old records still read right, or make 20 a 21 with it.
+#define KYTY_STORED_LAYOUT 0x97ad899cb44b4e75ull
+#if KYTY_SHADER_LAYOUT != KYTY_STORED_LAYOUT
+#pragma message("Stored shaders have another layout now: every player's are built anew once, see KYTY_STORED_LAYOUT")
+#endif
+
+ShaderBuild g_shader_build {
+    .contract = KYTY_SHADER_LAYOUT == KYTY_STORED_LAYOUT ? 20 : KYTY_SHADER_LAYOUT,
+    .code     = KYTY_SHADER_CODE,
+    .fixes    = {
+        // [](const ShaderModule& module) { return module.info.shader_hash == 0x0123456789abcdef; }, // Why.
+    }};
+
 namespace {
+
+// With their results and arguments, which decide how many values follow.
+constexpr std::string_view Opcodes[] = {
+#define VALUE_OPCODE(name, ...) #name ":" #__VA_ARGS__,
+#include "graphics/shader/recompiler/ir/opcodes/ValueOpcodes.inc"
+#undef VALUE_OPCODE
+};
+
+constexpr StoredOpcodes FirstOpcodes(size_t count) {
+	uint64_t hash = 0xcbf29ce484222325ull; // FNV-1a
+	for (size_t i = 0; i < count; i++) {
+		for (const char c: Opcodes[i]) hash = (hash ^ static_cast<uint8_t>(c)) * 0x100000001b3ull;
+		hash = (hash ^ 0xffu) * 0x100000001b3ull;
+	}
+	return {static_cast<uint32_t>(count), hash};
+}
+
+// g_shader_build.code, and another number with other values of the switches that change the SPIR-V.
+uint64_t CodeWithSwitches() {
+	auto code = g_shader_build.code;
+	for (const char* name: {KYTY_SHADER_SWITCHES}) {
+		if (const char* value = std::getenv(name); value != nullptr && value[0] != '\0') {
+			const auto text = fmt::format("{:016x}{}={}", code, name, value);
+			code            = XXH3_64bits(text.data(), text.size());
+		}
+	}
+	return code;
+}
 
 using ShaderRecompiler::IR::IoAll;
 using ShaderRecompiler::IR::Reader;
 using ShaderRecompiler::IR::Writer;
 
-enum class Record : uint8_t { Module, GraphicsPipeline, TessellationLayout, ModuleInputs };
+enum class Record : uint8_t {
+	Module,
+	GraphicsPipeline,
+	TessellationLayout,
+	ModuleInputs,
+	// What made the modules that follow: code, number of fixes, StoredOpcodes. Before the first one it
+	// is code 0 of version 20.
+	Code,
+	Renewed, // Only in <store>.new, for one shader: records of the store kept and dropped, and added.
+	Ready,   // The same, how many of the Renewed can be used.
+};
 
 // Precedes each record's zstd frame.
 struct Frame {
@@ -45,15 +110,10 @@ struct Frame {
 	uint64_t checksum        = 0; // XXH3 of the compressed bytes.
 };
 
-// Explicit shader-store format version so unrelated rebuilds do not wipe cached shaders.
-// Bump when serialized record layouts or ShaderRecompiler IR serialization changes, and when the
-// same guest shader gives other SPIR-V or another resource plan: the store holds both.
-constexpr uint64_t kShaderStoreVersion = 20;
-
 // What every record depends on besides its own fields.
 std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	Writer header;
-	IoAll(header, kShaderStoreVersion, SpirvProfile(graphics),
+	IoAll(header, g_shader_build.contract, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize,
 	      ShaderRecompiler::Spirv::SplitsWaves());
 	return std::move(header.bytes);
@@ -61,7 +121,7 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 
 // Record fields, shared by writing and reading.
 template <class S, class Key> void IoKey(S& io, Key& key) {
-	auto& [stage, hash, user_data_count, static_state] = key;
+	auto& [stage, hash, user_data_count, static_state, plan] = key; // The plan itself is stored.
 	IoAll(io, stage, hash, user_data_count, static_state);
 }
 
@@ -83,9 +143,9 @@ template <class S, class Inputs> void IoInputs(S& io, Inputs& inputs) {
 }
 
 // Equal for listed inputs that give interchangeable modules, whatever build listed them under which
-// id. Nothing for a record that no build wrote.
-template <class Inputs> std::optional<uint64_t> InputsIdentity(const Inputs& inputs) {
-	std::vector<uint32_t> static_state;
+// id. Nothing for a record that no build wrote. static_state becomes that of the ProgramKey.
+template <class Inputs>
+std::optional<uint64_t> InputsIdentity(const Inputs& inputs, std::vector<uint32_t>& static_state) {
 	switch (inputs.stage) {
 		case ShaderType::Pixel:
 			if (inputs.pixel.input_num > std::size(inputs.pixel.interpolator_settings)) return {};
@@ -146,31 +206,251 @@ bool ReadBytes(const std::filesystem::path& path, std::vector<uint8_t>& bytes) {
 	return complete;
 }
 
-// Unpacks the first record into `raw` and returns its size in the file, or 0 if it is damaged.
-size_t ReadFrame(std::span<const uint8_t> records, std::vector<uint8_t>& raw) {
+Frame FrameOf(std::span<const uint8_t> packed) {
+	Frame frame;
+	std::memcpy(&frame, packed.data(), sizeof(frame));
+	return frame;
+}
+
+// The first record with its frame as it is in the file; empty if it is damaged.
+std::span<const uint8_t> FirstPacked(std::span<const uint8_t> records) {
 	// Far above any record; bounds what a damaged size can allocate.
 	constexpr uint32_t MaxRecordSize = 256u << 20u;
-	Frame              frame;
-	if (records.size() < sizeof(frame)) {
-		return 0;
+	if (records.size() < sizeof(Frame)) {
+		return {};
 	}
-	std::memcpy(&frame, records.data(), sizeof(frame));
+	const auto frame = FrameOf(records);
 	if (records.size() - sizeof(frame) < frame.compressed_size || frame.raw_size > MaxRecordSize) {
-		return 0;
+		return {};
 	}
 	const auto compressed = records.subspan(sizeof(frame), frame.compressed_size);
 	if (XXH3_64bits(compressed.data(), compressed.size()) != frame.checksum ||
 	    ZSTD_getFrameContentSize(compressed.data(), compressed.size()) != frame.raw_size) {
+		return {};
+	}
+	return records.first(sizeof(frame) + compressed.size());
+}
+
+// Unpacks the first record into `raw` and returns its size in the file, or 0 if it is damaged.
+size_t ReadFrame(std::span<const uint8_t> records, std::vector<uint8_t>& raw) {
+	const auto packed = FirstPacked(records);
+	if (packed.empty()) {
 		return 0;
 	}
-	raw.resize(frame.raw_size);
+	raw.resize(FrameOf(packed).raw_size);
+	const auto compressed = packed.subspan(sizeof(Frame));
 	if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size()) {
 		return 0;
 	}
-	return sizeof(frame) + compressed.size();
+	return packed.size();
+}
+
+std::vector<uint8_t> Pack(std::span<const uint8_t> record) {
+	std::vector<uint8_t> bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
+	const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
+	                                record.data(), record.size(), 3);
+	EXIT_IF(ZSTD_isError(size));
+	const Frame frame {.compressed_size = static_cast<uint32_t>(size),
+	                   .raw_size        = static_cast<uint32_t>(record.size()),
+	                   .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
+	std::memcpy(bytes.data(), &frame, sizeof(frame));
+	bytes.resize(sizeof(Frame) + size);
+	return bytes;
+}
+
+std::vector<uint8_t> CodeRecord(uint64_t code) {
+	Writer     record;
+	const auto opcodes = FirstOpcodes(std::size(Opcodes));
+	IoAll(record, Record::Code, code, static_cast<uint32_t>(g_shader_build.fixes.size()), opcodes.count,
+	      opcodes.hash);
+	return std::move(record.bytes);
+}
+
+template <class Key, class Module>
+std::vector<uint8_t> ModuleRecord(const Key& key, const ShaderRecompiler::IR::ResourcePlan& plan,
+                                  const Module& module, const std::vector<uint32_t>& spirv) {
+	Writer record;
+	IoAll(record, Record::Module);
+	IoKey(record, key);
+	IoAll(record, ShaderRecompiler::IR::SaveResourcePlan(plan));
+	IoModule(record, module);
+	IoAll(record, spirv);
+	return std::move(record.bytes);
+}
+
+// Reads what follows the type of a ModuleRecord. False if it is damaged.
+template <class Key, class Module>
+bool ReadModule(Reader& reader, Key& key, std::vector<uint8_t>& plan, Module& module,
+                std::vector<uint32_t>& spirv) {
+	IoKey(reader, key);
+	IoAll(reader, plan);
+	IoModule(reader, module);
+	IoAll(reader, spirv);
+	if (!reader.ok || !reader.bytes.empty()) {
+		return false;
+	}
+	module.spirv_words         = spirv.size();
+	module.specialization_hash = ShaderRecompiler::IR::HashSpecialization(module.specialization);
+	return true;
+}
+
+std::filesystem::path WithSuffix(std::filesystem::path path, const char* suffix) {
+	path += suffix;
+	return path;
+}
+
+// Works what the background work of an earlier start made into the store. The old store stays until
+// the new one is complete, and doing it again changes nothing. Returns the number of shaders. A full
+// disk only costs what was made.
+size_t WorkInRenewed(const std::filesystem::path& path, std::span<const uint8_t> header) {
+	struct Shader {
+		std::vector<uint64_t> kept, dropped, added;
+	};
+	Common::MappedInput store, renewed;
+	if (!store.Open(path) || !renewed.Open(WithSuffix(path, ".new"))) {
+		return 0;
+	}
+	for (const auto* file: {&store, &renewed}) {
+		if (file->Bytes().size() < header.size() ||
+		    !std::ranges::equal(file->Bytes().first(header.size()), header)) {
+			return 0;
+		}
+	}
+	std::vector<Shader>                                    shaders;
+	uint32_t                                               ready = 0;
+	std::unordered_map<uint64_t, std::span<const uint8_t>> modules;
+	std::span<const uint8_t>                               code;
+	std::vector<uint8_t>                                   raw;
+	auto                                                   records = renewed.Bytes().subspan(header.size());
+	while (const auto size = ReadFrame(records, raw)) {
+		const auto packed = records.first(size);
+		records           = records.subspan(size);
+		Reader reader {raw};
+		auto   type = Record::Module;
+		IoAll(reader, type);
+		if (type == Record::Code) {
+			code = packed;
+		} else if (type == Record::Module) {
+			modules.emplace(FrameOf(packed).checksum, packed);
+		} else if (type == Record::Renewed) {
+			auto& shader = shaders.emplace_back();
+			IoAll(reader, shader.kept, shader.dropped, shader.added);
+		} else if (type == Record::Ready) {
+			IoAll(reader, ready);
+		}
+		if (!reader.ok) {
+			return 0;
+		}
+	}
+	shaders.resize(std::min<size_t>(shaders.size(), ready));
+	if (shaders.empty() || code.empty()) {
+		return 0;
+	}
+	std::unordered_set<uint64_t>          kept, dropped, written;
+	std::vector<std::span<const uint8_t>> current; // Made by the code of the renewed file.
+	for (const auto& shader: shaders) {
+		kept.insert(shader.kept.begin(), shader.kept.end());
+		dropped.insert(shader.dropped.begin(), shader.dropped.end());
+		for (const auto checksum: shader.added) {
+			const auto module = modules.find(checksum);
+			if (module == modules.end()) {
+				return 0;
+			}
+			current.push_back(module->second);
+		}
+	}
+
+	std::error_code error;
+	const auto      temp_path = WithSuffix(path, ".tmp");
+	Common::File    file;
+	if (!file.Create(temp_path)) {
+		return 0;
+	}
+	bool       complete = true;
+	const auto write    = [&](std::span<const uint8_t> bytes) {
+		uint32_t size = 0;
+		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()), &size);
+		complete = complete && size == bytes.size();
+	};
+	write(header);
+	const auto               code_size = FrameOf(code).raw_size;
+	std::span<const uint8_t> new_code; // Written with the first record that it is for.
+	std::span<const uint8_t> packed;
+	for (records = store.Bytes().subspan(header.size()); !(packed = FirstPacked(records)).empty();
+	     records = records.subspan(packed.size())) {
+		const auto frame = FrameOf(packed);
+		if (frame.raw_size == code_size && ReadFrame(packed, raw) != 0 &&
+		    raw[0] == static_cast<uint8_t>(Record::Code)) {
+			new_code = packed;
+		} else if (kept.contains(frame.checksum)) {
+			current.push_back(packed);
+		} else if (!dropped.contains(frame.checksum)) {
+			if (!new_code.empty()) write(std::exchange(new_code, {}));
+			write(packed);
+			written.insert(frame.checksum);
+		}
+	}
+	write(code);
+	for (const auto& record: current) {
+		if (written.insert(FrameOf(record).checksum).second) write(record);
+	}
+	complete = file.Flush() && complete;
+	file.Close();
+	store.Close();
+	if (complete) {
+		std::filesystem::rename(temp_path, path, error);
+	}
+	if (!complete || error) {
+		std::filesystem::remove(temp_path, error);
+		return 0;
+	}
+	return shaders.size();
+}
+
+// False if there was too little memory for the job. That must not end the game.
+template <typename Job>
+bool HasMemoryFor(const Job& job) {
+	try {
+		job();
+		return true;
+	} catch (const std::bad_alloc&) {
+		Log::WriteToConsoleAndLog("Shader cache: too little memory to renew a shader now\n");
+		return false;
+	}
+}
+
+// On few threads that leave the game its cores, however many it uses for its own shaders.
+template <typename Job>
+void ForEachInBackground(size_t count, const std::stop_token& stop, const Job& job) {
+	std::atomic_size_t next = 0;
+	const auto         work = [&] {
+		Common::Thread::SetCurrentPriorityLowest();
+		for (auto i = next++; i < count && !stop.stop_requested(); i = next++) {
+			(void)HasMemoryFor([&] { job(i); });
+		}
+	};
+	const auto threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 5u, 1, 3);
+	std::vector<std::jthread> helpers;
+	for (auto i = std::min(count, threads); i > 1; i--) {
+		helpers.emplace_back(work);
+	}
+	work();
+}
+
+constexpr auto RenewalSaveInterval = std::chrono::minutes {15}; // It is gigabytes.
+
+void LogDriverCacheFull() {
+	Log::WriteToConsoleAndLog(
+	    "Shader cache: the driver cache is nearly as large as it may get, so no more shaders are renewed "
+	    "and the old ones stay. A start without its .bin file builds all pipelines anew.\n");
 }
 
 } // namespace
+
+bool MeanTheSame(const StoredOpcodes& stored) {
+	return stored.count <= std::size(Opcodes) &&
+	       (FirstOpcodes(stored.count).hash ^ (g_shader_build.pretend_opcodes ? 1u : 0u)) == stored.hash;
+}
 
 void ShaderStoreWriter::Open(const std::filesystem::path& path, std::span<const uint8_t> header,
                              uint64_t kept) {
@@ -201,16 +481,15 @@ ShaderStoreWriter::ShaderStoreWriter() {
 
 void ShaderStoreWriter::Append(std::vector<uint8_t>&& record) {
 	Post([this, record = std::move(record)] {
-		std::vector<uint8_t> bytes(sizeof(Frame) + ZSTD_compressBound(record.size()));
-		const auto size = ZSTD_compress(bytes.data() + sizeof(Frame), bytes.size() - sizeof(Frame),
-		                                record.data(), record.size(), 3);
-		EXIT_IF(ZSTD_isError(size));
-		const Frame frame {.compressed_size = static_cast<uint32_t>(size),
-		                   .raw_size        = static_cast<uint32_t>(record.size()),
-		                   .checksum        = XXH3_64bits(bytes.data() + sizeof(Frame), size)};
-		std::memcpy(bytes.data(), &frame, sizeof(frame));
+		const auto bytes = Pack(record);
 		// A failed write leaves a partial record; the next run drops it and everything after it.
-		m_file.Write(bytes.data(), static_cast<uint32_t>(sizeof(Frame) + size));
+		m_file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()));
+	});
+}
+
+void ShaderStoreWriter::AppendPacked(std::vector<uint8_t>&& packed) {
+	Post([this, packed = std::move(packed)] {
+		m_file.Write(packed.data(), static_cast<uint32_t>(packed.size()));
 	});
 }
 
@@ -236,9 +515,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	WarmUpActiveGuard active_guard(threads);
 
 	const auto start = std::chrono::steady_clock::now();
+	m_code           = CodeWithSwitches();
 	if (!path.empty()) {
 		const auto header = StoreHeader(m_graphics);
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
+		if (const auto renewed_path = WithSuffix(path, ".new");
+		    Common::File::IsFileExisting(renewed_path)) {
+			const auto shaders = WorkInRenewed(path, header);
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: took over {} shaders renewed in the background\n", shaders));
+			std::error_code error;
+			std::filesystem::remove(renewed_path, error);
+		}
 		std::vector<uint8_t> bytes;
 		(void)ReadBytes(path, bytes);
 		SetShaderWarmUpFileBytes(bytes.size());
@@ -248,6 +536,13 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		auto       records  = std::span<const uint8_t>(bytes);
 		const bool reusable = records.size() >= header.size() &&
 		                      std::ranges::equal(records.first(header.size()), header);
+		if (!reusable && !bytes.empty()) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "Shader cache: made for another contract, GPU or setting (contract {:x} here), every shader "
+			    "is built anew\n",
+			    g_shader_build.contract));
+		}
+		m_store_readable = MeanTheSame(Version20Opcodes);
 		if (reusable) {
 			SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
 			records              = records.subspan(header.size());
@@ -273,6 +568,10 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 
 	DropServedModules();
 	MergeListedModules(stop);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: {} modules are current, {} are of an older build and used all the same, {} are "
+	    "rebuilt now, {} were left out for a fix\n",
+	    m_current_modules, m_old_modules, m_rebuilt_now, m_broken_modules));
 	const auto modules = MapModules();
 	SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
 	                            static_cast<uint32_t>(modules.size() - 1));
@@ -387,7 +686,8 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		if (stop.stop_requested()) {
 			return pipelines;
 		}
-		records = records.subspan(size);
+		const auto offset = bytes.size() - records.size();
+		records           = records.subspan(size);
 		found++;
 		Reader     reader {raw};
 		auto       type     = Record::Module;
@@ -399,15 +699,20 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 				ModuleInputs inputs;
 				IoInputs(reader, inputs);
 				UpdateSpecialization(inputs.specialization);
-				if (complete() && inputs.stage == ShaderType::Compute) {
-					ProgramKey key {.stage           = inputs.stage,
-					                .hash            = inputs.hash,
-					                .user_data_count = inputs.user_data_count};
-					BuildStageStaticKey(inputs.compute, key.static_state);
-					if (sources.insert(key).second) m_listed_sources.push_back({std::move(key), inputs});
+				ProgramKey key {.stage           = inputs.stage,
+				                .hash            = inputs.hash,
+				                .user_data_count = inputs.user_data_count};
+				const auto identity =
+				    complete() ? InputsIdentity(inputs, key.static_state) : std::nullopt;
+				if (identity) {
+					identities.emplace(inputs.id, *identity);
+					if (const auto stored = m_stored.find(key); stored != m_stored.end()) {
+						stored->second.listed.emplace_back(offset, size);
+					}
+					if (inputs.stage == ShaderType::Compute && sources.insert(key).second) {
+						m_listed_sources.push_back({std::move(key), inputs});
+					}
 				}
-				const auto identity = complete() ? InputsIdentity(inputs) : std::nullopt;
-				if (identity) identities.emplace(inputs.id, *identity);
 				if (!identity) {
 					skipped++;
 				} else if (loaded.contains(inputs.id)) {
@@ -452,7 +757,16 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			default: skipped++; break;
 		}
 	}
-	// A damaged record ends the list; the records before it stay.
+	// A damaged record ends the list; the records before it stay. This is the one file that nothing can
+	// make again, so what is cut off stays beside it.
+	if (!records.empty()) {
+		const auto      kept = WithSuffix(m_shader_list_path, ".bak");
+		std::error_code error;
+		if (const auto size = std::filesystem::file_size(kept, error); error || size <= bytes.size()) {
+			std::filesystem::copy_file(m_shader_list_path, kept,
+			                           std::filesystem::copy_options::overwrite_existing, error);
+		}
+	}
 	m_list = std::make_unique<ShaderStoreWriter>();
 	m_list->Open(m_shader_list_path, {}, bytes.size() - records.size());
 	if (!*m_list) {
@@ -495,8 +809,8 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			continue;
 		}
 		rebuilt++;
-		auto& [key, resource_plan, compiled] = *result;
-		const auto id                        = compiled.module.id;
+		auto&      compiled = result->compiled;
+		const auto id       = compiled.module.id;
 		current.insert_or_assign(identities.at(missing[i].id), id);
 		if (id != missing[i].id) {
 			// Listed under its new id as well, so that the next start finds it in the store.
@@ -509,13 +823,8 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			m_graphics.device.destroyShaderModule(compiled.module.module, nullptr);
 			continue;
 		}
-		const auto [entry, inserted]         = m_program_cache.try_emplace(std::move(key));
-		auto& program                        = entry->second;
-		if (inserted) {
-			program.resource_plan = std::move(resource_plan);
-		}
-		StoreModule(entry->first, program, compiled.module, compiled.spirv);
-		program.modules.push_back(std::move(compiled.module));
+		AddRebuilt(std::move(*result));
+		m_rebuilt_now++;
 	}
 	for (auto& key: listed_keys) {
 		for (auto& id: key.stage_ids) {
@@ -539,7 +848,40 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	                                                          start)
 	        .count(),
 	    stop.stop_requested() ? " (cancelled)" : ""));
+	m_list_bytes = std::move(bytes);
 	return pipelines;
+}
+
+PipelineCache::ProgramEntry* PipelineCache::ProgramWithPlan(ProgramKey               key,
+                                                            std::span<const uint8_t> plan) {
+	const auto    hash = XXH3_64bits(plan.data(), plan.size());
+	ProgramEntry* last = nullptr;
+	key.plan           = 0;
+	if (const auto first = m_program_cache.find(key); first != m_program_cache.end()) {
+		last = &*first;
+		while (last->second.plan_hash != hash && last->second.newer != nullptr) {
+			last = last->second.newer;
+		}
+		if (last->second.plan_hash == hash) return last;
+		key.plan = hash;
+	}
+	const auto added = m_program_cache.try_emplace(std::move(key)).first;
+	if (!ShaderRecompiler::IR::LoadResourcePlan(plan, added->second.resource_plan)) {
+		m_program_cache.erase(added);
+		return nullptr;
+	}
+	added->second.plan_hash = hash;
+	if (last != nullptr) last->second.newer = &*added;
+	return &*added;
+}
+
+void PipelineCache::AddRebuilt(RebuiltModule&& rebuilt) {
+	const auto plan  = ShaderRecompiler::IR::SaveResourcePlan(rebuilt.resource_plan);
+	auto*      entry = ProgramWithPlan(std::move(rebuilt.key), plan);
+	EXIT_IF(entry == nullptr);
+	auto& compiled = rebuilt.compiled;
+	StoreModule(entry->first, entry->second, compiled.module, compiled.spirv);
+	entry->second.modules.push_back(std::move(compiled.module));
 }
 
 bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
@@ -558,24 +900,45 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			std::vector<uint8_t>  plan;
 			ShaderModule          module;
 			std::vector<uint32_t> spirv;
-			IoKey(reader, key);
-			IoAll(reader, plan);
-			IoModule(reader, module);
-			IoAll(reader, spirv);
-			if (!complete()) {
+			// Before the plan is read, whose opcodes may have other numbers now.
+			if (!m_store_readable || !ReadModule(reader, key, plan, module, spirv)) {
 				return false;
 			}
-			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
-			if (inserted &&
-			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
-				m_program_cache.erase(program);
+			const bool  old    = m_store_code != m_code;
+			const auto& fixes  = g_shader_build.fixes;
+			const auto  known  = static_cast<ptrdiff_t>(std::min<size_t>(m_store_fixes, fixes.size()));
+			const bool  broken = std::any_of(fixes.begin() + known, fixes.end(),
+			                                 [&](const auto& mends) { return mends(module); });
+			auto&       stored = m_stored[key];
+			stored.modules.push_back({module.id, FrameOf(records).checksum,
+			                          XXH3_64bits(plan.data(), plan.size()), broken});
+			stored.outdated |= old || broken;
+			if (broken) [[unlikely]] {
+				m_broken_modules++;
+				break;
+			}
+			auto* entry = ProgramWithPlan(std::move(key), plan);
+			if (entry == nullptr) {
 				return false;
 			}
-			module.module              = CompileSPV(spirv, m_graphics.device);
-			module.spirv_words         = spirv.size();
-			module.specialization_hash = ShaderRecompiler::IR::HashSpecialization(module.specialization);
+			(old ? m_old_modules : m_current_modules)++;
+			entry->second.outdated |= old;
+			module.module = CompileSPV(spirv, m_graphics.device);
 			NoteSplitWaves(module, spirv);
-			program->second.modules.push_back(std::move(module));
+			entry->second.modules.push_back(std::move(module));
+			break;
+		}
+		case Record::Code: {
+			StoredOpcodes opcodes;
+			uint64_t      code  = 0;
+			uint32_t      fixes = 0;
+			IoAll(reader, code, fixes, opcodes.count, opcodes.hash);
+			if (!complete() || !MeanTheSame(opcodes)) {
+				return false;
+			}
+			m_store_code     = code;
+			m_store_fixes    = fixes;
+			m_store_readable = true;
 			break;
 		}
 		case Record::GraphicsPipeline: {
@@ -628,13 +991,17 @@ void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
 	if (!m_store) {
 		return;
 	}
-	Writer record;
-	IoAll(record, Record::Module);
-	IoKey(record, key);
-	IoAll(record, ShaderRecompiler::IR::SaveResourcePlan(program.resource_plan));
-	IoModule(record, module);
-	IoAll(record, spirv);
-	m_store.Append(std::move(record.bytes));
+	StoreCode();
+	m_store.Append(ModuleRecord(key, program.resource_plan, module, spirv));
+}
+
+void PipelineCache::StoreCode() {
+	const auto fixes = static_cast<uint32_t>(g_shader_build.fixes.size());
+	if (m_store_code != m_code || m_store_fixes != fixes) [[unlikely]] {
+		m_store_code  = m_code;
+		m_store_fixes = fixes;
+		m_store.Append(CodeRecord(m_code));
+	}
 }
 
 void PipelineCache::StorePipeline(const GraphicsPipelineKey& key) {
@@ -672,57 +1039,91 @@ void PipelineCache::ListLayout(uint64_t key, const ShaderTessellationInputInfo& 
 	}
 }
 
-void PipelineCache::MergeListedModules(std::stop_token stop) {
+static auto EmptyBuffers(const ShaderRecompiler::IR::ResourceSpecialization& variant) {
+	return std::ranges::count_if(variant.buffers, [](const auto& buffer) {
+		return buffer.zero_stride_oob || buffer.scalar_empty;
+	});
+}
+
+// Compiles nothing itself: what the modules that serve several variants of the program are made of.
+// None if there are too few variants, or if modules serve them already.
+std::vector<PipelineCache::ModuleInputs> PipelineCache::MergeVariants(const Program&      program,
+                                                                      const ModuleInputs& inputs) const {
 	using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
+	if (program.modules.size() < 2u || program.call_source != nullptr) {
+		return {};
+	}
+	std::vector<const Specialization*> variants;
+	for (const auto& module: program.modules) {
+		variants.push_back(&module.specialization);
+	}
+	// Shapes come from the variant with the fewest empty buffers. The order does not depend on
+	// that of the records, so that every start gives the same module.
+	std::ranges::sort(variants, {}, [&](const Specialization* variant) {
+		ShaderRecompiler::IR::Writer bytes;
+		IoAll(bytes, *variant);
+		return std::pair {EmptyBuffers(*variant), XXH3_64bits(bytes.bytes.data(), bytes.bytes.size())};
+	});
+	std::vector<ModuleInputs> merges;
+	const auto                add = [&](Specialization&& merged) {
+		// A module that already serves the merged variant is the merged one of an earlier start.
+		const auto serves = [&](const Specialization& other) {
+			return ShaderRecompiler::IR::ServesSpecialization(program.resource_plan, other, merged, nullptr);
+		};
+		if (std::ranges::any_of(variants, [&](const auto* variant) { return serves(*variant); }) ||
+		    std::ranges::any_of(merges, serves, &ModuleInputs::specialization)) {
+			return;
+		}
+		auto& merge          = merges.emplace_back(inputs);
+		merge.id             = 0;
+		merge.specialization = std::move(merged);
+	};
+	// Only for shaders that select textures by material: the rules for Ghost of Yotei would build
+	// others anew without need, some of which take the driver minutes.
+	const bool materials =
+	    m_shader_list_path.filename().string().starts_with("PPSA26344") && // Named after its game.
+	    std::ranges::any_of(variants, [](const Specialization* variant) {
+		    return std::ranges::any_of(variant->images, [](const auto& image) {
+			    return image.indirect_search_iterations != 0u &&
+			           image.indirect_search_iterations != ShaderRecompiler::IR::ImageResource::EitherDimension;
+		    });
+	    });
+	// Two variants are both compiled already; from three on, more combinations are likely.
+	if (variants.size() >= 3u) {
+		auto merged = *variants.front();
+		ShaderRecompiler::IR::MergeSpecializations(program.resource_plan, std::span(variants).subspan(1),
+		                                           nullptr, merged, materials);
+		add(std::move(merged));
+	}
+	// Of shaders that take the driver 10 s and more, those that differ only in strides become one. It
+	// does the same work, unlike one with the buffers and tables that a variant leaves empty.
+	constexpr uint64_t LongCompileWords = 200'000;
+	if (std::ranges::any_of(program.modules, [](const ShaderModule& module) {
+		    return module.spirv_words >= LongCompileWords;
+	    })) {
+		for (const auto* variant: variants) {
+			auto merged = *variant;
+			bool found  = false;
+			for (const auto* other: variants) {
+				found |= other != variant &&
+				         ShaderRecompiler::IR::MergeStrides(program.resource_plan, *other, merged);
+			}
+			if (found) add(std::move(merged));
+		}
+	}
+	return merges;
+}
+
+void PipelineCache::MergeListedModules(std::stop_token stop) {
 	auto                      sources = std::exchange(m_listed_sources, {});
 	std::vector<ModuleInputs> merges;
 	for (auto& [key, inputs]: sources) {
 		const auto found = m_program_cache.find(key);
-		// Two variants are both compiled already; from three on, more combinations are likely.
-		if (found == m_program_cache.end() || found->second.modules.size() < 3u ||
-		    found->second.call_source != nullptr) {
+		// RenewShader merges what another build stored.
+		if (found == m_program_cache.end() || found->second.outdated) {
 			continue;
 		}
-		const auto& [program_key, program] = *found;
-		std::vector<const Specialization*> variants;
-		for (const auto& module: program.modules) {
-			variants.push_back(&module.specialization);
-		}
-		// Shapes come from the variant with the fewest empty buffers. The order does not depend on
-		// that of the records, so that every start gives the same module.
-		const auto empty = [](const Specialization* variant) {
-			return std::ranges::count_if(variant->buffers, [](const auto& buffer) {
-				return buffer.zero_stride_oob || buffer.scalar_empty;
-			});
-		};
-		std::ranges::sort(variants, {}, [&](const Specialization* variant) {
-			ShaderRecompiler::IR::Writer bytes;
-			IoAll(bytes, *variant);
-			return std::pair {empty(variant), XXH3_64bits(bytes.bytes.data(), bytes.bytes.size())};
-		});
-		// Only for shaders that select textures by material: the rules for Ghost of Yotei would build
-		// others anew without need, some of which take the driver minutes.
-		const bool materials =
-		    m_shader_list_path.filename().string().starts_with("PPSA26344") && // Named after its game.
-		    std::ranges::any_of(variants, [](const Specialization* variant) {
-			    return std::ranges::any_of(variant->images, [](const auto& image) {
-				    return image.indirect_search_iterations != 0u &&
-				           image.indirect_search_iterations != ShaderRecompiler::IR::ImageResource::EitherDimension;
-			    });
-		    });
-		auto merged = *variants.front();
-		ShaderRecompiler::IR::MergeSpecializations(program.resource_plan, std::span(variants).subspan(1),
-		                                           nullptr, merged, materials);
-		// A module that already serves the merged variant is the merged one of an earlier start.
-		if (std::ranges::any_of(variants, [&](const Specialization* variant) {
-			    return ShaderRecompiler::IR::ServesSpecialization(program.resource_plan, *variant, merged,
-			                                                      nullptr);
-		    })) {
-			continue;
-		}
-		inputs.id             = 0;
-		inputs.specialization = std::move(merged);
-		merges.push_back(std::move(inputs));
+		std::ranges::move(MergeVariants(found->second, inputs), std::back_inserter(merges));
 	}
 	std::vector<std::optional<RebuiltModule>> results(merges.size());
 	Common::ParallelFor(merges.size(), [&](size_t i) {
@@ -733,16 +1134,22 @@ void PipelineCache::MergeListedModules(std::stop_token stop) {
 		if (!results[i]) {
 			continue;
 		}
-		auto& compiled = results[i]->compiled;
-		auto& program  = m_program_cache.at(results[i]->key);
-		StoreModule(results[i]->key, program, compiled.module, compiled.spirv);
-		merges[i].id = compiled.module.id;
+		merges[i].id = results[i]->compiled.module.id;
 		ListInputs(merges[i]);
-		program.modules.push_back(std::move(compiled.module));
+		AddRebuilt(std::move(*results[i]));
 		merged++;
 	}
-	Log::WriteToConsoleAndLog(fmt::format("Shader list: merged the variants of {} compute shaders\n", merged));
+	m_rebuilt_now += merged;
+	Log::WriteToConsoleAndLog(fmt::format("Shader list: merged variants into {} compute modules\n", merged));
 	DropServedModules();
+}
+
+bool PipelineCache::IsServed(const Program& program, const ShaderModule& module) {
+	return std::ranges::any_of(program.modules, [&](const ShaderModule& other) {
+		return &other != &module &&
+		       ShaderRecompiler::IR::ServesSpecialization(program.resource_plan, other.specialization,
+		                                                  module.specialization, nullptr);
+	});
 }
 
 void PipelineCache::DropServedModules() {
@@ -751,24 +1158,433 @@ void PipelineCache::DropServedModules() {
 		if (key.stage != ShaderType::Compute || program.call_source != nullptr) {
 			continue;
 		}
-		auto& modules = program.modules;
-		for (size_t i = 0; i < modules.size();) {
-			const auto& module = modules[i];
-			if (std::ranges::none_of(modules, [&](const ShaderModule& other) {
-				    return &other != &module && ShaderRecompiler::IR::ServesSpecialization(
-				                                    program.resource_plan, other.specialization,
-				                                    module.specialization, nullptr);
-			    })) {
-				i++;
-				continue;
-			}
-			m_graphics.device.destroyShaderModule(module.module, nullptr);
-			modules.erase(modules.begin() + static_cast<ptrdiff_t>(i));
-			dropped++;
-		}
+		dropped += DropServedModules(program);
 	}
 	Log::WriteToConsoleAndLog(
 	    fmt::format("Shader cache: {} compute modules are served by others\n", dropped));
+}
+
+uint32_t PipelineCache::DropServedModules(Program& program) const {
+	uint32_t dropped = 0;
+	auto&    modules = program.modules;
+	for (size_t i = 0; i < modules.size();) {
+		if (!IsServed(program, modules[i])) {
+			i++;
+			continue;
+		}
+		m_graphics.device.destroyShaderModule(modules[i].module, nullptr);
+		modules.erase(modules.begin() + static_cast<ptrdiff_t>(i));
+		dropped++;
+	}
+	// Of several modules that serve a variant, FindModule takes the first: the one with the most empty
+	// buffers does the least work.
+	std::ranges::stable_sort(modules, std::greater {}, [](const ShaderModule& module) {
+		return EmptyBuffers(module.specialization);
+	});
+	return dropped;
+}
+
+void PipelineCache::StartRenewal() {
+	if (!m_store) {
+		return;
+	}
+	auto     renewal  = std::make_unique<Renewal>();
+	uint32_t unlisted = 0;
+	for (auto& [key, stored]: m_stored) {
+		if (!stored.outdated) {
+			continue;
+		}
+		if (stored.listed.empty()) {
+			unlisted += static_cast<uint32_t>(stored.modules.size());
+			continue;
+		}
+		auto& shaders = key.stage == ShaderType::Compute ? renewal->compute : renewal->graphics;
+		shaders.push_back({key, std::move(stored)});
+	}
+	if (unlisted != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: {} modules of an older build stay, the shader list lacks them\n", unlisted));
+	}
+	if (renewal->graphics.empty() && renewal->compute.empty()) {
+		return;
+	}
+	renewal->writer.Open(WithSuffix(m_shader_store_path, ".new"), StoreHeader(m_graphics), 0);
+	if (!renewal->writer) {
+		Log::WriteToConsoleAndLog("Shader cache: cannot write the renewed shaders, the old ones stay\n");
+		return;
+	}
+	renewal->writer.Append(CodeRecord(m_code));
+	renewal->list = std::move(m_list_bytes);
+	for (const auto& key: m_graphics_pipelines | std::views::keys) {
+		renewal->pipelines.push_back(key);
+	}
+	// Those of compute programs change once the game runs.
+	renewal->modules = MapModules();
+	std::erase_if(renewal->modules, [](const auto& entry) {
+		return entry.second != nullptr && entry.second->info.stage == ShaderType::Compute;
+	});
+	renewal->next_save = std::chrono::steady_clock::now() + RenewalSaveInterval;
+	m_renewal          = std::move(renewal);
+	m_renewal->thread  = std::jthread([this, &work = *m_renewal] {
+		(void)HasMemoryFor([&] { Renew(work, work.stop.get_token()); });
+		work.finished = true;
+	});
+}
+
+void PipelineCache::Renew(Renewal& renewal, const std::stop_token& stop) {
+	const auto start = std::chrono::steady_clock::now();
+	if (IsDriverCacheFull()) {
+		LogDriverCacheFull();
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format("Shader cache: renewing {} shaders in the background\n",
+	                                      renewal.graphics.size() + renewal.compute.size()));
+	// A graphics pipeline is of several shaders, so all of them are used together or none.
+	std::vector<std::optional<Renewal::Result>> results(renewal.graphics.size());
+	ForEachInBackground(results.size(), stop, [&](size_t i) {
+		results[i] = RenewShader(renewal, renewal.graphics[i], stop);
+	});
+	const bool graphics = RenewGraphicsPipelines(renewal, results, stop);
+	if (stop.stop_requested()) {
+		return;
+	}
+	if (graphics) {
+		const std::scoped_lock lock {renewal.mutex};
+		if (renewal.stopped) return;
+		for (const auto& result: results) {
+			if (result) WriteResult(renewal, *result);
+		}
+		renewal.ready = renewal.results;
+		SaveRenewal(renewal);
+	} else {
+		Log::WriteToConsoleAndLog(
+		    "Shader cache: not every renewed graphics pipeline could be built, the old ones stay\n");
+	}
+	results = {};
+
+	// Each compute shader counts for itself.
+	const auto finish = [&](Renewal::Result& result) {
+		bool built = true;
+		for (const auto& module: result.build) {
+			built = built && RenewComputePipeline(renewal, module, stop);
+			ReleaseComputeModule(module);
+		}
+		const std::scoped_lock lock {renewal.mutex};
+		if (built && !renewal.stopped) {
+			WriteResult(renewal, result);
+			renewal.ready = renewal.results;
+		}
+	};
+	std::vector<std::pair<uint64_t, size_t>> large;
+	ForEachInBackground(renewal.compute.size(), stop, [&](size_t i) {
+		auto result = RenewShader(renewal, renewal.compute[i], stop);
+		if (!result) return;
+		uint64_t words = 0;
+		for (const auto& module: result->build) words = std::max(words, module.spirv_words);
+		if (words <= Common::CompileLimit::BackgroundWords) {
+			finish(*result);
+			return;
+		}
+		// Made again when it is its turn: that is cheap, and the results would take much memory.
+		for (const auto& module: result->build) ReleaseComputeModule(module);
+		const std::scoped_lock lock {renewal.mutex};
+		large.emplace_back(words, i);
+	});
+	// One by one and the smallest first: there may never be enough memory for the largest.
+	std::ranges::sort(large);
+	for (const auto& [words, i]: large) {
+		if (stop.stop_requested()) return;
+		(void)HasMemoryFor([&, shader = i] {
+			if (auto result = RenewShader(renewal, renewal.compute[shader], stop)) finish(*result);
+		});
+	}
+
+	const std::scoped_lock lock {renewal.mutex};
+	if (renewal.stopped || stop.stop_requested()) return;
+	SaveRenewal(renewal);
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader cache: background work done in {} s, {} modules came out the same, {} are new, {} "
+	    "pipelines built; the next start uses them\n",
+	    std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - start).count(),
+	    renewal.kept, renewal.added, renewal.built));
+}
+
+std::optional<PipelineCache::Renewal::Result>
+PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader,
+                           std::stop_token stop) const {
+	Renewal::Result                        result;
+	Program                                program;
+	std::optional<ModuleInputs>            source;   // Of any variant, to merge them.
+	std::unordered_map<uint64_t, uint64_t> made;     // Module by identity, 0 if there is none.
+	std::unordered_set<uint64_t>           listed;   // Module ids.
+	std::unordered_set<uint64_t>           ids;      // Of what was made.
+	std::unordered_set<uint64_t>           replaced; // The same, and what the list calls them.
+	std::unordered_set<uint64_t>           added;    // Module ids.
+	std::unordered_set<uint64_t>           kept;     // Records.
+	const auto                             add = [&](RebuiltModule&& rebuilt) {
+		auto&      module = rebuilt.compiled.module;
+		const auto id     = module.id;
+		if (!ids.insert(id).second) {
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+			return id;
+		}
+		replaced.insert(id);
+		if (program.modules.empty()) program.resource_plan = std::move(rebuilt.resource_plan);
+		auto record =
+		    Pack(ModuleRecord(rebuilt.key, program.resource_plan, module, rebuilt.compiled.spirv));
+		const auto checksum = FrameOf(record).checksum;
+		if (std::ranges::find(shader.stored.modules, checksum, &StoredProgram::Module::record) !=
+		    shader.stored.modules.end()) {
+			kept.insert(checksum);
+		} else {
+			added.insert(id);
+			result.added.emplace_back(id, std::move(record));
+		}
+		program.modules.push_back(std::move(module));
+		return id;
+	};
+	const auto release = [&] {
+		for (const auto& module: program.modules) {
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+		}
+	};
+	std::vector<uint8_t> raw;
+	for (const auto& [offset, size]: shader.stored.listed) {
+		if (ReadFrame(std::span<const uint8_t>(renewal.list).subspan(offset, size), raw) == 0) continue;
+		Reader       reader {raw};
+		auto         type = Record::Module;
+		ModuleInputs inputs;
+		IoAll(reader, type);
+		IoInputs(reader, inputs);
+		UpdateSpecialization(inputs.specialization);
+		std::vector<uint32_t> static_state;
+		const auto            identity = InputsIdentity(inputs, static_state);
+		if (!identity) continue;
+		const auto listed_id     = std::exchange(inputs.id, 0);
+		listed.insert(listed_id);
+		const auto [id, missing] = made.try_emplace(*identity, 0);
+		if (missing) {
+			if (!WaitForRoom(0, stop)) break; // The check below ends it.
+			if (auto rebuilt = RebuildModule(inputs)) id->second = add(std::move(*rebuilt));
+			if (!source) source = std::move(inputs);
+		}
+		if (id->second != 0) {
+			replaced.insert(listed_id);
+			if (id->second != listed_id) result.renamed.emplace_back(listed_id, id->second);
+		}
+	}
+	if (stop.stop_requested()) {
+		release();
+		return {};
+	}
+	if (shader.key.stage == ShaderType::Compute && !program.modules.empty()) {
+		// As the next start would do it, but that one is not to wait for the driver. A merged module can
+		// allow another merge.
+		DropServedModules(program);
+		for (uint32_t round = 0; round < 4u && !stop.stop_requested(); round++) {
+			const auto count = ids.size();
+			for (const auto& merge: MergeVariants(program, *source)) {
+				if (!WaitForRoom(0, stop)) break;
+				if (auto rebuilt = RebuildModule(merge)) (void)add(std::move(*rebuilt));
+			}
+			if (ids.size() == count) break;
+			DropServedModules(program);
+		}
+		if (stop.stop_requested()) {
+			release();
+			return {};
+		}
+	}
+	uint64_t plan_hash = 0;
+	if (!program.modules.empty()) {
+		const auto plan = ShaderRecompiler::IR::SaveResourcePlan(program.resource_plan);
+		plan_hash       = XXH3_64bits(plan.data(), plan.size());
+	}
+	for (const auto& old: shader.stored.modules) {
+		// What this build cannot make again is good as long as its plan is. What the list lacks was never
+		// used, and must not serve in place of what is new.
+		const bool good = !old.broken && !replaced.contains(old.id) &&
+		                  (plan_hash == 0 || (old.plan == plan_hash && listed.contains(old.id)));
+		(good || kept.contains(old.record) ? result.kept : result.dropped).push_back(old.record);
+	}
+	if (shader.key.stage != ShaderType::Compute) {
+		release();
+		return result;
+	}
+	for (auto& module: program.modules) {
+		if (added.contains(module.id)) {
+			result.build.push_back(std::move(module));
+		} else {
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+		}
+	}
+	return result;
+}
+
+template <typename Create>
+bool PipelineCache::BuildRenewed(Renewal& renewal, Pipeline& pipeline, const Create& create) {
+	const auto failed = Common::FailedCheck([&] {
+		create();
+		if (g_shader_build.pretend_refused) [[unlikely]] EXIT("refused by a test\n");
+	});
+	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
+	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	if (failed) {
+		Log::WriteToConsoleAndLog("Shader cache: the driver failed to build a renewed pipeline\n");
+		return false;
+	}
+	const std::scoped_lock lock {renewal.mutex};
+	if (renewal.stopped) {
+		return true;
+	}
+	renewal.built++;
+	const auto now = std::chrono::steady_clock::now();
+	if (now >= renewal.next_save) SaveRenewal(renewal);
+	if (now >= renewal.next_size_check) {
+		renewal.next_size_check = now + std::chrono::seconds {10};
+		if (IsDriverCacheFull() && renewal.stop.request_stop()) {
+			LogDriverCacheFull();
+			if (renewal.ready != 0) SaveRenewal(renewal);
+		}
+	}
+	return true;
+}
+
+bool PipelineCache::RenewGraphicsPipelines(Renewal&                                           renewal,
+                                           const std::vector<std::optional<Renewal::Result>>& results,
+                                           const std::stop_token&                             stop) {
+	std::unordered_map<uint64_t, const Renewal::Record*> added;
+	std::unordered_map<uint64_t, uint64_t>               renamed;
+	for (const auto& result: results) {
+		if (!result) continue; // Stays as it is.
+		for (const auto& [id, record]: result->added) added.emplace(id, &record);
+		renamed.insert(result->renamed.begin(), result->renamed.end());
+	}
+	if (added.empty()) {
+		return true;
+	}
+	std::mutex         large;
+	std::atomic_size_t missing = 0; // Pipelines the next start would need and not find.
+	ForEachInBackground(renewal.pipelines.size(), stop, [&](size_t i) {
+		const auto& key     = renewal.pipelines[i];
+		auto        ids     = key.stage_ids;
+		bool        changed = false;
+		for (auto& id: ids) {
+			if (const auto found = renamed.find(id); found != renamed.end()) id = found->second;
+			changed |= added.contains(id);
+		}
+		if (!changed) return;
+		missing++;
+		std::array<ShaderModule, 4>        loaded;
+		std::array<const ShaderModule*, 4> stages {};
+		uint64_t                           words    = 0;
+		bool                               complete = true;
+		bool                               failed   = false;
+		for (size_t stage = 0; stage < stages.size(); stage++) {
+			if (const auto record = added.find(ids[stage]); record != added.end()) {
+				std::vector<uint8_t>  raw, plan;
+				std::vector<uint32_t> spirv;
+				ProgramKey            program;
+				(void)ReadFrame(*record->second, raw);
+				Reader reader {raw};
+				auto   type = Record::Module;
+				IoAll(reader, type);
+				(void)ReadModule(reader, program, plan, loaded[stage], spirv);
+				// Without its module the pipeline fails below, which keeps the old ones.
+				failed |= Common::FailedCheck([&] {
+					          loaded[stage].module = CompileSPV(spirv, m_graphics.device);
+				          }).has_value();
+				stages[stage] = &loaded[stage];
+			} else if (const auto used = renewal.modules.find(ids[stage]); used != renewal.modules.end()) {
+				stages[stage] = used->second; // Null for an absent stage.
+			} else {
+				complete = false; // The next start cannot use this pipeline either.
+			}
+			if (stages[stage] != nullptr) words += stages[stage]->spirv_words;
+		}
+		if (!complete) {
+			missing--;
+		} else if (!failed) {
+			std::unique_lock one {large, std::defer_lock};
+			if (words > Common::CompileLimit::BackgroundWords) one.lock();
+			if (WaitForRoom(words, stop)) {
+				Pipeline pipeline;
+				const Common::CompileLimit::InBackground running {words};
+				if (BuildRenewed(renewal, pipeline, [&] {
+					    CreatePipelineLayouts(m_graphics, pipeline, stages);
+					    CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+				    })) {
+					missing--;
+				}
+			}
+		}
+		for (const auto& module: loaded) {
+			m_graphics.device.destroyShaderModule(module.module, nullptr);
+		}
+	});
+	return missing == 0 && !stop.stop_requested();
+}
+
+bool PipelineCache::RenewComputePipeline(Renewal& renewal, const ShaderModule& module,
+                                         const std::stop_token& stop) {
+	if (!WaitForRoom(module.spirv_words, stop)) {
+		return false;
+	}
+	Pipeline                                 pipeline;
+	const Common::CompileLimit::InBackground running {module.spirv_words};
+	return BuildRenewed(renewal, pipeline, [&] {
+		const auto* stage = &module;
+		CreatePipelineLayouts(m_graphics, pipeline, {&stage, 1});
+		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
+	});
+}
+
+bool PipelineCache::WaitForRoom(uint64_t words, const std::stop_token& stop) {
+	const auto needed = Common::CompileLimit::KeepFreeInBackground +
+	                    Common::CompileLimit::BackgroundBytes(words);
+	while (!stop.stop_requested()) {
+		if (!IsCompilingLive() && Common::FreeMemoryBytes() >= needed) {
+			return true;
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds {200});
+	}
+	return false;
+}
+
+void PipelineCache::WriteResult(Renewal& renewal, const Renewal::Result& result) {
+	if (renewal.stopped) {
+		return;
+	}
+	std::vector<uint64_t> added;
+	for (const auto& [id, record]: result.added) {
+		added.push_back(FrameOf(record).checksum);
+		renewal.writer.AppendPacked(Renewal::Record(record));
+	}
+	Writer record;
+	IoAll(record, Record::Renewed, result.kept, result.dropped, added);
+	renewal.writer.Append(std::move(record.bytes));
+	renewal.results++;
+	renewal.kept += static_cast<uint32_t>(result.kept.size());
+	renewal.added += static_cast<uint32_t>(added.size());
+}
+
+// The next start must find the pipelines in the driver cache's file, so that one is written first.
+void PipelineCache::SaveRenewal(Renewal& renewal) {
+	renewal.next_save = std::chrono::steady_clock::now() + RenewalSaveInterval;
+	Writer ready;
+	IoAll(ready, Record::Ready, renewal.ready);
+	if (renewal.built == renewal.saved || m_driver_cache == nullptr) {
+		renewal.writer.Append(std::move(ready.bytes));
+		return;
+	}
+	m_store.Post([this, &renewal, built = renewal.built, ready = std::move(ready.bytes)]() mutable {
+		if (WriteDriverCache()) {
+			const std::scoped_lock lock {renewal.mutex};
+			renewal.saved = built;
+			renewal.writer.Append(std::move(ready));
+		}
+	});
 }
 
 PipelineCache::ModuleMap PipelineCache::MapModules() const {

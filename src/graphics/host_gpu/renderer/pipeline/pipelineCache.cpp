@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fstream>
 #include <future>
 #include <limits>
 #include <mutex>
@@ -190,6 +191,23 @@ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties)
 	// Driver cache entries already distinguish shader code and pipeline state across builds.
 	return fmt::format("KytyPC2:{:08x}:{:08x}:{:08x}:{}\n",
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
+}
+
+// Beside the driver cache: its size in bytes after it was last made anew.
+std::filesystem::path CompactSizePath(std::filesystem::path driver_cache) {
+	driver_cache += ".compact";
+	return driver_cache;
+}
+
+uint64_t FolderBytes(const std::filesystem::path& folder) {
+	uint64_t        bytes = 0;
+	std::error_code error;
+	for (std::filesystem::recursive_directory_iterator entry(folder, error), end;
+	     !error && entry != end; entry.increment(error)) {
+		std::error_code no_file;
+		if (const auto size = entry->file_size(no_file); !no_file) bytes += size;
+	}
+	return bytes;
 }
 
 std::string PipelineCacheTitleId() {
@@ -721,6 +739,10 @@ PipelineCache::CompiledModule PipelineCache::CompileInputs(
 	const auto* stage_name = ShaderRecompiler::StageName(key.stage);
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options, specialization,
 	                                               push_data);
+	if (const auto divisor = g_shader_build.pretend_changed; divisor != 0 && key.hash % divisor == 0)
+	    [[unlikely]] {
+		result.spirv[2]++; // The generator's number, which means nothing to the driver.
+	}
 	CompiledModule compiled;
 	auto&          module = compiled.module;
 	module.info           = std::move(result.program).TakeCompiledInfo();
@@ -733,6 +755,8 @@ PipelineCache::CompiledModule PipelineCache::CompileInputs(
 	ShaderRecompiler::IR::IoAll(inputs, key.stage, key.hash, key.user_data_count, key.static_state,
 	                            module.info.bindings.push_data_start_dword, specialization);
 	inputs.Raw(function_code.data(), function_code.size_bytes()); // Last, so it needs no size.
+	// The first program of the shader may have the same variant with another plan.
+	if (key.plan != 0) [[unlikely]] ShaderRecompiler::IR::IoAll(inputs, key.plan);
 	module.id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, key.hash, module.id));
@@ -799,16 +823,6 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		progress.last_ms.store(compiled.compile_ms, std::memory_order_relaxed);
 		const auto total = progress.compiled.fetch_add(1, std::memory_order_relaxed) + 1;
 		MaybeEmitShaderProgress(total);
-	} else {
-		// Guest geometry shaders are compiled through the host mesh stage.
-		std::printf("Shaders: VS %u | PS %u | CS %u | GS %u | LS %u | HS %u | TES %u\n",
-		            m_compiled[static_cast<size_t>(ShaderType::Vertex)],
-		            m_compiled[static_cast<size_t>(ShaderType::Pixel)],
-		            m_compiled[static_cast<size_t>(ShaderType::Compute)],
-		            m_compiled[static_cast<size_t>(ShaderType::Mesh)],
-		            m_compiled[static_cast<size_t>(ShaderType::Local)],
-		            m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
-		            m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)]);
 	}
 	// Programs with GPU-selected calls depend on their callees' current code.
 	if (program.call_source == nullptr) {
@@ -996,7 +1010,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	}
 	auto       reader = DescriptorReader::GpuThread;
 	const auto bind   = [&](const ShaderModule& module) {
-		if (known != nullptr) *known = entry;
+		if (known != nullptr && entry->first.plan == 0) [[likely]] *known = entry;
 		ReadHostSrtWords(module.info, entry->second.resources);
 		input_info.stage = {.module      = &module,
 		                    .resources   = &entry->second.resources,
@@ -1046,6 +1060,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			}
 			return bound;
 		}
+		if (cached.newer != nullptr) [[unlikely]] {
+			if (known != nullptr && entry->first.plan == 0) *known = entry;
+			auto* newer = cached.newer;
+			return GetProgram(params, input_info, push_data, missing, &newer);
+		}
 	}
 
 	options.shader_hash     = params.hash;
@@ -1079,6 +1098,21 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		}
 	} else {
 		translated = ShaderRecompiler::TranslateProgram(params.code, options);
+	}
+	if (entry != nullptr && entry->second.plan_hash != 0) {
+		// Another build may have stored the program. A variant fits only the plan it was made with.
+		const auto plan = ShaderRecompiler::IR::SaveResourcePlan(
+		    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+		if (XXH3_64bits(plan.data(), plan.size()) != entry->second.plan_hash) [[unlikely]] {
+			{
+				const std::scoped_lock lock {m_readers};
+				entry = ProgramWithPlan(entry->first, plan);
+			}
+			EXIT_IF(entry == nullptr);
+			auto& program = entry->second;
+			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
+			    program.resource_plan, runtime, program.resources, program.specialization));
+		}
 	}
 	if (entry == nullptr) {
 		auto retained = !source.calls.empty()
@@ -1144,17 +1178,24 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 
 void PipelineCache::RunWarmUp(std::stop_token stop) {
 	// It drops entries.
+	m_renewal.reset();
 	FinishBuilds();
 	m_last_pixel    = {};
 	m_recent_programs.fill({});
 	m_last_pipeline = nullptr;
 	WarmUp(m_shader_store_path, stop);
+	if (!stop.stop_requested() && Config::BackgroundShadersEnabled()) {
+		StartRenewal();
+	}
+	m_stored.clear();
+	m_list_bytes = {};
 }
 
 PipelineCache::~PipelineCache() {
 	m_read_ahead.reset();
 	m_compile_pool.reset();
 	Save();
+	m_renewal.reset();
 	auto destroy = [this](const auto& pipelines) {
 		for (const auto& pipeline: pipelines | std::views::values) {
 			m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
@@ -1191,7 +1232,9 @@ void PipelineCache::InitializeDriverCache() {
 	}
 	Common::MappedInput      mapped_cache;
 	std::span<const uint8_t> initial_payload;
-	constexpr size_t         DefaultCompactBytes = size_t {3} << 30u; // Compact before 4 GiB cap.
+	// Files end at 4 GiB, and what a session adds has to fit in as well, or it could never be saved.
+	// The most that one added so far is 370 MB, for 8,141 shaders of Ghost of Yotei built anew.
+	constexpr size_t         DefaultCompactBytes = (size_t {4} << 30u) - (size_t {512} << 20u);
 	const size_t             compact_bytes       = [] {
 		const char* env = std::getenv("KYTY_DRIVER_CACHE_COMPACT_MB");
 		if (env != nullptr && *env >= '0' && *env <= '9') {
@@ -1200,6 +1243,14 @@ void PipelineCache::InitializeDriverCache() {
 		}
 		return DefaultCompactBytes;
 	}();
+	m_driver_cache_limit = compact_bytes != 0 ? compact_bytes : DefaultCompactBytes;
+	const auto has_leftovers = [&](uint64_t size) {
+		if (std::getenv("KYTY_DRIVER_CACHE_COMPACT_MB") != nullptr) return false; // Decides alone.
+		uint64_t compact = 0;
+		std::ifstream(CompactSizePath(m_driver_cache_path)) >> compact;
+		// WindowContext::KeepDriverDiskCache
+		return HasLeftovers(size, compact, FolderBytes(m_driver_cache_path.parent_path() / "GLCache"));
+	};
 	if (cache_exists) {
 		const auto signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 		const size_t prefix  = signature.size() + sizeof(uint64_t);
@@ -1212,6 +1263,11 @@ void PipelineCache::InitializeDriverCache() {
 				    "rebuilding from shader store",
 				    path, static_cast<double>(bytes.size()) / 1'000'000.0,
 				    static_cast<double>(compact_bytes) / 1'000'000.0);
+				mapped_cache.Close();
+			} else if (has_leftovers(bytes.size())) {
+				PipelineCacheLog("Vulkan pipeline cache: making {} ({:.2f} MB) anew without leftovers, from "
+				                 "the driver's disk cache",
+				                 path, static_cast<double>(bytes.size()) / 1'000'000.0);
 				mapped_cache.Close();
 			} else {
 				uint64_t payload_hash = 0;
@@ -1261,6 +1317,33 @@ void PipelineCache::InitializeDriverCache() {
 	}
 }
 
+bool PipelineCache::HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache) {
+	return size > std::max(uint64_t {1} << 30u, 2u * compact) && disk_cache >= size / 4u;
+}
+
+void PipelineCache::NoteDriverCacheSaved(uint64_t size) {
+	// The first save of a start that began without one.
+	if (m_driver_cache_size == 0) {
+		std::ofstream(CompactSizePath(m_driver_cache_path)) << size;
+	}
+	m_driver_cache_size = size;
+}
+
+bool PipelineCache::IsDriverCacheFull() const {
+	constexpr uint64_t Reserve = uint64_t {256} << 20u; // For what the game itself adds.
+	size_t             size    = 0;
+	return m_driver_cache != nullptr && m_driver_cache_limit != 0 &&
+	       m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) ==
+	           vk::Result::eSuccess &&
+	       size + Reserve >= m_driver_cache_limit;
+}
+
+bool PipelineCache::IsCompilingLive() {
+	const auto& progress = GetShaderProgress();
+	return progress.queued.load(std::memory_order_relaxed) != 0 ||
+	       progress.in_flight.load(std::memory_order_relaxed) != 0;
+}
+
 void PipelineCache::CheckpointDriverCache() {
 	if (m_driver_cache == nullptr) {
 		return;
@@ -1271,25 +1354,40 @@ void PipelineCache::CheckpointDriverCache() {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
-		m_store.Post([this] { WriteDriverCache(); });
+		m_store.Post([this] { (void)WriteDriverCache(); });
 	}
 }
 
 void PipelineCache::Save() {
 	FinishBuilds();
+	if (m_renewal != nullptr) {
+		// A pipeline can keep its driver for minutes, so nobody waits: the thread only stops writing.
+		m_renewal->stop.request_stop();
+		const std::scoped_lock lock {m_renewal->mutex};
+		m_renewal->stopped = true;
+	}
 	m_store.Finish();
 	if (m_list != nullptr) {
 		m_list->Finish();
 	}
-	if (m_driver_cache_dirty) {
+	const bool renewed = m_renewal != nullptr && m_renewal->built != m_renewal->saved;
+	bool       written = true;
+	if (m_driver_cache_dirty || (renewed && m_driver_cache != nullptr)) {
 		m_driver_cache_dirty = false;
-		WriteDriverCache();
+		written              = WriteDriverCache();
+	}
+	if (m_renewal != nullptr) {
+		if (written) {
+			m_renewal->saved = m_renewal->built;
+			SaveRenewal(*m_renewal);
+		}
+		m_renewal->writer.Finish();
 	}
 }
 
 // Lets the driver copy its cache straight into the new file. As a buffer it took as much memory
 // again as the cache, which grows to gigabytes. The old file stays until the new one is complete.
-void PipelineCache::WriteMappedDriverCache() {
+bool PipelineCache::WriteMappedDriverCache() {
 	const auto log_failure = [](std::string_view what, size_t size) {
 		PipelineCacheLog("Vulkan pipeline cache: not saved, {} ({:.2f} MB)", what,
 		                 static_cast<double>(size) / 1'000'000.0);
@@ -1298,16 +1396,16 @@ void PipelineCache::WriteMappedDriverCache() {
 	auto   result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr);
 	if (result != vk::Result::eSuccess || size == 0) {
 		log_failure(vk::to_string(result), size);
-		return;
+		return false;
 	}
 	// The cache only grows, so the same size means the file already holds everything.
 	if (size == m_driver_cache_size && Common::File::IsFileExisting(m_driver_cache_path)) {
 		PipelineCacheLog("Vulkan pipeline cache: unchanged, not saved");
-		return;
+		return true;
 	}
 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
 		log_failure("no directory", size);
-		return;
+		return false;
 	}
 	auto temp_path = m_driver_cache_path;
 	temp_path += ".tmp";
@@ -1320,7 +1418,7 @@ void PipelineCache::WriteMappedDriverCache() {
 	Common::MappedOutput output;
 	if (!output.Create(temp_path, prefix + size + Room)) {
 		log_failure("cannot create the file", size);
-		return;
+		return false;
 	}
 	const auto payload = output.Bytes().subspan(prefix);
 	size               = payload.size();
@@ -1341,18 +1439,18 @@ void PipelineCache::WriteMappedDriverCache() {
 	if (!complete || error) {
 		log_failure(result != vk::Result::eSuccess ? vk::to_string(result) : "could not write the file",
 		            size);
-		return;
+		return false;
 	}
-	m_driver_cache_size = size;
+	NoteDriverCacheSaved(size);
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(size) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
+	return true;
 }
 
-void PipelineCache::WriteDriverCache() {
+bool PipelineCache::WriteDriverCache() {
 	if (MapsDriverCache()) {
-		WriteMappedDriverCache();
-		return;
+		return WriteMappedDriverCache();
 	}
 	size_t               size = 0;
 	vk::Result           result;
@@ -1367,7 +1465,7 @@ void PipelineCache::WriteDriverCache() {
 		// The cache only grows, so the same size means the file already holds everything.
 		if (size == m_driver_cache_size && Common::File::IsFileExisting(m_driver_cache_path)) {
 			PipelineCacheLog("Vulkan pipeline cache: unchanged, not saved");
-			return;
+			return true;
 		}
 		payload.resize(size);
 		result = m_graphics.device.getPipelineCacheData(m_driver_cache, &size, payload.data());
@@ -1379,7 +1477,7 @@ void PipelineCache::WriteDriverCache() {
 	    size > std::numeric_limits<uint32_t>::max()) {
 		PipelineCacheLog("Vulkan pipeline cache: save failed ({}, {:.2f} MB)",
 		                 vk::to_string(result), static_cast<double>(size) / 1'000'000.0);
-		return;
+		return false;
 	}
 	payload.resize(size);
 	auto       prefix       = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
@@ -1387,7 +1485,7 @@ void PipelineCache::WriteDriverCache() {
 	prefix.append(reinterpret_cast<const char*>(&payload_hash), sizeof(payload_hash));
 	if (!Common::File::CreateDirectories(m_driver_cache_path.parent_path())) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to create cache directory");
-		return;
+		return false;
 	}
 	auto temp_path = m_driver_cache_path;
 	temp_path += ".tmp";
@@ -1408,12 +1506,13 @@ void PipelineCache::WriteDriverCache() {
 	if (!written || error) {
 		PipelineCacheLog("Vulkan pipeline cache: failed to write {}",
 		                 Common::PathToString(m_driver_cache_path));
-		return;
+		return false;
 	}
-	m_driver_cache_size = payload.size();
+	NoteDriverCacheSaved(payload.size());
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
+	return true;
 }
 
 // Fills the input info of the pixel stage from the registers. color_output_mask follows from the

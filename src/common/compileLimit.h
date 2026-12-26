@@ -1,12 +1,16 @@
 #ifndef KYTY_COMMON_COMPILE_LIMIT_H_
 #define KYTY_COMMON_COMPILE_LIMIT_H_
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace Common {
 
 // Bytes this process can still commit, or UINT64_MAX where that is unknown.
 uint64_t FreeCommitBytes();
+// The same, but not more than the free RAM.
+uint64_t FreeMemoryBytes();
 
 // Which driver compiles may run side by side. The driver takes memory by the size of the shader:
 // over 1 GB for the larger ones, and more than 10 GB for a few giants together. The caller holds
@@ -15,6 +19,8 @@ class CompileLimit final {
 public:
 	static constexpr uint64_t KeepFree   = 6ull << 30u;
 	static constexpr uint64_t SmallWords = 32 * 1024;
+	// In the background, larger ones run one by one.
+	static constexpr uint64_t BackgroundWords = 64 * 1024;
 
 	explicit CompileLimit(bool enabled, uint64_t (*free_commit)() = FreeCommitBytes) noexcept
 	    : m_enabled(enabled), m_free_commit(free_commit) {}
@@ -31,8 +37,12 @@ public:
 			return true;
 		}
 		auto& running = words <= SmallWords ? m_small : m_large;
-		if (running != 0 && m_free_commit() < KeepFree + m_reserved + Bytes(words)) {
-			return false;
+		if (running != 0) {
+			// As if the memory of a compile in the background were free, or that one would hold up these.
+			const auto needed = KeepFree + m_reserved + Bytes(words);
+			if (m_free_commit() < needed - std::min(needed, s_background.load(std::memory_order_relaxed))) {
+				return false;
+			}
 		}
 		running++;
 		m_reserved += Bytes(words);
@@ -45,7 +55,29 @@ public:
 		}
 	}
 
+	// What work in the background leaves free for the game and for what the game waits for.
+	static constexpr uint64_t KeepFreeInBackground = uint64_t {3} << 30u;
+	// A compile there. Bytes() is too much for a single giant, which takes over 1 GB.
+	[[nodiscard]] static constexpr uint64_t BackgroundBytes(uint64_t words) noexcept {
+		return std::min(Bytes(words), uint64_t {2} << 30u);
+	}
+	// While such a compile runs.
+	class InBackground final {
+	public:
+		explicit InBackground(uint64_t words) noexcept: m_bytes(BackgroundBytes(words)) {
+			s_background.fetch_add(m_bytes, std::memory_order_relaxed);
+		}
+		~InBackground() { s_background.fetch_sub(m_bytes, std::memory_order_relaxed); }
+		InBackground(const InBackground&)            = delete;
+		InBackground& operator=(const InBackground&) = delete;
+
+	private:
+		const uint64_t m_bytes;
+	};
+
 private:
+	inline static std::atomic<uint64_t> s_background {0};
+
 	const bool m_enabled;
 	uint64_t (*const m_free_commit)();
 	uint32_t m_small    = 0;

@@ -4,11 +4,13 @@
 #include "common/common.h"
 
 #include <cstddef>
+#include <cstdlib>
 #include <array>
 #include <filesystem>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace Config {
@@ -51,6 +53,12 @@ constexpr bool IsConfiguredUserIdValid(int32_t user_id) {
 	       user_id != USER_ID_SYSTEM;
 }
 
+// KYTY_BACKGROUND_SHADERS=0 turns them off, which config.json sets as well.
+inline bool BackgroundShadersByDefault() {
+	const char* env = std::getenv("KYTY_BACKGROUND_SHADERS");
+	return env == nullptr || std::string_view(env) != "0";
+}
+
 struct ConfigOptions {
 	uint32_t               screen_width                = 1280;
 	uint32_t               screen_height               = 720;
@@ -91,6 +99,7 @@ struct ConfigOptions {
 	bool                   shader_validation_enabled   = false;
 	bool                   shader_cache_enabled        = false;
 	bool                   shader_list_enabled         = false;
+	bool                   background_shaders_enabled  = BackgroundShadersByDefault();
 	bool                   pause_on_compile_enabled    = false;
 	bool                   auto_pause_on_compile       = false;
 	LogDirection           shader_log_direction        = LogDirection::Silent;
@@ -175,6 +184,7 @@ bool     VulkanValidationEnabled();
 bool                   ShaderValidationEnabled();
 bool                   ShaderCacheEnabled();
 bool                   ShaderListEnabled();
+bool                   BackgroundShadersEnabled();
 bool                   PauseOnCompileEnabled();
 bool                   AutoPauseOnCompileEnabled(); // Before PauseOnCompileEnabled.
 LogDirection           GetShaderLogDirection();

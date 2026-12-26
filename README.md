@@ -86,6 +86,7 @@ Everything stays in that one folder:
 | `--frame-generation-max <1-100>` | At most this many generated frames per 100 real ones, 20 by default |
 | `--shader-cache` | Keeps compiled shaders and pipelines |
 | `--shader-list` | Remembers shaders and rebuilds missing ones at the start |
+| `--no-background-shaders` | After an update, does not renew the stored shaders while you play |
 | `--auto-pause-on-compile` | Holds the game for large shaders only. Small ones can cause a hitch, or an object that shows up late. |
 | `--pause-on-compile` | Holds the game for every shader, so nothing is missed |
 | `--skip-texture-levels <0-4>` | How many of the finest levels of large textures are left out, 1 by default. 0 is the sharpest and needs the most video memory. |

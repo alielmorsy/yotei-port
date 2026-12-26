@@ -409,6 +409,7 @@
 
     // The pass leaves alone a commit that also writes LDS, a body that can break out of the loop,
     // a BLAS that enters the next header outside the mask test, and a pixel shader.
+    uint64_t hash = 0; // A loop left alone is reported once per shader.
     const auto traced = [&](std::span<const u32> code, ShaderType stage, u32 wave = 32) {
       ShaderComputeInputInfo compute{};
       compute.wave_size = wave;
@@ -420,6 +421,7 @@
       ShaderPixelInputInfo pixel{};
       const std::array<u32, 64> user_data{};
       ShaderRecompiler::CompileOptions options;
+      options.shader_hash = ++hash;
       options.stage = stage;
       options.wave_size = wave;
       options.profile = &profile;

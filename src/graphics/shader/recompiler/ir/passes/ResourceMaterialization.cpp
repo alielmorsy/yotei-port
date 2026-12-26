@@ -3023,6 +3023,22 @@ void MergeSpecializations(const ResourcePlan& program,
 	if (ServesSpecialization(program, merged, specialization, snapshot)) specialization = std::move(merged);
 }
 
+bool MergeStrides(const ResourcePlan& program, const ResourceSpecialization& other,
+                  ResourceSpecialization& specialization) {
+	auto merged = specialization.buffers;
+	if (other.buffers.size() != merged.size() || other.images != specialization.images ||
+	    other.samplers != specialization.samplers) return false;
+	for (uint32_t i = 0; i < merged.size(); ++i) {
+		const auto& theirs = other.buffers[i];
+		if (merged[i] == theirs) continue;
+		if (i >= program.info.buffers.size() || !EqualExceptStride(merged[i], theirs) ||
+		    !PlainStride(program, i, merged[i]) || !PlainStride(program, i, theirs)) return false;
+		merged[i].packed_stride = BufferResource::RuntimeStride;
+	}
+	specialization.buffers = std::move(merged);
+	return true;
+}
+
 uint32_t ImageHeapKind(const ImageResource& root, DescriptorValue& value) {
 	// Mirrors BuildResourceSpecialization for sampled roots: entries it would reject, entries of
 	// another dimension and entries that need shader-side conversion read as null instead of

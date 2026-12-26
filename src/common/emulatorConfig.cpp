@@ -203,6 +203,10 @@ bool ShaderListEnabled() {
 	return g_config->shader_list_enabled;
 }
 
+bool BackgroundShadersEnabled() {
+	return g_config->background_shaders_enabled;
+}
+
 bool PauseOnCompileEnabled() {
 	return g_config->pause_on_compile_enabled;
 }

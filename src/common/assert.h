@@ -23,14 +23,16 @@ extern thread_local bool t_checks_throw;
 // the guest may get wrong without harm.
 template <typename Fn>
 std::optional<CheckFailed> FailedCheck(Fn&& fn) {
-	const bool                 last = std::exchange(t_checks_throw, true);
+	struct Restore { // Also when fn throws something else.
+		bool last = std::exchange(t_checks_throw, true);
+		~Restore() { t_checks_throw = last; }
+	} const restore;
 	std::optional<CheckFailed> failed;
 	try {
 		fn();
 	} catch (const CheckFailed& check) {
 		failed = check;
 	}
-	t_checks_throw = last;
 	return failed;
 }
 

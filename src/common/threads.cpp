@@ -267,6 +267,12 @@ void Thread::SetCurrentPriorityBelowNormal() {
 #endif
 }
 
+void Thread::SetCurrentPriorityLowest() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+#endif
+}
+
 void Thread::SetCurrentPriorityNormal() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);

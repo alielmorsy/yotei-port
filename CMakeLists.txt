@@ -169,8 +169,19 @@ add_custom_target(KytyGitVersion
 	COMMENT "Generate kytyGitVersion.h"
 )
 
+# Names the code that makes SPIR-V of guest shaders, which a start compares with that of the stored ones.
+# It runs in every build, for half a second, and finds its sources by itself.
+add_custom_target(KytyShaderCode
+	COMMAND ${CMAKE_COMMAND}
+		-D SOURCE_DIR=${KYTY_SOURCE_DIR}
+		-D OUTPUT=${PROJECT_BINARY_DIR}/shaderCode.h
+		-P ${KYTY_SOURCE_DIR}/generate_shader_code.cmake
+	BYPRODUCTS ${PROJECT_BINARY_DIR}/shaderCode.h
+	COMMENT "Generate shaderCode.h"
+)
+
 add_library(kyty_git_version INTERFACE)
-add_dependencies(kyty_git_version KytyGitVersion)
+add_dependencies(kyty_git_version KytyGitVersion KytyShaderCode)
 
 if (CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12.0.0)
 	list(APPEND KYTY_IWYU
