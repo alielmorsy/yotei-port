@@ -2190,6 +2190,94 @@ void TestCoherentAccessMasks() {
         "a load by address lost the scope that DLC asks for");
 }
 
+// A vector load shares one check, and only addresses near 2^32 take the branch with one per dword.
+void TestVectorBufferLoads() {
+  using namespace ShaderRecompiler;
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  compute.thread_ids_num = 1; // v0 is not a constant.
+  options.input_info.compute = &compute;
+  const Spirv::Profile robust{.robust_buffer_access = true};
+  const Spirv::Profile checked{};
+  const auto compile = [&](uint32_t opcode, const Spirv::Profile &profile) {
+    options.profile = &profile;
+    const std::array code = {
+        EncodeMubuf0(opcode), EncodeMubuf1(1, 0, 0),
+        EncodeMubuf0(opcode + 0x10u, 0, false), EncodeMubuf1(1, 12, 0), EncodeSopp(0x01),
+    };
+    const auto result = RecompileForTest(code, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    return DisassembleSpirvBinary(result.spirv);
+  };
+  // buffer_load_dwordx2, x4 and x3.
+  for (const auto [opcode, dwords] : {std::pair{0x0du, 2u}, std::pair{0x0eu, 4u}, std::pair{0x0fu, 3u}}) {
+    const auto text = compile(opcode, robust);
+    std::string vector;
+    if (dwords == 2u) {
+      const auto struct_pos = text.find(" = OpTypeStruct %uint %uint");
+      Check(struct_pos != std::string::npos, "missing composite struct type for vector load");
+      const auto name_start = text.rfind("%_struct_", struct_pos);
+      Check(name_start != std::string::npos, "missing composite struct name for vector load");
+      vector = "OpPhi " + text.substr(name_start, struct_pos - name_start);
+    } else {
+      vector = "OpPhi %v" + std::to_string(dwords) + "uint";
+    }
+    const auto check = text.find("OpUGreaterThan %bool");
+    Check(CountText(text, "OpUGreaterThan %bool") == 1 && CountText(text, vector) == 1,
+          "a robust vector load must have one check for all dwords");
+    const auto own_checks = [&](const std::string &part) {
+      return CountText(part, "OpUGreaterThanEqual %bool");
+    };
+    // As many again belong to the store.
+    Check(own_checks(text.substr(0, check)) == 0 && own_checks(text.substr(check)) == 2 * dwords,
+          "the checks per dword must stay, behind the branch");
+    Check(CountText(compile(opcode, checked), "OpUGreaterThan %bool") == 0,
+          "without device bounds each dword needs its own check");
+    SetTestEnv("KYTY_VECTOR_LOADS", "0");
+    Check(compile(opcode, robust).find("OpPhi ") == std::string::npos,
+          "KYTY_VECTOR_LOADS=0 must keep one check per dword");
+    SetTestEnv("KYTY_VECTOR_LOADS", "1");
+  }
+}
+
+// The barrier behind a buffer atomic goes only where no access to memory can follow.
+void TestAtomicBarriersNeedAFollower() {
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  options.input_info.compute = &compute;
+  const auto barriers = [&](std::vector<uint32_t> code) {
+    code.push_back(EncodeSopp(0x01));
+    const auto result = RecompileForTest(code, options);
+    CheckSpirvBinaryValidates(result.spirv);
+    return CountText(DisassembleSpirvBinary(result.spirv), "OpMemoryBarrier %uint_1 %uint_72");
+  };
+  const uint32_t add = EncodeMubuf0(0x32, 0, false), operands = EncodeMubuf1(1, 0, 0);
+  const uint32_t store = EncodeMubuf0(0x1c, 16, false);
+  Check(barriers({add, operands}) == 0, "a last atomic has nothing to keep in order");
+  Check(barriers({store, operands, add, operands}) == 0,
+        "a store before the last atomic does not need the barrier behind it");
+  Check(barriers({add, operands, store, operands}) == 1, "an atomic before a store lost its barrier");
+  Check(barriers({add, operands, add, operands}) == 1, "an atomic before an atomic lost its barrier");
+  // Lock, then read. The value read has to be used, or the load goes away.
+  Check(barriers({add, operands, EncodeMubuf0(0x0c, 16, false), EncodeMubuf1(2, 0, 0),
+                  EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(2, 12, 0)}) == 1,
+        "an atomic before a load lost its barrier");
+  // buffer_load_dword v1 and v_readfirstlane_b32 s16, v1 for a condition the recompiler cannot know.
+  const uint32_t load = EncodeMubuf0(0x0c, 16, false), first_lane = EncodeVop1(0x02, 16, 257);
+  const uint32_t compare = EncodeSopc(0x06, 16, 128); // s_cmp_eq_u32 s16, 0
+  // The store is behind a branch: s_cbranch_scc1 past it.
+  Check(barriers({load, operands, first_lane, add, operands, compare, EncodeSopp(0x05, 2), store,
+                  operands}) == 1,
+        "an atomic lost its barrier although a store can follow on one path");
+  // The atomic is in a loop, so it follows itself: s_cbranch_scc1 to the load.
+  Check(barriers({load, operands, first_lane, add, operands, compare, EncodeSopp(0x05, 0xfff9u)}) == 1,
+        "an atomic in a loop lost its barrier");
+}
+
 void TestAlignedGlobalLoad() {
   using namespace ShaderRecompiler;
   auto options = MakeCompileOptions(ShaderType::Compute);
@@ -7574,16 +7662,17 @@ void TestNewShaderRecompilerBufferLoadsGuardedByExec() {
 
 void TestNewShaderRecompilerBufferAtomicsGuardedByBounds() {
   struct Case {
-    std::array<uint32_t, 3> shader;
+    std::array<uint32_t, 5> shader; // A store follows, or the barrier has nothing to order.
     const char *decoded;
     const char *ir;
     const char *spirv;
   };
   const Case cases[] = {
       {{EncodeMubuf0(0x32, 0, true, true), EncodeMubuf1(0, 0, 1),
-        EncodeSopp(0x01)},
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(0, 12, 0), EncodeSopp(0x01)},
        "BUFFER_ATOMIC_ADD", "BufferAtomicIAdd32", "OpAtomicIAdd"},
-      {{0xe0c46000u, 0x80080104u, EncodeSopp(0x01)},
+      {{0xe0c46000u, 0x80080104u, EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(0, 12, 0),
+        EncodeSopp(0x01)},
        "BUFFER_ATOMIC_CMPSWAP", "BufferAtomicCmpSwap32",
        "OpAtomicCompareExchange"},
   };
@@ -7638,7 +7727,9 @@ void TestCapturedBufferAtomicsX2() {
   auto options = MakeCompileOptions(ShaderType::Compute);
   options.dump_ir = true;
   for (const auto &test : cases) {
-    const std::array shader = {test.words[0], test.words[1], EncodeSopp(0x01)};
+    // A store follows, or the barrier has nothing to order.
+    const std::array shader = {test.words[0], test.words[1], EncodeMubuf0(0x1c, 0, false),
+                               EncodeMubuf1(0, 0, 0), EncodeSopp(0x01)};
     auto result = RecompileForTest(shader, options);
     Check((result.decoded_dump.find(test.decoded_name) != std::string::npos),
           "captured 64-bit MUBUF atomic decoded incorrectly");
@@ -14243,6 +14334,8 @@ int main() {
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
   TestCoherentAccessMasks();
+  TestVectorBufferLoads();
+  TestAtomicBarriersNeedAFollower();
   TestAlignedGlobalLoad();
   TestPixelLaneLds();
   TestNativeStoreCompletion();

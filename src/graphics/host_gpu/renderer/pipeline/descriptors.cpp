@@ -47,6 +47,7 @@
 #include <fmt/ranges.h>
 #include <limits>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <vector>
 #include <variant>
@@ -1198,7 +1199,7 @@ void RenderExecutor::FetchAhead(const NotedDraw& draw) const {
 		      resources.user_data);
 		const auto& images = tables.module->info.info.images;
 		if (ahead != nullptr && ahead->images_cache_valid) [[likely]] {
-			fetch(ahead->image_values, ahead->buffer_sources, ahead->samplers);
+			fetch(ahead->buffer_sources, ahead->samplers);
 			for (const auto& image: ahead->images) {
 				if (image.image_id) m_context.GetTextureCache().FetchImage(image.image_id);
 			}
@@ -1434,6 +1435,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.shader_data_buffer = {};
 	prepared.shared_memory = {};
 	prepared.shader_data.clear();
+	// LookUpAhead kept these for this very snapshot, so its descriptors need no comparison.
+	const bool from_ahead  = runtime.ahead == &prepared;
 	const auto image_count = program.info.images.size();
 	if (image_count != 0) {
 		StageImages stage_images {runtime};
@@ -1451,7 +1454,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		    prepared.images.size() == image_count &&
 		    (!prepared.images_has_clear_keys ||
 		     (prepared.images_window == window && prepared.images_tick == tick)) &&
-		    SameDescriptorValues(prepared.image_values, snapshot.images);
+		    (from_ahead || SameDescriptorValues(prepared.image_values, snapshot.images));
 
 		if (images_fast_hit) [[likely]] {
 			m_bound_images.reserve(m_bound_images.size() + image_count);
@@ -1574,7 +1577,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	}
 	// The sampler cache keeps every sampler it made.
 	if (prepared.sampler_module != runtime.module->id ||
-	    !SameDescriptorValues(prepared.sampler_values, snapshot.samplers)) {
+	    (!from_ahead && !SameDescriptorValues(prepared.sampler_values, snapshot.samplers))) {
 		prepared.sampler_module = runtime.module->id;
 		prepared.sampler_values = snapshot.samplers;
 		prepared.samplers.clear();
@@ -1797,7 +1800,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& layout   = program.bindings;
 
 	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Shader, program.shader_hash);
-	RangeSet               unwritten, written; // Only for the check mode of the written parts.
+	struct CheckedParts {
+		RangeSet unwritten, written;
+	};
+	std::optional<CheckedParts> checked; // Only for the check mode of the written parts.
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword,
 	          prepared.shader_data.end(), 0);
@@ -1841,8 +1847,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		if (WrittenPartsMode() == 2 && resource.written) [[unlikely]] {
 			const auto& [address, size, id] = prepared.buffer_sources[index];
-			if (size != 0) (written_parts.empty() ? written : unwritten).Add(address, size);
-			for (const auto& part: written_parts) written.Add(address + part.offset, part.size);
+			if (!checked) checked.emplace();
+			if (size != 0) (written_parts.empty() ? checked->written : checked->unwritten).Add(address, size);
+			for (const auto& part: written_parts) checked->written.Add(address + part.offset, part.size);
 			written_parts = {};
 		}
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
@@ -1852,7 +1859,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data[layout.MemorySizeDword() + index] =
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
 	}
-	if (!unwritten.Empty()) [[unlikely]] {
+	if (checked && !checked->unwritten.Empty()) [[unlikely]] {
+		auto&       unwritten = checked->unwritten;
+		const auto& written   = checked->written;
 		// Buffers of one shader overlap, so what one leaves alone another may write.
 		written.ForEach([&](uint64_t begin, uint64_t end) { unwritten.Subtract(begin, end - begin); });
 		unwritten.ForEach([&](uint64_t begin, uint64_t end) {

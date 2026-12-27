@@ -569,6 +569,16 @@ private:
 		              ShaderPixelParameterMode mode);
 	};
 
+	// Dispatches of a few shaders take turns. The program of the last one with these registers, in a
+	// slot picked by the shader's address.
+	struct RecentProgram {
+		uint64_t             shader_map        = 0; // ShaderMapVersion(); 0 if there was none.
+		HW::CsStageRegisters registers;
+		uint8_t              thread_dimensions = 0;
+		ProgramEntry*        program           = nullptr; // Null until it is looked up.
+	};
+	using RecentPrograms = std::array<RecentProgram, 2048>;
+
 public:
 	class Finder {
 		friend class PipelineCache;
@@ -583,6 +593,7 @@ public:
 			size_t         module  = 0;
 		};
 		std::array<Last, 1024> last;
+		RecentPrograms         recent; // As m_recent_programs, for this thread.
 	};
 
 private:
@@ -768,18 +779,15 @@ private:
 	};
 	LoadStats                                                                  m_load_stats;
 	uint32_t                                                                   m_baked = 0; // At the start, and not kept.
-	// Dispatches of a few shaders take turns. The program of the last one with these registers, in a
-	// slot picked by the shader's address.
-	struct RecentProgram {
-		uint64_t             shader_map        = 0; // ShaderMapVersion(); 0 if there was none.
-		HW::CsStageRegisters registers;
-		uint8_t              thread_dimensions = 0;
-		ProgramEntry*        program           = nullptr; // Null until it is looked up.
-	};
-	std::array<RecentProgram, 2048>                                            m_recent_programs;
+	RecentPrograms                                                             m_recent_programs;
 	[[nodiscard]] size_t RecentProgramSlot(uint64_t address) const {
 		return (address >> 8u) % (g_lookup_tables ? m_recent_programs.size() : 256u);
 	}
+	// Where the program of a dispatch with these registers is kept: null until it is looked up. shader_map
+	// is ShaderMapVersion() from before the shader was looked up. Null without KYTY_DISPATCH_FAST.
+	[[nodiscard]] ProgramEntry** KnownProgram(RecentPrograms& recents, uint64_t shader_map,
+	                                          const HW::ComputeShaderInfo& regs,
+	                                          bool                         thread_dimensions) const;
 	// Entries of m_compute_pipelines by the module's id.
 	std::array<std::pair<const uint64_t, Pipeline>*, 1024>                     m_recent_compute {};
 	struct TessLayoutEntry {

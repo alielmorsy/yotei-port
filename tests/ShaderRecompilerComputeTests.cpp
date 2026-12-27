@@ -46154,7 +46154,9 @@ TestCase RobustLoadsRunInEveryLane(u32 wave) {
   test.compute_info.wave_size = static_cast<uint8_t>(wave);
   test.has_compute_info = true;
   test.profile = &RobustBufferProfile;
-  test.forbidden_spirv = {"OpPhi"};
+  // Vector loads branch to the checks per dword where the address wraps, but not around EXEC.
+  test.forbidden_spirv = {"OpPhi %uint"};
+  test.required_spirv = {"OpPhi %v4uint"};
   test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::S_MOV_B32, O::BUFFER_LOAD_DWORDX4,
                   O::BUFFER_LOAD_DWORD, O::BUFFER_LOAD_UBYTE, O::BUFFER_LOAD_USHORT,
                   O::BUFFER_STORE_DWORDX4, O::BUFFER_STORE_DWORDX3, O::S_ENDPGM};
@@ -46247,6 +46249,56 @@ TestCase RobustBufferWrappedAddresses(u32 prefix) {
   test.opcodes = {O::V_MOV_B32, O::S_MOV_B32, O::BUFFER_LOAD_DWORD, O::BUFFER_LOAD_USHORT,
                   O::BUFFER_LOAD_UBYTE, O::S_BUFFER_LOAD_DWORD, O::BUFFER_STORE_DWORD,
                   O::BUFFER_STORE_SHORT, O::BUFFER_STORE_BYTE, O::S_ENDPGM};
+  return test;
+}
+
+// Each dword of a vector load has its own bounds: a vector can end outside, or start just below 2^32
+// and wrap into the buffer. The robust shader shares one check and must read the same.
+TestCase VectorLoadBounds(u32 prefix, bool robust) {
+  using O = ShaderOpcode;
+  constexpr const char *names[2][2] = {{"CheckedVectorLoadBounds", "CheckedVectorLoadBoundsOffset"},
+                                       {"RobustVectorLoadBounds", "RobustVectorLoadBoundsOffset"}};
+  constexpr u32 offsets[] = {0u, 4u, 8u, 12u, 16u, 0xfffffef0u, 0xfffffef4u, 0xfffffef8u,
+                             0xfffffff0u, 0xfffffff4u, 0xfffffff8u, 0xfffffffcu};
+  constexpr u32 input = 128, range = 16; // Dword and bytes.
+  TestCase test;
+  test.name = names[robust][prefix != 0];
+  auto &code = test.code;
+  test.initial.resize(input + 16);
+  for (u32 i = 0; i < test.initial.size(); ++i) test.initial[i] = 0x01010101u * (i + 1);
+  test.expected = test.initial;
+  u32 output = 0;
+  for (const auto [opcode, dwords] : {std::array{0x0du, 2u}, std::array{0x0fu, 3u}, std::array{0x0eu, 4u}}) {
+    for (u32 at = 0; at < std::size(offsets); ++at) {
+      const u32 offset = offsets[at];
+      // From s32 on, so that no compiler knows the address.
+      code.insert(code.end(), {EncodeVop1(0x01, 20, 32 + at), EncodeMubuf0(opcode),
+                               EncodeMubuf1(0, 0, 20)});
+      for (u32 i = 0; i < dwords; ++i) {
+        const u32 address = offset + i * 4u;
+        test.expected[output] = address < range ? test.initial[input + (prefix + address) / 4u] : 0u;
+        AppendStoreVgpr(&code, i, output++);
+      }
+    }
+  }
+  AppendEnd(&code);
+  test.user_data = MakeStructuredStorageBufferData(0, range);
+  std::copy(std::begin(offsets), std::end(offsets), test.user_data.begin() + 32);
+  test.user_data[50] = input * 4u;
+  test.user_data[51] = test.user_data[3];
+  test.has_user_data = true;
+  test.storage_buffer_offsets = {prefix};
+  test.storage_buffer_ranges = {{input * 4u, range + prefix}, {0, input * 4u}};
+  test.compute_info.threads_num[0] = test.compute_info.threads_num[1] =
+      test.compute_info.threads_num[2] = 1;
+  test.compute_info.wave_size = 32;
+  test.has_compute_info = true;
+  if (robust) {
+    test.profile = &RobustBufferProfile;
+    test.required_spirv = {"OpUGreaterThan %bool", "OpPhi %v4uint"};
+  }
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORDX2, O::BUFFER_LOAD_DWORDX3,
+                  O::BUFFER_LOAD_DWORDX4, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   return test;
 }
 
@@ -60584,7 +60636,10 @@ std::vector<TestCase> MakeCases() {
     for (const bool robust : {false, true}) cases.push_back(BufferTailAccesses(wave, robust));
     cases.push_back(RobustLoadsRunInEveryLane(wave));
   }
-  for (const u32 prefix : {0u, 4u}) cases.push_back(RobustBufferWrappedAddresses(prefix));
+  for (const u32 prefix : {0u, 4u}) {
+    cases.push_back(RobustBufferWrappedAddresses(prefix));
+    for (const bool robust : {false, true}) cases.push_back(VectorLoadBounds(prefix, robust));
+  }
   AddCase(RobustBufferAtomicOutOfRange);
   cases.push_back(BufferOffsetsUsePackedWords(false));
   cases.push_back(BufferOffsetsUsePackedWords(true));
@@ -69955,7 +70010,10 @@ int main(int argc, char **argv) {
       for (const bool robust : {false, true}) RunCase(&vulkan, BufferTailAccesses(wave, robust));
       RunCase(&vulkan, RobustLoadsRunInEveryLane(wave));
     }
-    for (const u32 prefix : {0u, 4u}) RunCase(&vulkan, RobustBufferWrappedAddresses(prefix));
+    for (const u32 prefix : {0u, 4u}) {
+      RunCase(&vulkan, RobustBufferWrappedAddresses(prefix));
+      for (const bool robust : {false, true}) RunCase(&vulkan, VectorLoadBounds(prefix, robust));
+    }
     RunCase(&vulkan, RobustBufferAtomicOutOfRange());
     return 0;
   }

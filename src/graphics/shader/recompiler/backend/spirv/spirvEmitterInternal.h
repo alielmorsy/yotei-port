@@ -123,6 +123,7 @@ struct EmitterState {
 	const bool drop_volatile   = EnvEnabledByDefault("KYTY_COHERENT_NO_VOLATILE");
 	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
 	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
+	const bool vector_loads    = EnvEnabledByDefault("KYTY_VECTOR_LOADS");
 	bool       helper_polls    = false; // LoadPolls for the helper function being emitted.
 	std::unordered_map<const IR::Block*, bool> unsynced_loops; // LoopsWithoutSync by block.
 	IR::PushData::Window                            push_data;
@@ -565,6 +566,9 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
                              uint32_t scope);
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+// Whether the barrier after this atomic can order anything: with no access to memory behind it on any
+// path, there is nothing that it could keep in order.
+bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst);
 
 uint32_t EmitFloatAtomicReplacement(EmitterState& state, uint32_t old, uint32_t source,
                                     bool max_value);
@@ -727,7 +731,8 @@ uint32_t EmitValueOrZeroIfCondition(EmitterState& state, uint32_t condition, Fn&
 }
 
 template <typename Fn>
-uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind kind, Fn&& desired) {
+uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind kind, Fn&& desired,
+                      bool barrier = true) {
 	const auto scope     = kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
 	const auto preheader = state.builder.AllocateId();
 	const auto header    = state.builder.AllocateId();
@@ -757,7 +762,7 @@ uint32_t AtomicUpdate(EmitterState& state, uint32_t pointer, IR::ResourceKind ki
 	EmitLabel(state, cont);
 	state.builder.AddFunction(spv::OpBranch, header);
 	EmitLabel(state, merge);
-	EmitAtomicMemoryBarrier(state, kind);
+	if (barrier) EmitAtomicMemoryBarrier(state, kind);
 	return observed;
 }
 

@@ -826,7 +826,7 @@ uint32_t EmitAtomicUpdate(ValueEmitContext& ctx, const IR::Inst& inst,
 	return EmitAtomicAccess(ctx, inst, mem, [&](uint32_t pointer) {
 		return AtomicUpdate(ctx.state, pointer, mem.kind, [&](uint32_t old) {
 			return replacement(ctx.state, old, value);
-		});
+		}, AtomicNeedsBarrier(ctx, inst));
 	});
 }
 
@@ -1463,6 +1463,18 @@ uint32_t LoadIndirectFormatted(ValueEmitContext& ctx, const IndirectBufferAccess
 	return ConstructU32Composite(state, components, packed);
 }
 
+// Whether the dwords of a raw vector load follow each other and the device bounds each of them.
+bool LoadsAsVector(const EmitterState& state, const IR::MemoryInfo& mem,
+                   const MemoryResourceAccess& resource, uint32_t components) {
+	if (components == 1u || !state.vector_loads || !state.profile.robust_buffer_access ||
+	    mem.kind != IR::ResourceKind::Buffer ||
+	    (resource.memory_access & spv::MemoryAccessVolatileMask) != 0) {
+		return false;
+	}
+	const auto packed = StorageBufferPackedStride(state, mem);
+	return (packed & 0x3fffu) == 0u || (packed & (1u << 14u)) == 0u; // Not swizzled.
+}
+
 uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::MemoryInfo& mem,
                        const MemoryResourceAccess& resource, uint32_t components,
                        uint32_t active) {
@@ -1475,7 +1487,29 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 		}
 		return ConstructU32Composite(state, components, values);
 	};
-	if (!mem.IsCoherentBufferPairLoad(inst.GetOpcode())) return scalar();
+	if (!mem.IsCoherentBufferPairLoad(inst.GetOpcode())) {
+		if (!LoadsAsVector(state, mem, resource, components)) return scalar();
+		// One index plus constants, so that the driver can merge the loads. That is wrong only where
+		// the host prefix or the last dword passes 2^32: there every dword gets its own check. What
+		// was loaded before is dropped then, the device kept it inside the binding.
+		constexpr uint32_t MaxPrefix = 255u; // EmitMemoryBindings gives it 8 bits.
+		constexpr uint32_t LastStart = UINT32_MAX - MaxPrefix - 3u * 4u;
+		const auto start = BufferByteAddress(ctx, inst, mem);
+		const auto first = Binary(state, spv::OpShiftRightLogical, TypeU32(state),
+		                          EmitAddU32(state, start, resource.byte_offset),
+		                          ConstantU32(state, 2));
+		std::array<uint32_t, 4> values {};
+		for (uint32_t component = 0; component < components; component++) {
+			const auto index =
+			    component == 0u ? first : EmitAddU32(state, first, ConstantU32(state, component));
+			values[component] = ZeroUnless(state, active, LoadWordInBounds(ctx, resource, index));
+		}
+		const auto loaded = ConstructU32Composite(state, components, values);
+		auto       wraps  = EmitCompareU32Constant(state, spv::OpUGreaterThan, start, LastStart);
+		if (active != ConstantBool(state, true)) wraps = AndCondition(state, active, wraps);
+		return EmitValueOrDefaultIfCondition(state, wraps, TypeU32Composite(state, components),
+		                                     loaded, scalar);
+	}
 
 	const auto first  = ByteAddress(ctx, inst, mem, resource.byte_offset);
 	const auto second = ByteAddress(ctx, inst, RebaseRawComponent(mem, 1), resource.byte_offset);
@@ -2054,7 +2088,7 @@ uint32_t EmitAtomic32(ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto scope =
 		    mem.kind == IR::ResourceKind::Lds ? spv::ScopeWorkgroup : spv::ScopeDevice;
 		const auto old = EmitAtomicOperation(ctx, inst, pointer, scope);
-		EmitAtomicMemoryBarrier(ctx.state, mem.kind);
+		if (AtomicNeedsBarrier(ctx, inst)) EmitAtomicMemoryBarrier(ctx.state, mem.kind);
 		return old;
 	});
 }
@@ -2075,7 +2109,7 @@ uint32_t EmitBufferAtomic64(ValueEmitContext& ctx, const IR::Inst& inst) {
 			        const auto pointer = EmitStorageBufferElementPointer(
 			            state, resource, index, TypeStorageBufferElementPointer(state, 64));
 			        const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			        EmitAtomicMemoryBarrier(state, mem.kind);
+			        if (AtomicNeedsBarrier(ctx, inst)) EmitAtomicMemoryBarrier(state, mem.kind);
 			        return old;
 		        });
 	    });

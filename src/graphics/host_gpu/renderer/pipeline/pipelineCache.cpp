@@ -2063,6 +2063,7 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 			return nullptr;
 		}
 		entry = &*found;
+		if (known != nullptr) *known = entry;
 	}
 	const Program& program = entry->second;
 	if (program.skip_dispatch || program.call_source != nullptr) [[unlikely]] {
@@ -2094,7 +2095,6 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	if (module == nullptr || (m_list != nullptr && !module->listed)) [[unlikely]] {
 		return nullptr;
 	}
-	if (known != nullptr) *known = entry;
 	tables.plan      = &program.resource_plan;
 	input_info.stage = {.module      = module,
 	                    .resources   = &tables.resources,
@@ -2114,7 +2114,10 @@ bool PipelineCache::FindComputeProgram(const HW::ComputeShaderInfo& regs,
 	const auto params             = PrepareProgram(regs, input_info);
 	input_info.lds_storage        = ComputeLdsInStorage(m_graphics, input_info);
 	ShaderRecompiler::IR::PushData::Window push_data;
-	stage.module = FindProgram(params, input_info, push_data, nullptr, place, finder, stage);
+	stage.module = FindProgram(params, input_info, push_data,
+	                           KnownProgram(finder.recent, tables.shader_map, regs,
+	                                        input_info.dispatch_thread_dimensions),
+	                           place, finder, stage);
 	return stage.module != nullptr;
 }
 
@@ -2402,6 +2405,24 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 	return true;
 }
 
+PipelineCache::ProgramEntry** PipelineCache::KnownProgram(RecentPrograms& recents, uint64_t shader_map,
+                                                          const HW::ComputeShaderInfo& regs,
+                                                          bool thread_dimensions) const {
+	if (!g_dispatch_fast) [[unlikely]] {
+		return nullptr;
+	}
+	// The program follows from these and the mapped shaders alone.
+	auto& recent = recents[RecentProgramSlot(regs.cs_regs.data_addr)];
+	if (recent.shader_map != shader_map || recent.thread_dimensions != uint8_t {thread_dimensions} ||
+	    !SameBytes(recent.registers, regs.cs_regs)) {
+		recent.shader_map        = shader_map;
+		recent.thread_dimensions = thread_dimensions;
+		recent.program           = nullptr;
+		std::memcpy(&recent.registers, &regs.cs_regs, sizeof(recent.registers));
+	}
+	return &recent.program;
+}
+
 const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo& regs,
                                                      ShaderComputeInputInfo&      input_info,
                                                      std::vector<std::pair<uint64_t, uint64_t>>* missing) {
@@ -2410,21 +2431,9 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	const auto        params      = PrepareProgram(regs, input_info);
 	input_info.lds_storage = ComputeLdsInStorage(m_graphics, input_info);
 	ShaderRecompiler::IR::PushData::Window push_data;
-	ProgramEntry**                         known = nullptr;
-	if (g_dispatch_fast) [[likely]] {
-		// The program follows from these and the mapped shaders alone.
-		auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
-		if (recent.shader_map != shader_map ||
-		    recent.thread_dimensions != input_info.dispatch_thread_dimensions ||
-		    !SameBytes(recent.registers, regs.cs_regs)) {
-			recent.shader_map        = shader_map;
-			recent.thread_dimensions = input_info.dispatch_thread_dimensions;
-			recent.program           = nullptr;
-			std::memcpy(&recent.registers, &regs.cs_regs, sizeof(recent.registers));
-		}
-		known = &recent.program;
-	}
-	const auto* module = GetProgram(params, input_info, push_data, missing, known);
+	const auto* module =
+	    GetProgram(params, input_info, push_data, missing,
+	               KnownProgram(m_recent_programs, shader_map, regs, input_info.dispatch_thread_dimensions));
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
 	                     module->info.info.reads_queue_id);

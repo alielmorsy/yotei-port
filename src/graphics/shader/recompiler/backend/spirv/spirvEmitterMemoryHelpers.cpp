@@ -825,6 +825,41 @@ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
 	                          ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | memory));
 }
 
+bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto& state = ctx.state;
+	// The other half of the wave still has its atomic to come. LDS barriers are cheap.
+	if (ctx.half + 1u != state.lane_count || state.program.dispatcher_fallback ||
+	    ctx.Memory(inst).kind == IR::ResourceKind::Lds) {
+		return true;
+	}
+	const auto orders = [](const IR::Inst& other) {
+		const auto op = other.GetOpcode();
+		return IR::HasSideEffects(op) || IR::BufferAccessOf(op) != IR::BufferAccess::None ||
+		       IR::SharedAccessOf(op) != IR::SharedAccess::None ||
+		       IR::AddressOpcodeInfoOf(op).access != IR::AddressAccess::None ||
+		       IR::ImageOpcodeInfoOf(op).access != IR::ImageAccess::None ||
+		       op == IR::ValueOpcode::BvhIntersect || op == IR::ValueOpcode::Bvh8Intersect;
+	};
+	bool behind = false;
+	for (const auto& other: *inst.Parent()) {
+		if (behind && orders(other)) return true;
+		behind |= &other == &inst;
+	}
+	std::vector<const IR::Block*>        work {inst.Parent()};
+	std::unordered_set<const IR::Block*> visited;
+	while (!work.empty()) {
+		const auto* block = work.back();
+		work.pop_back();
+		for (const auto* next: block->ImmSuccessors()) {
+			// A loop back to the atomic finds the atomic itself.
+			if (!visited.insert(next).second) continue;
+			if (std::ranges::any_of(*next, orders)) return true;
+			work.push_back(next);
+		}
+	}
+	return false;
+}
+
 namespace {
 
 uint32_t FloatOrderKey(EmitterState& state, uint32_t bits) {
