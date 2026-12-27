@@ -38,6 +38,17 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 	}
 }
 
+void SysFileReadAt(void* data, uint32_t size, uint64_t offset, sys_file_t& f, uint32_t* bytes_read) {
+	OVERLAPPED at {};
+	at.Offset     = static_cast<DWORD>(offset);
+	at.OffsetHigh = static_cast<DWORD>(offset >> 32u);
+	DWORD r       = 0;
+	ReadFile(f.handle, data, size, &r, &at);
+	if (bytes_read != nullptr) {
+		*bytes_read = r;
+	}
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	DWORD w = 0;
 	WriteFile(f.handle, data, size, &w, nullptr);

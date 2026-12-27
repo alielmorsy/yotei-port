@@ -182,6 +182,15 @@ public:
 	void RunGarbageCollector();
 	void DumpDiagStats(FILE* out, double seconds = 1.0);
 
+	// For MemoryMap.
+	struct ImageMemory {
+		GuestRange data;
+		GuestRange left_out; // Of the levels the image has no memory for.
+		bool       changed = false; // The image and guest memory may differ, or the GPU wrote to it.
+	};
+	// Any thread: adds the images in use.
+	void ListImages(std::vector<ImageMemory>& images);
+
 private:
 	struct MetaDataInfo {
 		// PS5 DB_DEPTH_VIEW encodes 13-bit base and last array-slice indices.

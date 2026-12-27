@@ -264,6 +264,8 @@ struct Stats {
 	Counter                           compute_overlaps {0};
 	Counter                           compute_unordered {0}; // By the guest.
 	Counter                           compute_guest_overlaps {0}; // Only thanks to it.
+	// Of a dispatch that reads memory by address with one that writes images, whose texels are not there.
+	Counter                           compute_address_overlaps {0};
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	Counter                           compute_image_barriers {0};
 	// Uploads ahead of the command buffer (KYTY_FRONT_COPIES), and in place, by reason.
@@ -289,8 +291,8 @@ struct Stats {
 	Counter                           textures_resolved {0};
 	Counter                           textures_refused {0};
 	Counter                           image_fills_consumed {0}; // Without a dispatch.
-	Counter                           image_fills_cleared {0};  // See KYTY_IMAGE_FILLS.
-	Counter                           image_fills_dcc {0};
+	std::atomic<uint64_t>                           image_fills_cleared {0}; // See KYTY_IMAGE_FILLS.
+	std::atomic<uint64_t>                           image_fills_dcc {0};     // Since the start.
 	Counter                           image_fill_bytes {0};
 	Counter                           image_fills_loaded {0};
 	Counter                           image_fills_other {0};
@@ -1031,9 +1033,11 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		std::fprintf(out, " %s=%.1f", kComputeBarrierNames[i],
 		             s.compute_barriers[i].exchange(0, std::memory_order_relaxed) / frames);
 	}
-	std::fprintf(out, " | of them one with that of a copy=%.1f, more before writers=%.1f",
+	std::fprintf(out, " | of them one with that of a copy=%.1f, more before writers=%.1f | address readers "
+	             "overlapped with image writers=%.1f",
 	             s.compute_joint_barriers.exchange(0, std::memory_order_relaxed) / frames,
-	             s.compute_write_barriers.exchange(0, std::memory_order_relaxed) / frames);
+	             s.compute_write_barriers.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_address_overlaps.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
 	             "\n  FRONT_COPIES per frame: uploads ahead=%.1f, in place after a signal=%.1f, over GPU "
 	             "writes=%.1f, word copies ahead=%.1f | changed under a binding %llu",
@@ -1104,13 +1108,15 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.textures_kept.exchange(0, std::memory_order_relaxed) / frames,
 	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames,
 	             s.textures_refused.exchange(0, std::memory_order_relaxed) / frames);
+	static uint64_t fills_dcc_before = 0;
+	const auto      fills_dcc        = s.image_fills_dcc.load(std::memory_order_relaxed);
 	std::fprintf(out,
 	             "  IMAGE_FILLS per frame: cleared instead of a dispatch %.2f, instead of a load %.2f and by DCC "
 	             "blocks %.2f, %.2f MB not loaded | missed: loaded after all %.2f, part of an image or other "
 	             "layout %.2f | checked %llu, wrong %llu in all\n",
 	             s.image_fills_consumed.exchange(0, std::memory_order_relaxed) / frames,
 	             s.image_fills_cleared.exchange(0, std::memory_order_relaxed) / frames,
-	             s.image_fills_dcc.exchange(0, std::memory_order_relaxed) / frames,
+	             (fills_dcc - std::exchange(fills_dcc_before, fills_dcc)) / frames,
 	             static_cast<double>(s.image_fill_bytes.exchange(0, std::memory_order_relaxed)) / 1048576.0 /
 	                 frames,
 	             s.image_fills_loaded.exchange(0, std::memory_order_relaxed) / frames,

@@ -740,11 +740,6 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	}
 	m_baked = static_cast<uint32_t>(
 	    std::ranges::count_if(jobs, [](const Job& job) { return job.made && job.kept == nullptr; }));
-	if (bake && !stop.stop_requested()) {
-		m_store.Post([this] {
-			if (!m_uses.file.IsInvalid()) m_uses.file.Write(&BakedMark, sizeof(BakedMark));
-		});
-	}
 	for (const auto* module: modules | std::views::values) {
 		if (module != nullptr && module->info.stage == ShaderType::Compute) {
 			if (const auto pipeline = m_compute_pipelines.find(module->id);
@@ -767,7 +762,9 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::SavingCache);
 		// Everything was built anew, which can take many minutes: a crash must not cost that again.
 		if (m_driver_cache_size == 0) m_next_driver_cache_save = {};
-		CheckpointDriverCache();
+		CheckpointDriverCache(bake);
+	} else if (bake && !stop.stop_requested()) {
+		m_store.Post([this] { NoteBaked(); }); // There is no pipeline that a save could lack.
 	}
 	std::string split_waves;
 	for (const auto hash: m_split_waves) split_waves += fmt::format(" 0x{:016x}", hash);
@@ -1772,6 +1769,10 @@ void PipelineCache::ReadUses(const std::filesystem::path& path) {
 	std::erase_if(m_uses.sessions, [](const auto& session) { return session.empty(); });
 	const auto old = m_uses.sessions.size() - std::min(m_uses.sessions.size(), UsedPipelines::Sessions);
 	m_uses.sessions.erase(m_uses.sessions.begin(), m_uses.sessions.begin() + static_cast<ptrdiff_t>(old));
+}
+
+void PipelineCache::NoteBaked() {
+	if (!m_uses.file.IsInvalid()) m_uses.file.Write(&BakedMark, sizeof(BakedMark));
 }
 
 void PipelineCache::WriteUses(const std::filesystem::path& path) {

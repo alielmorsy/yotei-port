@@ -3339,6 +3339,33 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	PerfDiag::PrintImageUploads(out);
 }
 
+void TextureCache::ListImages(std::vector<ImageMemory>& images) {
+	constexpr uint32_t SlotsPerLock = 256; // The GPU thread spins while it waits for the lock.
+	for (uint32_t first = 0;; first += SlotsPerLock) {
+		std::scoped_lock lock {m_lock};
+		if (first >= m_slot_images.slots()) {
+			return;
+		}
+		for (uint32_t slot = first; slot < first + SlotsPerLock; ++slot) {
+			const auto* image = m_slot_images.try_get(slot);
+			if (image == nullptr || !image->registered) {
+				continue;
+			}
+			const auto& info   = image->info;
+			auto&       listed = images.emplace_back();
+			listed.data        = info.data;
+			listed.changed     = image->IsCpuDirty() || image->IsGpuModified() ||
+			                     image->IsBufferModified() || image->missed_write;
+			if (const auto level = image->backing.first_level; level != 0) {
+				// The chain runs backwards, so the finest levels are the end of it.
+				const auto& last = info.mip_layout[level - 1u];
+				const auto& mip0 = info.mip_layout[0];
+				listed.left_out  = {info.data.address + last.offset, mip0.offset + mip0.size - last.offset};
+			}
+		}
+	}
+}
+
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;

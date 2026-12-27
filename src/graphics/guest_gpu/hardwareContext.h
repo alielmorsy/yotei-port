@@ -280,6 +280,8 @@ struct PolyOffset {
 	float  front_offset    = 0.0f;
 	float  back_scale      = 0.0f;
 	float  back_offset     = 0.0f;
+
+	bool operator==(const PolyOffset&) const = default;
 };
 
 struct BlendControl {

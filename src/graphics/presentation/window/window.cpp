@@ -892,6 +892,7 @@ void WindowRun() {
 	g_window->Run();
 	Common::GuestPause::Shutdown();
 	Common::LockGuard lock(g_window->render_context->GetMutex());
+	g_window->render_context->GetRenderExecutor().GetShadowProbes().Print();
 	g_window->render_context->GetPipelineCache().Save();
 }
 

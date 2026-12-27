@@ -1,5 +1,6 @@
 #include "common/abi.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
@@ -20,7 +21,9 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fmt/format.h>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -43,6 +46,32 @@ struct ResultBuffer {
 struct HostFile {
 	std::filesystem::path path;
 	uint64_t              size;
+	bool                  read_only;
+};
+
+struct OpenFile {
+	uint32_t     id   = 0;
+	uint64_t     size = 0;
+	bool         keep = false;
+	Common::File file;
+};
+
+using Clock   = std::chrono::steady_clock;
+using Counter = Common::DebugCounters::Counter;
+
+// Counts from the start, for the line at shutdown. The debug counter only does while it is shown.
+struct Total {
+	Counter               counter;
+	std::atomic<uint64_t> value {0};
+
+	void Add(uint64_t amount) {
+		value.fetch_add(amount, std::memory_order_relaxed);
+		Common::DebugCounters::Add(counter, amount);
+	}
+	void AddSince(Clock::time_point start) {
+		Add(static_cast<uint64_t>(
+		    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count()));
+	}
 };
 
 struct ResolvedPathInfo {
@@ -60,6 +89,16 @@ static std::condition_variable                           g_submission_cv;
 // Resolved files by ID - 1; IDs are never released.
 static std::vector<HostFile>                             g_files;
 static std::unordered_map<std::string, ResolvedPathInfo> g_resolved_paths;
+// The least recently used first. A read takes its file out, so no two threads use one at a time.
+static std::vector<std::unique_ptr<OpenFile>>            g_open_files;
+constexpr size_t                                         MAX_OPEN_FILES = 128;
+
+static Total g_reads {Counter::AprReads};
+static Total g_read_bytes {Counter::AprReadBytes};
+static Total g_open_ns {Counter::AprOpenNs};
+static Total g_read_ns {Counter::AprReadNs};
+static Total g_copy_ns {Counter::AprCopyNs};
+static Total g_wait_ns {Counter::AprWaitNs};
 
 static bool IsValidGuestRange(uint64_t addr, uint64_t size, bool write = false) {
 	(void)write;
@@ -132,6 +171,67 @@ static bool TryGetHostFileSize(uint32_t file_id, uint64_t* out) {
 	return true;
 }
 
+// Null if the file is unknown or gone.
+static std::unique_ptr<OpenFile> TakeFile(uint32_t file_id) {
+	std::filesystem::path path;
+	bool                  keep = false;
+	{
+		std::scoped_lock lock(g_mutex);
+		const auto       open = std::find_if(g_open_files.begin(), g_open_files.end(),
+		                                     [file_id](const auto& f) { return f->id == file_id; });
+		if (open != g_open_files.end()) [[likely]] {
+			auto file = std::move(*open);
+			g_open_files.erase(open);
+			return file;
+		}
+		if (file_id == 0 || file_id > g_files.size()) [[unlikely]] {
+			return nullptr;
+		}
+		path = g_files[file_id - 1].path;
+		// The guest can replace, delete or rename any other file, and has to see that.
+		keep = g_files[file_id - 1].read_only;
+	}
+	auto file = std::make_unique<OpenFile>();
+	if (!file->file.Open(path, Common::File::Mode::Read)) [[unlikely]] {
+		return nullptr;
+	}
+	file->id   = file_id;
+	file->size = file->file.Size();
+	file->keep = keep;
+	return file;
+}
+
+static void PutFile(std::unique_ptr<OpenFile> file) {
+	if (!file->keep) {
+		return;
+	}
+	std::unique_ptr<OpenFile> oldest; // Closed without the lock.
+	std::scoped_lock          lock(g_mutex);
+	g_open_files.push_back(std::move(file));
+	if (g_open_files.size() > MAX_OPEN_FILES) [[unlikely]] {
+		oldest = std::move(g_open_files.front());
+		g_open_files.erase(g_open_files.begin());
+	}
+}
+
+// At shutdown.
+void CloseFiles() {
+	std::vector<std::unique_ptr<OpenFile>> files;
+	{
+		std::scoped_lock lock(g_mutex);
+		files.swap(g_open_files);
+	}
+	if (g_reads.value == 0) {
+		return;
+	}
+	const auto ms = [](const Total& ns) { return static_cast<double>(ns.value) / 1e6; };
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Game files: {} reads, {:.1f} MB, open {:.0f} ms, read {:.0f} ms, copy {:.0f} ms, the game "
+	    "waited {:.0f} ms\n",
+	    g_reads.value.load(), static_cast<double>(g_read_bytes.value) / 1'000'000.0, ms(g_open_ns),
+	    ms(g_read_ns), ms(g_copy_ns), ms(g_wait_ns)));
+}
+
 // Mounts can appear after a failed lookup (e.g. additional content), so forget negative results.
 void InvalidateFailedResolves() {
 	std::scoped_lock lock(g_mutex);
@@ -170,14 +270,15 @@ static int ResolveOnePath(const char* guest_path, uint32_t* id, uint64_t* size) 
 			info.file_size = 0x10000;
 		}
 
-		bool log_missing = false;
+		const bool read_only   = LibKernel::FileSystem::IsReadOnly(path);
+		bool       log_missing = false;
 		{
 			std::scoped_lock lock(g_mutex);
 			auto [it, inserted] = g_resolved_paths.emplace(path, info);
 			if (!inserted) {
 				info = it->second;
 			} else if (info.result == OK) {
-				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size});
+				g_files.push_back({info.host_path, info.is_dir ? 0 : info.file_size, read_only});
 				info.file_id = it->second.file_id = static_cast<uint32_t>(g_files.size());
 			} else if (info.result == LibKernel::KERNEL_ERROR_ENOENT) {
 				log_missing = true;
@@ -496,8 +597,10 @@ static int KYTY_SYSV_ABI SubmitCommandBufferAndGetId(void* command_buffer, uint3
 
 static int KYTY_SYSV_ABI WaitCommandBuffer(uint32_t submission_id) {
 	PRINT_NAME();
-	return KernelSyscallResult(
-	    AprShared::CompleteSubmission(submission_id) ? OK : LibKernel::KERNEL_ERROR_ESRCH);
+	const auto start = AprShared::Clock::now();
+	const bool found = AprShared::CompleteSubmission(submission_id);
+	AprShared::g_wait_ns.AddSince(start);
+	return KernelSyscallResult(found ? OK : LibKernel::KERNEL_ERROR_ESRCH);
 }
 
 } // namespace Apr
@@ -1015,29 +1118,20 @@ static int ExecuteAmmMapCommand(const CommandBufferState::AmmMapCommand& command
 	    static_cast<int64_t>(command.dmem_offset), AMM_PAGE_SIZE);
 }
 
-static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read);
+static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t destination,
+                               uint64_t size);
 
 static int ExecuteCommand(const CommandBufferState::Command& entry) {
 	if (const auto* payload = std::get_if<CommandBufferState::ReadFileCommand>(&entry.data)) {
 		const auto& command = *payload;
-		std::filesystem::path host_path;
-		if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
-			LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", command.file_id);
-			return LibKernel::KERNEL_ERROR_ENOENT;
-		}
-
-		uint64_t bytes_read = 0;
-		auto     result = ReadHostFileToGuest(host_path, command.file_offset, command.destination,
-		                                      command.size, &bytes_read);
-		static std::atomic<uint32_t> s_logged_dlc_reads {0};
-		if (host_path.filename() == "re_dlc_000.pak" && s_logged_dlc_reads.fetch_add(1) < 32) {
-			LOGF("\tAPR read dlc: id=0x%08" PRIx32 ", offset=0x%016" PRIx64 ", size=0x%016" PRIx64
-			     ", read=0x%016" PRIx64 ", result=0x%08" PRIx32 "\n",
-			     command.file_id, command.file_offset, command.size, bytes_read,
-			     static_cast<uint32_t>(result));
-		}
-		if (result != OK) {
+		const int   result  = ReadHostFileToGuest(command.file_id, command.file_offset,
+		                                          command.destination, command.size);
+		if (result != OK) [[unlikely]] {
+			std::filesystem::path host_path;
+			if (!AprShared::TryGetHostPath(command.file_id, &host_path)) {
+				LOGF("\tAPR submit failed for unknown file id: 0x%08" PRIx32 "\n", command.file_id);
+				return result;
+			}
 			LOGF("\tAPR submit read failed: id=0x%08" PRIx32 ", result=0x%08" PRIx32 ", path=%s\n",
 			     command.file_id, static_cast<uint32_t>(result), Common::PathToString(host_path).c_str());
 			return result;
@@ -1119,10 +1213,16 @@ public:
 		m_cv.notify_all();
 	}
 
-	void Submit(uint32_t priority, Submission submission) {
+	// Returns how many submissions are queued now.
+	size_t Submit(uint32_t priority, Submission submission) {
 		std::scoped_lock lock(m_mutex);
 		m_queues[priority].push_back(std::move(submission));
 		m_cv.notify_one();
+		size_t queued = 0;
+		for (const auto& queue: m_queues) {
+			queued += queue.size();
+		}
+		return queued;
 	}
 
 private:
@@ -1222,8 +1322,11 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	}
 	static CommandEngine apr_engine(7);
 	static CommandEngine amm_engine(3);
-	(amm ? amm_engine : apr_engine)
-	    .Submit(priority, {std::move(state.commands), 0, result, id});
+	const auto queued = (amm ? amm_engine : apr_engine)
+	                        .Submit(priority, {std::move(state.commands), 0, result, id});
+	if (!amm) {
+		Common::DebugCounters::NotePeak(Common::DebugCounters::Peak::AprQueueLength, queued);
+	}
 	return OK;
 }
 
@@ -1245,60 +1348,61 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 	return true;
 }
 
-static int ReadHostFileToGuest(const std::filesystem::path& host_path, uint64_t file_offset,
-                               uint64_t destination, uint64_t size, uint64_t* bytes_read) {
-	if (bytes_read == nullptr) {
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
-
-	*bytes_read = 0;
-	if (size == 0) {
-		return OK;
-	}
-	if (!AprShared::IsValidGuestRange(destination, size, true)) {
-		return LibKernel::KERNEL_ERROR_EFAULT;
-	}
-
-	Common::File file;
-	if (!file.Open(host_path, Common::File::Mode::Read)) {
-		LOGF("\tAPR read missing host file: %s\n", Common::PathToString(host_path).c_str());
+static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t destination,
+                               uint64_t size) {
+	auto start = AprShared::Clock::now();
+	auto file  = AprShared::TakeFile(file_id);
+	AprShared::g_open_ns.AddSince(start);
+	if (file == nullptr) [[unlikely]] {
 		return LibKernel::KERNEL_ERROR_ENOENT;
 	}
-	const auto file_size = file.Size();
-	if (file_offset >= file_size) {
-		file.Close();
-		return OK;
-	}
-	if (!file.Seek(file_offset)) {
-		file.Close();
-		return LibKernel::KERNEL_ERROR_EINVAL;
-	}
 
-	const auto readable = std::min<uint64_t>(size, file_size - file_offset);
-	if (readable == 0) {
-		file.Close();
-		return OK;
+	const auto readable = file_offset < file->size ? std::min(size, file->size - file_offset) : 0;
+	int        result   = OK;
+	start               = AprShared::Clock::now();
+	if (size != 0 && (!AprShared::IsValidGuestRange(destination, size, true) ||
+	                  !LibKernel::Memory::CanGuestWrite(destination, readable))) [[unlikely]] {
+		result = LibKernel::KERNEL_ERROR_EFAULT;
 	}
+	AprShared::g_copy_ns.AddSince(start);
 
 	static thread_local std::vector<uint8_t> buffer;
-	const auto buffer_size = static_cast<size_t>(std::min<uint64_t>(APR_HOST_READ_CHUNK_SIZE, readable));
+	const auto buffer_size = static_cast<size_t>(std::min(APR_HOST_READ_CHUNK_SIZE, readable));
 	if (buffer.size() < buffer_size) {
 		buffer.resize(buffer_size);
 	}
-	while (*bytes_read < readable) {
+	uint64_t bytes_read = 0;
+	while (result == OK && bytes_read < readable) {
 		const auto request =
-		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - *bytes_read));
+		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - bytes_read));
 		uint32_t read = 0;
-		file.Read(buffer.data(), request, &read);
+		start         = AprShared::Clock::now();
+		file->file.ReadAt(file_offset + bytes_read, buffer.data(), request, &read);
+		AprShared::g_read_ns.AddSince(start);
 		if (read == 0) {
 			break;
 		}
-		std::memcpy(reinterpret_cast<void*>(destination + *bytes_read), buffer.data(), read);
-		*bytes_read += read;
+		start = AprShared::Clock::now();
+		// Not once for all chunks: the GPU thread can close pages again while the next one is read,
+		// and if it wrote to any of them, the whole range given here gets one buffer.
+		LibKernel::Memory::InvalidateMemory(destination + bytes_read, read);
+		if (LibKernel::FileSystem::SafeGuestMemcpy(reinterpret_cast<void*>(destination + bytes_read),
+		                                           buffer.data(), read)) [[likely]] {
+			bytes_read += read;
+		} else {
+			result = LibKernel::KERNEL_ERROR_EFAULT;
+		}
+		AprShared::g_copy_ns.AddSince(start);
 	}
 
-	file.Close();
-	return OK;
+	if (LibKernel::Memory::g_memory_map_seconds != 0) [[unlikely]] LibKernel::Memory::NoteFileRead(destination, bytes_read);
+	AprShared::g_reads.Add(1);
+	AprShared::g_read_bytes.Add(bytes_read);
+	Common::DebugCounters::Add(AprShared::Counter::GuestFileReadBytes, bytes_read);
+	start = AprShared::Clock::now();
+	AprShared::PutFile(std::move(file));
+	AprShared::g_open_ns.AddSince(start);
+	return result;
 }
 
 static int KYTY_SYSV_ABI CommandBufferConstructor(void* command_buffer) {

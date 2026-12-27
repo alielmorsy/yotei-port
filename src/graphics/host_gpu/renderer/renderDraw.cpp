@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -87,12 +88,27 @@ static std::atomic<uint32_t> g_mrt_state_log_count    = 0;
 
 static std::atomic<uint32_t> g_framebuffer_skip_log_count = 0;
 
+// KYTY_DEPTH_BIAS=0 converts without VK_EXT_depth_bias_control and takes 23 bits for any float bias.
+static const bool g_exact_depth_bias = [] {
+	const char* value = std::getenv("KYTY_DEPTH_BIAS");
+	return value == nullptr || value[0] != '0';
+}();
+
+// The guest's factor counts steps of 2^neg_num_db_bits, times 2^exponent of the depth with
+// db_is_float_fmt. unorm: see DynamicState::SetDepthBias.
 static float ConvertPolygonOffsetConstantFactor(float guest_factor, const HW::PolyOffset& offset,
-                                                vk::Format host_depth_format) {
+                                                vk::Format host_depth_format, bool bias_control,
+                                                bool& unorm) {
+	const bool host_float = host_depth_format == vk::Format::eD32Sfloat ||
+	                        host_depth_format == vk::Format::eD32SfloatS8Uint;
+	unorm                 = false;
 	if (offset.db_is_float_fmt) {
-		return guest_factor;
+		return host_float && g_exact_depth_bias
+		           ? std::ldexp(guest_factor, 23 + offset.neg_num_db_bits)
+		           : guest_factor;
 	}
 
+	unorm               = bias_control && g_exact_depth_bias;
 	int host_depth_bits = 0;
 	switch (host_depth_format) {
 		case vk::Format::eD16Unorm:
@@ -101,9 +117,82 @@ static float ConvertPolygonOffsetConstantFactor(float guest_factor, const HW::Po
 		default:
 			// A fixed-point guest bias cannot be represented exactly by a floating-point host
 			// attachment without VK_EXT_depth_bias_control.
-			return guest_factor;
+			if (!unorm) {
+				return guest_factor;
+			}
+			host_depth_bits = 24; // The mantissa and one more.
+			break;
 	}
 	return std::ldexp(guest_factor, host_depth_bits + offset.neg_num_db_bits);
+}
+
+std::string ShadowProbes::DepthBias::Describe() const {
+	return fmt::format("{} {} {} bits, constant {}/{} slope {}/{} (front/back) clamp {}",
+	                   vk::to_string(format), offset.db_is_float_fmt ? "float" : "fixed-point",
+	                   offset.neg_num_db_bits, offset.front_offset, offset.back_offset,
+	                   offset.front_scale / 16.0f, offset.back_scale / 16.0f, offset.clamp);
+}
+
+void ShadowProbes::NoteDepthBias(vk::Format format, const HW::PolyOffset& offset) {
+	const auto same = [&](const DepthBias& bias) {
+		return bias.format == format && bias.offset == offset;
+	};
+	if (m_last_bias < m_biases.size() && same(m_biases[m_last_bias])) [[likely]] {
+		m_biases[m_last_bias].draws++;
+		return;
+	}
+	const auto found = std::ranges::find_if(m_biases, same);
+	if (found == m_biases.end() && m_biases.size() == MaxBiases) {
+		m_other_biases++;
+		return;
+	}
+	m_last_bias = static_cast<size_t>(found - m_biases.begin());
+	if (found != m_biases.end()) {
+		found->draws++;
+		return;
+	}
+	m_biases.push_back({format, offset, 1});
+	Log::WriteToConsoleAndLog(fmt::format("SHADOW_PROBES: depth bias {}\n", m_biases.back().Describe()));
+}
+
+void ShadowProbes::NoteDroppedPatches(const CommandBuffer& buffer) {
+	const auto& hw = buffer.GetRegisters();
+	m_patches++;
+	if (!hw.GetDepthControl().z_write_enable || hw.GetDepthRenderTarget().z_write_base_addr == 0) {
+		return;
+	}
+	const auto mask = buffer.GetShaders().GetPs().ps_regs.data_addr != 0
+	                      ? hw.GetRenderTargetMask() & hw.GetShaderRegisters().m_cbShaderMask
+	                      : 0u;
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
+		if (render_target_mask_slot(mask, slot) != 0 && hw.GetRenderTarget(slot).base.addr != 0) {
+			return;
+		}
+	}
+	if (m_depth_patches++ == 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("SHADOW_PROBES: a tessellation draw into depth 0x{:x} alone was dropped\n",
+		                hw.GetDepthRenderTarget().z_write_base_addr));
+	}
+}
+
+void ShadowProbes::NoteBlockClear(uint64_t address) {
+	if (m_block_clears++ == 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("SHADOW_PROBES: the image at 0x{:x} was cleared by the heads of its blocks\n", address));
+	}
+}
+
+void ShadowProbes::Print() const {
+	auto text = fmt::format(
+	    "SHADOW_PROBES: {} tessellation draws dropped, {} of them into depth alone | {} clears by block "
+	    "heads, {} of them used | {} kinds of depth bias, {} draws with further ones\n",
+	    m_patches, m_depth_patches, m_block_clears,
+	    PerfDiag::GetStats().image_fills_dcc.load(std::memory_order_relaxed), m_biases.size(), m_other_biases);
+	for (const auto& bias: m_biases) {
+		text += fmt::format("SHADOW_PROBES: {} draws with depth bias {}\n", bias.draws, bias.Describe());
+	}
+	Log::WriteToConsoleAndLog(text);
 }
 
 static const char* RenderColorTypeName(const RenderColorInfo& color) {
@@ -313,7 +402,8 @@ static void LogDrawInputState(const CommandBuffer& buffer, const RenderColorInfo
 
 static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState& dynamic_state,
                                        const ShaderVertexInputInfo& vs_input_info,
-                                       const RenderDepthInfo& depth, const RenderState& rendering) {
+                                       const RenderDepthInfo& depth, const RenderState& rendering,
+                                       ShadowProbes& probes) {
 	KYTY_PROFILER_FUNCTION();
 
 	const auto& ctx = buffer.GetRegisters();
@@ -395,11 +485,16 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 		// Vulkan has one bias for both faces. Prefer a visible front face when both are enabled.
 		const float guest_constant_factor =
 		    use_front ? poly_offset.front_offset : poly_offset.back_offset;
+		bool        unorm           = false;
 		const float constant_factor = ConvertPolygonOffsetConstantFactor(
-		    guest_constant_factor, poly_offset, depth.desc.view_info.format);
+		    guest_constant_factor, poly_offset, depth.desc.view_info.format,
+		    buffer.GetGraphics().depth_bias_control_enabled, unorm);
 		const float slope_factor =
 		    (use_front ? poly_offset.front_scale : poly_offset.back_scale) / 16.0f;
-		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor);
+		dynamic_state.SetDepthBias(constant_factor, poly_offset.clamp, slope_factor, unorm);
+		if (depth.image_id) {
+			probes.NoteDepthBias(depth.desc.view_info.format, poly_offset);
+		}
 	}
 
 	// Rect lists are drawn without culling.
@@ -1667,7 +1762,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
 	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
-	                           rendering);
+	                           rendering, m_shadow_probes);
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
@@ -1983,6 +2078,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
+		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch) {
+			m_shadow_probes.NoteDroppedPatches(buffer);
+		}
 		return true;
 	}
 
@@ -2096,6 +2194,9 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	auto& state = DrawState(noted, own_state, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
+		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch) {
+			m_shadow_probes.NoteDroppedPatches(buffer);
+		}
 		ResetBindings();
 		return true;
 	}

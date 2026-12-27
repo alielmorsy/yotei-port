@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 
 #include <algorithm>
 #include <array>
@@ -92,6 +93,10 @@ template <typename T>
 [[nodiscard]] constexpr bool Fits(size_t array_bytes) noexcept {
 	return HeaderBytes + array_bytes + ClosureMax <= MaxPacket;
 }
+
+// See LoadWaits.
+std::atomic<uint64_t> g_load_wait_ns {0};
+std::atomic<uint64_t> g_load_wait_gpu_ns {0};
 
 // Set while the calling thread only destroys what a finished tick released (FinishedWork).
 thread_local bool t_finished_work = false;
@@ -324,6 +329,7 @@ private:
 		KYTY_PROFILER_BLOCK("RecordThread::Wait");
 		m_drains[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 		const auto start        = Clock::now();
+		const auto loading      = g_load_wait_ns.load(std::memory_order_relaxed);
 		auto       next_warning = start + StallWarning;
 		uint32_t   spins        = 0;
 		while (!done()) {
@@ -351,7 +357,13 @@ private:
 				}
 			}
 		}
-		m_wait_ns.fetch_add(Nanoseconds(start), std::memory_order_relaxed);
+		const auto waited = Nanoseconds(start);
+		m_wait_ns.fetch_add(waited, std::memory_order_relaxed);
+		// The worker's waits for loads that ended meanwhile; the first may have begun earlier.
+		const auto loaded = g_load_wait_ns.load(std::memory_order_relaxed) - loading;
+		if (loaded != 0 && GuestGpu::IsGpuThread()) [[unlikely]] {
+			g_load_wait_gpu_ns.fetch_add(std::min(loaded, waited), std::memory_order_relaxed);
+		}
 	}
 
 	[[nodiscard]] static uint64_t Nanoseconds(Clock::time_point start) {
@@ -534,6 +546,7 @@ template <typename T>
 	X(vkCmdSetScissor)                                                                             \
 	X(vkCmdSetScissorWithCount)                                                                    \
 	X(vkCmdSetBlendConstants)                                                                      \
+	X(vkCmdSetDepthBias2EXT)                                                                       \
 	X(vkCmdSetColorWriteEnableEXT)                                                                 \
 	X(vkCmdBeginConditionalRenderingEXT)                                                           \
 	X(vkCmdBeginDebugUtilsLabelEXT)
@@ -1202,6 +1215,27 @@ void VKAPI_PTR Hook_vkCmdSetBlendConstants(VkCommandBuffer buffer, const float c
 	g_real.vkCmdSetBlendConstants(buffer, constants);
 }
 
+void VKAPI_PTR Hook_vkCmdSetDepthBias2EXT(VkCommandBuffer buffer, const VkDepthBiasInfoEXT* info) {
+	if (IsRouted(buffer)) {
+		const auto* chained = static_cast<const VkDepthBiasRepresentationInfoEXT*>(info->pNext);
+		if (chained != nullptr &&
+		    chained->sType == VK_STRUCTURE_TYPE_DEPTH_BIAS_REPRESENTATION_INFO_EXT &&
+		    chained->pNext == nullptr) {
+			const auto bias           = *info;
+			const auto representation = *chained;
+			Packet     packet(0);
+			packet.Commit([=] {
+				auto copy  = bias;
+				copy.pNext = &representation;
+				g_real.vkCmdSetDepthBias2EXT(buffer, &copy);
+			});
+			return;
+		}
+		Unsupported();
+	}
+	g_real.vkCmdSetDepthBias2EXT(buffer, info);
+}
+
 void VKAPI_PTR Hook_vkCmdSetColorWriteEnableEXT(VkCommandBuffer buffer, uint32_t count,
                                                 const VkBool32* enables) {
 	if (IsRouted(buffer)) {
@@ -1395,6 +1429,18 @@ void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
 		g_recorder->NoteAwaitsPipeline(false);
 		g_real_bind_pipeline(native, native_point, built);
 	});
+}
+
+void NoteLoadWait(uint64_t ns) noexcept {
+	g_load_wait_ns.fetch_add(ns, std::memory_order_relaxed);
+	if (GuestGpu::IsGpuThread()) {
+		g_load_wait_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
+	}
+}
+
+LoadWaits TakeLoadWaits() noexcept {
+	return {.recording_ns  = g_load_wait_ns.exchange(0, std::memory_order_relaxed),
+	        .gpu_thread_ns = g_load_wait_gpu_ns.exchange(0, std::memory_order_relaxed)};
 }
 
 // KYTY_RECORD_SET_WRITES, see WriteAndBindSet.

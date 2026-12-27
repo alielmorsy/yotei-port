@@ -37,6 +37,9 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+	if (LibKernel::Memory::g_memory_map_seconds != 0) [[unlikely]] {
+		m_memory_map = std::make_unique<MemoryMap>(graphics, m_texture_cache, m_page_manager);
+	}
 }
 
 void RenderContext::WarmUpShaders(std::stop_token stop) {
@@ -790,6 +793,9 @@ void RenderContext::RunGarbageCollector() {
 	}
 	if (DrawStats::Enabled()) [[unlikely]] {
 		DrawStats::OnFrameEnd(m_command_scheduler);
+	}
+	if (m_memory_map) [[unlikely]] {
+		m_memory_map->OnFrame(m_buffer_cache);
 	}
 	double diag_sec = 0.0;
 	if (EmitterCount::Enabled()) [[unlikely]] {

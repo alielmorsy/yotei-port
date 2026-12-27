@@ -2217,6 +2217,14 @@ bool BufferCache::IsRegionCpuModified(uint64_t vaddr, uint64_t size) {
 	return m_memory_tracker.IsRegionCpuModified(vaddr, size);
 }
 
+void BufferCache::ListBuffers(std::vector<GuestRange>& ranges) const {
+	for (const auto& [vaddr, id]: m_buffers) {
+		if (!IsBufferInvalid(id)) {
+			ranges.push_back({vaddr, m_slot_buffers[id].Size()});
+		}
+	}
+}
+
 void BufferCache::DumpDiagStats(FILE* out) {
 	uint64_t total_count = 0;
 	uint64_t total_bytes = 0;

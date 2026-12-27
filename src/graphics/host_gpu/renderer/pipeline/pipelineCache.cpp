@@ -1338,17 +1338,34 @@ bool PipelineCache::IsCompilingLive() {
 	       progress.in_flight.load(std::memory_order_relaxed) != 0;
 }
 
-void PipelineCache::CheckpointDriverCache() {
+void PipelineCache::CheckpointDriverCache(bool baked) {
 	if (m_driver_cache == nullptr) {
 		return;
 	}
 	m_driver_cache_dirty = true;
 	const auto now   = std::chrono::steady_clock::now();
-	if (now >= m_next_driver_cache_save) {
+	if (baked || now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
-		m_store.Post([this] { (void)WriteDriverCache(); });
+		m_store.Post([this, baked] {
+			// Ahead of the file, the mark would outlive a crash that the pipelines do not.
+			if (WriteDriverCache() && baked) NoteBaked();
+		});
+	}
+}
+
+void PipelineCache::LoadStats::Note(const Load& load) {
+	loads++;
+	ns += load.ns;
+	over_10_ms += load.ns > 10'000'000u ? 1u : 0u;
+	over_50_ms += load.ns > 50'000'000u ? 1u : 0u;
+	const std::scoped_lock lock {mutex};
+	const auto             place =
+	    std::ranges::find_if(slowest, [&](const Load& other) { return other.ns < load.ns; });
+	if (place != slowest.end()) {
+		std::move_backward(place, slowest.end() - 1, slowest.end());
+		*place = load;
 	}
 }
 
@@ -1356,10 +1373,30 @@ void PipelineCache::Save() {
 	FinishBuilds();
 	if (const auto loads = m_load_stats.loads.exchange(0), misses = m_load_stats.misses.exchange(0);
 	    loads + misses != 0) {
+		const auto ms      = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+		const auto slowest = std::exchange(m_load_stats.slowest, {}); // FinishBuilds ended the workers.
+		const auto waits   = CommandRecorder::TakeLoadWaits();
 		PipelineCacheLog("Shader cache: {} pipelines were loaded when the game needed them, {:.2f} ms on "
-		                 "average and {:.1f} ms at most; the driver cache lacked {} more",
-		                 loads, static_cast<double>(m_load_stats.ns.exchange(0)) / std::max(loads, 1u) / 1e6,
-		                 static_cast<double>(m_load_stats.longest_ns.exchange(0)) / 1e6, misses);
+		                 "average and {:.1f} ms at most, {} took over 10 ms and {} over 50 ms; the driver "
+		                 "cache lacked {} more",
+		                 loads, ms(m_load_stats.ns.exchange(0)) / std::max(loads, 1u), ms(slowest[0].ns),
+		                 m_load_stats.over_10_ms.exchange(0), m_load_stats.over_50_ms.exchange(0), misses);
+		PipelineCacheLog("Shader cache: for these loads the recording thread waited {:.1f} ms in total, and "
+		                 "the GPU command thread {:.1f} ms",
+		                 ms(waits.recording_ns), ms(waits.gpu_thread_ns));
+		for (const auto& load: slowest) {
+			if (load.ns == 0) break;
+			std::string shaders;
+			for (const auto hash: load.shaders) {
+				if (hash != 0) shaders += fmt::format(" 0x{:016x}", hash);
+			}
+			PipelineCacheLog("Shader cache: slow load {:.1f} ms, {:.1f} of them for the modules, {} s after "
+			                 "the start, pipeline 0x{:016x}, shaders{}",
+			                 ms(load.ns), ms(load.read_ns),
+			                 std::chrono::duration_cast<std::chrono::seconds>(load.end - m_load_stats.start)
+			                     .count(),
+			                 load.id, shaders);
+		}
 	}
 	if (m_renewal != nullptr) {
 		// A pipeline can keep its driver for minutes, so nobody waits: the thread only stops writing.
@@ -2418,14 +2455,18 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey*
 	(void)m_load_pool->Submit([this, &pipeline, key, copies = std::move(copies)]() mutable {
 		const auto start = std::chrono::steady_clock::now();
 		copies->Load();
-		const bool loaded = CreatePipeline(pipeline, key, copies->Get(), true);
-		const auto ns     = static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count());
+		const auto stages = copies->Get();
+		const auto read   = std::chrono::steady_clock::now();
+		const bool loaded = CreatePipeline(pipeline, key, stages, true);
 		if (loaded) [[likely]] {
-			m_load_stats.loads++;
-			m_load_stats.ns += ns;
-			auto longest = m_load_stats.longest_ns.load();
-			while (longest < ns && !m_load_stats.longest_ns.compare_exchange_weak(longest, ns)) {
+			LoadStats::Load load {.end = std::chrono::steady_clock::now()};
+			load.ns      = static_cast<uint64_t>((load.end - start).count());
+			load.read_ns = static_cast<uint64_t>((read - start).count());
+			load.id      = key != nullptr ? GraphicsPipelineKeyHash {}(*key) : stages[0]->id;
+			for (size_t i = 0; i < stages.size(); i++) {
+				if (stages[i] != nullptr) load.shaders[i] = stages[i]->info.shader_hash;
 			}
+			m_load_stats.Note(load);
 		} else {
 			m_load_stats.misses++;
 			CompilePipeline(pipeline, key, std::move(copies), true);

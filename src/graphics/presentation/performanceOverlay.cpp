@@ -736,6 +736,15 @@ void DrawMemoryAndIo(const Snapshot& shown) {
 		Row("Guest file read / write", Throughput(Rate(shown, Counter::GuestFileReadBytes)) +
 		                                   " / " +
 		                                   Throughput(Rate(shown, Counter::GuestFileWriteBytes)));
+		Row("Kernel / APR reads", Fmt("%.0f / %.0f per s", Rate(shown, Counter::KernelFileReads),
+		                              Rate(shown, Counter::AprReads)) +
+		                              "  (APR " + Throughput(Rate(shown, Counter::AprReadBytes)) + ")");
+		Row("APR open / read / copy", Fmt("%.1f / %.1f / %.1f ms/s", Rate(shown, Counter::AprOpenNs) / 1e6,
+		                                  Rate(shown, Counter::AprReadNs) / 1e6,
+		                                  Rate(shown, Counter::AprCopyNs) / 1e6));
+		Row("APR waits", Fmt("%.1f ms/s  (queue peak %llu)", Rate(shown, Counter::AprWaitNs) / 1e6,
+		                     static_cast<unsigned long long>(
+		                         Common::DebugCounters::Get(Peak::AprQueueLength))));
 		const auto underruns = Rate(shown, Counter::AudioUnderruns);
 		Row("Audio underruns",
 		    Fmt("%.0f/s  (%llu total)", underruns,

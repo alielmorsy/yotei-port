@@ -98,6 +98,15 @@ private:
 void BindWhenReady(vk::CommandBuffer buffer, vk::PipelineBindPoint point,
                    VkPipeline (*wait)(const void* pipeline), const void* pipeline);
 
+// The calling thread waited for a pipeline that the driver cache had.
+void NoteLoadWait(uint64_t ns) noexcept;
+struct LoadWaits {
+	uint64_t recording_ns  = 0; // The worker, or whoever records without one.
+	uint64_t gpu_thread_ns = 0; // The GPU thread itself, or for the worker while that waited.
+};
+// Of all threads since the last call.
+[[nodiscard]] LoadWaits TakeLoadWaits() noexcept;
+
 // Writes `set`, which no unfinished submission uses, and binds it as set 0. In a routed buffer the
 // worker does both, in their place among the commands. What the writes name lives as long as what a
 // recorded command names. KYTY_RECORD_SET_WRITES=0: the calling thread writes the set, as before.

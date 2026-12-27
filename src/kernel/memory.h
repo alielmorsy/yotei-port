@@ -6,8 +6,12 @@
 #include "common/virtualMemory.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <span>
+#include <utility>
+#include <vector>
 
 namespace Libs::Graphics {
 class RenderContext;
@@ -39,6 +43,30 @@ struct DebugStats {
 	uint64_t gpu_page_entries_total = 0;
 };
 [[nodiscard]] DebugStats GetDebugStats();
+
+// KYTY_MEMORY_MAP=<seconds>: how often Graphics::MemoryMap prints what the guest's memory holds. 0 if
+// it is off.
+inline const uint32_t g_memory_map_seconds = [] {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const char* value = std::getenv("KYTY_MEMORY_MAP");
+	return value != nullptr ? static_cast<uint32_t>(std::strtoul(value, nullptr, 10)) : 0u;
+#else
+	return 0u; // It asks Windows for the pages in RAM.
+#endif
+}();
+// Any thread, with the memory map only: a file was read to the range.
+void NoteFileRead(uint64_t vaddr, uint64_t size);
+
+// For the memory map, on any thread. The block that direct, pooled and flexible memory is taken from,
+// where the emulator itself reads and writes it.
+[[nodiscard]] std::span<const uint8_t> GuestBacking();
+// Its parts that the guest did not allocate, or keeps in a pool without using them, as {offset, size}.
+[[nodiscard]] std::vector<std::pair<uint64_t, uint64_t>> UnusedBacking();
+// Gets each part of a guest range that is one piece of the block. Takes no lock.
+using BackingVisitor = std::function<void(uint64_t vaddr, uint64_t offset, uint64_t size)>;
+void VisitBacking(uint64_t vaddr, uint64_t size, const BackingVisitor& visit);
+// The same for all that is mapped.
+void VisitBacking(const BackingVisitor& visit);
 
 struct Lifecycle {
 	static constexpr const char* name       = "Memory";

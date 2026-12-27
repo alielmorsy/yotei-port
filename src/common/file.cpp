@@ -219,6 +219,21 @@ void File::Read(void* data, uint32_t size, uint32_t* bytes_read) {
 	}
 }
 
+void File::ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_read) {
+	EXIT_IF(IsInvalid());
+
+	if (m_p->archive != nullptr) {
+		if (m_p->archive->Seek(offset)) {
+			m_p->archive->Read(data, size, bytes_read);
+		} else if (bytes_read != nullptr) {
+			*bytes_read = 0;
+		}
+		return;
+	}
+
+	SysFileReadAt(data, size, offset, *m_p->f, bytes_read);
+}
+
 static bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept {
 	if (size == 0) {
 		return true;

@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/memoryMap.h"
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
@@ -154,6 +155,8 @@ private:
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
 	void (*m_before_store_hook)(uint64_t)        = nullptr; // Before the regions are locked.
 	void (*m_after_backing_write_hook)(uint64_t) = nullptr; // Between the store and its mark.
+	// Null without KYTY_MEMORY_MAP. Last, as its thread reads the caches.
+	std::unique_ptr<MemoryMap> m_memory_map;
 
 	friend struct RenderContextTestAccess;
 };

@@ -119,7 +119,6 @@
 	X(vkCmdPreprocessGeneratedCommandsNV) \
 	X(vkCmdExecuteGeneratedCommandsNV) \
 	X(vkCmdBindPipelineShaderGroupNV) \
-	X(vkCmdSetDepthBias2EXT) \
 	X(vkCmdEncodeVideoKHR) \
 	X(vkCmdDispatchTileQCOM) \
 	X(vkCmdBeginPerTileExecutionQCOM) \

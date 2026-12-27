@@ -42,6 +42,10 @@
 #include <system_error>
 #include <vector>
 
+namespace Libs::AprShared {
+void CloseFiles();
+}
+
 namespace Libs::LibKernel::FileSystem {
 
 LIB_NAME("libkernel", "libkernel");
@@ -205,7 +209,7 @@ static uint64_t ReadDirectory(File* file, void* buf, uint64_t count) {
 	return bytes;
 }
 
-static bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept {
+bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept {
 	if (size == 0) {
 		return true;
 	}
@@ -487,6 +491,7 @@ void EmergencyShutdown() {
 	if (g_files != nullptr) {
 		g_files->CloseAll();
 	}
+	AprShared::CloseFiles();
 }
 
 void Shutdown() {
@@ -510,6 +515,12 @@ void Umount(const std::string& folder_or_point) {
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name) {
 
 	return g_mount_points->ResolvePath(mounted_file_name);
+}
+
+bool IsReadOnly(const std::string& mounted_file_name) {
+	bool read_only = false;
+	(void)g_mount_points->ResolvePath(mounted_file_name, &read_only);
+	return read_only;
 }
 
 bool IsOpenDescriptor(int d) {
@@ -778,6 +789,7 @@ int64_t KYTY_SYSV_ABI KernelRead(int d, void* buf, size_t nbytes) {
 	                         std::min<uint64_t>(nbytes, remaining));
 	uint32_t   bytes_read = 0;
 	const bool copy_ok    = ReadToGuest(file->f, buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::KernelFileReads);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 
 	file->mutex.Unlock();
@@ -910,6 +922,7 @@ int64_t KYTY_SYSV_ABI KernelPread(int d, void* buf, size_t nbytes, int64_t offse
 	uint32_t bytes_read = 0;
 	file->f.Seek(offset);
 	const bool copy_ok = ReadToGuest(file->f, buf, static_cast<uint32_t>(nbytes), &bytes_read);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::KernelFileReads);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::GuestFileReadBytes, bytes_read);
 	file->f.Seek(pos);
 
@@ -1003,6 +1016,7 @@ int64_t KYTY_SYSV_ABI KernelPreadv(int d, const KernelIovec* iov, int iovcnt, in
 	if (!file->f.Seek(static_cast<uint64_t>(offset))) {
 		return KERNEL_ERROR_EIO;
 	}
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::KernelFileReads);
 	auto    remaining  = static_cast<uint64_t>(offset) < file_size ? file_size - offset : 0;
 	int64_t bytes_read = 0;
 	for (const auto& buffer: buffers) {

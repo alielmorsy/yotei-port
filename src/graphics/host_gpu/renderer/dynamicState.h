@@ -76,6 +76,7 @@ struct DynamicState {
 	float depth_bias_constant {};
 	float depth_bias_clamp {};
 	float depth_bias_slope {};
+	bool  depth_bias_unorm {}; // The constant counts steps of a fixed-point format, 2^-24 for D32.
 
 	bool       stencil_test_enabled {};
 	StencilOps stencil_front_ops {};
@@ -161,12 +162,15 @@ struct DynamicState {
 		}
 	}
 
-	void SetDepthBias(const float constant, const float clamp, const float slope) {
+	// unorm needs GraphicContext::depth_bias_control_enabled.
+	void SetDepthBias(const float constant, const float clamp, const float slope,
+	                  const bool unorm) {
 		if (depth_bias_constant != constant || depth_bias_clamp != clamp ||
-		    depth_bias_slope != slope) {
+		    depth_bias_slope != slope || depth_bias_unorm != unorm) {
 			depth_bias_constant    = constant;
 			depth_bias_clamp       = clamp;
 			depth_bias_slope       = slope;
+			depth_bias_unorm       = unorm;
 			dirty_state.depth_bias = true;
 		}
 	}

@@ -298,6 +298,10 @@ static std::optional<ImageFill> ResolveImageFill(const ShaderComputeInputInfo& i
 	    resources.buffers.size() != 1u || resources.user_data.size() < 8u) [[likely]] {
 		return {};
 	}
+	const bool nan_heads = g_image_fills < 0 || g_image_fills == 3;
+	if (g_image_fills < 0 && FrameGeneration::Enabled()) {
+		return {};
+	}
 	const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
 	const auto* v          = &resources.user_data[4];
 	uint32_t    words      = 0;
@@ -325,6 +329,9 @@ static std::optional<ImageFill> ResolveImageFill(const ShaderComputeInputInfo& i
 	    descriptor.Base48() == 0 || input.threads_num[1] != 1 || input.threads_num[2] != 1 ||
 	    groups[1] != 1 || groups[2] != 1 || threads < descriptor.NumRecords() ||
 	    mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u)) {
+		return {};
+	}
+	if (nan_heads && (!heads || value != 0x7e007e007e007e00ull)) {
 		return {};
 	}
 	return ImageFill {descriptor.Base48(), descriptor.GetSize(), value, heads ? words * 4u : 0u};
@@ -867,6 +874,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                                                              image_fill->value,
 	                                                              image_fill->head_bytes)) [[likely]] {
 		ReportMissedImageClear(m_context.GetTextureCache(), input_info, groups, mode);
+	} else if (image_fill->head_bytes != 0) {
+		m_shadow_probes.NoteBlockClear(image_fill->address);
 	}
 	ResetBindings();
 }

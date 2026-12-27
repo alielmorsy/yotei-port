@@ -36,6 +36,7 @@ struct GraphicContext {
 	bool                               compute_subgroup_size_control_enabled = false;
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
+	bool                               depth_bias_control_enabled            = false; // With exact force-UNORM.
 	// A pipeline may name color targets that a draw does not bind.
 	bool                               unused_attachments_enabled            = false;
 	bool                               pipeline_cache_control_enabled        = false;

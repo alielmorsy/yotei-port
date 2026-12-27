@@ -38,6 +38,13 @@ void SysFileRead(void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_read)
 	}
 }
 
+void SysFileReadAt(void* data, uint32_t size, uint64_t offset, sys_file_t& f, uint32_t* bytes_read) {
+	const auto r = pread(fileno(f.f), data, size, static_cast<off_t>(offset));
+	if (bytes_read != nullptr) {
+		*bytes_read = r > 0 ? static_cast<uint32_t>(r) : 0;
+	}
+}
+
 void SysFileWrite(const void* data, uint32_t size, sys_file_t& f, uint32_t* bytes_written) {
 	size_t w = fwrite(data, 1, size, f.f);
 	if (bytes_written != nullptr) {

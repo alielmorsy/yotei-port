@@ -106,6 +106,7 @@ inline void HashBufferInfo(uint64_t& h, const vk::DescriptorBufferInfo& info) no
 		HashFloat(h, ds.depth_bias_constant);
 		HashFloat(h, ds.depth_bias_clamp);
 		HashFloat(h, ds.depth_bias_slope);
+		HashCombine(h, ds.depth_bias_unorm);
 	}
 	if (ds.stencil_test_enabled) {
 		const auto hash_ops = [&](const StencilOps& ops) {

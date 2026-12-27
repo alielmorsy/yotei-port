@@ -702,6 +702,10 @@ public:
 	[[nodiscard]] const std::map<uint64_t, AllocatedBlock>& GetPhysicalBlocks() const {
 		return m_physical;
 	}
+	[[nodiscard]] const std::map<uint64_t, uint64_t>& GetFree() const { return m_free; }
+	[[nodiscard]] const std::map<uint64_t, uint64_t>& GetUnusedAutomatic() const {
+		return m_automatic_free;
+	}
 	[[nodiscard]] const std::map<uint64_t, Mapping>& GetMappings() const { return m_mappings; }
 
 private:
@@ -743,6 +747,7 @@ public:
 	bool Unmap(uint64_t vaddr, uint64_t size);
 
 	[[nodiscard]] const std::map<uint64_t, Mapping>& GetMappings() const { return m_mappings; }
+	[[nodiscard]] const std::map<uint64_t, uint64_t>& GetFree() const { return m_free; }
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	uint64_t TestBackingHighWater() const { return m_backing_high_water; }
 #endif
@@ -769,6 +774,7 @@ public:
 	bool                   Release(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t Available();
 	[[nodiscard]] const std::map<uint64_t, Mapping>& GetMappings() const { return m_mappings; }
+	[[nodiscard]] const std::map<uint64_t, uint64_t>& GetFree() const { return m_free; }
 
 private:
 	std::map<uint64_t, uint64_t> m_free;
@@ -3911,6 +3917,29 @@ DebugStats GetDebugStats() {
 		stats.gpu_page_entries = g_virtual_ranges->CountPageTableEntries(true);
 	}
 	return stats;
+}
+
+std::span<const uint8_t> GuestBacking() {
+	return {reinterpret_cast<const uint8_t*>(g_guest_address_space->GetBackingBase()),
+	        static_cast<size_t>(g_guest_address_space->GetBackingSize())};
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> UnusedBacking() {
+	std::vector<std::pair<uint64_t, uint64_t>> unused;
+	std::shared_lock                           state(g_memory_state_mutex);
+	for (const auto* ranges: {&g_physical_memory->GetFree(), &g_physical_memory->GetUnusedAutomatic(),
+	                          &g_pooled_memory->GetFree(), &g_flexible_memory->GetFree()}) {
+		unused.insert(unused.end(), ranges->begin(), ranges->end());
+	}
+	return unused;
+}
+
+void VisitBacking(uint64_t vaddr, uint64_t size, const BackingVisitor& visit) {
+	g_guest_address_space->VisitBacking(vaddr, size, visit);
+}
+
+void VisitBacking(const BackingVisitor& visit) {
+	g_guest_address_space->VisitBacking(visit);
 }
 
 } // namespace Libs::LibKernel::Memory

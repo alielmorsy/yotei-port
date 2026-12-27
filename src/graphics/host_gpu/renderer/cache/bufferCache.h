@@ -211,6 +211,8 @@ public:
 	[[nodiscard]] bool HasUnfinishedWrites(uint64_t vaddr, uint64_t size);
 	void               RunGarbageCollector();
 	void               DumpDiagStats(FILE* out);
+	// GPU thread, for MemoryMap: adds the guest ranges of the buffers.
+	void               ListBuffers(std::vector<GuestRange>& ranges) const;
 	// Between guest GPU packets: every write noted so far is recorded by the current tick.
 	// Returns whether one of them writes memory that made the GPU thread wait before.
 	bool               StampGpuWrites() { return !m_unstamped_writes.Empty() && LogGpuWrites(); }

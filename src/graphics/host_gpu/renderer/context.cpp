@@ -197,8 +197,15 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		// shortcut: one in 128 counts for all, as the number is only printed; count all to tell
 		// single dispatches apart.
 		static uint32_t overlaps = 0; // GPU thread.
-		if (PerfDiag::g_enabled && ++overlaps % 128u == 0 && m_compute_group.Current().Conflict(*access)) [[unlikely]] {
-			stats.compute_guest_overlaps.fetch_add(128, std::memory_order_relaxed);
+		if (PerfDiag::g_enabled && ++overlaps % 128u == 0) [[unlikely]] {
+			if (m_compute_group.Current().Conflict(*access)) {
+				stats.compute_guest_overlaps.fetch_add(128, std::memory_order_relaxed);
+			}
+			const auto& earlier = m_compute_group.Earlier();
+			if ((!earlier.address_readers.empty() && !access->images_written.empty()) ||
+			    (!access->address_readers.empty() && !earlier.images_written.empty())) {
+				stats.compute_address_overlaps.fetch_add(128, std::memory_order_relaxed);
+			}
 		}
 		return;
 	}

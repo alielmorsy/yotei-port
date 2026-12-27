@@ -20,6 +20,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -308,6 +309,36 @@ namespace Pssr {
 struct Request;
 }
 
+// What may explain wrong shadows. Told when first seen, and in all when the window closes.
+class ShadowProbes {
+public:
+	void NoteDepthBias(vk::Format format, const HW::PolyOffset& offset);
+	// A tessellation draw that was dropped.
+	void NoteDroppedPatches(const CommandBuffer& buffer);
+	// An image is to be cleared, as its DCC spreads the texel stored at the start of each block.
+	void NoteBlockClear(uint64_t address);
+	void Print() const;
+
+private:
+	struct DepthBias {
+		vk::Format     format = vk::Format::eUndefined;
+		HW::PolyOffset offset;
+		uint64_t       draws = 0;
+
+		[[nodiscard]] std::string Describe() const;
+	};
+	static constexpr size_t MaxBiases = 16;
+
+	std::vector<DepthBias> m_biases;
+	size_t                 m_last_bias     = 0; // Of the last draw that is in the list.
+	uint64_t               m_other_biases  = 0; // Draws once the list was full.
+	uint64_t               m_patches       = 0;
+	uint64_t               m_depth_patches = 0; // Of them in passes without a color target.
+	uint64_t               m_block_clears  = 0;
+
+	friend struct RenderExecutorTestAccess;
+};
+
 class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context): m_context(context) {}
@@ -330,6 +361,7 @@ public:
 	// At the end of a guest frame.
 	void EndFrame() { m_frame++; }
 	[[nodiscard]] LeaveOut::Stats& GetLeaveOutStats() { return m_leave_out_stats; }
+	[[nodiscard]] const ShadowProbes& GetShadowProbes() const { return m_shadow_probes; }
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	// Fetches what recording a prepared draw or dispatch of a run will look up. Changes nothing.
@@ -481,6 +513,7 @@ private:
 	TargetPass                            m_pass;
 	uint64_t                              m_frame      = 0;
 	LeaveOut::Stats                       m_leave_out_stats;
+	ShadowProbes                          m_shadow_probes;
 	PreparedBindings                     m_compute_bindings;
 	std::vector<ImageId>                  m_bound_images;
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.

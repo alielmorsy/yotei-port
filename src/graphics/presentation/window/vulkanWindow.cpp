@@ -454,18 +454,22 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceCooperativeMatrixFeaturesKHR,
 	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
 	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
-	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>
+	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
+	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority,
-	       unused_attachments] = supported;
+	       unused_attachments, depth_bias_control] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
+	}
+	if (!add(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceDepthBiasControlFeaturesEXT>();
 	}
 	if (!add(VK_EXT_MESH_SHADER_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
@@ -592,6 +596,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.provoking_vertex_last_enabled    = provoking_vertex.provokingVertexLast;
 	graphics.attachment_feedback_loop_enabled = feedback_layout.attachmentFeedbackLoopLayout &&
 	                                            feedback_dynamic.attachmentFeedbackLoopDynamicState;
+	graphics.depth_bias_control_enabled =
+	    depth_bias_control.depthBiasControl &&
+	    depth_bias_control.leastRepresentableValueForceUnormRepresentation &&
+	    depth_bias_control.depthBiasExact;
 	graphics.maintenance8_enabled             = maintenance8.maintenance8;
 	graphics.ray_query_enabled                = ray_query_enabled;
 	// A coarser alignment rounds the range up past the guest's last byte.
@@ -619,6 +627,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.memory_priority_enabled ? "true" : "false");
 	LOGF("Vulkan maintenance8 support: %s\n",
 	     graphics.maintenance8_enabled ? "true" : "false");
+	LOGF("Vulkan depth bias control support: %s\n",
+	     graphics.depth_bias_control_enabled ? "true" : "false");
 	LOGF("Vulkan depth feedback support: %s\n",
 	     graphics.attachment_feedback_loop_enabled ? "true" : "false");
 	if (graphics.mesh_shader_enabled) {
@@ -784,7 +794,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
-	    memory_priority, unused_attachments,
+	    memory_priority, unused_attachments, depth_bias_control,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -805,6 +815,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!graphics.attachment_feedback_loop_enabled) {
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>();
 		create.unlink<vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
+	}
+	if (!graphics.depth_bias_control_enabled) {
+		create.unlink<vk::PhysicalDeviceDepthBiasControlFeaturesEXT>();
 	}
 	if (!graphics.provoking_vertex_last_enabled) {
 		create.unlink<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();

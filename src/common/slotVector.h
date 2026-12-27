@@ -63,6 +63,9 @@ public:
 		return id.index < m_stored.size() && m_stored[id.index] != 0;
 	}
 
+	// Slots there are, free ones included.
+	[[nodiscard]] uint32_t slots() const noexcept { return static_cast<uint32_t>(m_stored.size()); }
+
 	template <typename... Args>
 	[[nodiscard]] SlotId insert(Args&&... args) {
 		if (m_free_list.empty()) {

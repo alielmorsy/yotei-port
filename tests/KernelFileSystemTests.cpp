@@ -4,6 +4,7 @@
 #include "common/emulatorConfig.h"
 #include "common/archive.h"
 #include "common/file.h"
+#include "AprBatch.h"
 #include "ArchiveTestFixture.h"
 #include "FileTimeTestUtil.h"
 #include "common/logging/log.h"
@@ -2282,6 +2283,105 @@ void CheckAprPaths(const std::filesystem::path &root) {
   FileSystem::Umount("/app0");
 }
 
+void CheckAprReads(const std::filesystem::path &root) {
+  constexpr int Missing = Libs::LibKernel::KERNEL_ERROR_ENOENT;
+  const auto folder = root / "apr-reads";
+  std::filesystem::create_directories(folder);
+  const auto write = [&](const std::string &name, std::string_view content) {
+    Common::File file;
+    Check(file.Create(folder / name), "create APR read fixture");
+    file.Write(content.data(), static_cast<uint32_t>(content.size()));
+  };
+  FileSystem::Mount(folder, "/apr-app", true);
+  FileSystem::Mount(folder, "/apr-data");
+  AprBatch batch;
+  write("data.bin", "0123456789");
+  const auto data = batch.Resolve("/apr-app/data.bin");
+
+  std::string first(4, '#'), later(4, '#');
+  uint64_t fence = 0;
+  batch.Begin();
+  batch.Read(data, first.data(), 4, 2);
+  const auto bad = batch.Read(0x7fffffff, later.data(), 4, 0);
+  batch.Read(data, later.data(), 4, 0);
+  batch.Fence(&fence, 1);
+  const auto failed = batch.Submit();
+  Check(failed.result == Missing && failed.error_offset == bad && bad != 0 && first == "2345" &&
+            later == "####" && fence == 0,
+        "a failed APR read reports its offset, and nothing after it is done");
+
+  std::string across(6, '#'), past(6, '#'), overlap(8, '#');
+  batch.Begin();
+  batch.Read(data, across.data(), 6, 7);
+  batch.Read(data, past.data(), 6, 10);
+  batch.Read(data, past.data(), 6, 1u << 20u);
+  batch.Read(data, overlap.data(), 6, 0);
+  batch.Read(data, overlap.data() + 2, 6, 4);
+  batch.Fence(&fence, 1);
+  Check(batch.Submit().result == OK && fence == 1 && across == "789###" && past == "######" &&
+            overlap == "01456789",
+        "APR reads end at the end of the file and overlapping ones land in order");
+
+  std::string large((4u << 20u) + 100u, '\0');
+  for (size_t i = 0; i < large.size(); ++i) {
+    large[i] = static_cast<char>(i * 31u + (i >> 8u) + (i >> 20u));
+  }
+  write("large.bin", large);
+  std::string large_output(large.size() - 1, '\0');
+  batch.Begin();
+  batch.Read(batch.Resolve("/apr-app/large.bin"), large_output.data(), large_output.size(), 1);
+  Check(batch.Submit().result == OK && large_output == std::string_view(large).substr(1),
+        "an APR read of several chunks is whole");
+
+  // Four bytes, or none if the read fails.
+  const auto read = [&](uint32_t file) {
+    std::string output(4, '#');
+    batch.Begin();
+    batch.Read(file, output.data(), output.size(), 0);
+    const auto result = batch.Submit().result;
+    Check(result == OK || result == Missing, "an APR read succeeds or misses its file");
+    return result == OK ? output : std::string();
+  };
+  Check(Common::File::DeleteFile(folder / "data.bin"), "delete a file that APR keeps open");
+  write("data.bin", "abcdefghij");
+  Check(read(data) == "0123", "APR keeps a read-only file open");
+  for (int i = 0; i < 130; ++i) {
+    const auto name = "many-" + std::to_string(i);
+    write(name, std::to_string(1000 + i));
+    Check(read(batch.Resolve(("/apr-app/" + name).c_str())) == std::to_string(1000 + i),
+          "APR reads more files than it keeps open");
+  }
+  Check(read(data) == "abcd", "APR closes the file it used longest ago and opens it again");
+
+  write("guest.bin", "old!");
+  const auto guest = batch.Resolve("/apr-data/guest.bin");
+  Check(read(guest) == "old!" && FileSystem::KernelUnlink("/apr-data/guest.bin") == OK &&
+            read(guest).empty(),
+        "APR misses a file the guest deleted");
+  write("guest.bin", "newer");
+  Check(read(guest) == "newe", "APR sees a file the guest replaced");
+
+  const auto archive = root / "apr-reads.zar";
+  std::vector<uint8_t> payload(2 * 64 * 1024 + 33);
+  for (size_t i = 0; i < payload.size(); ++i) {
+    payload[i] = static_cast<uint8_t>(i * 37 + 11);
+  }
+  Check(ArchiveTests::CreateArchive(archive, payload), "create APR archive fixture");
+  FileSystem::Mount(Common::MakeArchivePath(archive), "/apr-archive");
+  const auto member = batch.Resolve("/apr-archive/assets/subdir/data.bin");
+  std::array<uint8_t, 97> tail {}, middle {};
+  batch.Begin();
+  batch.Read(member, tail.data(), tail.size(), payload.size() - 9);
+  batch.Read(member, middle.data(), middle.size(), 64 * 1024 - 19);
+  Check(batch.Submit().result == OK &&
+            std::equal(tail.begin(), tail.begin() + 9, payload.end() - 9) && tail[9] == 0 &&
+            std::equal(middle.begin(), middle.end(), payload.begin() + 64 * 1024 - 19),
+        "APR reads an archive member at any offset");
+  FileSystem::Umount("/apr-archive");
+  FileSystem::Umount("/apr-data");
+  FileSystem::Umount("/apr-app");
+}
+
 std::array<int, 2> CreateTcpPair() {
   namespace Net = Libs::Network::Net;
   // Guest sockaddr_in: length, family, network-order port/address, padding.
@@ -3243,6 +3343,7 @@ int main(int argc, char** argv) {
   CheckUnicodeLogPath(temporary.Path());
   CheckDirectoryStream(temporary.Path());
   CheckAprPaths(temporary.Path());
+  CheckAprReads(temporary.Path());
   FileSystem::Mount(temporary.Path(), "/savedata0");
   TestSaveOpenVisibility();
   TestStatTimes();

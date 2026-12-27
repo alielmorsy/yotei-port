@@ -44,7 +44,20 @@ void DynamicState::Commit(const GraphicContext& graphics, vk::CommandBuffer cmdb
 	}
 	if (depth_bias_enabled && dirty_state.depth_bias) {
 		dirty_state.depth_bias = false;
-		cmdbuf.setDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+		if (depth_bias_unorm) {
+			// Not exact, a step may be twice as large, as it is on NVIDIA.
+			const vk::DepthBiasRepresentationInfoEXT representation {
+			    .depthBiasRepresentation =
+			        vk::DepthBiasRepresentationEXT::eLeastRepresentableValueForceUnorm,
+			    .depthBiasExact = VK_TRUE};
+			const vk::DepthBiasInfoEXT bias {.pNext                   = &representation,
+			                                 .depthBiasConstantFactor = depth_bias_constant,
+			                                 .depthBiasClamp          = depth_bias_clamp,
+			                                 .depthBiasSlopeFactor    = depth_bias_slope};
+			cmdbuf.setDepthBias2EXT(&bias);
+		} else {
+			cmdbuf.setDepthBias(depth_bias_constant, depth_bias_clamp, depth_bias_slope);
+		}
 	}
 	if (dirty_state.stencil_test_enabled) {
 		dirty_state.stencil_test_enabled = false;

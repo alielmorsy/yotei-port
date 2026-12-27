@@ -80,6 +80,7 @@
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "spirv-tools/libspirv.hpp"
+#include "AprBatch.h"
 #include "SrtWalkerTestMemory.h"
 #include "SkinMatrixFixture.h"
 
@@ -733,6 +734,12 @@ struct RenderExecutorTestAccess {
   }
 
   static size_t KnownRefusals(const RenderExecutor &executor) { return executor.m_known_refusals.size(); }
+
+  // Kinds of depth bias, dropped tessellation draws, those into depth alone, clears by block heads.
+  static std::array<uint64_t, 4> ShadowCounts(const RenderExecutor &executor) {
+    const auto &probes = executor.m_shadow_probes;
+    return {probes.m_biases.size(), probes.m_patches, probes.m_depth_patches, probes.m_block_clears};
+  }
 
   static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
                                          const ShaderComputeInputInfo &input,
@@ -18413,6 +18420,37 @@ public:
           Require(name, "blocks once", shows(after, 0x3c003c00u, 0x3c003c00u), "the image was cleared twice");
         }
       }
+      // Without the variable (-1) and with 3, only block heads of NaN clear.
+      const auto block_clears = [&] {
+        return RenderExecutorTestAccess::ShadowCounts(context.GetRenderExecutor())[3];
+      };
+      for (const int mode : {-1, 3}) {
+        const auto by_heads = [&](u32 a, u32 b) {
+          return [&, a, b](const auto &filled) {
+            heads(filled.info.data.address, filled.info.data.size, filled.info.bytes_per_block, {a, b, 9, 9});
+            meta(filled.info.metadata.range, single);
+          };
+        };
+        const auto counted = block_clears();
+        const auto nan = run(mode, velocity, by_heads(0x7e007e00u, 0x8000u));
+        Require(name, "usual blocks", nan.loaded == 0 && nan.cleared == velocity.info.data.size &&
+                    shows(nan, 0x7e007e00u, 0x7e007e00u) && block_clears() == counted + 1,
+                "motion vectors were not cleared to NaN");
+        const auto loads = [&](const char *at, const TextureCache::ImageDesc &desc, auto &&writes) {
+          const auto before = run(0, desc, writes);
+          const auto after = run(mode, desc, writes);
+          Require(name, at, after.loaded != 0 && after.cleared == 0 && before.texels == after.texels &&
+                      before.memory == after.memory && block_clears() == counted + 1,
+                  "a fill that is no clear to NaN was not loaded as before");
+        };
+        loads("usual blocks of numbers", rg_dcc, by_heads(0xbc00bc00u, 0));
+        loads("usual blocks of four numbers", rgba_dcc, by_heads(0xbc00bc00u, 0xbc00bc00u));
+        loads("usual blocks, NaN in part", rgba_dcc, by_heads(0x7e007e00u, 0));
+        loads("usual fill", rg(Tile::kRenderTarget), whole);
+        loads("usual fill with NaN", rg(Tile::kRenderTarget), [&](const auto &filled) {
+          fill(filled.info.data.address, filled.info.data.size, all(0x7e007e00u));
+        });
+      }
       // What a frame of the game spends on them, the dispatches included.
       for (const int mode : {0, 1, 0, 1}) {
         constexpr int rounds = 20;
@@ -31973,6 +32011,7 @@ public:
 
 private:
   bool m_unused_attachments = false;
+  bool m_depth_bias_control = false;
   bool m_pipeline_cache_control = false;
   bool m_rasterization_supported = true;
   u32   m_skipped_cases          = 0;
@@ -32023,6 +32062,7 @@ private:
     m_runtime_context.attachment_feedback_loop_enabled = m_rasterization_supported;
     m_runtime_context.provoking_vertex_last_enabled = m_rasterization_supported;
     m_runtime_context.unused_attachments_enabled = m_unused_attachments;
+    m_runtime_context.depth_bias_control_enabled = m_depth_bias_control;
     m_runtime_context.pipeline_cache_control_enabled = m_pipeline_cache_control;
     m_runtime_context.mesh_shader_enabled = true;
     m_runtime_context.subgroup_size = SubgroupSize();
@@ -32365,6 +32405,17 @@ private:
       unused_attachments.pNext = min_lod.pNext;
       min_lod.pNext = &unused_attachments;
     }
+    vk::PhysicalDeviceDepthBiasControlFeaturesEXT depth_bias_control{};
+    vk::PhysicalDeviceFeatures2 depth_bias_query{};
+    depth_bias_query.pNext = &depth_bias_control;
+    m_physical_device.getFeatures2(&depth_bias_query);
+    m_depth_bias_control = depth_bias_control.depthBiasControl &&
+                           depth_bias_control.leastRepresentableValueForceUnormRepresentation &&
+                           depth_bias_control.depthBiasExact;
+    if (m_depth_bias_control) {
+      depth_bias_control.pNext = min_lod.pNext;
+      min_lod.pNext = &depth_bias_control;
+    }
     vk::PhysicalDeviceMaintenance8FeaturesKHR maintenance8{};
     maintenance8.maintenance8 = true;
     vk::PhysicalDeviceShaderClockFeaturesKHR shader_clock{};
@@ -32438,6 +32489,9 @@ private:
     }
     if (m_unused_attachments) {
       device_extensions.push_back(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+    }
+    if (m_depth_bias_control) {
+      device_extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -60546,6 +60600,20 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     Require(name, "on demand, damaged uses",
             run(lazy, lazy_list, driver_cache) == nothing_loaded && on_demand == OnDemand{2, 2},
             "a damaged file of uses was believed");
+    // The mark speaks for the driver cache's file, so it must not be there without it.
+    const auto is_marked = [&] {
+      std::array<uint64_t, 16> words{};
+      std::ifstream(used, std::ios::binary).read(reinterpret_cast<char *>(words.data()), sizeof(words));
+      return std::ranges::find(words, uint64_t{1}) != words.end();
+    };
+    Require(name, "on demand, mark", is_marked(), "a saved driver cache with everything was not marked");
+    const auto in_the_way = store.parent_path() / "LAZY00000.bin.tmp"; // A folder where the file is written.
+    std::filesystem::remove(driver_cache);
+    std::filesystem::create_directory(in_the_way);
+    (void)run(lazy, lazy_list, driver_cache);
+    Require(name, "on demand, no mark", !std::filesystem::exists(driver_cache) && !is_marked(),
+            "a driver cache that could not be saved was marked as complete");
+    std::filesystem::remove(in_the_way);
     std::filesystem::remove(lazy);
     Require(name, "on demand, store lost",
             run(lazy, lazy_list, driver_cache) == warm && on_demand == OnDemand{0, 0} && run(lazy) == warm,
@@ -66439,7 +66507,9 @@ void CheckDeviceCreation() {
       vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT,
       vk::PhysicalDeviceShaderClockFeaturesKHR, vk::PhysicalDeviceMeshShaderFeaturesEXT,
       vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT,
-      vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT>();
+      vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT,
+      vk::PhysicalDeviceDepthBiasControlFeaturesEXT>();
+  const auto &depth_bias = features.get<vk::PhysicalDeviceDepthBiasControlFeaturesEXT>();
   const auto &mesh = features.get<vk::PhysicalDeviceMeshShaderFeaturesEXT>();
   const bool feedback =
       has(VK_EXT_ATTACHMENT_FEEDBACK_LOOP_LAYOUT_EXTENSION_NAME) &&
@@ -66479,6 +66549,10 @@ void CheckDeviceCreation() {
                       features.get<vk::PhysicalDeviceShaderClockFeaturesKHR>().shaderDeviceClock) &&
               matches(graphics.mesh_shader_enabled, VK_EXT_MESH_SHADER_EXTENSION_NAME,
                       mesh.meshShader && mesh.taskShader) &&
+              matches(graphics.depth_bias_control_enabled, VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME,
+                      depth_bias.depthBiasControl &&
+                          depth_bias.leastRepresentableValueForceUnormRepresentation &&
+                          depth_bias.depthBiasExact) &&
               graphics.attachment_feedback_loop_enabled ==
                   (feedback &&
                    features.get<vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT>()
@@ -67575,6 +67649,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--draw-state-only") == 0) {
     VulkanHarness vulkan;
     CheckDrawState(vulkan);
+    CheckDepthBias(vulkan);
     CheckLeftOutDraws(vulkan);
     return 0;
   }
@@ -69090,6 +69165,7 @@ int main(int argc, char **argv) {
   CheckGraphicsPushDataModules(vulkan);
   CheckSharedGraphicsModules(vulkan);
   CheckDrawState(vulkan);
+  CheckDepthBias(vulkan);
   CheckLeftOutDraws(vulkan);
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);

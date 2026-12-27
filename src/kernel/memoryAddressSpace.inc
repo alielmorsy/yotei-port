@@ -227,6 +227,22 @@ public:
 		    });
 	}
 
+	// See Memory::VisitBacking. These need no lock either.
+	void Visit(uint64_t vaddr, uint64_t size, const BackingVisitor& visit) const {
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t start, uint64_t bytes) { visit(start, offset, bytes); },
+		    [](uint64_t, uint64_t) {});
+	}
+	void Visit(const BackingVisitor& visit) const {
+		constexpr uint64_t BucketBytes = BucketPages << PageBits;
+		for (uint64_t bucket = 0; bucket < BucketCount; ++bucket) {
+			if (m_pages[bucket].load(std::memory_order_acquire) != nullptr) {
+				Visit(bucket * BucketBytes, BucketBytes, visit);
+			}
+		}
+	}
+
 	// Mapping and unmapping hold the state lock exclusively.
 	bool MapFixed(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	              VirtualMemory::Mode mode, FailureReason* failure_reason = nullptr) {
@@ -686,6 +702,11 @@ public:
 	[[nodiscard]] bool EqualsBacking(uint64_t vaddr, const void* data, uint64_t size) const {
 		return m_backing->EqualsBacking(vaddr, data, size);
 	}
+
+	void VisitBacking(uint64_t vaddr, uint64_t size, const BackingVisitor& visit) const {
+		m_backing->Visit(vaddr, size, visit);
+	}
+	void VisitBacking(const BackingVisitor& visit) const { m_backing->Visit(visit); }
 
 	[[nodiscard]] bool CanReadSparse(uint64_t vaddr, uint64_t size) const {
 		if (!Owns(vaddr, size)) {

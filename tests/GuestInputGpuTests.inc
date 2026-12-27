@@ -64,6 +64,18 @@
       close();
       const Files::KernelIovec vector{mapped, size};
       check("preadv", Files::KernelPreadv(file, &vector, 1, 0), size);
+      AprBatch apr;
+      const auto apr_file = apr.Resolve("/input/data.bin");
+      const auto check_apr = [&](const char *stage) {
+        close();
+        apr.Begin();
+        apr.Read(apr_file, mapped, size, 0);
+        check(stage, apr.Submit().result == OK ? static_cast<int64_t>(size) : -1, size);
+      };
+      check_apr("apr");
+      context.MapMemory(base + page, page);
+      check_apr("apr without a hole");
+      context.UnmapMemory(base + page, page);
       // What the guest may not write as a whole takes no byte and does not move the file.
       void *last = reinterpret_cast<void *>(base + 2 * page);
       const auto nowhere = reinterpret_cast<void *>(uint64_t{0x10});
@@ -77,6 +89,19 @@
                     Files::KernelLseek(file, 0, 1) == 100 &&
                     Files::KernelPreadv(file, vectors, 2, 0) == static_cast<int64_t>(page),
                 "a read into memory the guest may not write did not fail as before");
+        std::array<uint8_t, 4> before{}, after{};
+        uint64_t fence = 0;
+        apr.Begin();
+        apr.Read(apr_file, before.data(), before.size(), 0);
+        const auto bad = apr.Read(apr_file, target, length, 0);
+        apr.Read(apr_file, after.data(), after.size(), 0);
+        apr.Fence(&fence, 1);
+        const auto failed = apr.Submit();
+        Require(name, stage,
+                failed.result == LibKernel::KERNEL_ERROR_EFAULT && failed.error_offset == bad &&
+                    std::equal(before.begin(), before.end(), content.begin()) &&
+                    after == decltype(after){} && fence == 0,
+                "an APR read into memory the guest may not write did not end its batch with EFAULT");
       };
       rejected("no memory", nowhere, 100);
       rejected("partly mapped", last, 2 * page);

@@ -236,3 +236,146 @@ void CheckDrawState(VulkanHarness &vulkan) {
   scheduler.Finish();
   std::printf("[gpu]     %-32s ok\n", name);
 }
+
+// The depth bias of a D32 target in both modes of the guest, against the depth it gives, and what the
+// probes for wrong shadows count.
+void CheckDepthBias(VulkanHarness &vulkan) {
+  constexpr const char *name = "DepthBias";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x400000;
+  constexpr uint64_t color_at = base + 0x100000, depth_at = base + 0x200000;
+  constexpr u32 side = 128;
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+
+  // A triangle over the whole target at z 0.
+  static const auto vertex = [] {
+    std::vector<u32> code;
+    AppendVMovLiteral(&code, 1, 0xbf800000u);
+    AppendVMovLiteral(&code, 2, 0x40400000u);
+    code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    AppendVMovU32(&code, 0, 0);
+    AppendVMovLiteral(&code, 6, 0x3f800000u);
+    code.push_back(EncodeExp0(0x0c, 0xf));
+    code.push_back(EncodeExp1(3, 4, 0, 6));
+    AppendEnd(&code);
+    return code;
+  }();
+  static const std::vector<u32> pixel{EncodeVop1(0x01, 0, 0), EncodeVop1(0x01, 1, 1),
+                                      EncodeVop1(0x01, 2, 2), EncodeVop1(0x01, 3, 3),
+                                      EncodeExp0(0x00, 0xf),  EncodeExp1(0, 1, 2, 3),
+                                      EncodeSopp(0x01)};
+  static ShaderUserData vertex_user_data{};
+  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type,
+                      ShaderUserData *user_data = nullptr) {
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = type, .user_data = user_data,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    return reinterpret_cast<uint64_t>(code.data());
+  };
+  const auto vertex_address = map(vertex, Prospero::ShaderBinaryType::kGs, &vertex_user_data);
+  const auto pixel_address = map(pixel, Prospero::ShaderBinaryType::kPs);
+  auto &graphics = vulkan.RuntimeContext();
+  const bool control = graphics.depth_bias_control_enabled;
+  {
+    RenderContext context(graphics);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    auto &scheduler = context.GetCommandScheduler();
+    scheduler.Begin(registers, user_config, shaders);
+    context.MapMemory(base, size);
+    auto &executor = context.GetRenderExecutor();
+    registers.SetViewportTransformControl(0x300);
+    registers.SetViewportScaleOffset(0, side / 2, side / 2, side / 2, side / 2, 1, 0.25f);
+    registers.SetViewportZMax(0, 1);
+    registers.SetScreenScissor(0, 0, side, side);
+    registers.SetWindowScissor(0, 0, side, side, false);
+    registers.SetGenericScissor(0, 0, side, side, false);
+    registers.SetRenderTargetMask(0xf);
+    registers.SetShaderMask(0xf);
+    registers.SetTargetOutputMode(0, 4);
+    registers.SetPsInputEna(2);
+    registers.SetPsInputAddr(2);
+    registers.SetPsInControl(1);
+    registers.SetColorBase(0, {.addr = color_at});
+    registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k8_8_8_8,
+                               .channel_type = Prospero::ChannelType::kUNorm,
+                               .channel_order = Prospero::ChannelOrder::kStandard});
+    registers.SetColorAttrib2(0, {.height = side - 1, .width = side - 1});
+    registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kRenderTarget, .dimension = 1,
+                                  .metadata_pipe_aligned = true});
+    HW::DepthRenderTarget depth_target{};
+    depth_target.z_info.format = Prospero::DepthFormat::kZ32F;
+    depth_target.z_info.texture_compatibility = Prospero::TextureCompatiblePlaneCompression::kEnable;
+    depth_target.z_info.z_compare_base = Prospero::ZCompareBase::kZMax;
+    depth_target.z_read_base_addr = depth_target.z_write_base_addr = depth_at;
+    depth_target.size.x_max = depth_target.size.y_max = side - 1;
+    depth_target.size.valid = true;
+    registers.SetDepthRenderTarget(depth_target);
+    registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                               .zfunc = static_cast<uint8_t>(vk::CompareOp::eAlways)});
+    registers.SetModeControl({.poly_offset_front_enable = true, .poly_offset_back_enable = true});
+    user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+    shaders.SetEsShaderBase(vertex_address);
+    shaders.SetPsShaderBase(pixel_address);
+    shaders.SetPsShaderResource2({.user_sgpr = 4});
+    const auto draw = [&] {
+      (void)RenderExecutorTestAccess::DrawAuto(executor, scheduler.Current(),
+                                               {.vertex_count = 3, .instance_count = 1});
+    };
+    // The step at depth 0.25, which is 2^-2: 2^(-2 + bits) for a float bias, 2^bits for a fixed-point one.
+    const auto adds = [&](const char *what, bool is_float, int bits, float factor, float expected) {
+      registers.SetPolyOffset({.neg_num_db_bits = static_cast<int8_t>(bits), .db_is_float_fmt = is_float,
+                               .front_offset = factor, .back_offset = factor});
+      draw();
+      RenderDepthInfo depth{};
+      RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      const auto texel = vulkan.ReadCachedTexel(name, context, depth.image_id, {side / 2, side / 2, 0});
+      const auto added = std::bit_cast<float>(texel.front()) - 0.25f;
+      Require(name, what, std::abs(added - expected) <= std::abs(expected) / 16.0f,
+              fmt::format("the bias added {:g}, not {:g}", added, expected));
+    };
+    adds("float", true, -23, 1024.0f, 0x1p-15f);
+    adds("float of other bits", true, -20, 128.0f, 0x1p-15f);
+    if (control) {
+      // The factor of the first case: then only the representation changes.
+      adds("fixed-point 24 bits", false, -24, 1024.0f, 0x1p-14f);
+      adds("float after fixed-point", true, -23, 1024.0f, 0x1p-15f);
+      adds("fixed-point 16 bits", false, -16, 8.0f, 0x1p-13f);
+      adds("negative fixed-point", false, -24, -1024.0f, -0x1p-14f);
+    }
+    // Without the extension the factor counts steps of the target's own format.
+    graphics.depth_bias_control_enabled = false;
+    adds("fixed-point without the extension", false, -24, 1024.0f, 0x1p-15f);
+    graphics.depth_bias_control_enabled = control;
+
+    using Counts = std::array<uint64_t, 4>;
+    const uint64_t kinds = control ? 5 : 3;
+    Require(name, "kinds", RenderExecutorTestAccess::ShadowCounts(executor) == Counts{kinds, 0, 0, 0},
+            "the kinds of depth bias were not counted once each");
+    user_config.SetPrimitiveType(Prospero::PrimitiveType::kPatch);
+    draw();
+    registers.SetRenderTargetMask(0);
+    draw();
+    Require(name, "tessellation", RenderExecutorTestAccess::ShadowCounts(executor) == Counts{kinds, 2, 1, 0},
+            "dropped tessellation draws were not counted, or not those into depth alone");
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+  }
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+  std::printf("[gpu]     %-32s ok\n", name);
+}

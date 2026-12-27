@@ -44,8 +44,15 @@ enum class Counter {
 	// Emulator.
 	EmulatedInstructions, // Host CPU lacked an instruction the guest used.
 	UnresolvedImportCalls,
-	GuestFileReadBytes,
+	GuestFileReadBytes, // By kernel calls and APR.
 	GuestFileWriteBytes,
+	KernelFileReads,
+	AprReads,
+	AprReadBytes,
+	AprOpenNs, // Opening and closing.
+	AprReadNs,
+	AprCopyNs, // With the check and invalidation before it.
+	AprWaitNs, // Game threads in WaitCommandBuffer.
 	AudioUnderruns,
 	// Overlapping host elapsed timings, including waits.
 	GpuThreadBusyNs,
@@ -55,7 +62,7 @@ enum class Counter {
 	Count
 };
 
-enum class Peak { ShaderCompileNs, PipelineCreateNs, Count };
+enum class Peak { ShaderCompileNs, PipelineCreateNs, AprQueueLength, Count };
 
 namespace Detail {
 inline std::atomic<bool>     g_enabled {false};
@@ -78,6 +85,17 @@ inline void Add(Counter counter, uint64_t value = 1) noexcept {
 	Detail::g_counters[static_cast<int>(counter)].fetch_add(value, std::memory_order_relaxed);
 }
 
+inline void NotePeak(Peak peak, uint64_t value) noexcept {
+	if (!Enabled()) {
+		return;
+	}
+	auto& highest  = Detail::g_peaks[static_cast<int>(peak)];
+	auto  previous = highest.load(std::memory_order_relaxed);
+	while (previous < value &&
+	       !highest.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {
+	}
+}
+
 class ScopedTimer final {
 public:
 	explicit ScopedTimer(Counter duration): ScopedTimer(Counter::Count, duration) {}
@@ -98,11 +116,7 @@ public:
 		}
 		Add(m_duration, elapsed);
 		if (m_peak != Peak::Count) {
-			auto& peak     = Detail::g_peaks[static_cast<int>(m_peak)];
-			auto  previous = peak.load(std::memory_order_relaxed);
-			while (previous < elapsed &&
-			       !peak.compare_exchange_weak(previous, elapsed, std::memory_order_relaxed)) {
-			}
+			NotePeak(m_peak, elapsed);
 		}
 	}
 	ScopedTimer(const ScopedTimer&)            = delete;

@@ -322,7 +322,13 @@ public:
 			return vk::Pipeline {Handle().load(std::memory_order_acquire)};
 		}
 		vk::Pipeline Wait() const noexcept {
+			const auto start = std::chrono::steady_clock::now();
 			Handle().wait(nullptr, std::memory_order_acquire);
+			// With words it was compiled, as the driver cache lacked it.
+			if (loading && words == 0) {
+				CommandRecorder::NoteLoadWait(
+				    static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count()));
+			}
 			return Ready();
 		}
 		void Publish(vk::Pipeline built) noexcept {
@@ -692,8 +698,20 @@ private:
 	};
 	UsedPipelines                                                              m_uses;
 	struct LoadStats {
-		std::atomic<uint32_t> loads {0}, misses {0};
-		std::atomic<uint64_t> ns {0}, longest_ns {0};
+		struct Load {
+			uint64_t                ns      = 0;
+			uint64_t                read_ns = 0; // Of these, to read the modules and hand them to the driver.
+			uint64_t                id      = 0; // As for NoteUse.
+			std::array<uint64_t, 4> shaders {};  // Their hashes, 0 without that stage.
+			std::chrono::steady_clock::time_point end;
+		};
+		std::atomic<uint32_t> loads {0}, misses {0}, over_10_ms {0}, over_50_ms {0};
+		std::atomic<uint64_t> ns {0};
+		std::mutex            mutex;
+		std::array<Load, 5>   slowest {}; // The slowest first. With the mutex held.
+		const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+		void Note(const Load& load);
 	};
 	LoadStats                                                                  m_load_stats;
 	uint32_t                                                                   m_baked = 0; // At the start, and not kept.
@@ -810,7 +828,8 @@ private:
 	void FinishBuilds();
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has the store thread write it.
-	void CheckpointDriverCache();
+	// baked: at once, and if the file has the whole cache then, it gets the mark that says so.
+	void CheckpointDriverCache(bool baked = false);
 	// False if the file does not hold the whole cache now.
 	bool WriteDriverCache();
 	bool WriteMappedDriverCache();
@@ -888,6 +907,8 @@ private:
 	// The file of UsedPipelines.
 	void ReadUses(const std::filesystem::path& path);
 	void WriteUses(const std::filesystem::path& path);
+	// Store thread: the driver cache's file has every pipeline.
+	void NoteBaked();
 };
 
 // The shader store of the running title; empty unless --shader-cache is on in a Release build

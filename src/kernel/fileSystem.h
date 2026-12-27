@@ -56,6 +56,12 @@ void Mount(const std::filesystem::path& folder, const std::string& point, bool r
 void                  Umount(const std::string& folder_or_point);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);
+// Whether the guest path is mounted read-only.
+bool                  IsReadOnly(const std::string& mounted_file_name);
+// Pages the page tracker has closed trap and open as for a store by the guest. Check CanGuestWrite
+// first: outside tests the emulator's exception handler ends the process at any other fault, before
+// this could return false.
+bool SafeGuestMemcpy(void* dst, const void* src, size_t size) noexcept;
 // Stats a resolved host path; a directory's size is its packed dirent size.
 int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb);
 // Returns whether d is an open file, directory or device descriptor.

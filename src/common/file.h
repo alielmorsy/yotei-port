@@ -69,6 +69,8 @@ public:
 	[[nodiscard]] std::optional<Times> GetTimes() const;
 
 	void Read(void* data, uint32_t size, uint32_t* bytes_read = nullptr);
+	// Saves the seek; where Tell() is afterwards depends on the system.
+	void ReadAt(uint64_t offset, void* data, uint32_t size, uint32_t* bytes_read = nullptr);
 	// For guest memory, whose pages the page tracker may close at any time: reads into a buffer and
 	// copies, so that stores to closed pages trap. The system would fail there, or write unnoticed
 	// through pages it had locked while they were open.
