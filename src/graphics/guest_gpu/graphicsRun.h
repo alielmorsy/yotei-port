@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 
 #include <atomic>
@@ -73,8 +74,10 @@ private:
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
-		// Stopped before a store until dispatches on the card's compute queue are done.
-		bool                      awaits_compute  = false;
+		// The store it is stopped before until dispatches on the card's compute queue are done, if any, and
+		// whether that one goes ahead since another queue waits for it.
+		GuestRange                stopped_store;
+		bool                      store_released  = false;
 		uint64_t                  flip_request_id = 0;
 		std::shared_ptr<TableReadAhead::List> read_ahead; // Null when nothing reads it ahead.
 	};
@@ -87,8 +90,11 @@ private:
 	static void       RunReadback(ReadbackRequest& request, bool inside_packet);
 
 	// GPU thread, while all queues are stopped: stores the labels held for the card's compute queue if one
-	// of the queues waits for such a label, or for the dispatches themselves.
+	// of the queues waits for such a label, or for the store another one is stopped before. Without such a
+	// queue only the guest's threads could wait: they are told once the dispatches are really done, and the
+	// graphics queue goes on beside those.
 	bool              ReleaseHeldLabels();
+	bool              ReleaseStoppedStore(uint64_t address, uint64_t size); // Under m_queue_mutex.
 	void              WatchQueues() { // Under m_queue_mutex.
 		m_watch_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
 	}

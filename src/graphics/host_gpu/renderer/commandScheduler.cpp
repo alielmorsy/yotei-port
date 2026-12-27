@@ -1328,9 +1328,7 @@ bool CommandScheduler::TakesCompute() {
 
 void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
                                     uint64_t size, Common::UniqueFunction<void>&& interrupt) {
-	if (store) {
-		m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now()});
-	}
+	m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now()});
 	const bool all_work = static_cast<bool>(interrupt);
 	auto       run      = [this, until = m_stores_run + m_held_stores.size(),
 	                       interrupt = std::move(interrupt)] {

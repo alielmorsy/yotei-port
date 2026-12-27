@@ -417,7 +417,8 @@ public:
 	                                        const TableReadAhead::Place& place, Finder& finder,
 	                                        DrawTables& tables, DrawRenderState& state);
 	// GPU thread, before the draw is recorded: does what FindGraphicsPrograms had to leave out. False
-	// if TableReadAhead::Holds sees that the guest wrote to the tables since. The words that describe
+	// if TableReadAhead::Holds sees that the guest wrote to the tables since, or an image heap has other
+	// kinds than expected. Call it after ImageHeap::BeginDraw. The words that describe
 	// vertex attributes and buffers are not looked at again: nothing between the draws of a run tells
 	// the guest that it may rewrite what they read.
 	[[nodiscard]] bool FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,

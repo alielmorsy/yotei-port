@@ -36,8 +36,8 @@ constexpr uint32_t MaxCallDepth   = 8;
 // In a list the GPU thread is working on, the helper leaves the next few draws alone: the GPU
 // thread would reach them first.
 constexpr uint32_t Lead = 4;
-// Other threads read most stages of that lead themselves, but not those with an image heap or of an
-// indirect dispatch. The helper reads these up to the one the GPU thread comes to next.
+// Other threads read the stages of that lead themselves, but not those of an indirect dispatch. The helper
+// reads these up to the one the GPU thread comes to next.
 constexpr uint32_t ShortLead = 1;
 // A list the helper left again after fewer stages than this is resumed less and less often.
 constexpr uint32_t UsefulResume = 64;
@@ -216,12 +216,7 @@ struct TableReadAhead::Result {
 	std::array<uint32_t, 3>  workgroup_counts {};
 	uint64_t                 indirect_args_address = 0;
 
-	struct Heap {
-		IR::ImageHeapRequest request;
-		uint32_t             image = 0; // request.root in the plan.
-		HeapView             view;      // As expected.
-	};
-	std::vector<Heap> heaps;
+	std::vector<ExpectedHeap> heaps;
 
 	std::vector<Range>    ranges; // In the order read.
 	std::vector<uint32_t> words;
@@ -470,25 +465,38 @@ bool TableReadAhead::Observer::Acquire(const IR::ImageHeapRequest& request, IR::
 // The heaps themselves stay the GPU thread's work: they follow GPU writes and keep what the draw
 // needs. A result only holds if every view has the kinds the helper expected. Then nothing but three
 // words of the shader's input depends on the view: how many slots there are, and where.
-bool TableReadAhead::AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime) {
-	return std::ranges::all_of(result.heaps, [&](const Result::Heap& heap) {
+bool TableReadAhead::AcquireHeaps(std::span<const ExpectedHeap> expected, const ResourcePlan& plan,
+                                  IR::ImageHeapSource* heaps, Snapshot& resources,
+                                  const Specialization& specialization) {
+	return std::ranges::all_of(expected, [&](const ExpectedHeap& heap) {
 		auto request = heap.request;
 		request.root = &plan.info.images[heap.image];
 		IR::ImageHeapView view;
-		if (runtime.image_heap == nullptr || !runtime.image_heap->Acquire(request, view) ||
+		if (heaps == nullptr || !heaps->Acquire(request, view) ||
 		    view.slot_count == 0u || !std::ranges::equal(view.kinds, heap.view.kinds)) [[unlikely]] {
 			return false;
 		}
 		if (!view.kinds.empty()) [[likely]] {
 			// As MaterializeResources stores them.
-			const auto words = std::span(result.resources.flattened_srt)
-			                       .subspan(result.specialization.images[heap.image].indirect_mapping_offset, 3u);
+			const auto words = std::span(resources.flattened_srt)
+			                       .subspan(specialization.images[heap.image].indirect_mapping_offset, 3u);
 			words[0] = view.slot_count;
 			words[1] = static_cast<uint32_t>(view.slots);
 			words[2] = static_cast<uint32_t>(view.slots >> 32u);
 		}
 		return true;
 	});
+}
+
+bool TableReadAhead::AcquireHeaps(const Origin& read, const ResourcePlan& plan, IR::ImageHeapSource* heaps,
+                                  Snapshot& resources, const Specialization& specialization) {
+	if (read.heaps.empty()) [[likely]] {
+		return true;
+	}
+	// Observed, so that the others learn of other kinds.
+	const bool good = AcquireHeaps(std::span {read.heaps}, plan, Observe(heaps), resources, specialization);
+	m_taker.counts.other_heap += good ? 0u : 1u;
+	return good;
 }
 
 void TableReadAhead::End(bool complete) {
@@ -654,8 +662,7 @@ bool TableReadAhead::TakeAhead(const Place& place, Taker& taker, const ResourceP
 bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtRuntime& runtime,
                               Snapshot& resources, Specialization& specialization, Origin& read,
                               uint64_t* hash) {
-	// The GPU thread owns the image heaps.
-	if (m_check || plan.info.uses_image_heap) [[unlikely]] {
+	if (m_check) [[unlikely]] {
 		return false;
 	}
 	auto* shader = FindShader(runtime.shader_base, false);
@@ -685,7 +692,7 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 	Log::t_current              = last_log;
 	IR::t_srt_readbacks.missing = last_missing;
 	IR::t_scratch_plan          = last_plan;
-	if (!good || !result.heaps.empty()) [[unlikely]] {
+	if (!good) [[unlikely]] {
 		Shader::Missed(shader->own_misses);
 		return false;
 	}
@@ -710,6 +717,7 @@ bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtR
 		words = words.subspan(range.count);
 	}
 	read.assumed = result.assumed;
+	std::swap(read.heaps, result.heaps);
 	std::swap(resources, result.resources);
 	std::swap(specialization, result.specialization);
 	if (hash != nullptr) {
@@ -782,12 +790,14 @@ bool TableReadAhead::Holds(const Origin& read) {
 }
 
 void TableReadAhead::NoteUse(Origin& read, bool used) {
-	if (auto* shader = std::exchange(read.shader, nullptr); used && shader != nullptr) {
-		shader->Fits();
-	}
 	const auto base = std::exchange(read.shader_base, 0);
+	if (auto* shader = std::exchange(read.shader, nullptr); shader != nullptr) {
+		if (used) shader->Fits();
+		// Whether the helper expected the right heaps was not known when its result was taken.
+		if (base == 0 && !read.heaps.empty()) used ? shader->Hit() : shader->Missed();
+	}
 	if (base == 0) [[likely]] {
-		return; // The helper's, which TakeResult counted.
+		return; // The helper's, counted above or by TakeResult.
 	}
 	if (auto* shader = FindShader(base, false); shader != nullptr) [[likely]] {
 		used ? Shader::Hit(shader->own_misses) : Shader::Missed(shader->own_misses);
@@ -837,10 +847,6 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	}
 	auto* const result = &m_results[slot];
 	if constexpr (!GpuThread) {
-		if (!result->heaps.empty()) {
-			m_keys[slot].store(key, std::memory_order_release);
-			return false;
-		}
 		read->Clear();
 	}
 	const auto  mappings = m_memory.mappings();
@@ -929,7 +935,8 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		}
 	}
 	bool good = taken;
-	if (GpuThread && taken && !AcquireHeaps(*result, plan, runtime)) [[unlikely]] {
+	if (GpuThread && taken && !AcquireHeaps(std::span<const ExpectedHeap> {result->heaps}, plan, runtime.image_heap,
+	                                        result->resources, result->specialization)) [[unlikely]] {
 		counts.other_heap++;
 		why  = Why::OtherHeap;
 		good = false;
@@ -966,10 +973,11 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		counts.used++;
 		counts.used_heaps += result->heaps.empty() ? 0u : 1u;
 		counts.used_close += result->close ? 1u : 0u;
-		result->shader->Hit();
+		if (GpuThread || result->heaps.empty()) result->shader->Hit(); // Else NoteUse tells.
 		if constexpr (GpuThread) {
 			result->shader->Fits();
 		} else {
+			std::swap(read->heaps, result->heaps);
 			read->shader = result->shader;
 			Note(key, Why::Lost); // Looked at only if the GPU thread asks for the stage after all.
 		}
@@ -1016,6 +1024,7 @@ void TableReadAhead::AddCounts(Taker& taker) {
 	auto&      to   = m_taker.counts;
 	to.used += from.used;
 	to.used_close += from.used_close;
+	to.used_heaps += from.used_heaps;
 	to.read_here += from.read_here;
 	to.words += from.words;
 	to.words_held += from.words_held;
@@ -1444,7 +1453,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	}
 	const auto key = ResultKey(packet, plan->stage, list.serial);
 	if (near_gpu == Near::Gone ||
-	    (near_gpu == Near::Lead && !plan->info.uses_image_heap && dispatch.indirect_args_address == 0)) {
+	    (near_gpu == Near::Lead && dispatch.indirect_args_address == 0)) {
 		Note(key, Why::Passed);
 		Count(Passed);
 		return;
@@ -1520,7 +1529,7 @@ bool TableReadAhead::Materialize(Log& log, Result& result, const SrtRuntime& dis
 	struct ExpectedHeaps final: IR::ImageHeapSource {
 		ExpectedHeaps(TableReadAhead& read_ahead, Result& stage): owner(read_ahead), result(stage) {}
 		bool Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& view) override {
-			auto&       heap = result.heaps.emplace_back(Result::Heap {request, 0u, HeapView {request}});
+			auto&       heap = result.heaps.emplace_back(ExpectedHeap {request, 0u, HeapView {request}});
 			const auto& images = result.plan->info.images;
 			heap.image = static_cast<uint32_t>(request.root - images.data());
 			{

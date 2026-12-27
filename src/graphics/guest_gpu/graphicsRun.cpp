@@ -49,12 +49,9 @@ namespace Libs::Graphics {
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local bool          g_yielded_to_compute = false;
-static thread_local bool          g_awaits_compute     = false; // See Submission::awaits_compute.
-
-// Whether a signal to the guest has to wait until dispatches on the card's compute queue are done.
-static bool HoldsForCompute(CommandScheduler& scheduler) {
-	return scheduler.ComputeBehind() && (g_async_early_labels == 0 || !scheduler.ComputeCovered());
-}
+// See Submission::stopped_store and Submission::store_released.
+static thread_local GuestRange    g_stopped_store;
+static thread_local bool          g_store_released = false;
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -244,16 +241,31 @@ void GuestGpu::SpinForQueues() {
 	}
 }
 
+bool GuestGpu::ReleaseStoppedStore(uint64_t address, uint64_t size) {
+	for (auto& queue: m_queues) {
+		if (queue.empty()) {
+			continue;
+		}
+		const auto& store = queue.front().stopped_store;
+		if (store.size != 0 && address < store.address + store.size && store.address < address + size) {
+			queue.front().store_released = true;
+			return true;
+		}
+	}
+	return false;
+}
+
 bool GuestGpu::ReleaseHeldLabels() {
 	auto& scheduler = m_renderer.GetCommandScheduler();
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		if (std::ranges::none_of(m_queues, [&](const auto& queue) {
 			    return !queue.empty() &&
-			           (queue.front().awaits_compute ||
-			            (queue.front().execution.m_wait.size != 0 &&
-			             scheduler.HoldsStore(queue.front().execution.m_wait.address,
-			                                  queue.front().execution.m_wait.size)));
+			           queue.front().execution.m_wait.size != 0 &&
+			           (scheduler.HoldsStore(queue.front().execution.m_wait.address,
+			                                 queue.front().execution.m_wait.size) ||
+			            ReleaseStoppedStore(queue.front().execution.m_wait.address,
+			                                queue.front().execution.m_wait.size));
 		    })) {
 			return false;
 		}
@@ -690,7 +702,7 @@ void GuestGpu::ThreadRun(void* data) {
 						if (g_async_early_labels != 0 &&
 						    (gpu->m_renderer.GetCommandScheduler().HoldsSignals() ||
 						     std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
-							     return !queue.empty() && queue.front().awaits_compute;
+							     return !queue.empty() && queue.front().stopped_store.size != 0;
 						     }))) [[unlikely]] {
 							gpu->m_queue_mutex.Unlock();
 							const bool released = gpu->ReleaseHeldLabels();
@@ -784,7 +796,8 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		g_yielded_to_compute = false;
-		g_awaits_compute     = false;
+		g_stopped_store      = {};
+		g_store_released     = std::exchange(submission.store_released, false);
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
@@ -797,7 +810,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 		if (!complete) {
 			submission.blocked        = !g_yielded_to_compute;
-			submission.awaits_compute = g_awaits_compute;
+			submission.stopped_store  = g_stopped_store;
 			g_yielded_to_compute      = false;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
@@ -1007,6 +1020,19 @@ static bool StoresFromProcessor(uint32_t opcode) {
 	}
 }
 
+// Where such a packet stores.
+static GuestRange StoreOf(const uint32_t* packet, uint32_t opcode) {
+	const auto at = [packet](uint32_t low) { return packet[low] | uint64_t {packet[low + 1u]} << 32u; };
+	switch (opcode) {
+		case Pm4::IT_WRITE_DATA:
+			return {at(2), uint64_t {KYTY_PM4_LEN(packet[0]) - 4u} * sizeof(uint32_t)};
+		case Pm4::IT_COPY_DATA: return {at(4), (packet[1] & 1u << 16u) != 0 ? 8u : 4u};
+		case Pm4::IT_DMA_DATA: return {at(4), packet[6] & 0x03ffffffu};
+		case Pm4::IT_MEM_SEMAPHORE: return {at(1) & 0x3fffffffffff8ull, sizeof(uint64_t)};
+		default: return {};
+	}
+}
+
 // Whether the packet may store to guest memory or tell the guest anything.
 static bool StoresOrSignals(const uint32_t* packet, uint32_t opcode) {
 	if (!g_cp_op_keeps_front[opcode]) {
@@ -1171,15 +1197,24 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 
 		if (handler == nullptr) {
 			const auto offset = cursor.offset_dw;
-			LOGF("unknown PM4 packet: data=0x%016" PRIx64 ", num_dw=%" PRIu32
-			     ", offset=0x%05" PRIx32 ", current=0x%016" PRIx64 "\n",
-			     reinterpret_cast<uint64_t>(packet - offset), total_dw, offset,
-			     reinterpret_cast<uint64_t>(packet));
+			// To the console too: the game may have reused the list, or a late readback landed on it.
+			const auto  address = reinterpret_cast<uint64_t>(packet);
+			auto&       buffers = m_renderer.GetBufferCache();
+			const bool  guest   = GuestRange {address, sizeof(uint32_t)}.Valid();
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "unknown PM4 packet: data=0x{:016x}, num_dw={}, offset=0x{:05x}, current=0x{:016x}, event id "
+			    "0x{:x}, depth {}, page GPU-written {}, word GPU-written {}, compute queue behind {}, signals "
+			    "held {}\n",
+			    address - uint64_t {offset} * sizeof(uint32_t), total_dw, offset, address, m_interrupt_event_id,
+			    execution.m_buffer_stack.size(), guest && buffers.IsRegionGpuModified(address, sizeof(uint32_t)),
+			    guest && buffers.HasGpuDirtyBytes(address, sizeof(uint32_t)), GetScheduler().ComputeBehind(),
+			    GetScheduler().HoldsSignals()));
 			const auto  dump_begin = (offset > 8 ? offset - 8 : 0);
 			const auto  dump_end   = std::min<uint32_t>(total_dw, offset + 16);
 			auto* const base       = packet - offset;
 			for (uint32_t i = dump_begin; i < dump_end; i++) {
-				LOGF("\t%05" PRIx32 "%s %08" PRIx32 "\n", i, (i == offset ? ":" : " "), base[i]);
+				Log::WriteToConsoleAndLog(
+				    fmt::format("\t{:05x}{} {:08x}\n", i, i == offset ? ":" : " ", base[i]));
 			}
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
@@ -1189,7 +1224,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			ProcessBetweenPackets();
 		}
 		if (m_stops_for_compute && StoresFromProcessor(opcode)) [[unlikely]] {
-			if (HoldsForCompute(GetScheduler())) {
+			// Released: a queue waits for this very store, and the graphics queue for the dispatches.
+			const bool released = std::exchange(g_store_released, false);
+			if (!released && GetScheduler().ComputeBehind()) {
 				// After a CS_PARTIAL_FLUSH such a store tells the guest that the dispatches are done.
 				// The list can be tried again before that.
 				if (!std::exchange(m_resumes_after_compute, true)) {
@@ -1203,11 +1240,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 						}
 					});
 				}
-				g_awaits_compute = true;
+				g_stopped_store = StoreOf(packet, opcode);
 				SuspendPm4();
 				return;
 			}
-			m_stops_for_compute = false;
+			m_stops_for_compute = released; // The next store may be one that no queue waits for.
 		}
 		FinishCloses(packet, opcode);
 		// A conditional branch reads memory, so the guest can signal with it that it stored something.
@@ -1902,7 +1939,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 	// Dispatches on the card's compute queue run beside the work after them, so the guest learns of
 	// their end when it comes. Reading GDS waits for everything anyway.
-	if (data_sel != 5 && HoldsForCompute(GetScheduler())) [[unlikely]] {
+	if (data_sel != 5 && GetScheduler().ComputeBehind()) [[unlikely]] {
 		// An interrupt also waits for the list's other work, as below.
 		m_needs_flush |= interrupt;
 		Common::UniqueFunction<void> trigger;
@@ -1925,15 +1962,10 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
 	if (interrupt) {
 		m_needs_flush = true;
-		auto trigger  = [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
-			renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		};
-		if (data_sel != 5 && GetScheduler().ComputeBehind()) [[unlikely]] {
-			// Its label is stored, but it still comes after the dispatches and older held interrupts.
-			GetScheduler().AfterCompute({}, 0, 0, std::move(trigger));
-		} else {
-			GetScheduler().DeferPriorityOperation(std::move(trigger));
-		}
+		GetScheduler().DeferPriorityOperation(
+		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
+			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
+		    });
 	}
 }
 

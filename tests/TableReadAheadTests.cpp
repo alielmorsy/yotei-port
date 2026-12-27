@@ -16,6 +16,7 @@
 #include <random>
 #include <shared_mutex>
 #include <thread>
+#include <utility>
 
 namespace {
 
@@ -1479,7 +1480,7 @@ void TestHelpersShareRoom() {
 
 // Shaders with an image heap: the helper expects the kinds the GPU thread got last, and the GPU thread
 // acquires the heap itself. Other kinds, or no view, reject the result. A table that only grew or moved
-// does not, and neither do slots at another place.
+// does not, and neither do slots at another place. The same holds for stages that other threads got.
 void TestImageHeaps(bool check) {
 	constexpr uint64_t HeapsAt = GuestBase + 0x60000;
 	constexpr uint32_t count   = 12;
@@ -1588,8 +1589,9 @@ void TestImageHeaps(bool check) {
 	}, count);
 	Check(changed == (all & ~(1u << 5u | 1u << 8u)), "a changed heap was accepted, or an unchanged one not");
 	const auto counts = ahead.TakeCounts();
-	// Other threads leave stages with heaps to the GPU thread, whose result stays.
-	{
+	// Other threads take the helper's result of a stage with a heap, or read the stage themselves. Either way
+	// the GPU thread acquires the heap when it comes to the stage.
+	for (const bool reads_itself: {false, true}) {
 		const auto list = ahead.Submit(0, stored);
 		Await(ahead);
 		ahead.Begin(list.get());
@@ -1599,14 +1601,45 @@ void TestImageHeaps(bool check) {
 		auto runtime             = DirectRuntime(user_data, ShaderA);
 		runtime.workgroup_counts = groups;
 		runtime.image_heap       = ahead.Observe(&heaps);
-		TableReadAhead::Taker taker;
+		TableReadAhead::Taker  taker;
 		TableReadAhead::Origin read;
-		Taken                 taken;
-		heaps.acquired = 0;
-		Check(!ahead.TakeAhead(ahead.Here(), taker, plan, runtime, taken.resources, taken.specialization, read) &&
-		          heaps.acquired == 0 &&
-		          ahead.Take(plan, runtime, taken.resources, taken.specialization),
-		      "a stage with a heap was not left to the GPU thread");
+		Taken                  taken, own;
+		heaps.acquired  = 0;
+		const bool good = reads_itself
+		    ? ahead.ReadHere(taker, plan, runtime, taken.resources, taken.specialization, read)
+		    : ahead.TakeAhead(ahead.Here(), taker, plan, runtime, taken.resources, taken.specialization, read);
+		Check(good != check && heaps.acquired == 0u, "a thread did not get a stage with a heap, or acquired the heap");
+		if (good) {
+			const auto acquire = [&] {
+				return ahead.AcquireHeaps(read, plan, &heaps, taken.resources, taken.specialization);
+			};
+			Check(read.heaps.size() == 1u && ahead.Holds(read) && acquire() && heaps.acquired == 1u,
+			      "the heap of a stage that another thread got was not acquired");
+			Check(IR::MaterializeResources(plan, runtime, own.resources, own.specialization) &&
+			          own.resources.images == taken.resources.images &&
+			          own.resources.flattened_srt == taken.resources.flattened_srt &&
+			          own.resources.specialization_reads == taken.resources.specialization_reads &&
+			          own.specialization == taken.specialization,
+			      "a stage with a heap that another thread got is wrong");
+			// The heap changes between the preparation and the use.
+			ahead.TakeCounts();
+			const auto kinds = heaps.kinds[0];
+			heaps.kinds[0].push_back({ImageTableEntry(0x200u), 8u});
+			Check(!acquire(), "a heap with other kinds than expected was accepted");
+			heaps.kinds[0] = kinds;
+			const auto declined = std::exchange(heaps.declined, 0u);
+			Check(!acquire(), "a stage was accepted without its heap");
+			heaps.declined = declined;
+			heaps.slots[0] += 0x100000u;
+			Check(acquire() && IR::MaterializeResources(plan, runtime, own.resources, own.specialization) &&
+			          own.resources.flattened_srt == taken.resources.flattened_srt,
+			      "slots at another place were not taken over");
+			Check(ahead.TakeCounts().other_heap == 2u, "the heaps that did not fit were not counted");
+			ahead.NoteUse(read, true);
+			// Nothing of it is left for a stage without a heap.
+			read.Clear();
+			Check(read.heaps.empty(), "the heaps of an earlier stage were kept");
+		}
 		ahead.End(true);
 		ahead.TakeCounts();
 	}

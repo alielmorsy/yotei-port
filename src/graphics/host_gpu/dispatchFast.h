@@ -180,9 +180,9 @@ inline int g_async_compute = [] {
 }();
 
 // Once every guest queue is stopped and one of them waits for a label held for the compute queue, or for the
-// dispatches before a store that follows a CS_PARTIAL_FLUSH, have the graphics queue wait for those dispatches
-// on the card and store at once. Later labels are not held either while it waits for all of them. 0 stops the
-// command processor until they are done. Not constant for the tests.
+// store before which a list is stopped after a CS_PARTIAL_FLUSH, have the graphics queue wait for those
+// dispatches on the card and store at once. 0 stops the command processor until they are done. Not constant
+// for the tests.
 inline int g_async_early_labels = [] {
 	const char* value = std::getenv("KYTY_ASYNC_EARLY_LABELS");
 	return value == nullptr ? 1 : std::atoi(value);

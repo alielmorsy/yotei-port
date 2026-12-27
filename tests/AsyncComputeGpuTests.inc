@@ -357,28 +357,47 @@
       check(14, 91, "graphics work on the replaced buffer");
       finish();
     }
-    {
-      // A store of the command processor after a flush is a label as well. Without the early ones it waits.
-      g_async_early_labels = 0;
-      volatile u32 done = 0, beside = 0;
+    for (const int early : {0, 1}) {
+      // A store of the command processor after a flush is a label as well. No queue waits for it, so it
+      // waits for the dispatches also with the early ones: only the guest's threads could see it, and might
+      // reuse what is still in use. The graphics queue does not wait. A queue that waits for something else
+      // changes nothing.
+      g_async_early_labels = early;
+      volatile u32 done = 0, beside = 0, unrelated = 0, other = 0;
       store(1, 90);
-      List list, second;
+      store(4, 50);
+      List list, second, waiting;
+      wait(waiting, &unrelated, 1);
+      release(waiting, &other, 1);
       dispatch(list, cloth, 1, 15);
       flush(list);
       list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&done), high(&done), 5});
+      dispatch(second, plain, 4, 5);
       release(second, &beside, 1);
       close();
       const auto signals = stats.async_signals.load();
+      const auto &queue_waits = stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Queue)];
+      const auto waits = queue_waits.load();
       gpu.SubmitCompute(queue, list);
+      gpu.SubmitCompute(queue + 1, waiting);
       gpu.Submit(second);
       Require(name, "other queue", reaches(beside, 1, Long), "a stopped list held up another queue");
       if (async) {
         // Each of these ends, and the stopped list is tried again.
         for (u32 i = 0; i < 20; ++i) gpu.Submit(second);
         Require(name, "store after a flush", !reaches(done, 5, Short), "a store overtook the dispatches");
+        bool finished = false;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (!finished && std::chrono::steady_clock::now() < end) {
+          gpu.SendCommandSync([&] { finished = scheduler.IsFinished(scheduler.CurrentTick() - 1); });
+        }
+        Require(name, "graphics beside a stopped list", finished && queue_waits.load() == waits,
+                "the graphics queue waited for dispatches that no queue waits for");
       }
+      unrelated = 1;
       open();
       Require(name, "store", reaches(done, 5, Long), "a stopped list did not go on");
+      Require(name, "unrelated label", reaches(other, 1, Long), "a label was lost");
       finish();
       Require(name, "stopped list", stats.async_signals.load() == signals,
               "going on with a stopped list was counted as a held signal");
@@ -386,8 +405,8 @@
       g_async_early_labels = 1;
     }
     for (u32 round = 0; round < 4; ++round) {
-      // With them, nothing else can run, so the store comes at once, and so does the label after it. The
-      // graphics queue waits instead, also with a fill of what the dispatch writes.
+      // With them, a queue that waits for the store gets it at once. The graphics queue waits instead, also
+      // with a fill of what the dispatch writes. What comes after it, for which no queue waits, is held.
       const bool dma = round % 2 != 0;
       const u32 start = 100 * (round + 9);
       auto *const label = reinterpret_cast<volatile u32 *>(slot(30));
@@ -402,8 +421,8 @@
       dispatch(list, cloth, 1, 15);
       flush(list);
       if (dma) {
-        fill(list, slot(15), start + 30);
         fill(list, slot(30), 5);
+        fill(list, slot(15), start + 30);
       } else {
         list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(label), high(label), 5});
       }
@@ -413,10 +432,11 @@
       release(next, &last, 1);
       close();
       gpu.SubmitCompute(queue, list);
-      const bool early = reaches(*label, 5, Long) && reaches(after, 1, Long);
-      store(1, start + 50); // The guest may reuse it now.
       gpu.Submit(next);
+      const bool early = reaches(*label, 5, Long);
+      store(1, start + 50); // The guest may reuse it now.
       const bool went_on = reaches(last, 1, Long);
+      const bool held = !async || !reaches(after, 1, Short);
       bool finished = false;
       gpu.SendCommandSync([&] {
         scheduler.Flush();
@@ -425,10 +445,13 @@
       open();
       Require(name, dma ? "early fill" : "early store", early && went_on,
               "a list stood still between a flush and a store");
+      Require(name, "label behind an early store", held && reaches(after, 1, Long),
+              "a label came before the dispatches were done, or was lost");
       Require(name, "early store order", !async || !finished,
               "graphics work behind an early store did not wait for the compute queue");
       check(15, dma ? start + 30 : start + 10, "dispatch before an early store");
-      check(3, dma ? start + 31 : start + 11, "graphics work behind an early store");
+      // The fill comes behind the label: held as well, or without the compute queue made before next runs.
+      check(3, dma && !async ? start + 31 : start + 11, "graphics work behind an early store");
       finish();
     }
     {

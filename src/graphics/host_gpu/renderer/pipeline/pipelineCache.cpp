@@ -2013,7 +2013,9 @@ bool PipelineCache::FinishStage(const DrawTables& tables, DrawTables::Stage& sta
 	if (tables.shader_map != ShaderMapVersion()) [[unlikely]] {
 		return false;
 	}
-	const bool holds = m_read_ahead->Holds(stage.read);
+	const bool holds = m_read_ahead->Holds(stage.read) &&
+	                   m_read_ahead->AcquireHeaps(stage.read, *stage.plan, m_image_heap, stage.resources,
+	                                              stage.specialization);
 	m_read_ahead->NoteUse(stage.read, holds);
 	if (!holds) [[unlikely]] {
 		return false;
@@ -2039,12 +2041,13 @@ void PipelineCache::CountOutdated(const DrawTables& tables, const DrawTables::St
 
 bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
                                            const DrawRenderState& state) {
-	if (state.ps_active && !FinishStage(tables, tables.pixel)) [[unlikely]] {
-		CountOutdated(tables, tables.pixel, false);
-		return false;
-	}
+	// The vertex stage first, as in GetGraphicsPrograms: an image heap takes its size from the first stage.
 	if (!FinishStage(tables, tables.vertex)) [[unlikely]] {
 		CountOutdated(tables, tables.vertex, false);
+		return false;
+	}
+	if (state.ps_active && !FinishStage(tables, tables.pixel)) [[unlikely]] {
+		CountOutdated(tables, tables.pixel, false);
 		return false;
 	}
 	if (g_worker_reads == 2) [[unlikely]] {

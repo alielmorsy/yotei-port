@@ -161,6 +161,23 @@ public:
 	// hash receives HashSpecialization of the specialization, which saves reading it to compare.
 	bool Take(const ResourcePlan& plan, const SrtRuntime& runtime, Snapshot& resources,
 	          Specialization& specialization, uint64_t* hash = nullptr);
+	// A view of a resident image heap, as the GPU thread last got it. Where its slots are is not
+	// kept: the guest moves its tables, and Take asks for them anyway.
+	struct HeapView {
+		HeapView(const ShaderRecompiler::IR::ImageHeapRequest& request);
+		// Whether both probe the same places of their tables.
+		[[nodiscard]] bool SamePlaces(const HeapView& other) const;
+
+		uint64_t                            base = 0, size = 0, step = 0, first = 0, limit = 0;
+		ShaderRecompiler::IR::ImageResource root; // What the heap keeps of the request's.
+		std::vector<ShaderRecompiler::IR::DescriptorValue> kinds;
+	};
+	// An image heap that a stage was read with. Only the GPU thread can acquire it, see AcquireHeaps.
+	struct ExpectedHeap {
+		ShaderRecompiler::IR::ImageHeapRequest request;
+		uint32_t                               image = 0; // request.root in the plan.
+		HeapView                               view;      // As expected.
+	};
 	// What was read for a result that another thread took.
 	struct Origin {
 		std::vector<Range> held; // On pages with a stamp, which was current when it was taken.
@@ -170,6 +187,7 @@ public:
 		std::vector<Range>    open;
 		std::vector<uint32_t> open_words;
 		std::vector<uint64_t> assumed; // Words left to the GPU, which must have written them. See LearnGpuWords.
+		std::vector<ExpectedHeap> heaps; // For AcquireHeaps, before the result is used.
 		uint32_t              mappings = 0; // As the stamps need it.
 		uint64_t              shader_base = 0; // After ReadHere, until NoteUse.
 		Shader*               shader = nullptr; // Whose stage it is, for NoteUse.
@@ -179,12 +197,13 @@ public:
 			open.clear();
 			open_words.clear();
 			assumed.clear();
+			heaps.clear();
 			shader_base = 0;
 			shader      = nullptr;
 		}
 	};
-	// The same on any thread, for stages without image heaps. Without a result it could use, it
-	// changes nothing, and the GPU thread finds the result as it was.
+	// The same on any thread, but for the image heaps, which AcquireHeaps does. Without a result it could
+	// use, it changes nothing, and the GPU thread finds the result as it was.
 	bool TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
 	               const SrtRuntime& runtime, Snapshot& resources, Specialization& specialization,
 	               Origin& read, uint64_t* hash = nullptr);
@@ -196,6 +215,12 @@ public:
 	              uint64_t* hash = nullptr);
 	// GPU thread: false if what was read has changed since.
 	[[nodiscard]] bool Holds(const Origin& read);
+	// GPU thread, for the draw at hand: acquires the image heaps of a stage that another thread took or read,
+	// and stores where their slots are. specialization is the one it got. False if a heap has other kinds
+	// than expected. May be called again for the same draw.
+	[[nodiscard]] bool AcquireHeaps(const Origin& read, const ResourcePlan& plan,
+	                                ShaderRecompiler::IR::ImageHeapSource* heaps, Snapshot& resources,
+	                                const Specialization& specialization);
 	// GPU thread: whether the result could be used. Other threads read shaders whose results mostly
 	// cannot only now and then.
 	void NoteUse(Origin& read, bool used);
@@ -227,17 +252,6 @@ public:
 private:
 	// GPU thread: whether the GPU wrote all these words and nobody read them back.
 	[[nodiscard]] bool GpuWrote(std::span<const uint64_t> assumed, Counts& counts) const;
-	// A view of a resident image heap, as the GPU thread last got it. Where its slots are is not
-	// kept: the guest moves its tables, and Take asks for them anyway.
-	struct HeapView {
-		HeapView(const ShaderRecompiler::IR::ImageHeapRequest& request);
-		// Whether both probe the same places of their tables.
-		[[nodiscard]] bool SamePlaces(const HeapView& other) const;
-
-		uint64_t                            base = 0, size = 0, step = 0, first = 0, limit = 0;
-		ShaderRecompiler::IR::ImageResource root; // What the heap keeps of the request's.
-		std::vector<ShaderRecompiler::IR::DescriptorValue> kinds;
-	};
 	struct Observer final: ShaderRecompiler::IR::ImageHeapSource {
 		explicit Observer(TableReadAhead& read_ahead): owner(read_ahead) {}
 		bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
@@ -257,7 +271,7 @@ private:
 	// Where a stage is that the helper comes to in a list the GPU thread is working on.
 	enum class Near {
 		No,
-		Lead, // Left to the other threads, unless only the helper can read it.
+		Lead, // Left to the other threads, unless it is of an indirect dispatch.
 		Gone, // The GPU thread would come first.
 	};
 	// Why the helper left a list before its end.
@@ -273,7 +287,7 @@ private:
 	bool    ReadPackets(uint64_t address, void* data, uint64_t size) const;
 	// Counts the reason and returns false.
 	bool    Leave(Cut reason, uint64_t address = 0, uint32_t header = 0);
-	// AcquireHeaps for the GPU thread; without, a result with heaps is left alone.
+	// Acquires the heaps only for the GPU thread; without, they are left to it in read.
 	template <bool GpuThread>
 	bool    TakeResult(const Place& place, Taker& taker, const ResourcePlan& plan,
 	                   const SrtRuntime& runtime, Snapshot& resources, Specialization& specialization,
@@ -284,7 +298,9 @@ private:
 	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
 	                  const SrtRuntime& dispatch, Near near_gpu);
 	bool    Materialize(Log& log, Result& result, const SrtRuntime& dispatch);
-	bool    AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
+	static bool AcquireHeaps(std::span<const ExpectedHeap> expected, const ResourcePlan& plan,
+	                         ShaderRecompiler::IR::ImageHeapSource* heaps, Snapshot& resources,
+	                         const Specialization& specialization);
 	Shader* FindShader(uint64_t base, bool insert);
 	void    PrefetchAfter(uint32_t slot) const;
 	// Any thread: leaves word of why a stage has no result, for the GPU thread to count if it looks.
