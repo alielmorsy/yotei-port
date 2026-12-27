@@ -43,6 +43,11 @@ inline constexpr BufferId NULL_BUFFER_ID {0};
 // turns it off.
 [[nodiscard]] bool FastReadbackPolls();
 
+// Whether a written range that was noted already is noted again for each draw and dispatch that writes it.
+// KYTY_DEDUP_WRITTEN=0 always does, 1 leaves it out as long as nothing changed since, 2 finds out the same
+// but does it anyway, and reports what would have been missing.
+extern int g_dedup_written;
+
 class BufferCache {
 public:
 	static constexpr uint32_t CACHING_PAGEBITS  = 14;
@@ -159,6 +164,13 @@ public:
 	// compare them until something else writes there.
 	void                                       ExpectUnwritten(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] uint64_t                     WrongParts() const noexcept { return m_wrong_parts; }
+	// For a buffer a shader writes: tells the images over it, unless there are none since it last did.
+	void                                       NoteWriteToImages(uint64_t vaddr, uint64_t size);
+	// How often a range, or the images over one, did not have to be noted again (KYTY_DEDUP_WRITTEN), and
+	// how often the check mode found that wrong.
+	[[nodiscard]] uint64_t                     KnownWrites() const noexcept { return m_known_writes; }
+	[[nodiscard]] uint64_t                     KnownImageWrites() const noexcept { return m_known_image_writes; }
+	[[nodiscard]] uint64_t                     WrongKnownWrites() const noexcept { return m_wrong_known_writes; }
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -224,7 +236,9 @@ public:
 	void               ListBuffers(std::vector<GuestRange>& ranges) const;
 	// Between guest GPU packets: every write noted so far is recorded by the current tick.
 	// Returns whether one of them writes memory that made the GPU thread wait before.
-	bool               StampGpuWrites() { return !m_unstamped_writes.Empty() && LogGpuWrites(); }
+	bool               StampGpuWrites() {
+		return (!m_unstamped_writes.Empty() || !m_repeated_writes.empty()) && LogGpuWrites();
+	}
 	// Any thread: stores bytes in guest memory without waiting for the GPU-written bytes around
 	// them. False, with nothing stored, if older bytes could still land on top of them.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size);
@@ -347,13 +361,31 @@ private:
 	                                  uint64_t write_tick, uint64_t compute_tick);
 	// Records that the GPU work being prepared writes a cached range.
 	void                   NoteGpuWrite(uint64_t vaddr, uint64_t size);
+	// A written range that was noted in full. That holds in its tick while nothing takes from what was
+	// noted, for which m_write_changes counts. For the images: while no other one is registered.
+	struct KnownWrite {
+		uint64_t vaddr   = 0;
+		uint64_t size    = 0;
+		uint64_t tick    = 0;
+		uint64_t changes = 0; // 0: not noted.
+		uint64_t images  = 0; // The resolve cache's epoch in which no image was over it, or 0.
+	};
+	static constexpr uint32_t KNOWN_WRITE_BITS = 12;
+	[[nodiscard]] KnownWrite& FindKnownWrite(uint64_t vaddr, uint64_t size) noexcept;
+	// Whether ObtainBuffer can leave out noting the range again.
+	[[nodiscard]] bool        RepeatsKnownWrite(uint64_t vaddr, uint64_t size);
+	void                      ReportKnownWrite(const char* missing, uint64_t vaddr, uint64_t size);
+	// Something noted for a written range is gone, or was added to what a write has to undo.
+	void ForgetKnownWrites() noexcept { m_write_changes.fetch_add(1, std::memory_order_relaxed); }
+	// The writes without a tick yet. A submission since they were prepared makes repeated ones count again.
+	[[nodiscard]] RangeSet&   UnstampedWrites();
 	void                   UnmarkGpuModified(uint64_t vaddr, uint64_t size);
 	// Stores bytes the host knows into guest memory and, in GPU order, into the cached copy of a
 	// range on GPU-modified pages, so reading them needs no readback. False if it did neither.
 	[[nodiscard]] bool     WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t size);
 	bool                   LogGpuWrites();
 	// Whether a command recorded since the last submission writes any of the bytes.
-	[[nodiscard]] bool     WrittenInBuffer(uint64_t vaddr, uint64_t size) const;
+	[[nodiscard]] bool     WrittenInBuffer(uint64_t vaddr, uint64_t size);
 	// Puts the copies ahead of what is recorded (KYTY_FRONT_COPIES), or returns false.
 	[[nodiscard]] bool     UploadFirst(const Buffer& source, std::span<const BufferUpload> uploads,
 	                                   std::span<const vk::BufferCopy> copies);
@@ -385,7 +417,7 @@ private:
 		uint64_t                    floor   = 0; // Writes from this tick on make it stale.
 		uint64_t                    tick    = 0; // The writes it waits for.
 		uint64_t                    compute_tick = 0; // Also those of PendingComputeTick, or 0.
-		uint64_t                    submit  = 0; // Its number at m_transfer_submits, or 0: made.
+		uint64_t                    submit  = 0; // Its number at SubmitsFor(finished), or 0: made.
 		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
@@ -422,7 +454,11 @@ private:
 	// Whether the transfer's copy has landed, and any thread's wait for it.
 	[[nodiscard]] bool HasLanded(const GuestTransfer& transfer) const;
 	void               WaitLanded(const GuestTransfer& transfer) const;
-	// Returns whether the writes were finished already. With `number`, m_transfer_submits may make the
+	// Who makes the submissions of copies whose writes were finished, or were not. Null: see Create.
+	[[nodiscard]] TransferSubmits* SubmitsFor(bool finished) const noexcept {
+		return finished && m_ready_submits != nullptr ? m_ready_submits.get() : m_transfer_submits.get();
+	}
+	// Returns whether the writes were finished already. With `number`, SubmitsFor may make the
 	// submission later, and gets asked for it by that number.
 	bool SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fence, uint64_t write_tick,
 	                           uint64_t compute_tick, uint64_t* number = nullptr);
@@ -447,7 +483,15 @@ private:
 	GpuRanges                                         m_gpu_modified_ranges;
 	RangeSet                                          m_expected_unwritten; // See ExpectUnwritten.
 	uint64_t                                          m_wrong_parts = 0;
-	RangeSet                                          m_unstamped_writes;
+	RangeSet                                          m_unstamped_writes; // See UnstampedWrites.
+	std::vector<std::pair<uint64_t, uint64_t>>        m_repeated_writes;  // Since the last stamp.
+	uint64_t                                          m_repeated_tick = 0; // Of all of those.
+	std::vector<KnownWrite>                           m_known_write_slots =
+	    std::vector<KnownWrite>(size_t {1} << KNOWN_WRITE_BITS);
+	std::atomic<uint64_t>                             m_write_changes {1};
+	uint64_t                                          m_known_writes       = 0;
+	uint64_t                                          m_known_image_writes = 0;
+	uint64_t                                          m_wrong_known_writes = 0;
 	// Of tick m_front_tick: what was uploaded in place, and what the copies ahead of it write and read.
 	uint64_t                                          m_front_tick = 0;
 	RangeSet                                          m_in_place, m_front_writes, m_front_reads;
@@ -469,6 +513,7 @@ private:
 	vk::Fence                                         m_transfer_fence   = nullptr;
 	std::array<GuestTransfer, 32>                     m_guest_transfers;
 	std::unique_ptr<TransferSubmits>                  m_transfer_submits; // Null: see Create.
+	std::unique_ptr<TransferSubmits>                  m_ready_submits;    // For ready_transfer_queue.
 	std::vector<BufferId>                             m_retired_buffers;  // Not yet destroyed.
 	HotPages                                          m_hot_pages;
 	std::deque<GuestTransfer*>                        m_hot_transfers;
@@ -514,7 +559,7 @@ private:
 	struct ParticleCount {
 		ParticleCounts::Slot*    slot = nullptr;
 		ParticleCounts::Handover handed;
-		uint32_t                 place = 0; // In m_particle_counts.
+		uint32_t                 place = 0; // Its first word in m_particle_counts, modulo PARTICLE_COUNTS.
 	};
 	static constexpr uint32_t  PARTICLE_COUNTS = 65536; // Those of a hundred frames.
 	std::unique_ptr<Buffer>    m_particle_counts;       // Made for the first of them.

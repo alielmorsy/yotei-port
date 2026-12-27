@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/file.h"
+#include "common/guestPause.h"
 #include "common/longFrames.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -334,6 +335,10 @@ public:
 		uint64_t                left_out_since        = 0; // The frame of the first such draw.
 		uint64_t                compile               = 0; // GuestPause::BeginCompile
 		uint64_t                words                 = 0; // Of all stages; 0 if unknown.
+		// Of a compile during play, set before the pipeline is published: who is told that the game was
+		// paused while the pipeline was waited for, and the hashes of the shaders.
+		PipelineCache*          compiled_by           = nullptr;
+		std::array<uint64_t, 4> shaders {};
 
 		// Null while it is built.
 		[[nodiscard]] vk::Pipeline Ready() const noexcept {
@@ -342,8 +347,13 @@ public:
 		vk::Pipeline Wait() const noexcept {
 			const Common::LongFrames::Scope waiting(loading ? Common::LongFrames::Part::Load
 			                                                : Common::LongFrames::Part::Compile);
-			const auto start = std::chrono::steady_clock::now();
+			const auto start  = std::chrono::steady_clock::now();
+			const auto paused = Common::GuestPause::PausedInAllNs();
 			Handle().wait(nullptr, std::memory_order_acquire);
+			if (compiled_by != nullptr && Common::GuestPause::PausedInAllNs() > paused) {
+				compiled_by->NoteStall(
+				    *this, static_cast<uint64_t>((std::chrono::steady_clock::now() - start).count()));
+			}
 			// With words it was compiled, as the driver cache lacked it.
 			if (loading && words == 0) {
 				CommandRecorder::NoteLoadWait(
@@ -735,6 +745,11 @@ private:
 		Common::File                       file; // Of the store thread once the warm-up is done.
 	};
 	UsedPipelines                                                              m_uses;
+	// ShadersId of the pipelines that the game was paused for, the latest last, in <store>.awaited. Every
+	// start builds or loads these first and keeps them, however long ago they were used. Only a hint, as
+	// above. Of the store thread once the warm-up is done.
+	static constexpr size_t                                                    MaxAwaited = 1024;
+	std::vector<uint64_t>                                                      m_awaited;
 	struct LoadStats {
 		struct Load {
 			uint64_t                ns      = 0;
@@ -956,6 +971,12 @@ private:
 	// Nothing when a stage id of the key is not in `modules`.
 	[[nodiscard]] static std::optional<std::array<const ShaderModule*, 4>>
 	FindStages(const GraphicsPipelineKey& key, const ModuleMap& modules);
+	// Names a pipeline by the hashes of its shaders, which stay the same when another build gives the
+	// modules other ids. Pipelines that differ in state alone have the same one.
+	[[nodiscard]] static uint64_t ShadersId(const std::array<uint64_t, 4>& shaders);
+	// Any thread: the game was paused while it was waited for this pipeline, which was compiled.
+	void NoteStall(const Pipeline& pipeline, uint64_t ns);
+	void ReadAwaited(const std::filesystem::path& path);
 	// The file of UsedPipelines.
 	void ReadUses(const std::filesystem::path& path);
 	void WriteUses(const std::filesystem::path& path);

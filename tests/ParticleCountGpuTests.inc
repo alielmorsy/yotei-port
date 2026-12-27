@@ -1,6 +1,6 @@
   // A particle count that the game has as a bound: the shader gets the GPU's own, the word in the table
   // stays the CPU's, and the count arrives in the emitter's slot. In check mode the shader keeps the
-  // word, and a count that differs from the GPU's is noticed.
+  // word, and a count that differs from the GPU's is noticed. The box comes with the count if asked for.
   void CheckParticleCounts() {
     constexpr const char *name = "ParticleCounts";
     constexpr uint64_t base = 0x0000000207b00000ull, size = 0x100000;
@@ -100,6 +100,25 @@
                 stats.compared.load() == compared + 1 && slot->ledger.Bound(1000) == 32 + round,
                 "the count did not arrive in the slot");
       }
+      // The box beside the count, as it was at the dispatch.
+      const auto write_box = [&](u32 first) {
+        ParticleCounts::Box box;
+        for (u32 i = 0; i < box.size(); ++i) {
+          box[i] = first + i;
+          write(record + ParticleCounts::BoxOffsets[i], box[i]);
+        }
+        return box;
+      };
+      Require(name, "no box", !slot->KnowsBox(), "a box came without being asked for");
+      const auto box = write_box(1000);
+      const ParticleCounts::Box unknown {};
+      slot->Hand(record, 42, &unknown);
+      dispatch();
+      (void)write_box(2000);
+      land();
+      slot->Learn();
+      Require(name, "the box", slot->KnowsBox() && slot->LastBox() == box,
+              "the box of the step did not arrive in the slot");
       // The game reset the word, or it is another emitter's.
       const auto others = stats.other_value.load();
       *reinterpret_cast<u32 *>(table + ParticleCounts::CountOffset) = 9;
@@ -121,6 +140,17 @@
         land();
         Require(name, "compared copies", stats.card_wrong.load() == wrong + (real == 9 ? 0 : 1),
                 "a wrong count was not noticed, or a right one was");
+      }
+      const auto wrong_boxes = stats.card_boxes_wrong.load();
+      for (const bool right : {true, false}) {
+        auto expected = write_box(3000);
+        expected[5] += right ? 0 : 1;
+        write(alive, 9);
+        slot->Hand(record, 9, &expected);
+        dispatch();
+        land();
+        Require(name, "compared boxes", stats.card_boxes_wrong.load() == wrong_boxes + (right ? 0 : 1),
+                "a wrong box was not noticed, or a right one was");
       }
       ParticleCounts::Start(ParticleCounts::Mode::Off);
       context.UnmapMemory(base, size);

@@ -2772,16 +2772,19 @@ void PipelineCache::CompilePipeline(Pipeline& pipeline, const GraphicsPipelineKe
 	uint64_t   words      = 0; // Nothing limits the warm-up.
 	std::string stages_built;
 	if (track_live) {
-		for (const auto* stage: stages->Get()) {
-			if (stage != nullptr) {
+		const auto parts = stages->Get();
+		for (size_t i = 0; i < parts.size(); i++) {
+			if (const auto* stage = parts[i]; stage != nullptr) {
+				pipeline.shaders[i] = stage->info.shader_hash;
 				words += stage->spirv_words;
 				stages_built += fmt::format("{} {:016x} ", ShaderRecompiler::StageName(stage->info.stage),
 				                            stage->info.shader_hash);
 			}
 		}
 		// The GPU thread does not look at these of a pipeline that is loading.
-		pipeline.words   = words;
-		pipeline.compile = Common::GuestPause::BeginCompile(words, key != nullptr && !missed, stages_built);
+		pipeline.words       = words;
+		pipeline.compiled_by = this;
+		pipeline.compile     = Common::GuestPause::BeginCompile(words, key != nullptr && !missed, stages_built);
 		BeginLiveShaderCompile();
 	}
 	const bool optional =

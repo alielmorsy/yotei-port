@@ -13,10 +13,12 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "loader/particleCountHook.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
@@ -627,9 +629,14 @@ public:
 		given = 0;
 		if (m_record != 0) {
 			Set<uint32_t>(m_records[m_area], 4, alive);
+			for (size_t i = 0; i < 6; ++i) {
+				Set(m_records[m_area], ParticleCounts::BoxOffsets[i],
+				    centre * static_cast<float>(i % 3 + 1) + (i < 3 ? -1.0f : 1.0f));
+			}
 			given = ParticleCounts::Take(Address(memory), [&](uint64_t vaddr) {
-				EXPECT_EQ(vaddr, m_record + 4);
-				return closed;
+				// The box is only asked for once the load of the count has opened the page.
+				EXPECT_TRUE(vaddr == m_record + 4 || vaddr == m_record + 0x2c);
+				return closed && vaddr == m_record + 4;
 			});
 		}
 		Set<uint32_t>(m_constants, 0x30, given);
@@ -645,6 +652,7 @@ public:
 		if (dispatched && slot != nullptr && slot->Read(copy.handed) && copy.handed.count == given) {
 			EXPECT_EQ(copy.handed.record, m_record);
 			copy.count = alive;
+			copy.box   = ParticleCounts::LoadBox(m_record);
 		} else {
 			copy = {};
 		}
@@ -653,13 +661,27 @@ public:
 			const auto landed = m_copies.front();
 			m_copies.pop_front();
 			if (landed.handed.record != 0) {
-				ParticleCounts::NoteCopy(*slot, landed.handed, landed.count);
+				ParticleCounts::NoteCopy(*slot, landed.handed, landed.count,
+				                         landed.handed.has_box ? &landed.box : nullptr);
 			}
 		}
 		alive += spawned;
 		alive -= std::min(dead, alive);
 		m_area ^= 1u;
 		SetRecord(capacity != 0 ? Address(m_records[m_area]) : 0);
+	}
+	// Something is attached to it, so the game reads its box too.
+	void Attach() {
+		Set<uint32_t>(definition, 0x80, 1);
+		Set<uint64_t>(memory, 0xb8, 5);
+	}
+	// The centre the game gets on the first axis. On the others it is twice and three times as far.
+	float Centre() {
+		const auto sum = ParticleCounts::BoxSum(Address(memory));
+		EXPECT_EQ(sum[1], 2 * sum[0]);
+		EXPECT_EQ(sum[2], 3 * sum[0]);
+		EXPECT_EQ(sum[3], sum[2]);
+		return sum[0] / 2;
 	}
 	// The game ends it and makes another one in the same memory. Copies stay on their way.
 	void Replace() {
@@ -671,11 +693,13 @@ public:
 	std::array<uint64_t, 0x1b0 / 8> memory {};
 	std::array<uint64_t, 0x228 / 8> definition {};
 	uint32_t                        alive = 0, given = 0;
+	float                           centre = 0; // Of the box in the record of this step.
 
 private:
 	struct Copy {
 		ParticleCounts::Handover handed;
 		uint32_t                 count = 0;
+		ParticleCounts::Box      box {};
 	};
 
 	void SetRecord(uint64_t record) {
@@ -810,6 +834,146 @@ TEST_F(ParticleCountsTest, WithoutCountsFromTheGpuItWaitsNowAndThen) {
 		EXPECT_LE(emitter.Read(), ParticleCounts::Ledger::MaxAge + 0u);
 	}
 	EXPECT_EQ(Waits(ParticleCounts::Overdue), 10u);
+}
+
+TEST_F(ParticleCountsTest, BoxesComeFromTheLastFinishedStep) {
+	for (const uint32_t lag: {0u, 1u, 3u}) {
+		ParticleCounts::Start(ParticleCounts::Mode::On);
+		ParticleCounts::g_gives_boxes = true;
+		Emitter emitter(lag);
+		emitter.Attach();
+		(void)emitter.Read();
+		emitter.Step(10, 4);
+		for (uint32_t step = 1; step < 100; ++step) {
+			emitter.centre = static_cast<float>(step);
+			ASSERT_GE(emitter.Read(), emitter.alive);
+			const auto behind = emitter.centre - emitter.Centre();
+			if (step == 1) {
+				ASSERT_EQ(behind, 0.0f) << "no box was known";
+			} else {
+				ASSERT_GE(behind, 1.0f) << step;
+				ASSERT_LE(behind, static_cast<float>(lag + 1)) << step;
+			}
+			emitter.Step(5, 5);
+		}
+		EXPECT_EQ(Waits(ParticleCounts::BoxCentre), 1u) << lag;
+		EXPECT_EQ(AllWaits(), 0u) << lag;
+	}
+}
+
+TEST_F(ParticleCountsTest, BoxesDoNotGetOld) {
+	ParticleCounts::g_gives_boxes = true;
+	Emitter emitter(0);
+	emitter.Attach();
+	(void)emitter.Read();
+	emitter.Step(10, 4);
+	for (uint32_t step = 1; step < 90; ++step) {
+		emitter.centre = static_cast<float>(step);
+		(void)emitter.Read();
+		ASSERT_LT(emitter.centre - emitter.Centre(), static_cast<float>(ParticleCounts::Ledger::MaxAge));
+		emitter.Step(1, 1, false); // Its counts and boxes never come back.
+	}
+	EXPECT_GE(Waits(ParticleCounts::BoxCentre), 10u);
+}
+
+TEST_F(ParticleCountsTest, AnotherEmitterDoesNotGetTheOldBox) {
+	ParticleCounts::g_gives_boxes = true;
+	Emitter emitter(2);
+	emitter.Attach();
+	emitter.centre = 100;
+	for (uint32_t i = 0; i < 10; ++i) {
+		(void)emitter.Read();
+		emitter.Step(5, 1);
+	}
+	emitter.Replace();
+	(void)emitter.Read();
+	emitter.Step(5, 0);
+	emitter.centre = 500;
+	for (uint32_t i = 0; i < 6; ++i) {
+		(void)emitter.Read();
+		EXPECT_EQ(emitter.Centre(), 500.0f) << i;
+		emitter.Step(1, 1);
+	}
+}
+
+TEST_F(ParticleCountsTest, CheckModeGivesTheRealBox) {
+	auto& stats = ParticleCounts::g_stats;
+	ParticleCounts::Start(ParticleCounts::Mode::Check);
+	ParticleCounts::g_gives_boxes = true;
+	const auto wrong              = stats.card_boxes_wrong.load();
+	stats.boxes = stats.card_boxes = stats.most_box_off = 0;
+	Emitter emitter(1);
+	emitter.Attach();
+	(void)emitter.Read();
+	emitter.Step(10, 4);
+	for (uint32_t step = 1; step < 50; ++step) {
+		emitter.centre = static_cast<float>(step);
+		EXPECT_EQ(emitter.Read(), emitter.alive);
+		EXPECT_EQ(emitter.Centre(), emitter.centre);
+		emitter.Step(5, 5);
+	}
+	EXPECT_EQ(stats.boxes.load(), 48u);
+	EXPECT_EQ(stats.card_boxes.load(), 48u);
+	EXPECT_EQ(stats.card_boxes_wrong.load(), wrong);
+	// Two steps behind, each by 1, 2 and 3 on the axes.
+	EXPECT_NEAR(static_cast<double>(stats.most_box_off.load()), 2000 * std::sqrt(14.0), 2.0);
+
+	ParticleCounts::Slot     slot;
+	ParticleCounts::Handover handed {.record = 64, .count = 1, .version = 2, .has_box = true};
+	const ParticleCounts::Box other {1};
+	ParticleCounts::NoteCopy(slot, handed, 1, &other);
+	EXPECT_EQ(stats.card_boxes_wrong.load(), wrong + 1);
+}
+
+// The game's own code around its load of the box, before and after it is replaced.
+TEST_F(ParticleCountsTest, HookGivesTheBoxInTheGamesCode) {
+	using Hook = Loader::ParticleCountHook;
+	constexpr uint64_t page = Hook::BoxOffset / PAGE * PAGE;
+	ASSERT_TRUE(VirtualMemory::AllocFixed(BASE + page, PAGE, VirtualMemory::Mode::ExecuteReadWrite));
+	auto* memory = reinterpret_cast<uint8_t*>(BASE);
+	auto* code   = memory + Hook::BoxOffset;
+	std::ranges::copy(Hook::Box, code);
+	EXPECT_TRUE(Hook::MatchesBox(memory));
+	code[20] ^= 1;
+	EXPECT_FALSE(Hook::MatchesBox(memory));
+	code[20] ^= 1;
+	// push rbx; push r14; sub rsp, 8; mov rbx, rdi; mov r14, rsi; mov rax, [rbx+0x30]
+	constexpr std::array<uint8_t, 17> begin {0x53, 0x41, 0x56, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89,
+	                                         0xfb, 0x49, 0x89, 0xf6, 0x48, 0x8b, 0x43, 0x30};
+	// vmovups [r14], xmm1; mov [r14+0x10], rax; add rsp, 8; pop r14; pop rbx; ret
+	constexpr std::array<uint8_t, 17> end {0xc4, 0xc1, 0x78, 0x11, 0x0e, 0x49, 0x89, 0x46, 0x10,
+	                                       0x48, 0x83, 0xc4, 0x08, 0x41, 0x5e, 0x5b, 0xc3};
+	std::ranges::copy(begin, code - begin.size());
+	std::ranges::copy(end, code + Hook::Box.size());
+	struct Result {
+		std::array<float, 4> sum {};
+		uint64_t             definition = 0;
+	};
+	const auto run = reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, Result*)>(code - begin.size());
+
+	Emitter emitter(0);
+	emitter.Attach();
+	(void)emitter.Read();
+	emitter.Step(10, 4);
+	const auto expect = [&](float centre) {
+		Result result;
+		run(Emitter::Address(emitter.memory), &result);
+		EXPECT_EQ(result.sum, (std::array {2 * centre, 4 * centre, 6 * centre, 6 * centre}));
+		EXPECT_EQ(result.definition, Emitter::Address(emitter.definition));
+	};
+	EXPECT_TRUE(VirtualMemory::FlushInstructionCache(BASE + page, PAGE));
+	emitter.centre = 7;
+	(void)emitter.Read();
+	expect(7);
+	Hook::InstallBox(memory);
+	EXPECT_TRUE(VirtualMemory::FlushInstructionCache(BASE + page, PAGE));
+	(void)emitter.Read(false); // An open page has the real box, which is kept.
+	expect(7);
+	emitter.Step(5, 5);
+	emitter.centre = 9;
+	(void)emitter.Read();
+	expect(7);
+	EXPECT_TRUE(VirtualMemory::Free(BASE + page, PAGE));
 }
 
 TEST_F(ParticleCountsTest, CheckModeGivesTheRealCount) {

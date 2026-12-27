@@ -58,6 +58,7 @@ public:
 		uint64_t used = 0, overtaken = 0, unread = 0, other_program = 0, other_inputs = 0,
 		         changed = 0, gpu_written = 0, other_heap = 0, wrong = 0;
 		uint64_t used_heaps = 0; // Of the used ones.
+		uint64_t used_close = 0; // Of the used ones, those of read_close.
 		uint64_t read_here  = 0; // Stages read by ReadHere.
 		uint64_t assumed_words = 0, assumed_wrongly = 0; // Checked on the GPU thread, and stages given up for one.
 		uint64_t words = 0, words_held = 0, compare_ns = 0; // Compared, and not because of a stamp.
@@ -65,11 +66,35 @@ public:
 		// Helper, by stage: read, and why not.
 		uint64_t read = 0, passed = 0, no_program = 0, no_registers = 0, skipped = 0, gave_up = 0,
 		         failed_checks = 0, no_room = 0;
+		uint64_t read_close = 0; // Of read, those just in front of the GPU thread that only the helper can read.
 		uint64_t lists = 0, cut_lists = 0, resumed = 0, busy_ns = 0;
 		// Of the above, those of lists of other queues than 0.
 		uint64_t compute_overtaken = 0, compute_unread = 0, compute_lists = 0, compute_cut_lists = 0,
 		         compute_busy_ns = 0;
 		std::array<uint64_t, 7> cuts {}; // By Cut.
+	};
+
+	// Why the GPU thread had to do a stage itself.
+	enum class Why : uint8_t {
+		Unknown,    // Nothing was noted, as for a list left early or registers not known.
+		Passed,     // Too close to the GPU thread when the helper came to it.
+		Skipped,    // The shader has too many misses.
+		GaveUp,     // The helper could not read it.
+		NoRoom,
+		NoProgram,  // The shader is not known yet.
+		Lost,       // Another thread took the result, and the draw could not use it.
+		Overtaken,  // The helper had not come to it.
+		OtherProgram, OtherInputs, Changed, GpuWritten, OtherHeap,
+		Reasons,
+	};
+	// The stages of one shader that the GPU thread did itself.
+	struct Unserved {
+		uint64_t   base = 0, hash = 0;
+		ShaderType stage           = ShaderType::Unknown;
+		bool       uses_image_heap = false;
+		uint32_t   misses = 0, own_misses = 0; // Of the helper's results and the other threads', as of now.
+		uint64_t   total  = 0;
+		std::array<uint64_t, static_cast<size_t>(Why::Reasons)> by {}; // By Why.
 	};
 
 	static constexpr uint32_t QueueCount = 57;
@@ -85,6 +110,7 @@ public:
 	struct Place {
 		List*           list   = nullptr;
 		const uint32_t* packet = nullptr;
+		uint32_t        number = 0; // Of the packet in the list, from 1 on.
 	};
 	struct Range {
 		uint64_t address = 0;
@@ -192,6 +218,8 @@ public:
 	[[nodiscard]] bool Checks() const { return m_check; }
 	// GPU thread: the counts since the last call.
 	Counts TakeCounts();
+	// GPU thread: the shaders of the stages it did itself since the last call, those with most first.
+	std::vector<Unserved> TakeUnserved();
 	// GPU thread, while no other thread takes results: adds the counts of one that did.
 	void   AddCounts(Taker& taker);
 	void   DumpDiagStats(FILE* out, double seconds);
@@ -224,8 +252,14 @@ private:
 	struct Helper;
 	// Lists, CutLists and BusyNs are those of queue 0 only.
 	enum HelperCount { Read, Passed, NoProgram, NoRegisters, Skipped, GaveUp, FailedChecks, NoRoom,
-	                   Lists, CutLists, Resumed, BusyNs, ComputeLists, ComputeCutLists, ComputeBusyNs,
+	                   ReadClose, Lists, CutLists, Resumed, BusyNs, ComputeLists, ComputeCutLists, ComputeBusyNs,
 	                   HelperCounts };
+	// Where a stage is that the helper comes to in a list the GPU thread is working on.
+	enum class Near {
+		No,
+		Lead, // Left to the other threads, unless only the helper can read it.
+		Gone, // The GPU thread would come first.
+	};
 	// Why the helper left a list before its end.
 	enum class Cut { Done, Limit, Unmapped, Packet, RegisterList, Branch, Failed };
 
@@ -248,11 +282,15 @@ private:
 	                   uint32_t depth, const std::stop_token& stop);
 	void    ReadStage(List& list, const Registers& registers, const uint32_t* packet,
 	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
-	                  const SrtRuntime& dispatch);
+	                  const SrtRuntime& dispatch, Near near_gpu);
 	bool    Materialize(Log& log, Result& result, const SrtRuntime& dispatch);
 	bool    AcquireHeaps(Result& result, const ResourcePlan& plan, const SrtRuntime& runtime);
 	Shader* FindShader(uint64_t base, bool insert);
 	void    PrefetchAfter(uint32_t slot) const;
+	// Any thread: leaves word of why a stage has no result, for the GPU thread to count if it looks.
+	void    Note(uint64_t key, Why why);
+	// GPU thread.
+	void    CountUnserved(const ResourcePlan& plan, uint64_t shader_base, Why why);
 	// Takes over the free or finished slot for a new result; ResultSlots when there is none.
 	uint32_t Claim(uint64_t key);
 	void    Count(HelperCount what, uint64_t amount = 1) {
@@ -269,6 +307,9 @@ private:
 	std::unique_ptr<Result[]>                m_results;
 	// Where the helper put the result after this one; a hint for the prefetch only.
 	std::unique_ptr<std::atomic<uint32_t>[]> m_next;
+	// Keys of stages without a result, with a Why in the low bits. Later ones replace earlier ones.
+	std::unique_ptr<std::atomic<uint64_t>[]> m_notes;
+	std::unordered_map<uint64_t, Unserved>   m_unserved; // GPU thread, by base address.
 
 	// Written by the GPU thread, under the lock and only if it is free; read by the helpers.
 	std::mutex            m_heap_mutex;

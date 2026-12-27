@@ -240,6 +240,7 @@ TableReadAhead::Counts Await(TableReadAhead& ahead, uint64_t lists = 1) {
 		sum.no_registers += counts.no_registers;
 		sum.skipped += counts.skipped;
 		sum.no_room += counts.no_room;
+		sum.read_close += counts.read_close;
 	}
 	return sum;
 }
@@ -1194,6 +1195,146 @@ void TestLead() {
 	ahead.End(true);
 }
 
+// Indirect dispatches just in front of the GPU thread have a result all the same, as no other thread can
+// read them. One it is at or comes to next has none, nor one it only noted if it records right before it.
+void TestReadClose() {
+	const char* setting = std::getenv("KYTY_READ_AHEAD_CLOSE");
+	if (setting != nullptr && setting[0] == '0') {
+		return;
+	}
+	constexpr uint32_t Noted = 4; // Packets the GPU thread has read when the helper comes to the list.
+	// recorded: it has begun to record the second of them.
+	for (const bool recorded: {false, true}) {
+		Guest::Reset();
+		StoreTables();
+		const auto     plan = TablePlan(ShaderType::Compute);
+		TableReadAhead ahead(TestMemory, false);
+		Learn(ahead, plan, ShaderA);
+		Commands first {OtherAt + 0x1000};
+		first.Compute(ShaderA, Slow);
+		first.Dispatch();
+		Guest::hold = true;
+		(void)ahead.Submit(0, first.Store());
+		while (Guest::slow_reads == 0) std::this_thread::yield();
+		Commands commands {ListAt};
+		for (uint32_t i = 0; i < Total; ++i) {
+			commands.Compute(ShaderA, Table(i));
+			commands.work.push_back(reinterpret_cast<const uint32_t*>(commands.base) + commands.words.size());
+			commands.Packet(Pm4::IT_DISPATCH_INDIRECT,
+			                {static_cast<uint32_t>(OtherAt), static_cast<uint32_t>(OtherAt >> 32u), 1u});
+		}
+		const auto list = ahead.Submit(0, commands.Store());
+		ahead.Begin(list.get());
+		std::array<TableReadAhead::Place, Noted> places;
+		for (uint32_t i = 0; i < Noted; ++i) {
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_INDIRECT);
+			places[i] = ahead.Here();
+			Check(places[i].number == i + 1u, "a packet has the wrong number");
+		}
+		if (recorded) ahead.GoTo(places[1]);
+		const uint32_t gone = recorded ? 3u : 1u;
+		Guest::hold         = false;
+		const auto counts   = Await(ahead, 2);
+		Check(counts.passed == gone && counts.read == Total - gone && counts.read_close == Noted + 4u - gone,
+		      "the helper did not read what only it can, or what comes too late");
+		const auto take = [&](uint32_t index) {
+			const std::array user_data {static_cast<uint32_t>(Table(index)), static_cast<uint32_t>(Table(index) >> 32u)};
+			auto             runtime      = DirectRuntime(user_data, ShaderA);
+			runtime.indirect_args_address = OtherAt;
+			Taken      taken;
+			const bool used = ahead.Take(plan, runtime, taken.resources, taken.specialization);
+			return used && SameAsDirect(plan, ShaderA, Table(index), taken);
+		};
+		for (uint32_t i = 0; i < Total; ++i) {
+			if (i < Noted) {
+				ahead.GoTo(places[i]);
+			} else {
+				ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_INDIRECT);
+			}
+			// A table that changed is noticed as anywhere else.
+			if (i == Noted) Guest::Write(Table(i) + 8u, std::array {0x99u});
+			Check(take(i) == (i >= gone && i != Noted), "a result close to the GPU thread was wrongly used or not");
+		}
+		ahead.End(true);
+		Check(ahead.TakeCounts().used_close == Noted + 4u - gone - 1u, "the close results used were not counted");
+		const auto unserved = ahead.TakeUnserved();
+		using Why           = TableReadAhead::Why;
+		Check(unserved.size() == 1u && unserved[0].base == ShaderA && unserved[0].total == gone + 1u &&
+		          unserved[0].by[static_cast<size_t>(Why::Passed)] == gone &&
+		          unserved[0].by[static_cast<size_t>(Why::Changed)] == 1u,
+		      "the stages left alone were not counted for their shader");
+	}
+}
+
+// Every stage the GPU thread does itself is counted for its shader, with the reason.
+void TestUnserved() {
+	using Why = TableReadAhead::Why;
+	Guest::Reset();
+	StoreTables();
+	const auto     plan = TablePlan(ShaderType::Compute);
+	TableReadAhead ahead(TestMemory, false);
+	Learn(ahead, plan, ShaderA);
+	constexpr uint32_t Count = 64;
+	Commands           commands {ListAt};
+	for (uint32_t i = 0; i < Count; ++i) {
+		commands.Compute(ShaderA, Table(i));
+		commands.Dispatch();
+	}
+	commands.Compute(ShaderB, Table(0)); // Nobody told the helper about this one.
+	commands.Dispatch();
+	const auto stored = commands.Store();
+	const auto round  = [&](bool gpu_written) {
+		const auto list   = ahead.Submit(0, stored);
+		const auto counts = Await(ahead);
+		ahead.Begin(list.get());
+		Taken taken;
+		for (uint32_t i = 0; i <= Count; ++i) {
+			Guest::gpu_written = gpu_written ? Table(i % Count) : 0u;
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
+			(void)Take(ahead, plan, i < Count ? ShaderA : ShaderB, Table(i % Count), taken);
+		}
+		ahead.End(true);
+		return counts;
+	};
+	const auto by = [](const TableReadAhead::Unserved& shader, Why why) { return shader.by[static_cast<size_t>(why)]; };
+	round(true);
+	auto unserved = ahead.TakeUnserved();
+	Check(unserved.size() == 2u && unserved[0].base == ShaderA && unserved[0].stage == ShaderType::Compute &&
+	          unserved[0].total == Count && by(unserved[0], Why::GpuWritten) == Count && unserved[0].misses == 32u,
+	      "GPU-written tables were not counted for their shader");
+	Check(unserved[1].base == ShaderB && unserved[1].total == 1u && by(unserved[1], Why::NoProgram) == 1u,
+	      "a shader the helper does not know was not counted");
+	const auto counts = round(true);
+	unserved          = ahead.TakeUnserved();
+	Check(counts.skipped != 0u && by(unserved[0], Why::Skipped) == counts.skipped &&
+	          by(unserved[0], Why::GpuWritten) == counts.read && unserved[0].total == Count,
+	      "stages skipped for their misses were not counted");
+	Check(ahead.TakeUnserved().empty(), "the stages were counted twice");
+
+	// A result that another thread took for a draw that then could not use it.
+	Guest::gpu_written = 0;
+	TableReadAhead second(TestMemory, false);
+	Learn(second, plan, ShaderA);
+	const auto list = second.Submit(0, stored);
+	Await(second);
+	second.Begin(list.get());
+	second.NextPacket(commands.work[0], Pm4::IT_DISPATCH_DIRECT);
+	const std::array user_data {static_cast<uint32_t>(Table(0)), static_cast<uint32_t>(Table(0) >> 32u)};
+	constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+	auto runtime             = DirectRuntime(user_data, ShaderA);
+	runtime.workgroup_counts = groups;
+	TableReadAhead::Taker  taker;
+	TableReadAhead::Origin read;
+	Taken                  taken;
+	Check(second.TakeAhead(second.Here(), taker, plan, runtime, taken.resources, taken.specialization, read) &&
+	          !Take(second, plan, ShaderA, Table(0), taken),
+	      "a result was not taken once");
+	second.End(true);
+	unserved = second.TakeUnserved();
+	Check(unserved.size() == 1u && unserved[0].total == 1u && by(unserved[0], Why::Lost) == 1u,
+	      "a result lost by another thread was not counted");
+}
+
 // While the helper of queue 0 is busy with a long list, those of the other queues are read, unless one
 // helper reads all.
 void TestOwnHelpers() {
@@ -1590,6 +1731,8 @@ int main() {
 	for (const bool beside: {false, true}) TestResume(beside);
 	TestHostRegisterList();
 	TestLead();
+	TestReadClose();
+	TestUnserved();
 	TestOwnHelpers();
 	TestHelpersShareRoom();
 	TestTakenAhead();

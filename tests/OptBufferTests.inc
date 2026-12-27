@@ -182,6 +182,7 @@
             "buffer lookup release failed");
     std::printf("[gpu]     %-32s ok\n", name);
     CheckFrontCopyStores();
+    CheckKnownWrites();
   }
 
   // Stores the emulator makes itself keep only their own bytes from being uploaded ahead of the
@@ -317,6 +318,216 @@
       scheduler.Finish();
     });
     g_front_copies = saved;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(physical, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A written range is noted once per tick, until something takes from what was noted. Also: copies of
+  // finished writes are not held up by the submissions of others, and a submission that CountWork makes
+  // on its own does not end the time for which uploads of memory read by address were looked for.
+  void CheckKnownWrites() {
+    constexpr const char *name = "KnownWrites";
+    constexpr uint64_t base = 0x0000000207b00000ull;
+    constexpr uint64_t size = 0x100000, block = 0x8000;
+    if (m_transfer_queue == nullptr) {
+      std::printf("[gpu]     %-32s skipped: no transfer queue\n", name);
+      return;
+    }
+    const auto saved = g_dedup_written;
+    int64_t physical = -1;
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &physical) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, physical, 0x10000) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      const auto fill = [&](uint64_t address, u32 value) {
+        auto &buffer = cache.GetBuffer(cache.FindBuffer(address, sizeof(value)));
+        buffer.Fill(buffer.Offset(address), sizeof(value), value);
+      };
+      // Binds the whole block as written, and returns whether it did not have to be noted again.
+      const auto bind = [&](uint64_t address) {
+        const auto before = cache.KnownWrites();
+        (void)cache.ObtainBuffer(address, block, true);
+        return cache.KnownWrites() != before;
+      };
+      const auto tell_images = [&](uint64_t address) {
+        const auto before = cache.KnownImageWrites();
+        cache.NoteWriteToImages(address, block);
+        return cache.KnownImageWrites() != before;
+      };
+      const auto word = [&](uint64_t address) {
+        u32 value = 0;
+        LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+        return value;
+      };
+
+      for (const int mode : {0, 1, 2}) {
+        g_dedup_written = mode;
+        const auto slot = [&](u32 index) { return base + (mode * 8u + index) * block; };
+        for (u32 index = 0; index < 6; ++index) (void)cache.FindBuffer(slot(index), block);
+        if (mode == 0) {
+          Require(name, "turned off", !bind(slot(0)) && !bind(slot(0)) && !tell_images(slot(0)) &&
+                      !tell_images(slot(0)), "a write was left out although that is turned off");
+          continue;
+        }
+
+        // Within a tick once, also in later packets.
+        scheduler.Finish();
+        const bool first = bind(slot(0)), second = bind(slot(0));
+        cache.StampGpuWrites();
+        const bool third = bind(slot(0));
+        fill(slot(0), 10);
+        cache.StampGpuWrites();
+        Require(name, "noted once", !first && second && third, "wrong binds were noted");
+        Require(name, "still pending", cache.HasGpuDirtyBytes(slot(0), block) &&
+                    cache.HasUnfinishedWrites(slot(0), block), "a repeated write is not pending");
+        scheduler.Finish();
+        Require(name, "next tick", !bind(slot(0)), "a note outlived its tick");
+
+        // The work is submitted while the draw of a repeated write is prepared: it belongs to the next tick.
+        cache.StampGpuWrites();
+        scheduler.Finish();
+        (void)bind(slot(1));
+        cache.StampGpuWrites();
+        const auto noted = scheduler.CurrentTick();
+        Require(name, "repeated before a submission", bind(slot(1)), "the write was noted again");
+        scheduler.Flush();
+        fill(slot(1), 20);
+        cache.StampGpuWrites();
+        scheduler.WaitFinished(noted);
+        Require(name, "write of the next tick", cache.HasUnfinishedWrites(slot(1), block),
+                "a repeated write counts as finished with the submission before it");
+        cache.ReadMemory(slot(1), sizeof(u32));
+        Require(name, "value of the next tick", word(slot(1)) == 20, "a readback lost a repeated write");
+
+        // Reading back other, finished bytes takes from what was noted, without a submission.
+        (void)bind(slot(3));
+        fill(slot(3), 30);
+        cache.StampGpuWrites();
+        scheduler.Finish();
+        (void)bind(slot(2));
+        const bool known = bind(slot(2));
+        const auto tick = scheduler.CurrentTick();
+        cache.ReadMemory(slot(3), sizeof(u32));
+        Require(name, "reset by a readback", known && scheduler.CurrentTick() == tick && word(slot(3)) == 30 &&
+                    !bind(slot(2)) && bind(slot(2)), "a readback did not have the writes noted again");
+
+        // Metadata that was found free of clear keys is not once it is written again.
+        cache.MarkColorMetadataChecked(slot(2), block, 1);
+        (void)bind(slot(2));
+        Require(name, "checked metadata", !cache.IsColorMetadataChecked(slot(2), block, 1),
+                "a repeated write left checked metadata as it was");
+
+        // A store of the CPU beside the GPU's word, then the GPU again.
+        fill(slot(2), 40);
+        cache.StampGpuWrites();
+        Require(name, "guest store", context.InvalidateMemory(slot(2) + 8, sizeof(u32)), "not mapped");
+        const u32 stored = 41;
+        std::memcpy(reinterpret_cast<void *>(slot(2) + 8), &stored, sizeof(stored));
+        Require(name, "reset by a store", !bind(slot(2)), "a store did not have the write noted again");
+        fill(slot(2), 42);
+        cache.StampGpuWrites();
+        cache.ReadMemory(slot(2), block);
+        Require(name, "store and write", word(slot(2)) == 42 && word(slot(2) + 8) == stored,
+                "a store or the write after it was lost");
+
+        // Images: none over the range, then one that is registered, which hears of every write.
+        Require(name, "no image", !tell_images(slot(4)) && tell_images(slot(4)),
+                "a range without images was looked up again, or never");
+        auto desc = MakeLinearDesc(slot(4), 0x4000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+        const auto image = textures.FindImage(desc);
+        for (u32 round = 0; round < 2; ++round) {
+          (void)textures.FindTexture(image, desc);
+          textures.UpdateImage(image);
+          const bool loaded = !TextureCacheTestAccess::IsBufferModified(textures, image);
+          Require(name, "new image", loaded && !tell_images(slot(4)) &&
+                      TextureCacheTestAccess::IsBufferModified(textures, image),
+                  "an image did not hear of a repeated write");
+        }
+        // The same for the fill of a depth surface's metadata.
+        (void)tell_images(slot(5));
+        (void)textures.NoteMetaFill(slot(5), block, 0, false);
+        Require(name, "noted fill", textures.MayOverlapMetaFills(slot(5), block) && !tell_images(slot(5)) &&
+                    !textures.MayOverlapMetaFills(slot(5), block), "a repeated write left a fill as it was");
+        Require(name, "nothing missing", cache.WrongKnownWrites() == 0, "the check found a write missing");
+      }
+      g_dedup_written = saved;
+
+      // The submission of a copy whose write is not finished takes long. One of finished bytes passes it.
+      const char *thread = std::getenv("KYTY_TRANSFER_THREAD");
+      if (m_ready_transfer_queue != nullptr && (thread == nullptr || std::atoi(thread) != 0)) {
+        constexpr uint64_t ready = base + 24 * block, late = base + 25 * block;
+        bool passed = false;
+        for (u32 round = 0; round < 5 && !passed; ++round) {
+          const auto ready_id = cache.FindBuffer(ready, block), late_id = cache.FindBuffer(late, block);
+          (void)bind(ready);
+          fill(ready, 50 + round);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+          const auto done = scheduler.CurrentTick() - 1;
+          (void)bind(late);
+          fill(late, 60 + round);
+          cache.StampGpuWrites();
+          TransferSubmits::s_delay_us = 200000;
+          auto *slow = BufferCacheTestAccess::StartTransfer(cache, late_id, late, scheduler.CurrentTick());
+          std::this_thread::sleep_for(std::chrono::milliseconds(20)); // Its thread is in the delay now.
+          TransferSubmits::s_delay_us = 0;
+          scheduler.Flush();
+          auto *fast = BufferCacheTestAccess::StartTransfer(cache, ready_id, ready, done);
+          Require(name, "copies", slow != nullptr && fast != nullptr, "a copy did not start");
+          BufferCacheTestAccess::FinishTransfer(cache, *fast);
+          passed = !BufferCacheTestAccess::HasLanded(cache, *slow);
+          Require(name, "finished copy", word(ready) == 50 + round, "the copy of finished bytes was stale");
+          BufferCacheTestAccess::FinishTransfer(cache, *slow);
+          Require(name, "late copy", BufferCacheTestAccess::FirstCopiedWord(*slow) == 60 + round,
+                  "the copy that was submitted late was stale");
+        }
+        Require(name, "finished copy first", passed,
+                "a copy of finished bytes waited for the submission of another");
+      }
+
+      // Outside of a render pass, 17 draws are enough for an idle card. DrawTick goes on, BdaTick does not,
+      // until a submission of another cause.
+      const char *early = std::getenv("KYTY_EARLY_SUBMIT");
+      if (early == nullptr || early[0] != '0') {
+        scheduler.Finish();
+        const auto tick = scheduler.CurrentTick();
+        for (u32 work = 0; work < 100 && scheduler.CurrentTick() == tick; ++work) scheduler.CountWork();
+        if (scheduler.CurrentTick() != tick) { // Not with KYTY_COALESCE_SUBMIT.
+          Require(name, "idle submission", scheduler.BdaTick() == tick && scheduler.DrawTick() == tick + 1,
+                  "an idle submission ended the wrong window");
+          scheduler.Flush();
+          Require(name, "other submission", scheduler.BdaTick() == scheduler.CurrentTick(),
+                  "a submission of another cause kept the window");
+        }
+      }
+
+      for (uint64_t address = base; address < base + size; address += block) {
+        if (cache.HasGpuDirtyBytes(address, block)) cache.ReadMemory(address, block);
+      }
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    TransferSubmits::s_delay_us = 0;
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
     Require(name, "release",

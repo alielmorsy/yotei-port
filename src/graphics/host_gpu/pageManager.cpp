@@ -62,15 +62,18 @@ public:
 			return;
 		}
 		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::PageLock);
-		while (m_lock.test_and_set(std::memory_order_acquire)) {
+		do {
+			// Wait on reads, so the holder's cache line is not written until the lock is free.
+			while (m_lock.test(std::memory_order_relaxed)) {
 #if defined(__x86_64__) || defined(_M_X64)
-			_mm_pause();
+				_mm_pause();
 #elif defined(_M_ARM64)
-			__yield();
+				__yield();
 #elif defined(__aarch64__)
-			asm volatile("yield");
+				asm volatile("yield");
 #endif
-		}
+			}
+		} while (m_lock.test_and_set(std::memory_order_acquire));
 	}
 	~SpinGuard() { m_lock.clear(std::memory_order_release); }
 	KYTY_CLASS_NO_COPY(SpinGuard);

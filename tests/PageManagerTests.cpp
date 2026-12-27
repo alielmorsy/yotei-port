@@ -920,6 +920,42 @@ void TestConcurrentSharedWatchers() {
   Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
 }
 
+// Without phases, so the threads keep meeting at the locks of the region.
+void TestContendedRegionLocks() {
+  constexpr size_t worker_count = 8;
+  PageManager manager;
+  // The last page is shared by all; each worker has one more of its own.
+  auto *memory = Allocate(TRACKER_PAGE_SIZE * (worker_count + 1));
+  const auto address = reinterpret_cast<uint64_t>(memory);
+  const auto shared = address + worker_count * TRACKER_PAGE_SIZE;
+  std::barrier start(worker_count);
+  std::vector<std::jthread> workers;
+  for (size_t i = 0; i < worker_count; i++) {
+    workers.emplace_back([&, i] {
+      const auto own = address + i * TRACKER_PAGE_SIZE;
+      start.arrive_and_wait();
+      for (size_t round = 0; round < 1000; round++) {
+        manager.UpdatePageWatchers<true>(own, TRACKER_PAGE_SIZE);
+        manager.UpdatePageWatchers<true>(shared, TRACKER_PAGE_SIZE);
+        Check(Protection(memory + i * TRACKER_PAGE_SIZE) == PAGE_READONLY &&
+                  Protection(memory + worker_count * TRACKER_PAGE_SIZE) ==
+                      PAGE_READONLY,
+              "a watched page was open to writes under contention");
+        manager.UpdatePageWatchers<false>(shared, TRACKER_PAGE_SIZE);
+        manager.UpdatePageWatchers<false>(own, TRACKER_PAGE_SIZE);
+      }
+    });
+  }
+  for (auto &worker : workers) {
+    worker.join();
+  }
+  for (size_t i = 0; i <= worker_count; i++) {
+    Check(Protection(memory + i * TRACKER_PAGE_SIZE) == PAGE_READWRITE,
+          "contended watchers failed to restore writes");
+  }
+  Check(VirtualFree(memory, 0, MEM_RELEASE) != 0, "VirtualFree failed");
+}
+
 [[noreturn]] void RunDeathCase(const char *name) {
   PageManager manager;
   constexpr auto page_size = TRACKER_PAGE_SIZE;
@@ -1052,6 +1088,7 @@ int main(int argc, char **argv) {
   TestRegionEndpointBatching();
   TestReadWriteWatcherInteractions();
   TestConcurrentSharedWatchers();
+  TestContendedRegionLocks();
   TestLateCloses();
   TestFatalPaths();
   std::puts("PageManagerTests: all cases passed");

@@ -445,6 +445,37 @@ void ForEachInBackground(size_t count, const std::stop_token& stop, const Job& j
 // The file of UsedPipelines: 64-bit words. The first names the format; SessionMark begins a session,
 // BakedMark says that the driver cache has every pipeline, and any other is the id of a pipeline.
 constexpr uint64_t UsesFormat = 0x31'73'65'73'75ull, SessionMark = 0, BakedMark = 1;
+// The file of PipelineCache::m_awaited: this word, then the ids.
+constexpr uint64_t AwaitedFormat = 0x31'74'69'61'77'61ull;
+
+// KYTY_AWAITED_PIPELINES=0 neither notes nor prefers the pipelines that the game was paused for.
+bool PrefersAwaited() {
+	const char* env = std::getenv("KYTY_AWAITED_PIPELINES");
+	return env == nullptr || std::strcmp(env, "0") != 0;
+}
+
+std::vector<uint64_t> ReadWords(const std::filesystem::path& path) {
+	std::vector<uint8_t> bytes;
+	(void)ReadBytes(path, bytes);
+	std::vector<uint64_t> words(bytes.size() / sizeof(uint64_t));
+	std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint64_t));
+	return words;
+}
+
+// Replaces the whole file or leaves it as it was, and then returns false.
+bool WriteWords(const std::filesystem::path& path, std::span<const uint64_t> words) {
+	const auto      temp_path = WithSuffix(path, ".tmp");
+	const auto      bytes     = static_cast<uint32_t>(words.size_bytes());
+	uint32_t        written   = 0;
+	std::error_code error;
+	Common::File    file;
+	if (file.Create(temp_path)) {
+		file.Write(words.data(), bytes, &written);
+		file.Close();
+	}
+	if (written == bytes) std::filesystem::rename(temp_path, path, error);
+	return written == bytes && !error;
+}
 
 constexpr auto RenewalSaveInterval = std::chrono::minutes {15}; // It is gigabytes.
 
@@ -665,12 +696,18 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		WriteUses(uses_path);
 		for (const auto& session: m_uses.sessions) used.insert(session.begin(), session.end());
 	}
+	std::unordered_set<uint64_t> awaited;
+	if (!path.empty()) {
+		ReadAwaited(WithSuffix(path, ".awaited"));
+		awaited.insert(m_awaited.begin(), m_awaited.end());
+	}
 	struct Job {
 		const GraphicsPipelineKey*         key = nullptr; // Null for a compute pipeline.
 		std::array<const ShaderModule*, 4> stages {};
 		Pipeline*                          kept  = nullptr; // Null for one that goes again.
 		bool                               fresh = false; // Not in the driver cache, as far as known.
 		bool                               made  = false;
+		bool                               awaited = false; // The game was paused for one like it.
 	};
 	const std::unordered_set<const GraphicsPipelineKey*> listed(listed_pipelines.begin(),
 	                                                            listed_pipelines.end());
@@ -681,7 +718,14 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		job.fresh = listed.contains(key) || std::ranges::any_of(stages, [&](const ShaderModule* stage) {
 			            return stage != nullptr && m_new_modules.contains(stage->id);
 		            });
-		if (!m_on_demand || used.contains(id)) {
+		if (!awaited.empty()) {
+			std::array<uint64_t, 4> shaders {};
+			for (size_t i = 0; i < stages.size(); i++) {
+				if (stages[i] != nullptr) shaders[i] = stages[i]->info.shader_hash;
+			}
+			job.awaited = awaited.contains(ShadersId(shaders));
+		}
+		if (!m_on_demand || job.awaited || used.contains(id)) {
 			job.kept = key != nullptr ? &m_graphics_pipelines[*key] : &m_compute_pipelines[id];
 		}
 		(job.kept != nullptr || job.fresh || bake ? jobs : others).push_back(job);
@@ -698,6 +742,12 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			m_known_compute.insert(module->id);
 			add(nullptr, {module});
 		}
+	}
+	const auto first_others = std::ranges::stable_partition(jobs, &Job::awaited).begin();
+	if (!awaited.empty()) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader cache: {} pipelines come first, as the game was paused for {} like them\n",
+		    first_others - jobs.begin(), awaited.size()));
 	}
 	std::atomic_uint32_t missed = 0;
 	const auto           run    = [&] {
@@ -1755,10 +1805,7 @@ PipelineCache::FindStages(const GraphicsPipelineKey& key, const ModuleMap& modul
 }
 
 void PipelineCache::ReadUses(const std::filesystem::path& path) {
-	std::vector<uint8_t> bytes;
-	(void)ReadBytes(path, bytes);
-	std::vector<uint64_t> words(bytes.size() / sizeof(uint64_t));
-	std::memcpy(words.data(), bytes.data(), words.size() * sizeof(uint64_t));
+	const auto words = ReadWords(path);
 	m_uses.sessions.clear();
 	m_uses.baked = false;
 	if (words.empty() || words[0] != UsesFormat) {
@@ -1778,6 +1825,47 @@ void PipelineCache::ReadUses(const std::filesystem::path& path) {
 	m_uses.sessions.erase(m_uses.sessions.begin(), m_uses.sessions.begin() + static_cast<ptrdiff_t>(old));
 }
 
+uint64_t PipelineCache::ShadersId(const std::array<uint64_t, 4>& shaders) {
+	return XXH3_64bits(shaders.data(), sizeof(shaders));
+}
+
+void PipelineCache::ReadAwaited(const std::filesystem::path& path) {
+	m_store.Flush(); // Its jobs may still add to them.
+	m_awaited.clear();
+	const auto words = ReadWords(path);
+	if (!PrefersAwaited() || words.empty() || words[0] != AwaitedFormat) {
+		return;
+	}
+	const auto ids = std::span(words).subspan(1);
+	const auto kept = ids.last(std::min(ids.size(), MaxAwaited));
+	m_awaited.assign(kept.begin(), kept.end());
+}
+
+void PipelineCache::NoteStall(const Pipeline& pipeline, uint64_t ns) {
+	std::string shaders;
+	for (const auto hash: pipeline.shaders) {
+		if (hash != 0) shaders += fmt::format(" 0x{:016x}", hash);
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader stall: the game was paused while {:.0f} ms were waited for a pipeline of {} words that {}, "
+	    "shaders{}\n",
+	    static_cast<double>(ns) / 1e6, pipeline.words,
+	    pipeline.loading ? "the driver cache lacked" : "was new", shaders));
+	if (m_shader_store_path.empty() || !PrefersAwaited()) {
+		return;
+	}
+	m_store.Post([this, id = ShadersId(pipeline.shaders)] {
+		// To the end, so that the oldest go first.
+		const bool known = std::erase(m_awaited, id) != 0;
+		m_awaited.push_back(id);
+		if (known) return; // The file has it; the order there is not worth a write.
+		if (m_awaited.size() > MaxAwaited) m_awaited.erase(m_awaited.begin());
+		std::vector<uint64_t> words {AwaitedFormat};
+		words.insert(words.end(), m_awaited.begin(), m_awaited.end());
+		(void)WriteWords(WithSuffix(m_shader_store_path, ".awaited"), words);
+	});
+}
+
 void PipelineCache::NoteBaked() {
 	if (!m_uses.file.IsInvalid()) m_uses.file.Write(&BakedMark, sizeof(BakedMark));
 }
@@ -1791,20 +1879,11 @@ void PipelineCache::WriteUses(const std::filesystem::path& path) {
 	}
 	words.push_back(SessionMark); // Of this session.
 	m_uses.file.Close();
-	const auto      temp_path = WithSuffix(path, ".tmp");
-	const auto      bytes     = static_cast<uint32_t>(words.size() * sizeof(uint64_t));
-	uint32_t        written   = 0;
-	std::error_code error;
-	Common::File    file;
-	if (file.Create(temp_path)) {
-		file.Write(words.data(), bytes, &written);
-		file.Close();
-	}
-	if (written == bytes) std::filesystem::rename(temp_path, path, error);
-	if (written != bytes || error) {
+	if (!WriteWords(path, words)) {
+		std::error_code error;
 		std::filesystem::remove(path, error); // It could say that everything is baked.
 	} else if (m_uses.file.Open(path, Common::File::Mode::ReadWrite)) {
-		m_uses.file.Seek(bytes);
+		m_uses.file.Seek(words.size() * sizeof(uint64_t));
 	}
 }
 

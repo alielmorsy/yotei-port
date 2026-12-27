@@ -35,6 +35,9 @@ constexpr uint32_t MaxCallDepth   = 8;
 // In a list the GPU thread is working on, the helper leaves the next few draws alone: the GPU
 // thread would reach them first.
 constexpr uint32_t Lead = 4;
+// Other threads read most stages of that lead themselves, but not those with an image heap or of an
+// indirect dispatch. The helper reads these up to the one the GPU thread comes to next.
+constexpr uint32_t ShortLead = 1;
 // A list the helper left again after fewer stages than this is resumed less and less often.
 constexpr uint32_t UsefulResume = 64;
 constexpr uint32_t MaxResumeGap = 1024;
@@ -78,6 +81,26 @@ const bool g_resume = [] {
 	const char* value = std::getenv("KYTY_READ_AHEAD_RESUME");
 	return value == nullptr || value[0] != '0';
 }();
+
+// KYTY_READ_AHEAD_CLOSE=0 leaves all stages of the lead alone, as before.
+const bool g_read_close = [] {
+	const char* value = std::getenv("KYTY_READ_AHEAD_CLOSE");
+	return value == nullptr || value[0] != '0';
+}();
+
+// The low bits of a result's key, which hold the reason in a note.
+constexpr uint64_t WhyMask = 15;
+static_assert(static_cast<uint64_t>(TableReadAhead::Why::Reasons) <= WhyMask + 1u);
+
+const char* StageName(ShaderType stage) {
+	switch (stage) {
+		case ShaderType::Vertex: return "vertex";
+		case ShaderType::Pixel: return "pixel";
+		case ShaderType::Compute: return "compute";
+		case ShaderType::Mesh: return "mesh";
+		default: return "other";
+	}
+}
 
 uint64_t ElapsedNs(Clock::time_point since) {
 	return static_cast<uint64_t>(
@@ -137,8 +160,11 @@ public:
 	// Draw and dispatch packets the helper and the GPU thread have come to.
 	std::atomic<uint32_t> seen {0};
 	std::atomic<uint32_t> current {0};
+	// The one the GPU thread last did or began to record. Those it only noted are behind it, up to current.
+	std::atomic<uint32_t> reached {0};
 	std::atomic_bool      done {false};
 	const uint32_t*       packet = nullptr; // GPU thread.
+	uint32_t              number = 0;       // GPU thread, of the packet.
 	uint64_t              dwords = 0;       // Helper.
 	uint32_t              buffers = 0;      // Helper.
 	// Stored last by the helper, which then does not touch the list again until it is resumed.
@@ -203,6 +229,7 @@ struct TableReadAhead::Result {
 	Snapshot              resources;
 	Specialization        specialization;
 	uint64_t              specialization_hash = 0;
+	bool                  close               = false; // Counted by ReadClose.
 };
 
 // The shader registers of a queue as its packets set them, and three context registers that tell
@@ -346,7 +373,8 @@ TableReadAhead::TableReadAhead(const Memory& memory, bool check, std::shared_mut
     : m_memory(memory), m_check(check), m_shaders(std::make_unique<Shader[]>(ShaderSlots)),
       m_keys(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)),
       m_results(std::make_unique<Result[]>(ResultSlots)),
-      m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)), m_readers(readers),
+      m_next(std::make_unique<std::atomic<uint32_t>[]>(ResultSlots)),
+      m_notes(std::make_unique<std::atomic<uint64_t>[]>(ResultSlots)), m_readers(readers),
       m_registers(std::make_unique<Registers[]>(QueueCount)) {
 	EXIT_IF(helpers == 0 || helpers > MaxHelpers);
 	for (uint32_t i = 0; i < helpers; ++i) {
@@ -476,6 +504,7 @@ bool TableReadAhead::NextPacket(const uint32_t* packet, uint32_t opcode) {
 	}
 	m_list->packet     = packet;
 	const auto current = m_list->current.fetch_add(1, std::memory_order_relaxed) + 1u;
+	m_list->number     = current;
 	return g_resume && m_list->ended.load(std::memory_order_acquire) &&
 	       m_list->seen.load(std::memory_order_relaxed) < current && current >= m_list->resume_from;
 }
@@ -507,13 +536,16 @@ void TableReadAhead::Resume(std::vector<std::span<const uint32_t>>     rest,
 }
 
 TableReadAhead::Place TableReadAhead::Here() const {
-	return {m_list, m_list != nullptr ? m_list->packet : nullptr};
+	if (m_list == nullptr) return {};
+	return {m_list, m_list->packet, m_list->number};
 }
 
 void TableReadAhead::GoTo(const Place& place) {
 	EXIT_IF(place.list != m_list);
 	if (m_list != nullptr) {
 		m_list->packet = place.packet;
+		m_list->number = place.number;
+		m_list->reached.store(place.number, std::memory_order_relaxed);
 	}
 }
 
@@ -522,6 +554,37 @@ void TableReadAhead::NextBuffer(bool beside_gpu_written, bool gpu_written) {
 	counts.buffers++;
 	counts.buffers_beside_gpu += beside_gpu_written ? 1u : 0u;
 	counts.buffers_gpu_written += gpu_written ? 1u : 0u;
+}
+
+void TableReadAhead::Note(uint64_t key, Why why) {
+	m_notes[key % ResultSlots].store((key & ~WhyMask) | static_cast<uint64_t>(why), std::memory_order_relaxed);
+}
+
+void TableReadAhead::CountUnserved(const ResourcePlan& plan, uint64_t shader_base, Why why) {
+	auto& shader           = m_unserved[shader_base];
+	shader.base            = shader_base;
+	shader.hash            = plan.shader_hash;
+	shader.stage           = plan.stage;
+	shader.uses_image_heap = plan.info.uses_image_heap;
+	shader.total++;
+	shader.by[static_cast<size_t>(why)]++;
+}
+
+std::vector<TableReadAhead::Unserved> TableReadAhead::TakeUnserved() {
+	std::vector<Unserved> all;
+	all.reserve(m_unserved.size());
+	for (auto& [base, unserved]: m_unserved) {
+		if (const auto* shader = FindShader(base, false); shader != nullptr) {
+			unserved.misses     = shader->misses.load(std::memory_order_relaxed);
+			unserved.own_misses = shader->own_misses.load(std::memory_order_relaxed);
+		}
+		all.push_back(unserved);
+	}
+	m_unserved.clear();
+	std::ranges::sort(all, [](const auto& a, const auto& b) {
+		return a.total != b.total ? a.total > b.total : a.base < b.base;
+	});
+	return all;
 }
 
 TableReadAhead::Shader* TableReadAhead::FindShader(uint64_t base, bool insert) {
@@ -737,6 +800,9 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	if (list == nullptr) [[unlikely]] {
 		return false;
 	}
+	if constexpr (GpuThread) {
+		list->reached.store(place.number, std::memory_order_relaxed);
+	}
 	const auto key  = ResultKey(place.packet, plan.stage, list->serial);
 	uint32_t   slot = ResultSlots;
 	for (uint32_t probe = 0; probe < ResultProbes && slot == ResultSlots; ++probe) {
@@ -754,6 +820,15 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 			                   list->current.load(std::memory_order_relaxed);
 			(ahead ? counts.unread : counts.overtaken)++;
 			if (list->queue != 0) (ahead ? counts.compute_unread : counts.compute_overtaken)++;
+			const auto note = m_notes[key % ResultSlots].load(std::memory_order_relaxed);
+			auto       why  = ahead ? Why::Unknown : Why::Overtaken;
+			if ((note & ~WhyMask) == (key & ~WhyMask)) {
+				why = static_cast<Why>(note & WhyMask);
+			} else if (const auto* shader = FindShader(runtime.shader_base, false);
+			           shader == nullptr || shader->plan.load(std::memory_order_relaxed) == nullptr) {
+				why = Why::NoProgram;
+			}
+			CountUnserved(plan, runtime.shader_base, why);
 		}
 		return false;
 	}
@@ -814,10 +889,12 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	};
 	const bool  timed  = taker.taken++ % TimedInterval == 0;
 	const auto  start  = timed ? Clock::now() : Clock::time_point {};
+	auto        why    = Why::Unknown;
 	const bool taken = [&] {
 		const auto same = result->plan != &plan ? m_same_plan.find(&plan) : m_same_plan.end();
 		if (result->plan != &plan && (same == m_same_plan.end() || same->second != result->plan)) [[unlikely]] {
 			counts.other_program++;
+			why = Why::OtherProgram;
 			return false;
 		}
 		const auto user_data = std::span(result->user_data).first(result->user_data_count);
@@ -827,11 +904,13 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		    !std::ranges::equal(user_data, runtime.user_data) ||
 		    (counted && !std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts))) [[unlikely]] {
 			counts.other_inputs++;
+			why = Why::OtherInputs;
 			return false;
 		}
 		const auto now = compare();
 		if (now != Words::Same) [[unlikely]] {
 			(now == Words::Changed ? counts.changed : counts.gpu_written)++;
+			why = now == Words::Changed ? Why::Changed : Why::GpuWritten;
 		}
 		return now == Words::Same;
 	}();
@@ -849,6 +928,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	bool good = taken;
 	if (GpuThread && taken && !AcquireHeaps(*result, plan, runtime)) [[unlikely]] {
 		counts.other_heap++;
+		why  = Why::OtherHeap;
 		good = false;
 	}
 	if (GpuThread && good && m_check) [[unlikely]] {
@@ -864,6 +944,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		// The guest may have changed a word since the comparison; then the two may differ.
 		if (!good && compare() != Words::Same) {
 			counts.changed++;
+			why = Why::Changed;
 		} else if (!good && counts.wrong++ == 0) {
 			std::fprintf(stderr, "TableReadAhead: wrong result, shader 0x%016llx\n",
 			             static_cast<unsigned long long>(plan.shader_hash));
@@ -881,16 +962,19 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		IR::SetLastWalk(plan);
 		counts.used++;
 		counts.used_heaps += result->heaps.empty() ? 0u : 1u;
+		counts.used_close += result->close ? 1u : 0u;
 		result->shader->Hit();
 		if constexpr (GpuThread) {
 			result->shader->Fits();
 		} else {
 			read->shader = result->shader;
+			Note(key, Why::Lost); // Looked at only if the GPU thread asks for the stage after all.
 		}
 		taker.known_plan = &plan;
 		taker.known_base = runtime.shader_base;
 	} else {
 		result->shader->Missed();
+		if constexpr (GpuThread) CountUnserved(plan, runtime.shader_base, why);
 	}
 	m_keys[slot].store(0, std::memory_order_release);
 	if constexpr (GpuThread) {
@@ -928,6 +1012,7 @@ void TableReadAhead::AddCounts(Taker& taker) {
 	const auto from = std::exchange(taker.counts, {});
 	auto&      to   = m_taker.counts;
 	to.used += from.used;
+	to.used_close += from.used_close;
 	to.read_here += from.read_here;
 	to.words += from.words;
 	to.words_held += from.words_held;
@@ -950,6 +1035,7 @@ TableReadAhead::Counts TableReadAhead::TakeCounts() {
 	counts.gave_up       = take(GaveUp);
 	counts.failed_checks = take(FailedChecks);
 	counts.no_room       = take(NoRoom);
+	counts.read_close    = take(ReadClose);
 	counts.compute_cut_lists = take(ComputeCutLists);
 	counts.compute_busy_ns   = take(ComputeBusyNs);
 	counts.cut_lists     = take(CutLists) + counts.compute_cut_lists;
@@ -959,6 +1045,36 @@ TableReadAhead::Counts TableReadAhead::TakeCounts() {
 	}
 	counts.busy_ns       = take(BusyNs) + counts.compute_busy_ns;
 	return counts;
+}
+
+// The shaders whose stages the GPU thread did itself most often, and why.
+static void DumpUnserved(FILE* out, const std::vector<TableReadAhead::Unserved>& shaders, double seconds) {
+	constexpr size_t     MaxShaders = 12;
+	constexpr std::array names {"no note", "passed", "skipped", "given up", "no room", "no program",
+	                            "lost by another thread", "overtaken", "other program", "other inputs", "changed",
+	                            "GPU-written", "other heap"};
+	static_assert(names.size() == static_cast<size_t>(TableReadAhead::Why::Reasons));
+	const auto print = [&](const auto& by) {
+		for (size_t i = 0; i < names.size(); ++i) {
+			if (by[i] != 0) std::fprintf(out, " | %s %llu", names[i], static_cast<unsigned long long>(by[i]));
+		}
+		std::fputs("\n", out);
+	};
+	TableReadAhead::Unserved all;
+	for (const auto& shader: shaders) {
+		all.total += shader.total;
+		for (size_t i = 0; i < names.size(); ++i) all.by[i] += shader.by[i];
+	}
+	std::fprintf(out, "    UNSERVED: %.0f stages/s of %zu shaders", static_cast<double>(all.total) / seconds,
+	             shaders.size());
+	print(all.by);
+	for (const auto& shader: std::span(shaders).first(std::min(shaders.size(), MaxShaders))) {
+		std::fprintf(out, "      0x%016llx %s%s at 0x%llx: %llu, misses %u, of other threads %u",
+		             static_cast<unsigned long long>(shader.hash), StageName(shader.stage),
+		             shader.uses_image_heap ? " with image heap" : "", static_cast<unsigned long long>(shader.base),
+		             static_cast<unsigned long long>(shader.total), shader.misses, shader.own_misses);
+		print(shader.by);
+	}
 }
 
 void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
@@ -990,6 +1106,9 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             static_cast<double>(c.busy_ns) / 1e6 / seconds, n(c.lists), n(c.cut_lists),
 	             n(c.read), n(c.passed), n(c.no_program), n(c.no_registers), n(c.skipped),
 	             n(c.gave_up), n(c.failed_checks), n(c.no_room));
+	std::fprintf(out, "    read close to the GPU thread, as only the helper can: %llu, used %llu\n", n(c.read_close),
+	             n(c.used_close));
+	DumpUnserved(out, TakeUnserved(), seconds);
 	const auto kind = [&](const char* name, uint64_t lists, uint64_t cut, uint64_t busy_ns, uint64_t overtaken,
 	                      uint64_t unread) {
 		std::fprintf(out, "%s lists: %llu, %llu cut short, busy %.1f ms/s, overtaken %.1f%% not read %.1f%%", name,
@@ -1223,18 +1342,20 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 					const auto* guest = reinterpret_cast<const uint32_t*>(address) + offset;
 					const auto  seen  = list.seen.load(std::memory_order_relaxed) + 1u;
 					const auto current = list.current.load(std::memory_order_relaxed);
-					if (current != 0 && seen <= current + Lead) {
-						Count(Passed);
-					} else if (IsDraw(opcode)) {
+					const auto near_gpu =
+					    current == 0 || seen > current + Lead ? Near::No
+					    : g_read_close && seen > list.reached.load(std::memory_order_relaxed) + ShortLead ? Near::Lead
+					                                                                                     : Near::Gone;
+					if (IsDraw(opcode)) {
 						ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_ES,
-						          Pm4::SPI_SHADER_PGM_RSRC2_GS, Pm4::SPI_SHADER_USER_DATA_GS_0, {});
+						          Pm4::SPI_SHADER_PGM_RSRC2_GS, Pm4::SPI_SHADER_USER_DATA_GS_0, {}, near_gpu);
 						// Bits of DB_SHADER_CONTROL that run it without a color target: depth, kill,
 						// mask, dual export, execute on no-op.
 						constexpr uint32_t effects = 0x1u | 0x40u | 0x100u | 0x200u | 0x400u;
 						if ((registers.target_mask & registers.shader_mask) != 0 ||
 						    (registers.depth_control & effects) != 0) {
 							ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_PS,
-							          Pm4::SPI_SHADER_PGM_RSRC2_PS, Pm4::SPI_SHADER_USER_DATA_PS_0, {});
+							          Pm4::SPI_SHADER_PGM_RSRC2_PS, Pm4::SPI_SHADER_USER_DATA_PS_0, {}, near_gpu);
 						}
 					} else {
 						std::array<uint32_t, 3> groups {};
@@ -1264,7 +1385,7 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 						}
 						if (known) [[likely]] {
 							ReadStage(list, registers, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
-							          Pm4::COMPUTE_USER_DATA_0, dispatch);
+							          Pm4::COMPUTE_USER_DATA_0, dispatch, near_gpu);
 						} else {
 							Count(NoRegisters);
 						}
@@ -1301,7 +1422,8 @@ uint32_t TableReadAhead::Claim(uint64_t key) {
 
 void TableReadAhead::ReadStage(List& list, const Registers& registers, const uint32_t* packet,
                                uint32_t address_register, uint32_t rsrc2_register,
-                               uint32_t user_data_register, const SrtRuntime& dispatch) {
+                               uint32_t user_data_register, const SrtRuntime& dispatch,
+                               Near near_gpu) {
 	if (!registers.Knows(address_register, 2) || !registers.Knows(rsrc2_register, 1)) {
 		Count(NoRegisters);
 		return;
@@ -1317,7 +1439,15 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		Count(NoProgram);
 		return;
 	}
+	const auto key = ResultKey(packet, plan->stage, list.serial);
+	if (near_gpu == Near::Gone ||
+	    (near_gpu == Near::Lead && !plan->info.uses_image_heap && dispatch.indirect_args_address == 0)) {
+		Note(key, Why::Passed);
+		Count(Passed);
+		return;
+	}
 	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++shader->skips % RetryInterval != 0) [[unlikely]] {
+		Note(key, Why::Skipped);
 		Count(Skipped);
 		return;
 	}
@@ -1334,9 +1464,9 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 		Count(NoRegisters);
 		return;
 	}
-	const auto key  = ResultKey(packet, plan->stage, list.serial);
 	const auto slot = Claim(key);
 	if (slot == ResultSlots) {
+		Note(key, Why::NoRoom);
 		Count(NoRoom);
 		return;
 	}
@@ -1356,6 +1486,7 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	result->list            = list.shared_from_this();
 	result->plan            = plan;
 	result->shader          = shader;
+	result->close           = near_gpu != Near::No;
 	result->shader_base     = base;
 	result->user_data_count = count;
 	result->user_data.fill(0);
@@ -1373,6 +1504,9 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	if (!good) {
 		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
 		shader->Missed();
+		Note(key, Why::GaveUp);
+	} else if (result->close) {
+		Count(ReadClose);
 	}
 	Count(good ? Read : GaveUp);
 	m_keys[slot].store(good ? key : 0u, std::memory_order_release);

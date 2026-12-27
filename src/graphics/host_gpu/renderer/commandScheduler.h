@@ -193,6 +193,12 @@ public:
 		const auto tick = CurrentTick();
 		return tick == m_cut_tick ? m_cut_from : tick;
 	}
+	// The same for looking for uploads of memory that shaders read by address: any submission that CountWork
+	// makes on its own keeps it, since the guest learns nothing from one.
+	[[nodiscard]] uint64_t BdaTick() const noexcept {
+		const auto tick = CurrentTick();
+		return tick == m_idle_tick ? m_idle_from : tick;
+	}
 	void                             EndTrialFrame();
 	[[nodiscard]] const SubmitTrial& GetTrial() const noexcept { return m_trial; }
 	// Between packets: submits the recorded work if it holds enough draws or dispatches.
@@ -202,11 +208,7 @@ public:
 	uint64_t       Submit(SubmitInfo submit = {});
 	[[nodiscard]] bool CoalesceSubmitEnabled() const noexcept { return m_coalesce_submit; }
 	[[nodiscard]] bool PoolReuseEnabled() const noexcept { return m_pool_reuse; }
-	[[nodiscard]] bool ParallelCpEnabled() const noexcept { return m_parallel_cp; }
 	[[nodiscard]] bool HasPendingSubmit() const noexcept { return !m_pending_buffers.empty(); }
-	// Caller-thread only: workers must never mutate command pools.
-	[[nodiscard]] vk::CommandBuffer AcquireThreadCommandBuffer(uint32_t thread_index);
-	void                            EnqueueRecordedBuffers(std::span<const vk::CommandBuffer> buffers);
 	// Deferred callbacks can observe an externally owned drain, but cannot initiate shutdown:
 	// the priority runner cannot join itself.
 	void                      Shutdown();
@@ -248,7 +250,7 @@ public:
 	[[nodiscard]] bool WrittenByAddress() const noexcept { return m_address_write_tick == CurrentTick(); }
 	[[nodiscard]] bool PreparesCompute() const noexcept { return m_prepares_compute; }
 	// Whether copies may go first at all.
-	[[nodiscard]] bool TakesCopiesFirst() const noexcept { return !m_parallel_cp; }
+	[[nodiscard]] bool TakesCopiesFirst() const noexcept { return true; }
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
@@ -336,8 +338,6 @@ private:
 		KYTY_CLASS_NO_COPY(CommandPool);
 
 		vk::CommandBuffer Commit();
-		// Caller-thread only: acquires from active slot's per-thread eTransient pool.
-		vk::CommandBuffer AcquireThreadBuffer(uint32_t thread_index);
 		void              AdvanceFrameSlot(uint64_t submitted_tick);
 		void              MaybeAdvanceSlot(uint64_t submitted_tick);
 
@@ -348,24 +348,16 @@ private:
 		static constexpr size_t MaxSlots           = 8;
 		static constexpr size_t MaxBuffersPerSlot  = 1024;
 
-		struct ThreadPool {
-			vk::CommandPool                pool = nullptr;
-			std::vector<vk::CommandBuffer> buffers;
-			size_t                         next = 0;
-		};
-
 		struct PoolSlot {
 			vk::CommandPool                pool = nullptr;
 			std::vector<vk::CommandBuffer> buffers;
 			size_t                         next      = 0;
 			uint64_t                       last_tick = 0;
-			std::vector<ThreadPool>        thread_pools;
 		};
 
 		size_t   Grow();
 		PoolSlot CreateSlot(vk::CommandPoolCreateFlags flags);
 		void     GrowSlot(PoolSlot& slot);
-		void     GrowThreadPool(ThreadPool& tp);
 
 		GraphicContext&                m_graphics;
 		MasterSemaphore&               m_master;
@@ -416,7 +408,6 @@ private:
 	GraphicContext&                      m_graphics;
 	bool                                 m_coalesce_submit = false;
 	bool                                 m_pool_reuse      = false;
-	bool                                 m_parallel_cp     = false;
 	bool                                 m_early_submit    = false;
 	bool                                 m_recorded        = false; // By the CommandRecorder.
 	std::vector<vk::ImageMemoryBarrier2> m_first_barriers;
@@ -434,6 +425,7 @@ private:
 	uint32_t                             m_work            = 0; // Draws and dispatches.
 	uint32_t                             m_work_check      = 0; // Of them before the next check.
 	uint64_t                             m_cut_from = 0, m_cut_tick = 0; // See DrawTick.
+	uint64_t                             m_idle_from = 0, m_idle_tick = 0; // See BdaTick.
 	SubmitTrial                          m_trial;
 	bool                                 m_trial_cuts      = false;
 	CommandPool                          m_command_pool;

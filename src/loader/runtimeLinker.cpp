@@ -1520,6 +1520,13 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			    game->base_vaddr + ParticleCountHook::ReadOffset, ParticleCountHook::Read.size());
 			(void)Common::VirtualMemory::FlushInstructionCache(
 			    game->base_vaddr + ParticleCountHook::SetUpOffset, ParticleCountHook::SetUp.size());
+			if (ParticleCountHook::MatchesBox(memory)) {
+				ParticleCountHook::InstallBox(memory);
+				(void)Common::VirtualMemory::FlushInstructionCache(
+				    game->base_vaddr + ParticleCountHook::BoxOffset, ParticleCountHook::Box.size());
+			} else {
+				Log::WriteToConsoleAndLog("KYTY_LAST_PARTICLE_COUNT: waits for boxes, unknown code.\n");
+			}
 			Log::WriteToConsoleAndLog(mode == ParticleCounts::Mode::Check
 			                              ? "Game: compares its particle counts with earlier ones.\n"
 			                              : "Game: gets earlier particle counts without a wait.\n");

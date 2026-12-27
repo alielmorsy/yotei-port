@@ -46,12 +46,29 @@ public:
 	    0x00, 0x48, 0xc7, 0x40, 0x1c, 0x00, 0x00, 0x00, 0x00, 0x48, 0xc7, 0x40, 0x34, 0x00, 0x00, 0x00,
 	    0x00, 0xc7, 0x40, 0x3c, 0x00, 0x00, 0x00, 0x00, 0xe9, 0x52, 0xe5, 0xff, 0xff};
 
+	// Later in the same step, with a count that is not 0: the box around the particles, for what is
+	// attached to the emitter. The game loads both corners, its definition stays in rax, and adds them.
+	// mov rcx, [rbx+0x120]; test rcx, rcx; je +0x20; from BoxStart on the corners into xmm0 and xmm1;
+	// jmp BoxEnd; the empty box instead; at BoxEnd vaddps xmm1, xmm1, xmm0
+	static constexpr uint64_t                BoxOffset = 0x11e066c;
+	static constexpr size_t                  BoxStart = 12, BoxLength = 32, BoxEnd = 60;
+	static constexpr std::array<uint8_t, 64> Box {
+	    0x48, 0x8b, 0x8b, 0x20, 0x01, 0x00, 0x00, 0x48, 0x85, 0xc9, 0x74, 0x20, 0xc5, 0xfb, 0x10, 0x41,
+	    0x10, 0xc5, 0xfa, 0x10, 0x49, 0x18, 0xc5, 0xfa, 0x10, 0x51, 0x2c, 0xc5, 0xf8, 0xc6, 0xc1, 0x04,
+	    0xc5, 0xfb, 0x10, 0x49, 0x24, 0xc5, 0xf0, 0xc6, 0xca, 0x04, 0xeb, 0x10, 0xc5, 0xf8, 0x10, 0x05,
+	    0xc0, 0x7b, 0xde, 0x05, 0xc5, 0xf8, 0x10, 0x0d, 0xc8, 0x7b, 0xde, 0x05, 0xc5, 0xf0, 0x58, 0xc8};
+
 	// `memory` is the main program as loaded, from its address 0.
 	[[nodiscard]] static bool Matches(std::string_view title_id, std::string_view version,
 	                                  const uint8_t* memory, uint64_t size) noexcept {
 		return title_id == "PPSA26344" && version == "01.512.000" && size >= HighOffset + 12 &&
 		       std::memcmp(memory + ReadOffset, Read.data(), Read.size()) == 0 &&
 		       std::memcmp(memory + SetUpOffset, SetUp.data(), SetUp.size()) == 0;
+	}
+
+	// For a program that Matches(). Without this its emitters with something attached wait.
+	[[nodiscard]] static bool MatchesBox(const uint8_t* memory) noexcept {
+		return std::memcmp(memory + BoxOffset, Box.data(), Box.size()) == 0;
 	}
 
 	// Only for code that Matches(), before it can run. At both places the game keeps nothing in a
@@ -79,6 +96,22 @@ public:
 		std::memcpy(set_up + 16, after.data(), after.size());
 		std::memcpy(set_up + 19, &distance, sizeof(distance));
 	}
+	// Only for code that MatchesBox(), after ParticleCounts::Start. No xmm register is in use there.
+	static void InstallBox(uint8_t* memory) noexcept {
+		auto* box = memory + BoxOffset + BoxStart;
+		// mov rdi, rbx; mov rax, TakeBox; call rax; vmovups xmm0, [rax]; vxorps xmm1, xmm1, xmm1;
+		// mov rax, [rbx+0x30]; jmp BoxEnd
+		constexpr std::array<uint8_t, 3>  before {0x48, 0x89, 0xdf};
+		constexpr size_t                  length = 29;
+		constexpr std::array<uint8_t, 16> after {
+		    0xff, 0xd0, 0xc5, 0xf8, 0x10, 0x00, 0xc5, 0xf0, 0x57, 0xc9, 0x48, 0x8b, 0x43, 0x30,
+		    0xeb, static_cast<uint8_t>(BoxEnd - BoxStart - length)};
+		static_assert(before.size() + 10 + after.size() == length && length <= BoxLength);
+		std::memcpy(box, before.data(), before.size());
+		MovRax(box + before.size(), reinterpret_cast<uint64_t>(&TakeBox));
+		std::memcpy(box + before.size() + 10, after.data(), after.size());
+		ParticleCounts::g_gives_boxes = true;
+	}
 
 private:
 	struct Record {
@@ -105,6 +138,12 @@ private:
 		return count;
 	}
 
+	// Both corners added up. Valid until the next call; only the game's one thread comes here.
+	static const float* KYTY_SYSV_ABI TakeBox(uint64_t emitter) {
+		s_box = ParticleCounts::BoxSum(emitter);
+		return s_box.data();
+	}
+
 	static void KYTY_SYSV_ABI SetUpRecord(uint64_t emitter, uint32_t table) {
 		using ParticleCounts::At;
 		auto*  first = reinterpret_cast<uint32_t*>(s_memory + FirstOffset);
@@ -119,6 +158,8 @@ private:
 
 	inline static Host     s_host {};
 	inline static uint64_t s_memory = 0;
+
+	inline static std::array<float, 4> s_box {};
 };
 
 } // namespace Loader

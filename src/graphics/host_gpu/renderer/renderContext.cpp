@@ -74,13 +74,10 @@ RenderContext::~RenderContext() {
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	EXIT_IF(m_gpu != nullptr);
 	m_video_out = video_out;
-	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr &&
-	                                        !m_command_scheduler.ParallelCpEnabled()) {
+	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr) {
 		m_draw_runs = std::make_unique<DrawRuns>(*this, threads);
 	}
-	if (!m_command_scheduler.ParallelCpEnabled()) {
-		m_page_manager.StartLateCloses();
-	}
+	m_page_manager.StartLateCloses();
 	m_gpu = std::make_unique<GuestGpu>(*this);
 }
 

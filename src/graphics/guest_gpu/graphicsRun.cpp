@@ -52,13 +52,7 @@ static thread_local bool          g_yielded_to_compute = false;
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
-	m_gfx_cp      = std::make_unique<CommandProcessor>(renderer, 0);
-	m_parallel_cp = m_renderer.GetCommandScheduler().ParallelCpEnabled();
-	if (m_parallel_cp) {
-		const char* unlocked = std::getenv("KYTY_PARALLEL_CP_UNLOCKED");
-		m_parallel_unlocked  = (unlocked != nullptr && unlocked[0] != '\0' && unlocked[0] != '0');
-		StartParallelWorkers();
-	}
+	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
 	m_thread = std::jthread(ThreadRun, this);
 }
 
@@ -80,147 +74,11 @@ void GuestGpu::Shutdown() {
 	if (m_thread.joinable()) {
 		m_thread.join();
 	}
-	StopParallelWorkers();
 	if (auto* ahead = m_renderer.GetPipelineCache().GetReadAhead()) {
 		ahead->Stop();
 		if (ahead->Checks()) ahead->DumpDiagStats(stderr, 1.0);
 	}
-	if (m_parallel_cp) {
-		const auto stats = GetParallelStats();
-		Log::WriteToConsoleAndLog(fmt::format(
-		    "GPU: KYTY_PARALLEL_CP stats: threads={} batches={} slices={}\n",
-		    stats.threads_used, stats.batches_dispatched, stats.slices_parallel));
-	}
 	m_shutdown_complete = true;
-}
-
-void GuestGpu::StartParallelWorkers() {
-	const auto hw_threads = std::thread::hardware_concurrency();
-	const auto count      = std::max<uint32_t>(2u, std::min<uint32_t>(4u, hw_threads / 2u));
-	m_parallel_threads_used = count;
-	m_parallel_workers.reserve(count);
-	for (uint32_t i = 0; i < count; ++i) {
-		m_parallel_workers.emplace_back([this] {
-			for (;;) {
-				std::function<void()> task;
-				{
-					std::unique_lock lock(m_parallel_mutex);
-					m_parallel_cv.wait(
-					    lock, [this] { return m_parallel_stopping || !m_parallel_tasks.empty(); });
-					if (m_parallel_stopping && m_parallel_tasks.empty()) {
-						return;
-					}
-					task = std::move(m_parallel_tasks.front());
-					m_parallel_tasks.pop_front();
-				}
-				task();
-				{
-					std::lock_guard lock(m_parallel_mutex);
-					if (--m_parallel_inflight == 0) {
-						m_parallel_done_cv.notify_all();
-					}
-				}
-			}
-		});
-	}
-	Log::WriteToConsoleAndLog(fmt::format(
-	    "GPU: KYTY_PARALLEL_CP enabled ({} workers, unlocked={})\n",
-	    m_parallel_threads_used, m_parallel_unlocked ? 1 : 0));
-}
-
-void GuestGpu::StopParallelWorkers() {
-	if (m_parallel_workers.empty()) {
-		return;
-	}
-	{
-		std::lock_guard lock(m_parallel_mutex);
-		m_parallel_stopping = true;
-	}
-	m_parallel_cv.notify_all();
-	m_parallel_workers.clear();
-}
-
-void GuestGpu::DispatchParallelBatch(std::vector<Submission>& batch) {
-	if (batch.empty()) {
-		return;
-	}
-	auto& scheduler = m_renderer.GetCommandScheduler();
-	// Coordinator-only pre-acquisition: workers never touch or mutate Vulkan command pools.
-	std::vector<vk::CommandBuffer> preacquired_cbs;
-	preacquired_cbs.reserve(batch.size());
-	for (size_t i = 0; i < batch.size(); ++i) {
-		const auto worker_idx = static_cast<uint32_t>(i % m_parallel_threads_used);
-		preacquired_cbs.push_back(scheduler.AcquireThreadCommandBuffer(worker_idx));
-	}
-
-	std::vector<uint8_t>           completed(batch.size(), 0);
-	std::vector<uint8_t>           made_progress(batch.size(), 0);
-	std::vector<uint8_t>           needs_flush(batch.size(), 0);
-	std::vector<vk::CommandBuffer> recorded_in_order;
-	recorded_in_order.reserve(batch.size());
-
-	{
-		std::lock_guard lock(m_parallel_mutex);
-		m_parallel_inflight = batch.size();
-		for (size_t i = 0; i < batch.size(); ++i) {
-			m_parallel_tasks.emplace_back([this, i, &batch, &preacquired_cbs, &completed,
-			                               &made_progress, &needs_flush] {
-				// Until RenderExecutor/DynamicState/BufferCache/TextureCache are decoupled
-				// (kyty-dlss), serialize the recording body unless KYTY_PARALLEL_CP_UNLOCKED=1.
-				std::unique_lock<std::mutex> guard(m_parallel_record_mutex, std::defer_lock);
-				if (!m_parallel_unlocked) {
-					guard.lock();
-				}
-				auto& sub = batch[i];
-				auto& cp  = GetProcessor(sub.queue_id);
-				cp.BufferInit();
-				cp.ClearNeedsFlush();
-				m_renderer.GetBufferCache().EndDrawWindow();
-				completed[i] =
-				    cp.Process(sub.execution, sub.commands) == Pm4ProcessResult::Complete ? 1 : 0;
-				made_progress[i] = sub.execution.MadeProgress() ? 1 : 0;
-				needs_flush[i]   = cp.NeedsFlush() ? 1 : 0;
-				// Record into the pre-acquired per-thread CB handle once decoupled; for now the
-				// stub CB is kept empty-ended so submit order stays identical to guest order.
-				(void)preacquired_cbs[i];
-			});
-		}
-	}
-	m_parallel_cv.notify_all();
-
-	{
-		std::unique_lock lock(m_parallel_mutex);
-		m_parallel_done_cv.wait(lock, [this] { return m_parallel_inflight == 0; });
-	}
-
-	m_parallel_batches_total.fetch_add(1, std::memory_order_relaxed);
-	m_parallel_slices_total.fetch_add(batch.size(), std::memory_order_relaxed);
-
-	bool any_sync_boundary = false;
-	for (size_t i = 0; i < batch.size(); ++i) {
-		if (!completed[i] || needs_flush[i]) {
-			any_sync_boundary = true;
-		}
-		if (!completed[i]) {
-			batch[i].blocked = true;
-			Common::LockGuard lock(m_queue_mutex);
-			m_queues[batch[i].queue_id].push_front(std::move(batch[i]));
-			m_submission_count++;
-		}
-	}
-
-	// Re-submit recorded CBs in exact guest order via a single vkQueueSubmit2 when flushed.
-	if (!recorded_in_order.empty()) {
-		scheduler.EnqueueRecordedBuffers(recorded_in_order);
-	}
-	if (any_sync_boundary) {
-		m_gfx_cp->BufferFlush();
-		m_pending_flush = false;
-	} else if (std::ranges::any_of(made_progress, [](uint8_t v) { return v != 0; })) {
-		m_pending_flush       = true;
-		m_pending_flush_queue = 0;
-		m_pending_flush_tick  = scheduler.CurrentTick();
-	}
 }
 
 bool GuestGpu::IsStopping() {
@@ -710,7 +568,7 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 
 void GuestGpu::Enqueue(Submission submission) {
 	if (auto* ahead = m_renderer.GetPipelineCache().GetReadAhead();
-	    ahead != nullptr && !m_parallel_cp && submission.type == SubmissionType::Commands) {
+	    ahead != nullptr && submission.type == SubmissionType::Commands) {
 		submission.read_ahead = ahead->Submit(submission.queue_id, submission.commands);
 	}
 	Common::LockGuard lock(m_queue_mutex);
@@ -757,7 +615,6 @@ void GuestGpu::ThreadRun(void* data) {
 
 	for (;;) {
 		Submission                   submission;
-		std::vector<Submission>      parallel_batch;
 		Common::UniqueFunction<void> command;
 		bool                         should_stop       = false;
 		bool                         flush_before_wait = false;
@@ -844,51 +701,9 @@ void GuestGpu::ThreadRun(void* data) {
 					queue.pop_front();
 					gpu->m_submission_count--;
 					gpu->m_next_queue = (static_cast<uint32_t>(selected_queue) + 1) % QueueCount;
-					if (gpu->m_parallel_cp && submission.type == SubmissionType::Commands) {
-						// Partition ready independent command slices up to the first sync boundary.
-						parallel_batch.push_back(std::move(submission));
-						for (uint32_t offset = 0; offset < QueueCount; offset++) {
-							const auto id = (gpu->m_next_queue + offset) % QueueCount;
-							auto&      q  = gpu->m_queues[id];
-							while (!q.empty() && !q.front().blocked &&
-							       q.front().type == SubmissionType::Commands) {
-								parallel_batch.push_back(std::move(q.front()));
-								q.pop_front();
-								gpu->m_submission_count--;
-								if (parallel_batch.size() >= gpu->m_parallel_threads_used) {
-									break;
-								}
-							}
-							if (parallel_batch.size() >= gpu->m_parallel_threads_used) {
-								break;
-							}
-						}
-						if (parallel_batch.size() == 1) {
-							submission = std::move(parallel_batch.front());
-							parallel_batch.clear();
-						}
-					}
 					gpu->m_processing = true;
 				}
 			}
-		}
-		if (!parallel_batch.empty()) {
-			{
-				Common::DebugCounters::ScopedTimer busy(
-				    Common::DebugCounters::Counter::GpuThreadBusyNs);
-				gpu->DispatchParallelBatch(parallel_batch);
-			}
-			Common::LockGuard lock(gpu->m_queue_mutex);
-			for (auto& queue: gpu->m_queues) {
-				if (!queue.empty()) {
-					queue.front().blocked = false;
-				}
-			}
-			gpu->m_processing = false;
-			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
-				gpu->m_idle.SignalAll();
-			}
-			continue;
 		}
 		if (flush_before_wait) {
 			{
@@ -1217,18 +1032,29 @@ bool CommandProcessor::FindsReadyCompute() {
 		const char* env = std::getenv("KYTY_RELEASE_WAITS");
 		return env == nullptr || env[0] != '0';
 	}();
-	bool ready = false;
-	for (size_t i = 0; enabled && i < count; i++) {
-		const auto& [id, wait] = waits[i];
+	if (!enabled) {
+		return false;
+	}
+	// Looks at the labels without the mutex: reading guest memory can fault.
+	size_t ready = 0;
+	for (size_t i = 0; i < count; i++) {
+		const auto& wait = waits[i].second;
 		if (HasLabelValue(wait.address, wait.ref, wait.mask, wait.func, wait.size)) {
-			// Only this thread takes lists from the front.
-			Common::LockGuard lock(g_gpu_state->m_queue_mutex);
-			g_gpu_state->m_queues[id].front().blocked = false;
-			ready                                     = true;
-			PerfDiag::GetStats().waits_released.fetch_add(1, std::memory_order_relaxed);
+			waits[ready++] = waits[i];
 		}
 	}
-	return ready;
+	if (ready == 0) {
+		return false;
+	}
+	{
+		// Only this thread takes lists from the front.
+		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
+		for (size_t i = 0; i < ready; i++) {
+			g_gpu_state->m_queues[waits[i].first].front().blocked = false;
+		}
+	}
+	PerfDiag::GetStats().waits_released.fetch_add(ready, std::memory_order_relaxed);
+	return true;
 }
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {

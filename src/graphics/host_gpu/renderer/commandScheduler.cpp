@@ -144,18 +144,6 @@ void CommandScheduler::CommandPool::GrowSlot(PoolSlot& slot) {
 	        vk::Result::eSuccess);
 }
 
-void CommandScheduler::CommandPool::GrowThreadPool(ThreadPool& tp) {
-	const auto first = tp.buffers.size();
-	tp.buffers.resize(first + GrowStep);
-
-	vk::CommandBufferAllocateInfo allocate {};
-	allocate.commandPool        = tp.pool;
-	allocate.level              = vk::CommandBufferLevel::ePrimary;
-	allocate.commandBufferCount = static_cast<uint32_t>(GrowStep);
-	EXIT_IF(m_graphics.device.allocateCommandBuffers(&allocate, tp.buffers.data() + first) !=
-	        vk::Result::eSuccess);
-}
-
 CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemaphore& master,
                                            uint32_t queue_family, bool use_slots, bool recorded)
     : m_graphics(graphics), m_master(master), m_queue_family(queue_family), m_use_slots(use_slots),
@@ -179,11 +167,6 @@ CommandScheduler::CommandPool::CommandPool(GraphicContext& graphics, MasterSemap
 CommandScheduler::CommandPool::~CommandPool() {
 	if (m_use_slots) {
 		for (auto& slot: m_slots) {
-			for (auto& tp: slot.thread_pools) {
-				if (tp.pool != nullptr) {
-					m_graphics.device.destroyCommandPool(tp.pool, nullptr);
-				}
-			}
 			if (slot.pool != nullptr) {
 				m_graphics.device.destroyCommandPool(slot.pool, nullptr);
 			}
@@ -212,16 +195,7 @@ void CommandScheduler::CommandPool::AdvanceFrameSlot(uint64_t submitted_tick) {
 		return;
 	}
 	auto& current = m_slots[m_active_slot];
-	bool  used    = current.next > 0;
-	if (!used) {
-		for (const auto& tp: current.thread_pools) {
-			if (tp.next > 0) {
-				used = true;
-				break;
-			}
-		}
-	}
-	if (!used) {
+	if (current.next == 0) {
 		return;
 	}
 	current.last_tick = std::max(current.last_tick, submitted_tick);
@@ -275,19 +249,6 @@ void CommandScheduler::CommandPool::AdvanceFrameSlot(uint64_t submitted_tick) {
 		}
 		next.next = 0;
 	}
-
-	for (auto& tp: next.thread_pools) {
-		if (tp.pool != nullptr && tp.next > 0) {
-			if (m_recorded) {
-				CommandRecorder::ResetCommandPool(m_graphics.device, tp.pool);
-			} else {
-				const auto tp_reset =
-				    m_graphics.device.resetCommandPool(tp.pool, vk::CommandPoolResetFlags {});
-				EXIT_NOT_IMPLEMENTED(tp_reset != vk::Result::eSuccess);
-			}
-			tp.next = 0;
-		}
-	}
 	next.last_tick = 0;
 }
 
@@ -295,27 +256,6 @@ void CommandScheduler::CommandPool::MaybeAdvanceSlot(uint64_t submitted_tick) {
 	if (m_use_slots && m_slots[m_active_slot].next >= MaxBuffersPerSlot) {
 		AdvanceFrameSlot(submitted_tick);
 	}
-}
-
-vk::CommandBuffer CommandScheduler::CommandPool::AcquireThreadBuffer(uint32_t thread_index) {
-	EXIT_IF(!m_use_slots);
-	auto& slot = m_slots[m_active_slot];
-	if (thread_index >= slot.thread_pools.size()) {
-		slot.thread_pools.resize(static_cast<size_t>(thread_index) + 1);
-	}
-	auto& tp = slot.thread_pools[thread_index];
-	if (tp.pool == nullptr) {
-		vk::CommandPoolCreateInfo create {};
-		create.queueFamilyIndex = m_queue_family;
-		create.flags            = vk::CommandPoolCreateFlagBits::eTransient;
-		const auto result       = m_graphics.device.createCommandPool(&create, nullptr, &tp.pool);
-		EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess || tp.pool == nullptr);
-	}
-	if (tp.next >= tp.buffers.size()) {
-		GrowThreadPool(tp);
-	}
-	slot.last_tick = std::max(slot.last_tick, m_master.CurrentTick());
-	return tp.buffers[tp.next++];
 }
 
 vk::CommandBuffer CommandScheduler::CommandPool::Commit() {
@@ -365,14 +305,9 @@ CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graph
       m_coalesce_submit(ReadSchedulerEnvFlag("KYTY_COALESCE_SUBMIT")),
       m_pool_reuse(!ReadSchedulerEnvFlagOff("KYTY_POOL_REUSE") &&
                    this == &context.GetCommandScheduler()),
-      m_parallel_cp(ReadSchedulerEnvFlag("KYTY_PARALLEL_CP")),
-      m_early_submit(!ReadSchedulerEnvFlagOff("KYTY_EARLY_SUBMIT") && !m_coalesce_submit &&
-                     !m_parallel_cp),
-      m_recorded(CommandRecorder::Enabled() && this == &context.GetCommandScheduler() &&
-                 !m_parallel_cp),
-      m_command_pool(graphics, m_master, graphics.queue_family,
-                     m_pool_reuse || (m_parallel_cp && this == &context.GetCommandScheduler()),
-                     m_recorded),
+      m_early_submit(!ReadSchedulerEnvFlagOff("KYTY_EARLY_SUBMIT") && !m_coalesce_submit),
+      m_recorded(CommandRecorder::Enabled() && this == &context.GetCommandScheduler()),
+      m_command_pool(graphics, m_master, graphics.queue_family, m_pool_reuse, m_recorded),
       m_command(*this), m_gpu_timer(*this),
       m_priority_thread([this](std::stop_token stop) { PriorityOperationsThread(stop); }),
       m_async_command(*this) {
@@ -964,16 +899,8 @@ void CommandScheduler::FlushFrame() {
 	BeginNext();
 }
 
-vk::CommandBuffer CommandScheduler::AcquireThreadCommandBuffer(uint32_t thread_index) {
-	return m_command_pool.AcquireThreadBuffer(thread_index);
-}
-
-void CommandScheduler::EnqueueRecordedBuffers(std::span<const vk::CommandBuffer> buffers) {
-	m_pending_buffers.insert(m_pending_buffers.end(), buffers.begin(), buffers.end());
-}
-
 void CommandScheduler::QueueBuffer() {
-	if (!m_coalesce_submit && !m_parallel_cp) {
+	if (!m_coalesce_submit) {
 		Flush();
 		return;
 	}
@@ -1010,11 +937,23 @@ void CommandScheduler::CountWork() {
 			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
 			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
 			const auto draw_tick = DrawTick();
+			const auto bda_tick  = BdaTick();
+			const bool bda_known = m_command.m_bda_tick == draw_tick;
+			const bool followed  = m_command.m_bda_followed;
 			Flush();
 			m_work_tick = CurrentTick();
+			m_idle_from = bda_tick;
+			m_idle_tick = m_work_tick;
 			if (in_pass) {
 				m_cut_from = draw_tick;
 				m_cut_tick = m_work_tick;
+			}
+			// For PrepareComputeBda. The check mode looks again and counts what was left waiting.
+			if (bda_known) {
+				m_command.m_bda_tick = DrawTick();
+				if (g_keep_bda_window != 2) [[likely]] {
+					m_command.m_bda_followed = followed;
+				}
 			}
 			m_work      = 0;
 		}
@@ -1311,7 +1250,7 @@ void CommandScheduler::BeginList(uint32_t guest_queue) {
 }
 
 bool CommandScheduler::UsesComputeQueue() const noexcept {
-	return m_graphics.async_compute && !m_coalesce_submit && !m_parallel_cp;
+	return m_graphics.async_compute && !m_coalesce_submit;
 }
 
 CommandBuffer& CommandScheduler::OpenCompute() {

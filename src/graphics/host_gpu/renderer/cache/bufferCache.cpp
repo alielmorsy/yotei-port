@@ -15,10 +15,12 @@
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/resolveCache.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <array>
 #include <format>
 #include <bit>
 #include <chrono>
@@ -82,6 +84,11 @@ std::pair<Buffer*, uint64_t> UploadMemory(GraphicContext& graphics, CommandSched
 }
 
 } // namespace
+
+int g_dedup_written = [] {
+	const char* value = std::getenv("KYTY_DEDUP_WRITTEN");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
 
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
@@ -279,8 +286,107 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+BufferCache::KnownWrite& BufferCache::FindKnownWrite(uint64_t vaddr, uint64_t size) noexcept {
+	auto& known =
+	    m_known_write_slots[((vaddr ^ (size << 40u)) * 0x9e3779b97f4a7c15ull) >> (64u - KNOWN_WRITE_BITS)];
+	if (known.vaddr != vaddr || known.size != size) {
+		known = {.vaddr = vaddr, .size = size};
+	}
+	return known;
+}
+
+void BufferCache::ReportKnownWrite(const char* missing, uint64_t vaddr, uint64_t size) {
+	if (m_wrong_known_writes++ < 8) {
+		std::fprintf(stderr, "KYTY_DEDUP_WRITTEN WRONG: 0x%016" PRIx64 "+0x%" PRIx64 " would lack %s\n", vaddr,
+		             size, missing);
+	}
+}
+
+bool BufferCache::RepeatsKnownWrite(uint64_t vaddr, uint64_t size) {
+	if (g_dedup_written == 0) [[unlikely]] {
+		return false;
+	}
+	const auto tick    = m_scheduler.CurrentTick();
+	const auto changes = m_write_changes.load(std::memory_order_relaxed);
+	auto&      known   = FindKnownWrite(vaddr, size);
+	if (known.tick != tick || known.changes != changes) {
+		known.tick    = tick;
+		known.changes = changes;
+		return false;
+	}
+	m_known_writes++;
+	if (g_dedup_written == 2) [[unlikely]] {
+		if (!m_gpu_modified_ranges.Contains(vaddr, size)) {
+			ReportKnownWrite("its GPU-written bytes", vaddr, size);
+		}
+		if (m_graphics.transfer_queue != nullptr && !UnstampedWrites().Contains(vaddr, size) &&
+		    (m_write_log.empty() || m_write_log.back().tick != tick ||
+		     !m_write_log.back().ranges.Contains(vaddr, size))) {
+			ReportKnownWrite("the tick of its write", vaddr, size);
+		}
+		if (m_any_checked_color_metadata.Intersects(vaddr, size) ||
+		    m_expected_unwritten.Intersects(vaddr, size)) {
+			ReportKnownWrite("the end of a check", vaddr, size);
+		}
+		return false;
+	}
+	if (m_graphics.transfer_queue != nullptr) {
+		// The draw being prepared can still get a later tick than the one the range is noted for.
+		(void)UnstampedWrites();
+		m_repeated_tick = tick;
+		m_repeated_writes.emplace_back(vaddr, size);
+		PerfDiag::RecordGpuWrite(vaddr, size);
+	}
+	return true;
+}
+
+RangeSet& BufferCache::UnstampedWrites() {
+	if (!m_repeated_writes.empty() && m_repeated_tick != m_scheduler.CurrentTick()) [[unlikely]] {
+		for (const auto& [vaddr, size]: m_repeated_writes) {
+			m_unstamped_writes.Add(vaddr, size);
+		}
+		m_repeated_writes.clear();
+	}
+	return m_unstamped_writes;
+}
+
+void BufferCache::NoteWriteToImages(uint64_t vaddr, uint64_t size) {
+	if (g_dedup_written == 0) [[unlikely]] {
+		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+		return;
+	}
+	// Only the GPU thread registers images, so it reads their table without the lock.
+	const auto has_image = [&] {
+		bool found = false;
+		m_texture_cache.ForEachImageInRegion(vaddr, size, [&](ImageId, Image&) { return found = true; });
+		return found;
+	};
+	const auto epoch = m_texture_cache.m_resolve_cache.Epoch();
+	auto&      known = FindKnownWrite(vaddr, size);
+	if (known.images == epoch && !m_texture_cache.MayOverlapMetaFills(vaddr, size)) [[likely]] {
+		m_known_image_writes++;
+		if (g_dedup_written != 2) [[likely]] {
+			return;
+		}
+		if (has_image()) {
+			ReportKnownWrite("the change of an image", vaddr, size);
+		}
+	}
+	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
+	known.images = has_image() ? 0 : epoch;
+}
+
 bool BufferCache::LogGpuWrites() {
 	bool awaited = false;
+	(void)UnstampedWrites();
+	// What is left of these has its tick in the log already.
+	for (const auto& [vaddr, size]: m_repeated_writes) {
+		awaited |= m_awaited_pages.Intersects(vaddr, size);
+	}
+	m_repeated_writes.clear();
+	if (m_unstamped_writes.Empty()) {
+		return awaited;
+	}
 	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
 		awaited |= m_awaited_pages.Intersects(begin, end - begin);
 	});
@@ -409,7 +515,7 @@ void BufferCache::PublishHotCopies() {
 uint64_t BufferCache::PendingWriteTick(uint64_t vaddr, uint64_t size) {
 	// The scheduler can submit while a draw is prepared, so a noted write's tick is known only
 	// at the next packet.
-	if (m_unstamped_writes.Intersects(vaddr, size)) {
+	if (UnstampedWrites().Intersects(vaddr, size)) {
 		return m_scheduler.CurrentTick();
 	}
 	const auto known = m_scheduler.GetMasterSemaphore().KnownGpuTick();
@@ -521,8 +627,8 @@ bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 	                                            : vk::Semaphore {},
 	                             .compute_tick = compute_tick,
 	                             .submits = finished ? 0u : CommandRecorder::Submits()};
-	if (number != nullptr && m_transfer_submits != nullptr) [[likely]] {
-		*number = m_transfer_submits->Add(submit);
+	if (auto* submits = SubmitsFor(finished); number != nullptr && submits != nullptr) [[likely]] {
+		*number = submits->Add(submit);
 	} else {
 		TransferSubmits::Submit(m_graphics, submit);
 	}
@@ -530,7 +636,8 @@ bool BufferCache::SubmitTransferCommand(vk::CommandBuffer command, vk::Fence fen
 }
 
 bool BufferCache::HasLanded(const GuestTransfer& transfer) const {
-	if (m_transfer_submits != nullptr && !m_transfer_submits->IsMade(transfer.submit)) {
+	if (const auto* submits = SubmitsFor(transfer.finished);
+	    submits != nullptr && !submits->IsMade(transfer.submit)) {
 		return false;
 	}
 	const auto status = m_graphics.device.getFenceStatus(transfer.fence);
@@ -542,8 +649,8 @@ bool BufferCache::HasLanded(const GuestTransfer& transfer) const {
 }
 
 void BufferCache::WaitLanded(const GuestTransfer& transfer) const {
-	if (m_transfer_submits != nullptr) {
-		m_transfer_submits->Wait(transfer.submit);
+	if (const auto* submits = SubmitsFor(transfer.finished); submits != nullptr) {
+		submits->Wait(transfer.submit);
 	}
 	RequireVulkanSuccess(
 	    m_graphics.device.waitForFences(1, &transfer.fence, VK_TRUE, UINT64_MAX),
@@ -667,7 +774,7 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 	}
 	RangeSet   rewritten;
 	const auto add = [&rewritten](uint64_t begin, uint64_t end) { rewritten.Add(begin, end - begin); };
-	m_unstamped_writes.ForEachInRange(transfer.start, transfer.size, add);
+	UnstampedWrites().ForEachInRange(transfer.start, transfer.size, add);
 	for (auto batch = m_write_log.rbegin();
 	     batch != m_write_log.rend() && batch->tick >= transfer.floor; ++batch) {
 		batch->ranges.ForEachInRange(transfer.start, transfer.size, add);
@@ -700,6 +807,7 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 			bytes += end - begin;
 		});
 		m_gpu_modified_ranges.Subtract(first, last - first);
+		ForgetKnownWrites();
 		ForgetColorMetadataChecks(first, last - first);
 		std::atomic_thread_fence(std::memory_order_release);
 		UnmarkGpuModified(first, last - first);
@@ -771,6 +879,7 @@ void BufferCache::CopyHostStores() {
 			PerfDiag::RecordHostStore(begin, m_gpu_modified_ranges.Intersects(begin, end - begin));
 		}
 		m_gpu_modified_ranges.Subtract(begin, end - begin);
+		ForgetKnownWrites();
 		ForgetColorMetadataChecks(begin, end - begin);
 		auto it = m_buffers.upper_bound(begin);
 		if (it != m_buffers.begin()) {
@@ -810,6 +919,7 @@ void BufferCache::CopyHostStores() {
 
 void BufferCache::ExpectUnwritten(uint64_t vaddr, uint64_t size) {
 	m_expected_unwritten.Add(vaddr, size);
+	ForgetKnownWrites();
 }
 
 void BufferCache::PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t size) {
@@ -858,7 +968,7 @@ BufferCache::GuestTransfer* BufferCache::FindGuestTransfer(uint64_t page) {
 		    })) {
 			continue;
 		}
-		bool rewritten = m_unstamped_writes.Intersects(page, TRACKER_PAGE_SIZE);
+		bool rewritten = UnstampedWrites().Intersects(page, TRACKER_PAGE_SIZE);
 		for (auto batch = m_write_log.rbegin();
 		     !rewritten && batch != m_write_log.rend() && batch->tick >= transfer.floor; ++batch) {
 			rewritten = batch->ranges.Intersects(page, TRACKER_PAGE_SIZE);
@@ -913,6 +1023,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 		    // writer of m_gpu_modified_ranges and adds no range to these still-closed pages until
 		    // the unmark finishes.
 		    m_gpu_modified_ranges.Subtract(address, bytes);
+		    ForgetKnownWrites();
 		    ForgetColorMetadataChecks(address, bytes);
 	    });
 	if (copies.empty()) {
@@ -1040,6 +1151,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		    m_graphics.device.createFence(&fence_info, nullptr, &m_transfer_fence),
 		    "create readback fence");
 		m_transfer_submits = TransferSubmits::Create(m_graphics);
+		if (m_graphics.ready_transfer_queue != nullptr) {
+			m_ready_submits = TransferSubmits::Create(m_graphics);
+		}
 	}
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
@@ -1061,6 +1175,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 
 BufferCache::~BufferCache() {
 	WaitGuestTransfers();
+	m_ready_submits.reset();
 	m_transfer_submits.reset();
 	if (!m_gpu_modified_ranges.Empty()) {
 		EXIT("BufferCache: destroyed with pending GPU-modified ranges\n");
@@ -1146,6 +1261,7 @@ void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
 		m_faulted_pages.Subtract(vaddr, size);
 	}
 	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
+	ForgetKnownWrites();
 }
 
 void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
@@ -1622,10 +1738,10 @@ void BufferCache::EnterFrontTick() {
 	}
 }
 
-bool BufferCache::WrittenInBuffer(uint64_t vaddr, uint64_t size) const {
+bool BufferCache::WrittenInBuffer(uint64_t vaddr, uint64_t size) {
 	const auto tick = m_scheduler.CurrentTick();
 	// Writes get their tick once they are recorded, as preparing them can submit.
-	return m_unstamped_writes.Intersects(vaddr, size) ||
+	return UnstampedWrites().Intersects(vaddr, size) ||
 	       (!m_write_log.empty() && m_write_log.back().tick == tick &&
 	        m_write_log.back().ranges.Intersects(vaddr, size)) ||
 	       (m_front_tick == tick && m_in_place.Intersects(vaddr, size));
@@ -1858,6 +1974,9 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written && written_parts.empty(), is_texel_buffer);
 	const auto note = [&](uint64_t address, uint64_t bytes) {
+		if (RepeatsKnownWrite(address, bytes)) {
+			return;
+		}
 		m_gpu_modified_ranges.Add(address, bytes);
 		NoteGpuWrite(address, bytes);
 		ForgetColorMetadataChecks(address, bytes);
@@ -1957,6 +2076,7 @@ bool BufferCache::WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t siz
 	WriteDataBuffer(buffer, vaddr, data, size);
 	NoteUploadInPlace(vaddr, size);
 	m_gpu_modified_ranges.Subtract(vaddr, size);
+	ForgetKnownWrites();
 	ForgetColorMetadataChecks(vaddr, size);
 	m_scheduler.Context().GetImageHeap().InvalidateMemory(vaddr, size);
 	// A page without GPU-written bytes has nothing to download, so a read fault on it would never
@@ -2139,10 +2259,21 @@ void BufferCache::ReadParticleCount(uint64_t vaddr, ParticleCounts::Slot& slot,
 		                                             vk::BufferUsageFlagBits::eTransferDst,
 		                                             PARTICLE_COUNTS * sizeof(uint32_t));
 	}
-	const auto                          place = m_next_particle_count++ % PARTICLE_COUNTS;
-	const std::pair<uint32_t, uint64_t> word {place, vaddr};
-	CopyWordsToStream({&word, 1}, 0, m_particle_counts->Handle());
-	m_new_particle_counts.push_back({&slot, handed, place});
+	auto noted = handed;
+	// Without a buffer there, making one could replace those bound already.
+	noted.has_box = handed.has_box && OwnerOf(handed.record + ParticleCounts::BoxOffsets.back());
+	std::array<std::pair<uint32_t, uint64_t>, 1 + ParticleCounts::BoxOffsets.size()> words;
+	const auto first = m_next_particle_count;
+	size_t     size  = 0;
+	const auto add   = [&](uint64_t address) {
+		words[size++] = {m_next_particle_count++ % PARTICLE_COUNTS, address};
+	};
+	add(vaddr);
+	if (noted.has_box) {
+		for (const auto offset: ParticleCounts::BoxOffsets) add(handed.record + offset);
+	}
+	CopyWordsToStream({words.data(), size}, 0, m_particle_counts->Handle());
+	m_new_particle_counts.push_back({&slot, noted, first});
 }
 
 void BufferCache::PublishParticleCounts() {
@@ -2163,9 +2294,18 @@ void BufferCache::PublishParticleCounts() {
 	    [buffer = m_particle_counts.get(), counts = std::exchange(m_new_particle_counts, {})] {
 		    buffer->Invalidate(0, buffer->Size());
 		    for (const auto& count: counts) {
-			    uint32_t alive = 0;
-			    std::memcpy(&alive, buffer->Mapped().data() + count.place * sizeof(alive), sizeof(alive));
-			    ParticleCounts::NoteCopy(*count.slot, count.handed, alive);
+			    const auto word = [&](uint32_t i) {
+				    uint32_t value = 0;
+				    std::memcpy(&value, buffer->Mapped().data() + (count.place + i) % PARTICLE_COUNTS * sizeof(value),
+				                sizeof(value));
+				    return value;
+			    };
+			    ParticleCounts::Box box {};
+			    if (count.handed.has_box) {
+				    for (uint32_t i = 0; i < box.size(); ++i) box[i] = word(1 + i);
+			    }
+			    ParticleCounts::NoteCopy(*count.slot, count.handed, word(0),
+			                             count.handed.has_box ? &box : nullptr);
 		    }
 	    });
 }
@@ -2240,6 +2380,7 @@ bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::MarkColorMetadataChecked(uint64_t vaddr, uint64_t size, uint32_t keys) {
 	m_any_checked_color_metadata.Add(vaddr, size);
+	ForgetKnownWrites();
 	for (uint32_t slot = 0; slot < m_checked_color_metadata.size(); slot++) {
 		if ((keys & (1u << slot)) != 0) {
 			m_checked_color_metadata[slot].Add(vaddr, size);
@@ -2272,6 +2413,7 @@ void BufferCache::UnmarkGpuModified(uint64_t vaddr, uint64_t size) {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}
 	m_memory_tracker.UnmarkRegionAsGpuModified(vaddr, size);
+	ForgetKnownWrites();
 	if (track_seq) [[unlikely]] {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}
@@ -2326,6 +2468,10 @@ void BufferCache::DumpDiagStats(FILE* out) {
 	             m_total_used_memory / (1024.0 * 1024.0), m_trigger_gc_memory / (1024.0 * 1024.0),
 	             m_critical_gc_memory / (1024.0 * 1024.0),
 	             static_cast<unsigned long long>(m_gc_tick));
+	std::fprintf(out, "  KNOWN_WRITES: since the start %llu ranges and %llu image lookups left out, wrong %llu\n",
+	             static_cast<unsigned long long>(m_known_writes),
+	             static_cast<unsigned long long>(m_known_image_writes),
+	             static_cast<unsigned long long>(m_wrong_known_writes));
 }
 
 void BufferCache::RunGarbageCollector() {

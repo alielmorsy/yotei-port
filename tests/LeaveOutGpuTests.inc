@@ -64,8 +64,12 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
   const auto pixel_address = map(pixel, Prospero::ShaderBinaryType::kPs);
   const auto other_address = map(other_pixel, Prospero::ShaderBinaryType::kPs);
 
+  const auto store = std::filesystem::temp_directory_path() /
+                     fmt::format("kyty_awaited_{}", std::chrono::steady_clock::now().time_since_epoch().count()) /
+                     "TEST00000.shaders";
+  const auto awaited_file = store.parent_path() / "TEST00000.shaders.awaited";
   {
-    RenderContext context(vulkan.RuntimeContext());
+    RenderContext context(vulkan.RuntimeContext(), store);
     HW::Context registers{};
     HW::UserConfig user_config{};
     HW::Shader shaders{};
@@ -361,6 +365,23 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
             "a draw was left out without end");
     slow_build.join();
 
+    // A wait during which the game is paused is noted for the next starts. A large compile, which only
+    // GuestPause sees, brings the pause.
+    frame();
+    draw(pixel_address, red);
+    auto &stalled = wait_built();
+    const auto stalled_handle = hold(stalled);
+    std::jthread stalled_build([&] {
+      const auto compile = Common::GuestPause::BeginCompile(1'000'000);
+      while (Common::GuestPause::PausedForNs() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      stalled.Publish(stalled_handle);
+      Common::GuestPause::EndCompile(compile);
+    });
+    draw(pixel_address, blue, 3);
+    scheduler.Finish();
+    stalled_build.join();
+
     context.UnmapMemory(base, size);
     scheduler.Finish();
   }
@@ -371,5 +392,29 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
           LibKernel::Memory::KernelMunmap(base, size) == 0 &&
               LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
           "guest allocation release failed");
+
+  // The next starts keep the pipelines the game was paused for, though no list of used ones names them.
+  Config::Load({.pipelines_on_demand = true, .printf_direction = Config::LogDirection::Silent});
+  Require(name, "awaited file", std::filesystem::exists(awaited_file) &&
+              std::filesystem::file_size(awaited_file) >= 2 * sizeof(uint64_t),
+          "a pause for a pipeline was not noted");
+  const auto kept = [&] {
+    RenderContext context(vulkan.RuntimeContext(), store, false);
+    auto &cache = context.GetPipelineCache();
+    PipelineCacheTestAccess::UseDriverCache(cache, store.parent_path() / "TEST00000.bin");
+    cache.RunWarmUp();
+    return PipelineCacheTestAccess::Pipelines(cache)[0];
+  };
+  Require(name, "awaited pipelines", kept() != 0, "a start did not keep a pipeline that the game was paused for");
+  {
+    ScopedEnv off("KYTY_AWAITED_PIPELINES", "0");
+    Require(name, "awaited pipelines off", kept() == 0, "a start kept a pipeline that nobody used lately");
+  }
+  Require(name, "awaited pipelines again", kept() != 0, "a start without the option lost the file");
+  std::ofstream(awaited_file, std::ios::binary) << "damaged file!";
+  Require(name, "damaged awaited file", kept() == 0, "a damaged file of awaited pipelines was believed");
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  std::error_code error;
+  std::filesystem::remove_all(store.parent_path(), error);
   std::printf("[gpu]     %-32s ok\n", name);
 }

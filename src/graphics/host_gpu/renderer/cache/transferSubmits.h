@@ -29,7 +29,8 @@ struct TransferSubmit {
 	uint64_t          submits = 0;
 };
 
-// Makes the submissions of readback copies on a thread of its own, as the driver takes long for each.
+// Makes the submissions of readback copies on a thread of its own, as the driver takes long for each. Copies
+// of finished writes have an instance to themselves: the others can wait for the recording thread first.
 // A fence means nothing before its submission is made: it still has the state of its last use.
 class TransferSubmits {
 public:

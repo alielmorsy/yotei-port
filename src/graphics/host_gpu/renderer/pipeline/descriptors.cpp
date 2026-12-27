@@ -311,7 +311,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
 	if (resource.written) {
-		context.GetTextureCache().InvalidateMemoryFromGPU(address, size);
+		context.GetBufferCache().NoteWriteToImages(address, size);
 	}
 	return result;
 }
@@ -1943,7 +1943,9 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 	if (uses_dma) {
 		const auto window = m_context.GetBufferCache().DrawWindow();
-		const auto tick   = m_context.GetCommandScheduler().DrawTick();
+		// A submission that CountWork makes on its own tells the guest nothing, so the window goes on.
+		const auto tick      = m_context.GetCommandScheduler().BdaTick();
+		const auto draw_tick = m_context.GetCommandScheduler().DrawTick();
 		// Same rationale as CommandBuffer::PrepareComputeBda(): the guest wrote what draws read
 		// before the draw window began, so re-draining m_bda_sync on every draw inside the same
 		// window re-closes pages that another CPU thread is actively writing for the next frame.
@@ -1952,9 +1954,20 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		static thread_local uint64_t             s_last_bda_tick    = UINT64_MAX;
 		// As there, a new buffer brings pages that were not uploaded.
 		static thread_local uint64_t             s_last_bda_table   = UINT64_MAX;
-		if (s_last_bda_context != &m_context || s_last_bda_window != window ||
-		    s_last_bda_tick != tick || s_last_bda_table != m_context.GetBufferCache().PageTableChanges()) {
+		static thread_local uint64_t             s_last_draw_tick   = UINT64_MAX; // For the check mode.
+		const bool kept = s_last_bda_context == &m_context && s_last_bda_window == window &&
+		                  s_last_bda_tick == tick &&
+		                  s_last_bda_table == m_context.GetBufferCache().PageTableChanges();
+		const bool checks = kept && g_keep_bda_window == 2 && s_last_draw_tick != draw_tick;
+		if (checks) [[unlikely]] {
+			auto& stats = PerfDiag::GetStats();
+			stats.compute_bda_kept.fetch_add(1, std::memory_order_relaxed);
+			stats.compute_bda_late.fetch_add(m_context.GetBufferCache().HasQueuedBdaSync() ? 1 : 0,
+			                                 std::memory_order_relaxed);
+		}
+		if (!kept || checks) {
 			m_context.PrepareBda();
+			s_last_draw_tick   = draw_tick;
 			s_last_bda_table   = m_context.GetBufferCache().PageTableChanges();
 			s_last_bda_context = &m_context;
 			s_last_bda_window  = window;
