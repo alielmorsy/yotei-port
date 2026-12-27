@@ -66,6 +66,21 @@ void TestGroups() {
   Check(counts.other_quiet == 1 && counts.other_closed == 1, "the other pages were split wrongly");
 }
 
+// Only pages that nothing but a clean texture uses, and that no store changes unnoticed, may leave RAM.
+void TestTrims() {
+  constexpr uint16_t left_out = InRam | Mapped | Texture | LeftOut | Closed;
+  constexpr uint16_t quiet = InRamGuest | Mapped | Texture | Closed | Quiet;
+  Check(CanTrim(left_out) && CanTrim(quiet), "a page of a clean texture has to stay");
+  for (const uint16_t page : {left_out, quiet}) {
+    for (const uint16_t other : {Changed, Buffer, Unused})
+      Check(!CanTrim(page | other), "a page that something else uses or changed may go");
+    for (const uint16_t needed : {Texture, Closed})
+      Check(!CanTrim(page & ~needed), "a page of no texture or without a watch may go");
+  }
+  Check(!CanTrim(left_out & ~InRam) && !CanTrim(left_out & ~LeftOut),
+        "a page out of RAM or a new one of a level on the card may go");
+}
+
 void TestEstimate() {
   Samples samples;
   for (int i = 0; i < 4; ++i) samples.Add(InRam | Texture, i == 0, i < 2);
@@ -85,6 +100,7 @@ int main() {
   TestPagesOutsideRam();
   TestEveryCombination();
   TestGroups();
+  TestTrims();
   TestEstimate();
   std::puts("MemoryMapTests: ok");
   return 0;

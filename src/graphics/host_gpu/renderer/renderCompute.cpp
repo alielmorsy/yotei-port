@@ -298,10 +298,7 @@ static std::optional<ImageFill> ResolveImageFill(const ShaderComputeInputInfo& i
 	    resources.buffers.size() != 1u || resources.user_data.size() < 8u) [[likely]] {
 		return {};
 	}
-	const bool nan_heads = g_image_fills < 0 || g_image_fills == 3;
-	if (g_image_fills < 0 && FrameGeneration::Enabled()) {
-		return {};
-	}
+	const bool nan_heads = g_image_fills == 3;
 	const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
 	const auto* v          = &resources.user_data[4];
 	uint32_t    words      = 0;

@@ -158,9 +158,9 @@ static void WriteProfile() {
 }
 #endif
 
-static void Execute(const std::filesystem::path& game_patch) {
-	std::thread([game_patch] {
-		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patch);
+static void Execute(const std::vector<std::filesystem::path>& game_patches) {
+	std::thread([game_patches] {
+		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patches);
 	}).detach();
 	Libs::Graphics::WindowRun();
 	std::quick_exit(0);
@@ -227,7 +227,7 @@ void Run(const RunOptions& options) {
 
 	LoadElf(options.elf);
 
-	Execute(options.game_patch);
+	Execute(options.game_patches);
 }
 
 } // namespace Emulator

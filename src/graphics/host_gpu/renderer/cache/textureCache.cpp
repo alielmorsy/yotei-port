@@ -1424,8 +1424,11 @@ void TextureCache::InitializeImage(ImageId id) {
 			PublishBlockAliases(image);
 		}
 		if (image.IsCpuDirty() || !UploadStaleLayers(image)) {
-			const auto [source, source_offset] =
-			    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
+			// The levels it has no memory for may be out of RAM, and Image::Upload drops them.
+			const auto left_out = image.LeftOut();
+			const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(
+			    image.info.data.address, image.info.data.size,
+			    left_out.Empty() ? 0 : image.info.data.End() - left_out.address);
 			if (source == nullptr) {
 				EXIT("TextureCache: failed to obtain image upload source\n");
 			}
@@ -2628,6 +2631,9 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 		PerfDiag::ScopedWriter writer(PerfDiag::Writer::Image);
 		NoteGpuWrite(image.info.data.address, copy_size);
 	}
+	// Another image over these bytes may wait for a clear instead of a load, from a fill they replace.
+	m_texture_cache.ForEachImageInRegion(image.info.data.address, copy_size,
+	                                     [](ImageId, Image& other) { other.ForgetFill(); });
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	return true;
 }
@@ -3356,12 +3362,7 @@ void TextureCache::ListImages(std::vector<ImageMemory>& images) {
 			listed.data        = info.data;
 			listed.changed     = image->IsCpuDirty() || image->IsGpuModified() ||
 			                     image->IsBufferModified() || image->missed_write;
-			if (const auto level = image->backing.first_level; level != 0) {
-				// The chain runs backwards, so the finest levels are the end of it.
-				const auto& last = info.mip_layout[level - 1u];
-				const auto& mip0 = info.mip_layout[0];
-				listed.left_out  = {info.data.address + last.offset, mip0.offset + mip0.size - last.offset};
-			}
+			listed.left_out    = image->LeftOut();
 		}
 	}
 }

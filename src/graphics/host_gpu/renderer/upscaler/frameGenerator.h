@@ -3,15 +3,18 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
+#include "graphics/host_gpu/renderer/upscaler/hudlessPicture.h"
 #include "graphics/presentation/framePacing.h"
 
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 
 namespace Libs::Graphics {
 
 class CommandScheduler;
+class Image;
 
 // Records the interpolation into the render scheduler's commands: Begin and Prepare at the game's
 // upscaler, Flip and Generate at its flip. The renderer's mutex guards it.
@@ -38,11 +41,15 @@ public:
 	// The images are in GENERAL.
 	void Prepare(CommandScheduler& scheduler, const Dlss::Resource& depth,
 	             const Dlss::Resource& motion);
+	// What HudlessPicture needs from the game's passes between the upscaler and the flip.
+	void CopyPicture(CommandScheduler& scheduler, Image& picture);
+	void NoteLastPass(std::span<const uint32_t> constants) { m_hudless.NoteLastPass(constants); }
 	// What to do with the finished frame. Generate must follow unless the step is None.
 	[[nodiscard]] Frame Flip(const Output& output);
 	// Both images are in GENERAL. False if the output holds no picture between the frames.
 	[[nodiscard]] bool Generate(CommandScheduler& scheduler, const Dlss::Resource& color,
 	                            const Dlss::Resource& output);
+	void Print() const { m_hudless.Print(); }
 	// Once the GPU is done.
 	void Release();
 
@@ -69,6 +76,8 @@ private:
 	uint64_t                               m_id              = 1;
 	uint64_t                               m_calls           = 0;
 	std::array<uint64_t, 3>                m_ticks {}; // Of the last three calls.
+	HudlessPicture                         m_hudless;
+	bool                                   m_had_hudless = false; // The last picture given.
 };
 
 // Null while frame generation is off.

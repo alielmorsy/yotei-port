@@ -2573,6 +2573,7 @@ bool SetCurrentPriorityHighest() { return true; }
 } // namespace Common::Thread
 
 namespace Common {
+thread_local bool t_checks_throw = false;
 
 void DbgExitHandler(const char *, int, std::string_view) { std::abort(); }
 

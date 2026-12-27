@@ -65,6 +65,9 @@ void               Shutdown();
 [[nodiscard]] bool     Prepare(vk::CommandBuffer command, Context* context, uint64_t id,
                                const Inputs& inputs, const Dlss::Resource& depth,
                                const Dlss::Resource& motion, float frame_ms);
+// Call between Prepare and Interpolate: the picture without the UI, in the size and format of the other.
+// It is good for that Interpolate only.
+[[nodiscard]] bool     SetHudless(Context* context, uint64_t id, const Dlss::Resource& hudless);
 // Writes the middle between the picture given before and this one; after a reset, this one.
 [[nodiscard]] bool     Interpolate(vk::CommandBuffer command, Context* context, uint64_t id,
                                    const Dlss::Resource& color, const Dlss::Resource& output,

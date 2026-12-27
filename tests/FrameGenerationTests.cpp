@@ -1,11 +1,13 @@
 #include "common/emulatorConfig.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
+#include "graphics/host_gpu/renderer/upscaler/hudlessPass.h"
 #include "graphics/presentation/framePacing.h"
 
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <gtest/gtest.h>
@@ -284,9 +286,13 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	auto& device_info                = create.get<vk::DeviceCreateInfo>();
 	device_info.queueCreateInfoCount = 1;
 	device_info.pQueueCreateInfos    = &queue_info;
+	std::vector<const char*> enabled_extensions {VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
 	if (derivatives) {
-		device_info.enabledExtensionCount   = 1;
-		device_info.ppEnabledExtensionNames = device_extensions.data();
+		enabled_extensions.push_back(device_extensions[0]);
+	}
+	device_info.enabledExtensionCount   = static_cast<uint32_t>(enabled_extensions.size());
+	device_info.ppEnabledExtensionNames = enabled_extensions.data();
+	if (derivatives) {
 		auto& linear = create.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>();
 		linear.computeDerivativeGroupLinear =
 		    supported.get<vk::PhysicalDeviceComputeShaderDerivativesFeaturesKHR>()
@@ -458,7 +464,8 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	     .max_render_width  = RENDER_WIDTH,
 	     .max_render_height = RENDER_HEIGHT});
 	ASSERT_NE(context, nullptr);
-	const auto picture = [&](uint64_t id, size_t index, bool reset) {
+	const auto picture = [&](uint64_t id, size_t index, bool reset,
+	                         const TestImage* hudless = nullptr) {
 		const FrameGeneration::Inputs inputs {
 		    .width        = RENDER_WIDTH,
 		    .height       = RENDER_HEIGHT,
@@ -471,6 +478,9 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 			EXPECT_TRUE(FrameGeneration::Prepare(command, context, id, inputs,
 			                                     depths[index].Describe(false),
 			                                     motions[index].Describe(false), 33.0f));
+			if (hudless != nullptr) {
+				EXPECT_TRUE(FrameGeneration::SetHudless(context, id, hudless->Describe(false)));
+			}
 			EXPECT_TRUE(FrameGeneration::Interpolate(command, context, id,
 			                                         colors[index].Describe(false),
 			                                         output.Describe(true), false, reset));
@@ -499,7 +509,8 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	EXPECT_FALSE(bright(MIDDLE + SIDE + 40)) << "where the square has not arrived";
 
 	// A panned scene behind a sign that stands still, as a game's UI does. Tells how far the generated
-	// picture is from the right one in both, for motion vectors that are zero, right or not a number.
+	// picture is from the right one in both, for motion vectors that are zero, right or not a number, and
+	// for right ones with the picture from before the sign, which HudlessPass takes through the last pass.
 	constexpr uint32_t PAN = 32, SIGN_LEFT = 1000, SIGN_TOP = 300, SIGN_SIDE = 256;
 	const auto         scene = [](uint32_t x, uint32_t y) {
 		const uint32_t cell = ((x / 24u) * 2654435761u) ^ ((y / 24u) * 2246822519u);
@@ -512,13 +523,57 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 		if (on_sign(x, y)) return ((x / 8u ^ y / 16u) & 1u) != 0 ? 1000u : 40u;
 		return scene(x + shift, y);
 	};
+	// What the game's last pass makes of the picture, whose noise is added below.
+	std::array<uint32_t, 1024> last_pass {};
+	for (uint32_t i = 0; i < last_pass.size(); ++i) {
+		const double x      = i / 1023.0;
+		const double linear = x * ((5.8733921 * x + 0.2533932) * x + 0.0784173) /
+		                      (((0.1470415 * x - 1.2869875) * x + 6.3594828) * x + 1.0);
+		const double shown  = linear <= 0.0031308 ? 12.92 * linear
+		                                          : 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+		last_pass[i]        = static_cast<uint32_t>(std::lround(std::clamp(shown, 0.0, 1.0) * 1023.0));
+	}
+	HudlessPass pass;
+	pass.Create(device);
+	const auto hudless = make_image(vk::Format::eA2B10G10R10UnormPack32, WIDTH, HEIGHT, true);
+	const vk::BufferCreateInfo count_info {.size  = sizeof(uint32_t),
+	                                       .usage = vk::BufferUsageFlagBits::eStorageBuffer |
+	                                                vk::BufferUsageFlagBits::eTransferSrc |
+	                                                vk::BufferUsageFlagBits::eTransferDst};
+	vk::Buffer                 count_buffer;
+	ASSERT_EQ(device.createBuffer(&count_info, nullptr, &count_buffer), vk::Result::eSuccess);
+	const auto count_memory = allocate(device.getBufferMemoryRequirements(count_buffer),
+	                                   vk::MemoryPropertyFlagBits::eDeviceLocal);
+	ASSERT_EQ(device.bindBufferMemory(count_buffer, count_memory, 0), vk::Result::eSuccess);
+	const auto make_view = [&](const TestImage& image) {
+		const vk::ImageViewCreateInfo info {
+		    .image            = image.image,
+		    .viewType         = vk::ImageViewType::e2D,
+		    .format           = image.format,
+		    .subresourceRange = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+		vk::ImageView view;
+		EXPECT_EQ(device.createImageView(&info, nullptr, &view), vk::Result::eSuccess);
+		return view;
+	};
+	const std::array views {make_view(colors[0]), make_view(colors[1]), make_view(hudless)};
+
+	struct Case {
+		const char* kind;
+		uint32_t    vector;
+		bool        hudless;
+	};
+	double   sign_moved = 0.0, scene_moved = 0.0; // With right motion vectors, without the picture.
 	uint64_t next_id = 3;
-	for (const auto& [kind, vector]: {std::pair {"zero", 0u}, std::pair {"right", 0x2200u}, std::pair {"NaN", 0x7e007e00u}}) {
+	for (const auto& [kind, vector, with_hudless]:
+	     {Case {"zero", 0u, false}, Case {"right", 0x2200u, false}, Case {"NaN", 0x7e007e00u, false},
+	      Case {"right, without the sign", 0x2200u, true}}) {
 		for (uint32_t i = 0; i < 4; ++i) {
 			const auto& color = colors[i % 2];
 			for (uint32_t y = 0; y < HEIGHT; ++y) {
 				for (uint32_t x = 0; x < WIDTH; ++x) {
-					pixels[y * WIDTH + x] = 0xc0000000u | look(x, y, i * PAN) * 0x100401u;
+					const uint32_t noise  = (x * 7u + y * 13u) % 3u; // One step up or down.
+					const uint32_t shown  = last_pass[look(x, y, i * PAN)] + noise - 1u;
+					pixels[y * WIDTH + x] = 0xc0000000u | shown * 0x100401u;
 				}
 			}
 			run([&](vk::CommandBuffer command) {
@@ -526,9 +581,33 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 				const auto copy = region(color);
 				command.copyBufferToImage(staging, color.image, vk::ImageLayout::eGeneral, 1, &copy);
 			});
+			if (with_hudless) {
+				for (uint32_t y = 0; y < HEIGHT; ++y) {
+					for (uint32_t x = 0; x < WIDTH; ++x) {
+						pixels[y * WIDTH + x] = 0xc0000000u | scene(x + i * PAN, y) * 0x100401u;
+					}
+				}
+				run([&](vk::CommandBuffer command) {
+					to_general(command, hudless);
+					const auto copy = region(hudless);
+					command.copyBufferToImage(staging, hudless.image, vk::ImageLayout::eGeneral, 1,
+					                          &copy);
+				});
+				run([&](vk::CommandBuffer command) {
+					pass.Record(command, views[i % 2], views[2], count_buffer,
+					            {.curve     = {12.92f, 1.0f / 2.4f, 1.055f, -0.055f},
+					             .size      = {WIDTH, HEIGHT},
+					             .tolerance = 2.5f / 1023.0f});
+				});
+				run([&](vk::CommandBuffer command) {
+					const vk::BufferCopy copy {0, 0, sizeof(uint32_t)};
+					command.copyBuffer(count_buffer, staging, 1, &copy);
+				});
+				EXPECT_EQ(pixels[0], SIGN_SIDE * SIGN_SIDE) << "only the sign differs";
+			}
 			fill(depths[i % 2], 0, 0x3c23d70au, 0x3c23d70au);
 			fill(motions[i % 2], 0, vector, vector);
-			(void)picture(next_id++, i % 2, i == 0);
+			(void)picture(next_id++, i % 2, i == 0, with_hudless ? &hudless : nullptr);
 		}
 		run([&](vk::CommandBuffer command) {
 			const auto copy = region(output);
@@ -540,12 +619,25 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 			for (uint32_t x = 700; x < 1600; ++x) {
 				const auto is   = static_cast<int>(pixels[y * WIDTH + x] & 0x3ffu);
 				const auto part = on_sign(x, y) ? 1 : 0;
-				errors_in[part] += std::abs(is - static_cast<int>(look(x, y, 3 * PAN - PAN / 2)));
+				errors_in[part] +=
+				    std::abs(is - static_cast<int>(last_pass[look(x, y, 3 * PAN - PAN / 2)]));
 				count[part]++;
 			}
 		}
+		const double scene_error = errors_in[0] / static_cast<double>(count[0]);
+		const double sign_error  = errors_in[1] / static_cast<double>(count[1]);
 		std::printf("motion %s: mean error of 1023 in the scene %.1f, on the sign %.1f\n", kind,
-		            errors_in[0] / static_cast<double>(count[0]), errors_in[1] / static_cast<double>(count[1]));
+		            scene_error, sign_error);
+		if (with_hudless) {
+			// The sign is that of the finished picture, noise included: at most one step off, and one of
+			// 8 bits is allowed.
+			EXPECT_LE(sign_error, 4.0) << "the sign stands still";
+			EXPECT_LE(scene_error, scene_moved + 4.0) << "the scene moves as without the picture";
+			EXPECT_GT(sign_moved, 4.0) << "without the picture the sign is dragged along";
+		} else if (vector == 0x2200u) {
+			sign_moved  = sign_error;
+			scene_moved = scene_error;
+		}
 	}
 
 	std::vector<double> costs;
@@ -562,6 +654,15 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	}
 	FrameGeneration::ReleaseContext(context);
 	EXPECT_EQ(errors, 0);
+
+	pass.Destroy(device);
+	for (const auto view: views) {
+		device.destroyImageView(view, nullptr);
+	}
+	device.destroyImage(hudless.image, nullptr);
+	device.freeMemory(hudless.memory, nullptr);
+	device.destroyBuffer(count_buffer, nullptr);
+	device.freeMemory(count_memory, nullptr);
 
 	for (const auto& images: {colors, depths, motions}) {
 		for (const auto& image: images) {

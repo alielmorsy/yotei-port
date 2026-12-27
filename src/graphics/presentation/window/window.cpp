@@ -11,9 +11,11 @@
 #include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/timer.h"
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
@@ -893,6 +895,12 @@ void WindowRun() {
 	Common::GuestPause::Shutdown();
 	Common::LockGuard lock(g_window->render_context->GetMutex());
 	g_window->render_context->GetRenderExecutor().GetShadowProbes().Print();
+	g_window->render_context->GetRenderExecutor().GetUpscaleGuard().Print();
+	if (const auto* generator = GetFrameGenerator(); generator != nullptr) {
+		generator->Print();
+	}
+	g_window->render_context->PrintTrims();
+	GuestMarkers::Print();
 	g_window->render_context->GetPipelineCache().Save();
 }
 

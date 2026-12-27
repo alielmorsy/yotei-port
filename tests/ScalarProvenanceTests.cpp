@@ -982,6 +982,7 @@ void TestUndefinedRuntimeValueFails() {
 } // namespace
 
 namespace Common {
+thread_local bool t_checks_throw = false;
 
 void DbgExitIfHandler(const char *, const char *, int) { std::abort(); }
 

@@ -64,6 +64,7 @@
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h>
+#include <psapi.h>
 #ifdef DeleteFile
 #undef DeleteFile
 #endif
@@ -72,6 +73,7 @@
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 namespace Libs::LibKernel::Memory {
 bool TestWindowsBackingViewModes();
+bool TestKnowsView(uint64_t vaddr);
 }
 #endif
 
@@ -90,6 +92,10 @@ int32_t KYTY_SYSV_ABI FiberReturnToThread(uint64_t, uint64_t*);
 
 namespace Libs::DbgAddressSanitizer {
 void TestRegisterMemoryCallbacks();
+}
+
+namespace Libs::LibC {
+void InitLibC_1(Loader::SymbolDatabase* symbols);
 }
 
 namespace Libs::LibAmpr {
@@ -2582,6 +2588,209 @@ void TestWindowsBackingViewPermissions() {
 }
 #endif
 
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// The bounds of the views are not asked from Windows, and what survives a partial unmap keeps the
+// protection of each page, whoever set it.
+void TestViewBoundsAndMixedProtections() {
+	using namespace Libs::LibKernel::Memory;
+	using Common::VirtualMemory::Mode;
+	const char*        test      = "ViewBoundsAndMixedProtections";
+	constexpr uint64_t host_page = 0x1000;
+	constexpr uint64_t pages     = 32;
+	constexpr uint64_t size      = pages * SceKernelPageSize;
+	int64_t            physical  = -1;
+	CheckOk(test, KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), size, SceKernelPageSize,
+	                                         SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory");
+	// Two views, one behind the other.
+	void* reservation = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reservation, size, 0, SceKernelPageSize),
+	        "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reservation);
+	for (const auto offset: {uint64_t {0}, size / 2}) {
+		void* part = reinterpret_cast<void*>(base + offset);
+		CheckOk(test, KernelMapDirectMemory(&part, size / 2, SceKernelProtCpuRw, SceKernelMapFixed,
+		                                    physical + static_cast<int64_t>(offset), SceKernelPageSize),
+		        "KernelMapDirectMemory");
+	}
+	// The guest's own protections, then the tracker's over some of them, which are of 4 KiB pages.
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base + 2 * SceKernelPageSize),
+	                             3 * SceKernelPageSize, SceKernelProtCpuRead),
+	        "KernelMprotect(left)");
+	CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base + 24 * SceKernelPageSize),
+	                             2 * SceKernelPageSize, SceKernelProtCpuRead),
+	        "KernelMprotect(right)");
+	Check(test,
+	      ProtectGuestHostMemory(base + 4 * SceKernelPageSize + host_page, 2 * host_page, Mode::NoAccess) &&
+	          ProtectGuestHostMemory(base + 7 * SceKernelPageSize + host_page, host_page, Mode::Read) &&
+	          ProtectGuestHostMemory(base + 25 * SceKernelPageSize, host_page, Mode::ReadWrite) &&
+	          ProtectGuestHostMemory(base + size - host_page, host_page, Mode::Read),
+	      "could not set the tracker's protections");
+	const auto protection = [&](uint64_t address) {
+		MEMORY_BASIC_INFORMATION info {};
+		Check(test, VirtualQuery(reinterpret_cast<void*>(address), &info, sizeof(info)) != 0,
+		      "VirtualQuery failed");
+		return info.Protect;
+	};
+	std::vector<DWORD> before;
+	for (uint64_t at = 0; at < size; at += host_page) {
+		before.push_back(protection(base + at));
+	}
+	std::vector<bool> gone(pages);
+	const auto        check = [&] {
+        for (uint64_t page = 0; page < pages; ++page) {
+            const auto address = base + page * SceKernelPageSize;
+            if (gone[page]) {
+                ExpectUnmapped(test, address);
+                continue;
+            }
+            Check(test, TestKnowsView(address), "a view has other bounds than Windows says");
+            for (uint64_t at = 0; at < SceKernelPageSize; at += host_page) {
+                Check(test, protection(address + at) == before[(page * SceKernelPageSize + at) / host_page],
+				             "a page that was kept has another protection");
+            }
+        }
+	};
+	check();
+	const auto unmap = [&](uint64_t first, uint64_t count) {
+		CheckOk(test, KernelMunmap(base + first * SceKernelPageSize, count * SceKernelPageSize),
+		        "KernelMunmap(part)");
+		std::fill_n(gone.begin() + static_cast<ptrdiff_t>(first), count, true);
+		check();
+	};
+	unmap(10, 2);
+	unmap(12, 1);
+	unmap(0, 3);
+	unmap(14, 4); // Across two views.
+	unmap(18, 14);
+	unmap(3, 7);
+	unmap(13, 1);
+	CheckOk(test, KernelReleaseDirectMemory(physical, size), "KernelReleaseDirectMemory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+size_t PagesInWorkingSet(const char* test, uint64_t address, uint64_t size) {
+	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(size / 0x1000);
+	for (size_t i = 0; i < pages.size(); ++i) {
+		pages[i].VirtualAddress = reinterpret_cast<void*>(address + i * 0x1000);
+	}
+	Check(test,
+	      QueryWorkingSetEx(GetCurrentProcess(), pages.data(),
+	                        static_cast<DWORD>(pages.size() * sizeof(pages[0]))) != 0,
+	      "QueryWorkingSetEx failed");
+	return static_cast<size_t>(std::ranges::count_if(
+	    pages, [](const auto& page) { return page.VirtualAttributes.Valid != 0; }));
+}
+
+void TestTrimmedPagesKeepTheirBytes() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test     = "TrimmedPagesKeepTheirBytes";
+	constexpr uint64_t size     = 64 * SceKernelPageSize;
+	constexpr uint64_t half     = size / 2;
+	int64_t            physical = -1;
+	CheckOk(test, KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), size, SceKernelPageSize,
+	                                         SceKernelMtypeC, &physical),
+	        "KernelAllocateDirectMemory");
+	// One range of two views, and a second address of all of it.
+	void* reservation = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reservation, size, 0, SceKernelPageSize),
+	        "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reservation);
+	for (const auto offset: {uint64_t {0}, half}) {
+		void* part = reinterpret_cast<void*>(base + offset);
+		CheckOk(test, KernelMapDirectMemory(&part, half, SceKernelProtCpuRw, SceKernelMapFixed,
+		                                    physical + static_cast<int64_t>(offset), SceKernelPageSize),
+		        "KernelMapDirectMemory");
+	}
+	void* second = nullptr;
+	CheckOk(test, KernelMapDirectMemory(&second, size, SceKernelProtCpuRw, 0, physical, SceKernelPageSize),
+	        "KernelMapDirectMemory(second address)");
+	auto* const           words = reinterpret_cast<uint64_t*>(base);
+	std::vector<uint64_t> expected(size / sizeof(uint64_t));
+	std::iota(expected.begin(), expected.end(), 0x7472696d00000000ull);
+	std::memcpy(words, expected.data(), size);
+	std::vector<uint64_t> read(expected.size());
+	const auto            same = [&](const char* what) {
+        Check(test, TryReadBacking(base, read.data(), size) && read == expected, what);
+	};
+	const auto trim = [&] {
+		same("the bytes are wrong before the pages were trimmed");
+		size_t left = 0;
+		VisitBacking(base, size, [&](uint64_t vaddr, uint64_t offset, uint64_t bytes) {
+			TrimBacking(vaddr, offset, bytes);
+			left += PagesInWorkingSet(test, vaddr, bytes) +
+			        PagesInWorkingSet(test, reinterpret_cast<uint64_t>(GuestBacking().data()) + offset, bytes);
+		});
+		Check(test, left == 0, "trimmed pages are still in the working set");
+	};
+	trim();
+	same("trimmed pages lost their bytes");
+	trim();
+	Check(test, std::memcmp(second, expected.data(), size) == 0,
+	      "trimmed pages have other bytes at their second address");
+	trim();
+	for (const auto index: {size_t {0}, expected.size() / 2, expected.size() - 1}) {
+		words[index] = expected[index] = ~expected[index];
+	}
+	trim();
+	const auto prefetches = g_prefetch_counts.calls.load();
+	PrefetchBacking(base, size);
+	Check(test, g_prefetch_counts.calls.load() == prefetches + 1, "trimmed pages were not prefetched");
+	same("a store to trimmed pages was lost");
+	CheckOk(test, KernelReleaseDirectMemory(physical, size), "KernelReleaseDirectMemory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+#endif
+
+void TestCheckedCopies() {
+	const char* test = "CheckedCopies";
+	if (Libs::LibKernel::Memory::FastWritesMode() == 0) {
+		std::printf("[host]    %-48s skipped: KYTY_FAST_WRITES=0\n", test);
+		return;
+	}
+	Loader::SymbolDatabase symbols;
+	Libs::LibC::InitLibC_1(&symbols);
+	const auto find = [&](const char* nid) {
+		const auto* symbol = symbols.Find({nid, "libc", "libc", Loader::SymbolType::Func});
+		Check(test, symbol != nullptr, std::string("no function for ") + nid);
+		return symbol->vaddr;
+	};
+	using Copy  = int(KYTY_SYSV_ABI*)(void*, size_t, const void*, size_t);
+	using Set   = int(KYTY_SYSV_ABI*)(void*, size_t, int, size_t);
+	using Clear = void(KYTY_SYSV_ABI*)(void*, size_t);
+	using Move  = void(KYTY_SYSV_ABI*)(const void*, void*, size_t);
+	using Bytes = std::array<char, 8>;
+	const Bytes start {'0', '1', '2', '3', '4', '5', '6', '7'};
+	const Bytes from {'a', 'b', 'c', 'd'};
+	for (const char* nid: {"NFLs+dRJGNg", "B59+zQQCcbU"}) {
+		const auto copy = reinterpret_cast<Copy>(find(nid));
+		auto       to   = start;
+		Check(test, copy(to.data(), 8, from.data(), 3) == 0 && to == Bytes {'a', 'b', 'c', '3', '4', '5', '6', '7'},
+		      "a checked copy is wrong");
+		to = start;
+		Check(test, copy(to.data() + 1, 7, to.data(), 4) == 0 &&
+		                to == Bytes {'0', '0', '1', '2', '3', '5', '6', '7'},
+		      "a checked copy between overlapping ranges is wrong");
+		to = start;
+		Check(test, copy(to.data(), 4, from.data(), 5) != 0 && to == Bytes {0, 0, 0, 0, '4', '5', '6', '7'},
+		      "a copy larger than its destination did not clear just that");
+		to = start;
+		Check(test, copy(to.data(), 4, nullptr, 2) != 0 && to == Bytes {0, 0, 0, 0, '4', '5', '6', '7'} &&
+		                copy(nullptr, 4, from.data(), 2) != 0,
+		      "a copy from or to nowhere did not fail");
+	}
+	const auto set = reinterpret_cast<Set>(find("h8GwqPFbu6I"));
+	auto       to  = start;
+	Check(test, set(to.data(), 8, 'x', 2) == 0 && to == Bytes {'x', 'x', '2', '3', '4', '5', '6', '7'} &&
+	                set(to.data(), 3, 'y', 8) != 0 && to == Bytes {'y', 'y', 'y', '3', '4', '5', '6', '7'} &&
+	                set(nullptr, 3, 'y', 1) != 0,
+	      "a checked fill is wrong");
+	reinterpret_cast<Clear>(find("9oiX1kyeedA"))(to.data(), 2);
+	reinterpret_cast<Move>(find("RMo7j0iTPfA"))(to.data() + 2, to.data() + 3, 3);
+	Check(test, to == Bytes {0, 0, 'y', 'y', '3', '4', '6', '7'}, "bzero or bcopy is wrong");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 void TestDirectMappingNamesTypesAndValidation() {
 	using namespace Libs::LibKernel::Memory;
 	const char* test = "DirectMappingNamesTypesAndValidation";
@@ -4880,6 +5089,100 @@ void TestFragmentedPoolDecommitOnSmallStack() {
 	      "fragmented decommit leaked pool blocks");
 	CheckOk(test, KernelMunmap(base, size), "release fragmented pool reservation");
 	CheckOk(test, KernelReleaseDirectMemory(physical, size), "release fragmented pool backing");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+void TestMemoryPoolBatchDecommits() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test   = "MemoryPoolBatchDecommits";
+	constexpr uint64_t block  = SceKernelMemoryPoolCommitLen;
+	constexpr uint64_t arena  = SceKernelMemoryPoolReserveLen;
+	constexpr uint64_t blocks = arena / block;
+	constexpr uint32_t commit = 1, decommit = 2;
+	int64_t            physical = -1;
+	CheckOk(test, KernelMemoryPoolExpand(0, KernelGetDirectMemorySize(), 5 * block, block, &physical),
+	        "KernelMemoryPoolExpand");
+	void* address = nullptr;
+	CheckOk(test, KernelMemoryPoolReserve(nullptr, arena * 2, 0, 0, &address), "KernelMemoryPoolReserve");
+	const auto base = reinterpret_cast<uint64_t>(address);
+	CheckOk(test, KernelMunmap(base + arena, arena), "KernelMunmap(behind the arena)");
+
+	struct Step {
+		uint64_t first;
+		uint64_t size;
+	};
+	struct Case {
+		std::vector<Step>          steps;
+		std::vector<GpuRangeEvent> unmaps; // Joined.
+		int                        processed;
+		int                        result = OK;
+	};
+	const auto unmap = [&](uint64_t first, uint64_t count) {
+		return GpuRangeEvent {false, base + first * block, count * block};
+	};
+	const uint64_t last  = blocks - 1;
+	const std::vector<Case> cases {
+	    {{{0, block}, {1, block}, {2, block}, {3, block}}, {unmap(0, 4)}, 4},
+	    {{{0, block}, {2, block}, {3, block}}, {unmap(0, 1), unmap(2, 2)}, 3},
+	    {{{3, block}, {2, block}}, {unmap(3, 1), unmap(2, 1)}, 2},
+	    {{{0, 2 * block}, {1, block}, {2, block}}, {unmap(0, 2), unmap(2, 1)}, 3},
+	    // Behind the arena is nothing, and a size of 16 KiB is refused.
+	    {{{0, block}, {last, block}, {last + 1, block}, {1, block}}, {unmap(0, 1), unmap(last, 1)}, 2,
+	     Libs::LibKernel::KERNEL_ERROR_EACCES},
+	    {{{0, block}, {1, block}, {2, SceKernelPageSize}, {3, block}}, {unmap(0, 2)}, 2,
+	     Libs::LibKernel::KERNEL_ERROR_EINVAL},
+	};
+	const std::array<uint64_t, 5> used {0, 1, 2, 3, last};
+	const auto entry = [&](uint32_t op, uint64_t first, uint64_t size) {
+		KernelMemoryPoolBatchEntry made {};
+		made.op = op;
+		if (op == commit) {
+			made.commit = {reinterpret_cast<void*>(base + first * block), size, SceKernelProtCpuRw,
+			               SceKernelMtypeC};
+		} else {
+			made.decommit = {reinterpret_cast<void*>(base + first * block), size};
+		}
+		return made;
+	};
+	for (const auto& current: cases) {
+		std::array<std::vector<int>, 2> committed;
+		for (const int joins: {0, 1}) {
+			TestSetJoinMaps(joins);
+			std::vector<KernelMemoryPoolBatchEntry> entries;
+			for (const auto first: used) {
+				entries.push_back(entry(commit, first, block));
+			}
+			int processed = -1;
+			CheckOk(test, KernelMemoryPoolBatch(entries.data(), static_cast<int>(entries.size()), &processed, 0),
+			        "KernelMemoryPoolBatch(commit)");
+			Check(test, processed == static_cast<int>(used.size()), "not all blocks were committed");
+			entries.clear();
+			for (const auto& step: current.steps) {
+				entries.push_back(entry(decommit, step.first, step.size));
+			}
+			g_gpu_range_events.clear();
+			TestSetGpuRangeCallback(ObserveGpuRange);
+			const int result =
+			    KernelMemoryPoolBatch(entries.data(), static_cast<int>(entries.size()), &processed, 0);
+			TestSetGpuRangeCallback(nullptr);
+			Check(test, result == current.result && processed == current.processed,
+			      "a batch of decommits gave another result");
+			Check(test, joins == 0 || g_gpu_range_events == current.unmaps,
+			      "neighbours were not unmapped from the GPU together, or others were");
+			for (const auto first: used) {
+				const bool is_committed = Query(test, base + first * block).is_committed != 0;
+				committed[joins].push_back(is_committed ? 1 : 0);
+				if (is_committed) {
+					CheckOk(test, KernelMemoryPoolDecommit(reinterpret_cast<void*>(base + first * block), block, 0),
+					        "KernelMemoryPoolDecommit(rest)");
+				}
+			}
+		}
+		Check(test, committed[0] == committed[1], "joined decommits left other blocks committed");
+	}
+	TestSetJoinMaps(1);
+	CheckOk(test, KernelMunmap(base, arena), "KernelMunmap(arena)");
+	CheckOk(test, KernelReleaseDirectMemory(physical, 5 * block), "KernelReleaseDirectMemory");
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -7485,7 +7788,10 @@ int main(int argc, char** argv) {
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestWindowsBackingViewPermissions);
+	RunTest(TestViewBoundsAndMixedProtections);
+	RunTest(TestTrimmedPagesKeepTheirBytes);
 #endif
+	RunTest(TestCheckedCopies);
 	RunTest(TestDirectMappingNamesTypesAndValidation);
 	RunTest(TestBatchMappingOperationsAndPartialFailure);
 	RunTest(TestBatchMapCoalescing);
@@ -7520,6 +7826,7 @@ int main(int argc, char** argv) {
 	RunTest(TestMemoryPoolMultiRangeDecommit);
 	RunTest(TestFragmentedPoolDecommitOnSmallStack);
 	RunTest(TestMemoryPoolCommitDecommitQueryFlags);
+	RunTest(TestMemoryPoolBatchDecommits);
 	RunTest(TestProgramMemoryAllocationAndProtection);
 	RunTest(TestModuleRelocationUsesWritableHostMapping);
 	RunTest(TestModuleSegmentsUseFlexibleMemory);

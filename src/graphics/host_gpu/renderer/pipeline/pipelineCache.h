@@ -205,6 +205,21 @@ struct VertexRanges {
 	uint32_t                                             count = 0;
 };
 
+enum class TessDropReason : uint8_t {
+	None,
+	Disabled,
+	GeometryShader,
+	MissingShader,
+	Layout,
+	UnsupportedMode,
+	Compile,
+	PackedUnorm,
+	NoTarget,
+	Other,
+	Count,
+};
+[[nodiscard]] const char* TessDropReasonName(TessDropReason reason);
+
 // A draw's topology and shader stages (from PipelineCache::GetGraphicsPrograms).
 struct DrawRenderState {
 	// Color targets the pixel program writes.
@@ -212,6 +227,7 @@ struct DrawRenderState {
 	vk::PrimitiveTopology                topology = vk::PrimitiveTopology::ePointList;
 	bool                                 primitive_restart_enable = false;
 	bool                                 ps_active                = false;
+	TessDropReason                       tess_drop                = TessDropReason::None;
 	std::array<ShaderVertexInputInfo, 3> vertex_info;
 	ShaderPixelInputInfo                 ps_input_info;
 	// Input: the user-data slots a GPU-read indirect draw patches.
@@ -430,6 +446,21 @@ public:
 	// A compute module has one pipeline, so it is not needed after that pipeline exists.
 	void ReleaseComputeModule(const ShaderModule& module);
 
+	struct TessCompileCounts {
+		uint32_t local      = 0;
+		uint32_t control    = 0;
+		uint32_t evaluation = 0;
+		uint32_t pipelines  = 0;
+	};
+	[[nodiscard]] TessCompileCounts GetTessCompileCounts() const {
+		return {
+		    m_compiled[static_cast<size_t>(ShaderType::Local)],
+		    m_compiled[static_cast<size_t>(ShaderType::TessellationControl)],
+		    m_compiled[static_cast<size_t>(ShaderType::TessellationEvaluation)],
+		    m_tess_pipelines_created,
+		};
+	}
+
 private:
 	friend struct PipelineCacheTestAccess;
 
@@ -440,6 +471,8 @@ private:
 		ShaderRecompiler::IR::ResourceSpecialization specialization;
 		std::deque<ShaderModule>                     modules; // They stay where they are.
 		bool                                         skip_dispatch = false;
+		// Variants whose compile failed a check, see GetProgram. Of tessellation draws only.
+		std::vector<uint64_t>                        failed;
 		bool                                         needs_readbacks = false; // Seen to wait for them.
 		// A search for a module that serves another variant, everything it depended on, and the module
 		// it found. No module had the variant itself.
@@ -574,9 +607,10 @@ private:
 	};
 
 	struct CompiledModule {
-		ShaderModule          module;
-		std::vector<uint32_t> spirv;
-		uint32_t              compile_ms = 0;
+		ShaderModule                       module;
+		std::vector<uint32_t>              spirv;
+		uint32_t                           compile_ms = 0;
+		std::optional<Common::CheckFailed> failed;
 	};
 
 	struct RebuiltModule {
@@ -729,7 +763,13 @@ private:
 	}
 	// Entries of m_compute_pipelines by the module's id.
 	std::array<std::pair<const uint64_t, Pipeline>*, 1024>                     m_recent_compute {};
-	std::unordered_map<uint64_t, ShaderTessellationInputInfo>                  m_tess_layouts;
+	struct TessLayoutEntry {
+		ShaderTessellationInputInfo layout;
+		bool                        failed = false;
+	};
+	std::unordered_map<uint64_t, TessLayoutEntry> m_tess_layouts;
+	std::unordered_set<uint64_t>                  m_tess_drop_logged;
+	uint32_t                                      m_tess_pipelines_created = 0;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
 	// Compute shaders whose waves run as two subgroups, to find the one behind a wrong picture.
@@ -753,8 +793,8 @@ private:
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
-	// Fills the state from the registers and calls program(params, input info, push data, known) for
-	// each stage, which returns its module. False without all of them.
+	// Fills the state from the registers and calls program(params, input info, push data, known, failed)
+	// for each stage, which returns its module. False without all of them.
 	template <bool GpuThread, typename GetStageProgram>
 	bool PrepareGraphicsStages(const DrawRegisters& registers, DrawRenderState& state,
 	                           LastPixel& last_pixel, GetStageProgram&& program);
@@ -766,15 +806,23 @@ private:
 	                                ProgramEntry** known, const TableReadAhead::Place& place,
 	                                Finder& finder, DrawTables::Stage& tables);
 	// With known, *known is the entry of the same shader and static state, or null, which sets it.
+	// With failed, a check that fails gives null instead of ending the emulator, and is told there when
+	// it is not known to fail.
 	template <typename InputInfo>
 	const ShaderModule* GetProgram(const ShaderParams& params, InputInfo& input_info,
 	                               ShaderRecompiler::IR::PushData::Window& push_data,
 	                               std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr,
-	                               ProgramEntry** known = nullptr);
-	ShaderModule& CompileModule(Program& program, const ProgramKey& key,
+	                               ProgramEntry** known = nullptr,
+	                               std::optional<Common::CheckFailed>* failed = nullptr);
+	// Null only with failed, as for GetProgram.
+	ShaderModule* CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
-	                            ShaderRecompiler::IR::PushData::Window push_data);
+	                            ShaderRecompiler::IR::PushData::Window push_data,
+	                            std::optional<Common::CheckFailed>*    failed);
+	void LogTessDropOnce(TessDropReason reason, uint64_t ls_hash, uint64_t hs_hash, uint64_t tes_hash,
+	                     uint64_t ps_hash, uint32_t tf_param, const char* detail,
+	                     const Common::CheckFailed& check);
 	// Compiles without touching the cache, so several threads may call it.
 	CompiledModule CompileInputs(const ProgramKey& key, ShaderRecompiler::CompileOptions options,
 	                             ShaderRecompiler::TranslateResult&&                 translated,

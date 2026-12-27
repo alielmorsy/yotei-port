@@ -803,6 +803,10 @@ public:
 
 	[[nodiscard]] float    GetLineWidth() const { return m_line_width; }
 	void                   SetLineWidth(float width) { m_line_width = width; }
+	[[nodiscard]] float    GetHosMaxTessLevel() const { return m_hos_max_tess_level; }
+	[[nodiscard]] float    GetHosMinTessLevel() const { return m_hos_min_tess_level; }
+	void                   SetHosMaxTessLevel(float value) { m_hos_max_tess_level = value; }
+	void                   SetHosMinTessLevel(float value) { m_hos_min_tess_level = value; }
 	[[nodiscard]] uint32_t GetPrimitiveResetIndex() const { return m_primitive_reset_index; }
 	void SetPrimitiveResetIndex(uint32_t index) { m_primitive_reset_index = index; }
 
@@ -838,6 +842,8 @@ public:
 
 private:
 	float    m_line_width            = 1.0f;
+	float    m_hos_max_tess_level    = 64.0f;
+	float    m_hos_min_tess_level    = 0.0f;
 	uint32_t m_primitive_reset_index = 0xffffffffu;
 
 	BlendControl    m_blend_control[8];

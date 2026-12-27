@@ -57,6 +57,19 @@ std::filesystem::path Folder() {
 	return base != nullptr ? std::filesystem::path(base) / "fsr" : std::filesystem::path("fsr");
 }
 
+constexpr uint32_t FLAGS = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
+
+ffxReturnCode_t Configure(Context* context, uint64_t id, const Dlss::Resource* hudless) {
+	ffxConfigureDescFrameGeneration config {
+	    {FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, nullptr}};
+	config.frameGenerationEnabled = true;
+	config.flags                  = FLAGS;
+	config.HUDLessColor           = Fsr::Describe(hudless);
+	config.frameID                = id;
+	ffxContext ffx                = context;
+	return g_api.configure(&ffx, &config.header);
+}
+
 } // namespace
 
 std::optional<Camera> ReadCamera(const float (&device_to_view_depth)[4], float meters) {
@@ -179,19 +192,14 @@ bool Prepare(vk::CommandBuffer command, Context* context, uint64_t id, const Inp
 		                 static_cast<int>(motion.format)));
 		return false;
 	}
-	ffxContext                      ffx = context;
-	ffxConfigureDescFrameGeneration config {
-	    {FFX_API_CONFIGURE_DESC_TYPE_FRAMEGENERATION, nullptr}};
-	config.frameGenerationEnabled = true;
-	config.flags                  = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
-	config.frameID                = id;
-	auto result                   = g_api.configure(&ffx, &config.header);
+	ffxContext ffx    = context;
+	auto       result = Configure(context, id, nullptr);
 	if (result == FFX_API_RETURN_OK) {
 		// FSR 3.1 does not read the camera's position and axes.
 		ffxDispatchDescFrameGenerationPrepareV2 desc {
 		    {FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2, nullptr}};
 		desc.frameID                 = id;
-		desc.flags                   = config.flags;
+		desc.flags                   = FLAGS;
 		desc.commandList             = static_cast<VkCommandBuffer>(command);
 		desc.renderSize              = {inputs.width, inputs.height};
 		desc.jitterOffset            = {inputs.jitter[0], inputs.jitter[1]};
@@ -213,6 +221,10 @@ bool Prepare(vk::CommandBuffer command, Context* context, uint64_t id, const Inp
 		return false;
 	}
 	return true;
+}
+
+bool SetHudless(Context* context, uint64_t id, const Dlss::Resource& hudless) {
+	return Configure(context, id, &hudless) == FFX_API_RETURN_OK;
 }
 
 bool Interpolate(vk::CommandBuffer command, Context* context, uint64_t id,

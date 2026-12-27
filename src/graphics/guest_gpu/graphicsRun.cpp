@@ -1016,15 +1016,22 @@ Pm4ProcessResult CommandProcessor::Process(Pm4Execution&             execution,
 	EXIT_IF(commands.size() > UINT32_MAX);
 	if (execution.m_buffer_stack.empty() && !commands.empty()) {
 		execution.m_buffer_stack.push_back({commands});
+		m_markers.Clear(); // One left open must not name all later lists.
 	}
 	execution.m_suspended     = false;
 	execution.m_made_progress = false;
 	execution.m_wait          = {};
 
 	struct ExecutionScope {
-		explicit ExecutionScope(Pm4Execution& execution) { g_current_execution = &execution; }
-		~ExecutionScope() { g_current_execution = nullptr; }
-	} execution_scope(execution);
+		ExecutionScope(Pm4Execution& execution, const GuestMarkers& markers) {
+			g_current_execution = &execution;
+			GuestMarkers::SetCurrent(&markers);
+		}
+		~ExecutionScope() {
+			g_current_execution = nullptr;
+			GuestMarkers::SetCurrent(nullptr);
+		}
+	} execution_scope(execution, m_markers);
 
 	ProcessPm4(execution);
 	return execution.m_buffer_stack.empty() ? Pm4ProcessResult::Complete

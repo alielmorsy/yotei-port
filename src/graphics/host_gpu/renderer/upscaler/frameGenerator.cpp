@@ -6,6 +6,7 @@
 #include "common/timer.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
 
 #include <algorithm>
@@ -33,6 +34,7 @@ void MemoryBarrier(vk::CommandBuffer command) {
 bool FrameGenerator::Begin(const FrameGeneration::Inputs& inputs) {
 	m_inputs   = inputs;
 	m_prepared = false;
+	m_hudless.Begin();
 	return !m_failed && m_output.width != 0 &&
 	       m_limit.Plan(true) != FrameGenerationLimit::Step::None;
 }
@@ -46,6 +48,14 @@ void FrameGenerator::Prepare(CommandScheduler& scheduler, const Dlss::Resource& 
 		return FrameGeneration::Prepare(command, m_context, m_id, *m_inputs, depth, motion,
 		                                m_frame_ms);
 	});
+}
+
+void FrameGenerator::CopyPicture(CommandScheduler& scheduler, Image& picture) {
+	const auto& backing = picture.backing;
+	if (m_prepared && backing.extent == vk::Extent3D {m_output.width, m_output.height, 1} &&
+	    static_cast<VkFormat>(backing.format) == m_output.format) {
+		m_hudless.Copy(scheduler, picture);
+	}
 }
 
 FrameGenerator::Frame FrameGenerator::Flip(const Output& output) {
@@ -74,15 +84,24 @@ FrameGenerator::Frame FrameGenerator::Flip(const Output& output) {
 
 bool FrameGenerator::Generate(CommandScheduler& scheduler, const Dlss::Resource& color,
                               const Dlss::Resource& output) {
-	const bool done = Record(scheduler, [&](vk::CommandBuffer command) {
+	const auto* hudless = m_hudless.Finish(scheduler, color);
+	const bool  done    = Record(scheduler, [&](vk::CommandBuffer command) {
+		if (hudless != nullptr && !FrameGeneration::SetHudless(m_context, m_id, *hudless)) {
+			m_hudless.Refuse();
+			hudless = nullptr;
+		}
+		// The library keeps the picture before: with the UI in only one of the two, it would fade.
+		const bool switched =
+		    std::exchange(m_had_hudless, hudless != nullptr) != (hudless != nullptr);
 		return FrameGeneration::Interpolate(command, m_context, m_id, color, output, m_output.pq,
-		                                    m_reset);
+		                                    m_reset || switched);
 	});
 	m_id++;
 	return done && m_step == FrameGenerationLimit::Step::Generate;
 }
 
 void FrameGenerator::Release() {
+	m_hudless.Release();
 	if (m_context != nullptr) {
 		FrameGeneration::ReleaseContext(std::exchange(m_context, nullptr));
 	}

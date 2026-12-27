@@ -19,6 +19,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -1083,11 +1084,30 @@ void ReadGuestMemory(uint64_t vaddr, void* data, uint64_t size) {
 	}
 }
 
+static bool IsGuestWritable(const VirtualRanges::Range& range) {
+	auto mode = VirtualMemory::Mode::NoAccess;
+	return IsCommittedRangeType(range.type) && DecodeMemoryProtection(range.protection, &mode) &&
+	       (static_cast<uint32_t>(mode) & static_cast<uint32_t>(VirtualMemory::Mode::Write)) != 0;
+}
+
 bool CanGuestWrite(uint64_t vaddr, uint64_t size) {
 	if (UINT64_MAX - vaddr < size) [[unlikely]] {
 		return false;
 	}
 	const auto end = vaddr + size;
+	{
+		// First, as VirtualQuery looks at every page up to the next one that differs: 3.8 ms for 1 GB.
+		VirtualRanges::Range range {};
+		auto                 current = vaddr;
+		std::shared_lock     state(g_memory_state_mutex);
+		while (current < end && g_virtual_ranges->Query(current, 0, &range) && IsGuestWritable(range)) {
+			current = range.start + range.size;
+		}
+		if (current >= end) [[likely]] {
+			return true;
+		}
+	}
+	// Host memory, or a range the guest may not write.
 	for (auto current = vaddr; current < end;) {
 		auto next = end;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -1110,16 +1130,11 @@ bool CanGuestWrite(uint64_t vaddr, uint64_t size) {
 #endif
 		// Closed by the page tracker, or by the guest itself.
 		VirtualRanges::Range range {};
-		auto                 mode = VirtualMemory::Mode::NoAccess;
 		{
 			std::shared_lock state(g_memory_state_mutex);
-			if (!g_virtual_ranges->Query(current, 0, &range)) [[unlikely]] {
+			if (!g_virtual_ranges->Query(current, 0, &range) || !IsGuestWritable(range)) [[unlikely]] {
 				return false;
 			}
-		}
-		if (!IsCommittedRangeType(range.type) || !DecodeMemoryProtection(range.protection, &mode) ||
-		    (static_cast<uint32_t>(mode) & static_cast<uint32_t>(VirtualMemory::Mode::Write)) == 0) [[unlikely]] {
-			return false;
 		}
 		current = std::min(next, range.start + range.size);
 	}
@@ -1150,11 +1165,16 @@ void WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	}
 }
 
-void InvalidateMemory(uint64_t vaddr, uint64_t size) {
+bool InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	if (size == 0) {
-		return;
+		return false;
 	}
-	(void)GetGpuResources().InvalidateMemory(vaddr, size);
+	auto&      resources = GetGpuResources();
+	const bool written   = resources.IsMapped(vaddr, size) &&
+	                     (resources.GetBufferCache().IsRegionGpuModified(vaddr, size) ||
+	                      resources.GetTextureCache().WriteBackTick(vaddr, size) != 0);
+	(void)resources.InvalidateMemory(vaddr, size);
+	return written;
 }
 
 void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
@@ -3021,6 +3041,10 @@ bool TestIsBackedOnce(uint64_t vaddr) {
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+bool TestKnowsView(uint64_t vaddr) {
+	return g_guest_address_space->KnowsView(vaddr);
+}
+
 bool TestWindowsBackingViewModes() {
 	constexpr uint64_t size = 0x10000;
 	GuestBackingStore backing(size);
@@ -3820,6 +3844,30 @@ int KYTY_SYSV_ABI KernelMemoryPoolBatch(const KernelMemoryPoolBatchEntry* entrie
 	int processed = 0;
 	int result    = OK;
 
+	// Each decommit can wait for the GPU, so neighbours are given back together. Returns how many were,
+	// from the entry on, or 0: then nothing changed, and they have to be done one by one.
+	const auto decommit_run = [&](int first) {
+		constexpr uint64_t POOL_PAGE_SIZE = 0x10000;
+		uint64_t           start          = 0;
+		uint64_t           len            = 0;
+		int                count          = 0;
+		for (; g_join_maps != 0 && first + count < num_entries; count++) {
+			const auto& next = entries[first + count];
+			const auto  addr = reinterpret_cast<uint64_t>(next.decommit.addr);
+			// Single decommits refuse other sizes; joined ones could hide them.
+			if (next.op != POOL_OP_DECOMMIT || next.decommit.len == 0 ||
+			    !IsAligned(addr | next.decommit.len, POOL_PAGE_SIZE) ||
+			    UINT64_MAX - addr < next.decommit.len || (count != 0 && addr != start + len)) {
+				break;
+			}
+			start = count == 0 ? addr : start;
+			len += next.decommit.len;
+		}
+		return count > 1 && KernelMemoryPoolDecommit(reinterpret_cast<void*>(start), len, 0) == OK
+		           ? count
+		           : 0;
+	};
+
 	for (int i = 0; i < num_entries; i++, processed++) {
 		const auto& entry = entries[i];
 		switch (entry.op) {
@@ -3828,6 +3876,11 @@ int KYTY_SYSV_ABI KernelMemoryPoolBatch(const KernelMemoryPoolBatchEntry* entrie
 				                                entry.commit.type, entry.commit.prot, entry.flags);
 				break;
 			case POOL_OP_DECOMMIT:
+				if (const int joined = decommit_run(i); joined != 0) {
+					i += joined - 1;
+					processed += joined - 1;
+					break;
+				}
 				result =
 				    KernelMemoryPoolDecommit(entry.decommit.addr, entry.decommit.len, entry.flags);
 				break;
@@ -3940,6 +3993,48 @@ void VisitBacking(uint64_t vaddr, uint64_t size, const BackingVisitor& visit) {
 
 void VisitBacking(const BackingVisitor& visit) {
 	g_guest_address_space->VisitBacking(visit);
+}
+
+static std::atomic<bool> g_backing_trimmed = false;
+
+void TrimBacking([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_t offset,
+                 [[maybe_unused]] uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	g_backing_trimmed.store(true, std::memory_order_relaxed);
+	// Of pages that are not locked, VirtualUnlock takes them out of the working set and then fails with
+	// ERROR_NOT_LOCKED. A page leaves RAM once it is in the working set through no address.
+	const auto drop = [](uint64_t address, uint64_t bytes) {
+		return VirtualUnlock(reinterpret_cast<void*>(address), bytes) != 0 ||
+		       GetLastError() == ERROR_NOT_LOCKED;
+	};
+	drop(g_guest_address_space->GetBackingBase() + offset, size);
+	if (!drop(vaddr, size)) [[unlikely]] {
+		// The range may lie in several views, or the guest just unmapped a part of it.
+		for (uint64_t done = 0; done < size; done += Graphics::TRACKER_PAGE_SIZE) {
+			drop(vaddr + done, Graphics::TRACKER_PAGE_SIZE);
+		}
+	}
+#endif
+}
+
+void PrefetchBacking([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	constexpr uint64_t MinSize = 256 * 1024;
+	if (size < MinSize || !g_backing_trimmed.load(std::memory_order_relaxed)) [[likely]] {
+		return;
+	}
+	const auto start = std::chrono::steady_clock::now();
+	VisitBacking(vaddr, size, [](uint64_t, uint64_t offset, uint64_t bytes) {
+		WIN32_MEMORY_RANGE_ENTRY range {
+		    reinterpret_cast<void*>(g_guest_address_space->GetBackingBase() + offset), bytes};
+		(void)PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0);
+	});
+	const auto time = std::chrono::steady_clock::now() - start;
+	g_prefetch_counts.calls.fetch_add(1, std::memory_order_relaxed);
+	g_prefetch_counts.bytes.fetch_add(size, std::memory_order_relaxed);
+	g_prefetch_counts.ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(time).count(),
+	                               std::memory_order_relaxed);
+#endif
 }
 
 } // namespace Libs::LibKernel::Memory

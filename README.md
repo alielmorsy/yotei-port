@@ -78,7 +78,7 @@ Everything stays in that one folder:
 |---|---|
 | `--config <file>` | Another settings file than `config.json` |
 | `--game <folder>` | The game's folder |
-| `--game-patch <file>` | One of the files in [game_patches](game_patches/README.md) |
+| `--game-patch <file>` | One of the files in [game_patches](game_patches/README.md). Can be given several times. |
 | `--fsr3-to-dlss` | Runs DLSS in place of the game's FSR 3 |
 | `--dlss-preset <A-O>` | DLSS preset, the model's own by default |
 | `--native-rt` | Uses the GPU's ray tracing hardware |
@@ -113,9 +113,12 @@ Most speed-ups are on by default. These are worth knowing:
 | `KYTY_AUTO_PAUSE_SUM_WORDS` | 30000 per build thread | The same for all shaders that are waited for at once; we use 270000. |
 | `KYTY_PERF_LOG=0` | on | Turns off the statistics that are written to stderr every two seconds |
 | `KYTY_MEMORY_MAP=60` | off | Every so many seconds, writes to stderr what the game's 12.4 GB of memory are used for: how much is in RAM, unused, in textures or buffers, or still as it was read from a file. Values that need 30 s without a change are 0 at first. |
+| `KYTY_TRIM_TEXTURES=0` | on | Keeps textures in RAM that the graphics card has too. Without it, they make room while less than 8 GB are available. |
 | `KYTY_FAST_WRITES=0` | on | Goes back to exceptions for the game's copies. Try it if objects flicker. |
 | `KYTY_FULL_ROWS=0` | on | Lets the CPU read which table rows the tile shaders use. Try it if light is wrong. |
-| `KYTY_IMAGE_FILLS` | see text | Without frame generation, the game's motion vectors are cleared as on the console. `3` does that with frame generation too, but then the game's UI flickers. `0` never does it, `1` also clears other images directly instead of loading them. |
+| `KYTY_IMAGE_FILLS` | `0` | `3` clears the game's motion vectors as on the console. Under suspicion of turning the picture black for good. `1` also clears other images directly instead of loading them. |
+| `KYTY_UPSCALE_GUARD=0` | on | Stops replacing broken numbers (NaN, infinity) in what DLSS, FSR and frame generation are given. They can turn the scene black for good. |
+| `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
 | `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
 
 ### Known problems

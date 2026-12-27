@@ -572,6 +572,15 @@ void Visit(Program& program, ShaderStageInputInfo input_info, InputUsage& inputs
 			info.subgroup_local_invocation_id = true;
 			break;
 		}
+		case ValueOpcode::SetTessellationAttribute:
+			if (program.stage == ShaderType::TessellationControl) {
+				const auto kind = static_cast<TessellationAttribute>(inst.Arg(0).U32());
+				if (kind == TessellationAttribute::Factor ||
+				    kind == TessellationAttribute::ControlOutput) {
+					inputs.AddBuiltin(StageInputKind::InvocationId);
+				}
+			}
+			break;
 		case ValueOpcode::LaneId:
 			if (program.stage == ShaderType::TessellationControl) {
 				inputs.AddBuiltin(StageInputKind::InvocationId);

@@ -110,6 +110,11 @@ public:
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
 	void               RunGarbageCollector();
+	void               PrintTrims() const {
+		if (m_memory_map) {
+			m_memory_map->PrintTrims();
+		}
+	}
 
 	void AddInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
 	void DeleteInterruptEq(LibKernel::EventQueue::KernelEqueue eq, int event_id);
@@ -155,7 +160,7 @@ private:
 	std::vector<InterruptEqRegistration> m_interrupt_eqs;
 	void (*m_before_store_hook)(uint64_t)        = nullptr; // Before the regions are locked.
 	void (*m_after_backing_write_hook)(uint64_t) = nullptr; // Between the store and its mark.
-	// Null without KYTY_MEMORY_MAP. Last, as its thread reads the caches.
+	// Null without KYTY_MEMORY_MAP and with KYTY_TRIM_TEXTURES=0. Last, as its thread reads the caches.
 	std::unique_ptr<MemoryMap> m_memory_map;
 
 	friend struct RenderContextTestAccess;

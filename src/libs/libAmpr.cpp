@@ -97,8 +97,13 @@ static Total g_reads {Counter::AprReads};
 static Total g_read_bytes {Counter::AprReadBytes};
 static Total g_open_ns {Counter::AprOpenNs};
 static Total g_read_ns {Counter::AprReadNs};
+static Total g_check_ns {Counter::AprCopyNs};
+static Total g_invalidate_ns {Counter::AprCopyNs};
 static Total g_copy_ns {Counter::AprCopyNs};
 static Total g_wait_ns {Counter::AprWaitNs};
+// Only for the line at shutdown.
+static std::atomic<uint64_t> g_reads_for_gpu {0};
+static std::atomic<uint64_t> g_longest_queue {0};
 
 static bool IsValidGuestRange(uint64_t addr, uint64_t size, bool write = false) {
 	(void)write;
@@ -226,10 +231,12 @@ void CloseFiles() {
 	}
 	const auto ms = [](const Total& ns) { return static_cast<double>(ns.value) / 1e6; };
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Game files: {} reads, {:.1f} MB, open {:.0f} ms, read {:.0f} ms, copy {:.0f} ms, the game "
-	    "waited {:.0f} ms\n",
+	    "Game files: {} reads, {:.1f} MB, open {:.0f} ms, read {:.0f} ms, check {:.0f} ms, invalidate "
+	    "{:.0f} ms, copy {:.0f} ms, the game waited {:.0f} ms, {} reads needed the GPU or its thread, "
+	    "longest queue {}\n",
 	    g_reads.value.load(), static_cast<double>(g_read_bytes.value) / 1'000'000.0, ms(g_open_ns),
-	    ms(g_read_ns), ms(g_copy_ns), ms(g_wait_ns)));
+	    ms(g_read_ns), ms(g_check_ns), ms(g_invalidate_ns), ms(g_copy_ns), ms(g_wait_ns),
+	    g_reads_for_gpu.load(), g_longest_queue.load()));
 }
 
 // Mounts can appear after a failed lookup (e.g. additional content), so forget negative results.
@@ -1326,6 +1333,10 @@ static int QueueCommandBuffer(Engine engine, uint64_t command_buffer, uint32_t b
 	                        .Submit(priority, {std::move(state.commands), 0, result, id});
 	if (!amm) {
 		Common::DebugCounters::NotePeak(Common::DebugCounters::Peak::AprQueueLength, queued);
+		auto longest = AprShared::g_longest_queue.load(std::memory_order_relaxed);
+		while (longest < queued && !AprShared::g_longest_queue.compare_exchange_weak(
+		                               longest, queued, std::memory_order_relaxed)) {
+		}
 	}
 	return OK;
 }
@@ -1364,14 +1375,19 @@ static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t 
 	                  !LibKernel::Memory::CanGuestWrite(destination, readable))) [[unlikely]] {
 		result = LibKernel::KERNEL_ERROR_EFAULT;
 	}
-	AprShared::g_copy_ns.AddSince(start);
+	AprShared::g_check_ns.AddSince(start);
 
 	static thread_local std::vector<uint8_t> buffer;
 	const auto buffer_size = static_cast<size_t>(std::min(APR_HOST_READ_CHUNK_SIZE, readable));
 	if (buffer.size() < buffer_size) {
 		buffer.resize(buffer_size);
 	}
+	if (result == OK) {
+		// Even bytes that are about to be overwritten come back from the page file first.
+		LibKernel::Memory::PrefetchBacking(destination, readable);
+	}
 	uint64_t bytes_read = 0;
+	bool     needed_gpu = false;
 	while (result == OK && bytes_read < readable) {
 		const auto request =
 		    static_cast<uint32_t>(std::min<uint64_t>(buffer.size(), readable - bytes_read));
@@ -1385,7 +1401,9 @@ static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t 
 		start = AprShared::Clock::now();
 		// Not once for all chunks: the GPU thread can close pages again while the next one is read,
 		// and if it wrote to any of them, the whole range given here gets one buffer.
-		LibKernel::Memory::InvalidateMemory(destination + bytes_read, read);
+		needed_gpu |= LibKernel::Memory::InvalidateMemory(destination + bytes_read, read);
+		AprShared::g_invalidate_ns.AddSince(start);
+		start = AprShared::Clock::now();
 		if (LibKernel::FileSystem::SafeGuestMemcpy(reinterpret_cast<void*>(destination + bytes_read),
 		                                           buffer.data(), read)) [[likely]] {
 			bytes_read += read;
@@ -1397,6 +1415,9 @@ static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t 
 
 	if (LibKernel::Memory::g_memory_map_seconds != 0) [[unlikely]] LibKernel::Memory::NoteFileRead(destination, bytes_read);
 	AprShared::g_reads.Add(1);
+	if (needed_gpu) {
+		AprShared::g_reads_for_gpu.fetch_add(1, std::memory_order_relaxed);
+	}
 	AprShared::g_read_bytes.Add(bytes_read);
 	Common::DebugCounters::Add(AprShared::Counter::GuestFileReadBytes, bytes_read);
 	start = AprShared::Clock::now();

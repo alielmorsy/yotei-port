@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -25,6 +26,11 @@ class PageManager;
 //
 // "In RAM" is what is in the working set of the process, through whichever address. Windows may still
 // hold more in its standby and modified lists, which it does not tell.
+//
+// KYTY_TRIM_TEXTURES, on by default: while the PC is short of RAM, the same thread also lets Windows have
+// the pages of textures that are on the card as well. The bytes stay valid, Windows writes them to its page
+// file when it needs the RAM, and whoever reads them gets them back. So nothing depends on it. Not done
+// with RAM to spare: it would only wear the SSD.
 class MemoryMap final {
 public:
 	MemoryMap(GraphicContext& graphics, TextureCache& textures, const PageManager& page_manager);
@@ -32,8 +38,12 @@ public:
 
 	// GPU thread, at the end of a frame: starts a look at the memory if it is time for one.
 	void OnFrame(const BufferCache& buffers);
+	// One line about all that was trimmed.
+	void PrintTrims() const;
 
 private:
+	friend struct MemoryMapTestAccess;
+
 	using Clock = std::chrono::steady_clock;
 
 	struct Sample {
@@ -42,7 +52,10 @@ private:
 	};
 
 	void Run(const std::stop_token& stop);
-	void Look();
+	void Look(uint32_t now, bool print, bool trim, const std::stop_token& stop);
+	void Print(uint32_t now, Clock::time_point start, Clock::time_point listed);
+	void Trim(uint32_t now, const std::stop_token& stop);
+	[[nodiscard]] bool MayTrim(uint64_t page, uint32_t now);
 	void ListUses();
 	// Which pages of the block are in the working set through the addresses from `address` on.
 	void FindInRam(uint64_t address, uint64_t offset, uint64_t size, uint16_t flag);
@@ -55,11 +68,15 @@ private:
 	const PageManager& m_page_manager;
 
 	const Clock::time_point m_start = Clock::now();
-	Clock::time_point       m_next; // GPU thread.
+	// GPU thread.
+	Clock::time_point m_next_print;
+	Clock::time_point m_next_trim;
 
 	std::mutex                  m_mutex;
 	std::condition_variable_any m_wake;
-	bool                        m_due = false; // While it is set, the rest is the own thread's.
+	bool                        m_due   = false; // While it is set, the rest is the own thread's.
+	bool                        m_print = false; // What is due.
+	bool                        m_trim  = false;
 
 	std::vector<GuestRange>                    m_buffers;
 	std::vector<TextureCache::ImageMemory>     m_images;
@@ -68,6 +85,12 @@ private:
 	std::vector<uint32_t>                      m_stamps; // PageManager::Stamp and address, for each page.
 	std::vector<uint32_t>                      m_since;  // The second that was first seen.
 	std::vector<Sample>                        m_samples;
+	// For each page: Trimmed, or the second until which it stays in RAM, as something needed it back.
+	std::vector<uint32_t> m_trims;
+
+	std::atomic<uint64_t> m_trimmed_pages  = 0;
+	std::atomic<uint64_t> m_returned_pages = 0;
+	std::atomic<uint64_t> m_trim_ns        = 0; // Without the pauses.
 
 	std::jthread m_thread; // Last, so that it ends before the rest is destroyed.
 };

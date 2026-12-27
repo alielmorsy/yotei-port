@@ -9,6 +9,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -37,6 +38,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +51,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -155,9 +158,28 @@ void ShadowProbes::NoteDepthBias(vk::Format format, const HW::PolyOffset& offset
 	Log::WriteToConsoleAndLog(fmt::format("SHADOW_PROBES: depth bias {}\n", m_biases.back().Describe()));
 }
 
-void ShadowProbes::NoteDroppedPatches(const CommandBuffer& buffer) {
+void ShadowProbes::NoteHosTessLevels(const HW::Context& hw) {
+	const float min_level = hw.GetHosMinTessLevel();
+	const float max_level = hw.GetHosMaxTessLevel();
+	if (!m_tess.hos_seen) {
+		m_tess.hos_seen   = true;
+		m_tess.hos_min_lo = m_tess.hos_min_hi = min_level;
+		m_tess.hos_max_lo = m_tess.hos_max_hi = max_level;
+	} else {
+		m_tess.hos_min_lo = std::min(m_tess.hos_min_lo, min_level);
+		m_tess.hos_min_hi = std::max(m_tess.hos_min_hi, min_level);
+		m_tess.hos_max_lo = std::min(m_tess.hos_max_lo, max_level);
+		m_tess.hos_max_hi = std::max(m_tess.hos_max_hi, max_level);
+	}
+}
+
+void ShadowProbes::NoteDroppedPatches(const CommandBuffer& buffer, TessDropReason reason,
+                                      uint64_t cpu_ns) {
 	const auto& hw = buffer.GetRegisters();
+	NoteHosTessLevels(hw);
 	m_patches++;
+	m_tess.cpu_ns += cpu_ns;
+	m_tess.drops[static_cast<size_t>(reason)]++;
 	if (!hw.GetDepthControl().z_write_enable || hw.GetDepthRenderTarget().z_write_base_addr == 0) {
 		return;
 	}
@@ -176,6 +198,77 @@ void ShadowProbes::NoteDroppedPatches(const CommandBuffer& buffer) {
 	}
 }
 
+void ShadowProbes::NoteTessIndirectAttempt(const CommandBuffer& buffer, uint64_t cpu_ns) {
+	NoteHosTessLevels(buffer.GetRegisters());
+	m_tess.indirect_cpu_fallbacks++;
+	m_tess.cpu_ns += cpu_ns;
+}
+
+void ShadowProbes::NoteTessDraw(const CommandBuffer& buffer, uint32_t vertex_count,
+                                uint32_t instance_count, const DrawRenderState& state,
+                                const DrawTargets& targets, bool indirect_gpu, bool indirect_cpu,
+                                uint64_t cpu_ns) {
+	const auto& hw = buffer.GetRegisters();
+	NoteHosTessLevels(hw);
+	m_tess.draws++;
+	m_tess.cpu_ns += cpu_ns;
+	if (indirect_gpu) {
+		m_tess.indirect_gpu_draws++;
+	} else if (indirect_cpu) {
+		m_tess.indirect_cpu_draws++;
+	} else {
+		m_tess.direct_draws++;
+	}
+	const auto& tess = state.vertex_info[0].tess;
+	if (!indirect_gpu && tess.input_control_points != 0) {
+		m_tess.patches += uint64_t {vertex_count / tess.input_control_points} *
+		                  uint64_t {instance_count};
+	}
+	const bool has_color = targets.color_count != 0;
+	const bool has_depth = static_cast<bool>(targets.depth.image_id);
+	const char* target_kind = "none";
+	if (has_color && has_depth) {
+		m_tess.color_depth_draws++;
+		target_kind = "color+depth";
+	} else if (has_color) {
+		m_tess.color_draws++;
+		target_kind = "color";
+	} else if (has_depth) {
+		m_tess.depth_only_draws++;
+		target_kind = "depth";
+	}
+
+	const uint64_t ls_hash  = state.vertex_info[0].stage.module->info.shader_hash;
+	const uint64_t hs_hash  = state.vertex_info[1].stage.module->info.shader_hash;
+	const uint64_t tes_hash = state.vertex_info[2].stage.module->info.shader_hash;
+	const uint64_t ps_hash  = state.ps_active && state.ps_input_info.stage.module != nullptr
+	                              ? state.ps_input_info.stage.module->info.shader_hash
+	                              : 0u;
+	const uint64_t combo_words[] = {
+	    ls_hash,
+	    hs_hash,
+	    tes_hash,
+	    ps_hash,
+	    (uint64_t {tess.input_control_points} << 32u) | tess.output_control_points,
+	    (uint64_t {tess.domain} << 16u) | (uint64_t {tess.partitioning} << 8u) |
+	        tess.output_topology,
+	    (uint64_t {tess.ls_stride} << 32u) | tess.hs_stride,
+	    (uint64_t {tess.patch_base} << 32u) | tess.patch_size,
+	};
+	constexpr size_t MaxLines = 512; // The summary has the number of all.
+	if (m_tess.seen_combos.insert(XXH3_64bits(combo_words, sizeof(combo_words))).second &&
+	    m_tess.seen_combos.size() <= MaxLines) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "TESS_SHADER: ls=0x{:016x} hs=0x{:016x} tes=0x{:016x} ps=0x{:016x} "
+		    "cp={}->{} domain={} part={} topo={} ls_stride={} hs_stride={} patch_size={} "
+		    "hos=[{:g},{:g}] target={}\n",
+		    ls_hash, hs_hash, tes_hash, ps_hash, tess.input_control_points,
+		    tess.output_control_points, tess.domain, tess.partitioning, tess.output_topology,
+		    tess.ls_stride, tess.hs_stride, tess.patch_size, hw.GetHosMinTessLevel(),
+		    hw.GetHosMaxTessLevel(), target_kind));
+	}
+}
+
 void ShadowProbes::NoteBlockClear(uint64_t address) {
 	if (m_block_clears++ == 0) {
 		Log::WriteToConsoleAndLog(
@@ -191,6 +284,32 @@ void ShadowProbes::Print() const {
 	    PerfDiag::GetStats().image_fills_dcc.load(std::memory_order_relaxed), m_biases.size(), m_other_biases);
 	for (const auto& bias: m_biases) {
 		text += fmt::format("SHADOW_PROBES: {} draws with depth bias {}\n", bias.draws, bias.Describe());
+	}
+	if (m_tess.draws != 0 || m_patches != 0 || m_tess.indirect_cpu_fallbacks != 0) {
+		const auto compiles = m_context != nullptr
+		                          ? m_context->GetPipelineCache().GetTessCompileCounts()
+		                          : PipelineCache::TessCompileCounts {};
+		std::string drop_breakdown;
+		for (size_t i = 1; i < m_tess.drops.size(); i++) {
+			if (m_tess.drops[i] == 0) continue;
+			if (!drop_breakdown.empty()) drop_breakdown += ' ';
+			drop_breakdown += fmt::format("{}={}", TessDropReasonName(static_cast<TessDropReason>(i)),
+			                              m_tess.drops[i]);
+		}
+		if (drop_breakdown.empty()) drop_breakdown = "none";
+		const auto hos = m_tess.hos_seen
+		                     ? fmt::format("min=[{:g},{:g}] max=[{:g},{:g}]", m_tess.hos_min_lo,
+		                                   m_tess.hos_min_hi, m_tess.hos_max_lo, m_tess.hos_max_hi)
+		                     : std::string {"none"};
+		text += fmt::format(
+		    "TESS_SUMMARY: draws={} (direct={} indirect_gpu={} indirect_cpu={} cpu_fallbacks={}) "
+		    "patches={} combos={} drops={} ({}) targets=(depth={} color={} color+depth={}) "
+		    "cpu_ms={:.2f} compiles=(ls={} hs={} tes={} pipelines={}) hos=({})\n",
+		    m_tess.draws, m_tess.direct_draws, m_tess.indirect_gpu_draws, m_tess.indirect_cpu_draws,
+		    m_tess.indirect_cpu_fallbacks, m_tess.patches, m_tess.seen_combos.size(), m_patches,
+		    drop_breakdown, m_tess.depth_only_draws, m_tess.color_draws, m_tess.color_depth_draws,
+		    static_cast<double>(m_tess.cpu_ns) / 1e6, compiles.local, compiles.control,
+		    compiles.evaluation, compiles.pipelines, hos);
 	}
 	Log::WriteToConsoleAndLog(text);
 }
@@ -1127,12 +1246,15 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
 	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
 	                         &ShaderVertexInputInfo::stage)) {
+		state.tess_drop = TessDropReason::NoTarget;
 		return false;
 	}
 	auto&       targets = m_targets;
 	const auto& hw      = buffer.GetRegisters();
 	if (KeepTargets(hw, state.mrt_mask)) {
-		return targets.color_count != 0 || targets.depth.image_id || state.ps_active;
+		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active;
+		if (!has_target) state.tess_drop = TessDropReason::NoTarget;
+		return has_target;
 	}
 	RememberTargets(hw, state.mrt_mask);
 	targets.color_count = 0;
@@ -1172,6 +1294,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
+		state.tess_drop = TessDropReason::NoTarget;
 		return false;
 	}
 
@@ -1520,6 +1643,10 @@ bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& 
 	};
 	if (Prospero::IsRectList(buffer.GetUserConfig().GetPrimType())) {
 		info.vertices = info.max_vertices = 0;
+	} else if (buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch) {
+		// Even a single 4-point quad patch tessellates into geometry rather than a 2D quad.
+		info.vertices     = std::max(info.vertices, 7u);
+		info.max_vertices = std::max(info.max_vertices, 7u);
 	}
 	info.redrawn = !depth.image_id; // Then only the color targets decide.
 	if (depth.image_id) {
@@ -1851,6 +1978,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
 	}
+	if (state.ps_active) {
+		NoteFrameGenerationPass(state.ps_input_info.stage);
+	}
 }
 
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
@@ -1911,9 +2041,11 @@ static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	const auto& vs    = buffer.GetShaders().GetVs();
 	const auto& depth = hw.GetDepthControl();
 	const auto& mode  = hw.GetModeControl();
+	const auto  marker =
+	    g_guest_markers ? fmt::format(" marker=\"{}\"", GuestMarkers::Current()) : std::string {};
 	LOGF("DRAW frame=%d %s vs=%016" PRIx64 " ps=%016" PRIx64 " es=%010" PRIx64 " hs=%010" PRIx64
 	     " prim=%u count=%u inst=%u%s%s rt=%02x/%u depth=%010" PRIx64
-	     " z=%d/%d/%u stencil=%d/%u cull=%d%d face=%d\n",
+	     " z=%d/%d/%u stencil=%d/%u cull=%d%d face=%d%s\n",
 	     frame, result, hash(state.vertex_info[0].stage),
 	     state.ps_active ? hash(state.ps_input_info.stage) : 0, vs.es_regs.data_addr,
 	     vs.hs_regs.data_addr, static_cast<uint32_t>(buffer.GetUserConfig().GetPrimType()),
@@ -1921,7 +2053,7 @@ static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	     indirect ? " indirect" : "", state.mrt_mask, targets.color_count,
 	     targets.depth.image_id ? targets.depth.desc.info.data.address : 0, depth.z_enable,
 	     depth.z_write_enable, depth.zfunc, depth.stencil_enable, depth.stencilfunc,
-	     mode.cull_front, mode.cull_back, mode.face);
+	     mode.cull_front, mode.cull_back, mode.face, marker.c_str());
 }
 
 // The state of the noted draw, or a new one for a draw nobody prepared.
@@ -2044,6 +2176,15 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 		return true;
 	}
 
+	const bool is_patch = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	std::chrono::steady_clock::time_point patch_t0;
+	if (is_patch) [[unlikely]] {
+		patch_t0 = std::chrono::steady_clock::now();
+	}
+	const auto patch_elapsed_ns = [&] {
+		return static_cast<uint64_t>((std::chrono::steady_clock::now() - patch_t0).count());
+	};
+
 	if (!DrawHasValidVertexShader(sh_ctx)) {
 		return true;
 	}
@@ -2078,8 +2219,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
-		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch) {
-			m_shadow_probes.NoteDroppedPatches(buffer);
+		if (is_patch) [[unlikely]] {
+			m_shadow_probes.NoteDroppedPatches(buffer, TessDropReason::Disabled, patch_elapsed_ns());
 		}
 		return true;
 	}
@@ -2118,6 +2259,12 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 
 	if (!PrepareDrawRenderState(buffer, draw, state, noted)) {
 		ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "dropped");
+		if (is_patch) [[unlikely]] {
+			m_shadow_probes.NoteDroppedPatches(
+			    buffer,
+			    state.tess_drop != TessDropReason::None ? state.tess_drop : TessDropReason::Other,
+			    patch_elapsed_ns());
+		}
 		ResetBindings();
 		return true;
 	}
@@ -2128,6 +2275,14 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	ListDraw(buffer, draw, state, m_targets, state.indirect_draw, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
+		if (is_patch) [[unlikely]] {
+			m_shadow_probes.NoteTessDraw(buffer, draw.index_count, draw.instance_count, state,
+			                             m_targets, emit->indirect.address != 0,
+			                             args.offset_source == DrawOffsetSource::IndirectArgs,
+			                             patch_elapsed_ns());
+		}
+	} else if (is_patch) [[unlikely]] {
+		m_shadow_probes.NoteTessIndirectAttempt(buffer, patch_elapsed_ns());
 	}
 	ResetBindings();
 	return emit.has_value();
@@ -2163,6 +2318,15 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 		return true;
 	}
 
+	const bool is_patch = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	std::chrono::steady_clock::time_point patch_t0;
+	if (is_patch) [[unlikely]] {
+		patch_t0 = std::chrono::steady_clock::now();
+	}
+	const auto patch_elapsed_ns = [&] {
+		return static_cast<uint64_t>((std::chrono::steady_clock::now() - patch_t0).count());
+	};
+
 	if (!DrawHasValidVertexShader(sh_ctx)) {
 		return true;
 	}
@@ -2194,14 +2358,20 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	auto& state = DrawState(noted, own_state, args.indirect);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
-		if (ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch) {
-			m_shadow_probes.NoteDroppedPatches(buffer);
+		if (is_patch) [[unlikely]] {
+			m_shadow_probes.NoteDroppedPatches(buffer, TessDropReason::Disabled, patch_elapsed_ns());
 		}
 		ResetBindings();
 		return true;
 	}
 	if (!PrepareDrawRenderState(buffer, draw, state, noted)) {
 		ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "dropped");
+		if (is_patch) [[unlikely]] {
+			m_shadow_probes.NoteDroppedPatches(
+			    buffer,
+			    state.tess_drop != TessDropReason::None ? state.tess_drop : TessDropReason::Other,
+			    patch_elapsed_ns());
+		}
 		ResetBindings();
 		return true;
 	}
@@ -2235,6 +2405,14 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	         state.indirect_draw || args.instance_count_address != 0, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
+		if (is_patch) [[unlikely]] {
+			m_shadow_probes.NoteTessDraw(
+			    buffer, draw.index_count, draw.instance_count, state, m_targets,
+			    emit->indirect.address != 0 || emit->instance_count_address != 0,
+			    args.offset_source == DrawOffsetSource::IndirectArgs, patch_elapsed_ns());
+		}
+	} else if (is_patch) [[unlikely]] {
+		m_shadow_probes.NoteTessIndirectAttempt(buffer, patch_elapsed_ns());
 	}
 	ResetBindings();
 	return emit.has_value();

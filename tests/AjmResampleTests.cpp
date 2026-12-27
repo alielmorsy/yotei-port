@@ -1,11 +1,13 @@
 #include "libs/ajm.cpp"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <opus.h>
 #include <opus_multistream.h>
+#include <thread>
 
 using namespace Libs::Audio::Ajm;
 
@@ -433,6 +435,49 @@ void SurroundFamily(uint32_t channels) {
 	}
 }
 
+void SideBySide() {
+	const auto stream = Encode(1, 6);
+	const auto decode = [&stream] {
+		Fixture              f(1, AjmSampleEncoding::S16, 0);
+		std::vector<uint8_t> pcm(5760 * 2);
+		pcm.resize(f.Decode(stream.data(), stream.size(), pcm.data(), pcm.size()).stream.size_produced);
+		return pcm;
+	};
+	const auto                 expected = decode();
+	std::array<std::thread, 2> threads;
+	for (auto& thread: threads) {
+		thread = std::thread([&] {
+			for (int i = 0; i < 100; ++i) {
+				Check(decode() == expected, "two instances decode beside each other as one does alone");
+			}
+		});
+	}
+	for (auto& thread: threads) {
+		thread.join();
+	}
+
+	Fixture           f(1, AjmSampleEncoding::S16, 0);
+	std::atomic<bool> started {false}, destroyed {false};
+	std::thread       job([&] {
+		std::vector<uint8_t> pcm(5760 * 2);
+		for (bool last = false; !last;) {
+			last = destroyed.load();
+			DecodeResult result {};
+			AjmBatchJobDecode(f.Batch(), f.instance, stream.data(), stream.size(), pcm.data(),
+			                  pcm.size(), &result);
+			Check(!last || result.result.result == AJM_RESULT_INVALID_PARAMETER,
+			      "no job runs on a destroyed instance");
+			started.store(true);
+		}
+	});
+	while (!started.load()) {
+		std::this_thread::yield();
+	}
+	AjmInstanceDestroy(1, f.instance);
+	destroyed.store(true);
+	job.join();
+}
+
 void Mp3ParseFrame() {
 	// MPEG-1 Layer III, 128 kbps, 44.1 kHz, joint stereo, no CRC.
 	std::array<uint8_t, 4>  frame = {0xff, 0xfb, 0x90, 0x64};
@@ -471,6 +516,7 @@ int main(int argc, char** argv) {
 	FormatChangeRequiresReset();
 	EndPersistsUntilReset(packet);
 	MappingFamilies();
+	SideBySide();
 	for (uint32_t channels = 3; channels <= 8; ++channels) {
 		SurroundFamily(channels);
 	}

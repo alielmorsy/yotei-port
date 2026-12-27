@@ -33,7 +33,7 @@ static void PrintUsage() {
 	::printf("  --config <json>                      Settings file. Default: config.json in the working\n"
 	         "                                       directory, if there is one.\n");
 	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
-	::printf("  --game-patch <json>                  ETAHen cheat file.\n");
+	::printf("  --game-patch <json>                  ETAHen cheat file, can be repeated.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
 	    "  --addcont <label>[=<dir>]            Add-on (DLC) by entitlement label with its data in\n"
@@ -370,10 +370,6 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 			    args.begin() + static_cast<std::ptrdiff_t>(i) + 1, args.end());
 			break;
 		} else if (arg == "--game-patch") {
-			if (!options.game_patch.empty()) {
-				::printf("--game-patch can only be specified once\n");
-				return false;
-			}
 			value           = Common::FixFilenameSlash(value);
 			const auto path = base / Common::PathFromUtf8(value);
 
@@ -381,7 +377,7 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 				::printf("--game-patch must point to an existing file: %s\n", value.c_str());
 				return false;
 			}
-			options.game_patch = path;
+			options.game_patches.push_back(path);
 		} else if (arg == "--addcont-dir") {
 			if (!options.addcont_dir.empty()) {
 				::printf("--addcont-dir can only be specified once\n");
@@ -584,7 +580,7 @@ static bool ApplyConfig(const Config::File& file, const RunOptions& command_line
 	for (const auto& [key, arguments]: file.settings) {
 		// These must exist, unless the command line names another one.
 		if ((key == "game.folder" && !command_line.app0_dir.empty()) ||
-		    (key == "game.patch" && !command_line.game_patch.empty())) {
+		    (key == "game.patch" && !command_line.game_patches.empty())) {
 			continue;
 		}
 		if (!ParseArgs(arguments, file.path.parent_path(), options, show_help)) {
@@ -630,15 +626,15 @@ static int Main(const std::vector<std::string>& args) {
 		root = g_config_file->path.parent_path();
 	}
 
-	// These may be given once, and the command line's win.
+	// The command line's win.
 	if (!command_line.app0_dir.empty()) {
 		options.app0_dir.clear();
 	} else if (options.app0_dir.empty() && Common::File::IsFileExisting(root / "game/eboot.bin")) {
 		options.app0_dir = root / "game";
 		options.elf      = "/app0/eboot.bin";
 	}
-	if (!command_line.game_patch.empty()) {
-		options.game_patch.clear();
+	if (!command_line.game_patches.empty()) {
+		options.game_patches.clear();
 	}
 	if (!command_line.addcont_dir.empty()) {
 		options.addcont_dir.clear();

@@ -3,6 +3,7 @@
 
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -99,6 +100,7 @@ public:
 	HW::Context&    GetCtx() { return m_ctx; }
 	HW::UserConfig& GetUcfg() { return m_ucfg; }
 	HW::Shader&     GetShCtx() { return m_sh_ctx; }
+	GuestMarkers&   GetMarkers() { return m_markers; }
 
 	void SetIndexType(uint32_t index_type_and_size);
 	void SetIndexBaseAddress(uint64_t index_base_addr);
@@ -212,6 +214,7 @@ private:
 	bool           m_stops_for_compute           = false; // After a CS_PARTIAL_FLUSH, see ProcessPm4.
 	bool           m_resumes_after_compute       = false; // Its list is stopped and will be tried again.
 	bool           m_context_changed             = true; // Since the last noted draw.
+	GuestMarkers   m_markers;
 };
 
 } // namespace Libs::Graphics

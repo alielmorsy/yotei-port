@@ -275,7 +275,7 @@ public:
 		const auto end   = vaddr + size;
 		uint64_t   views = 0;
 		for (auto current = vaddr; current < end; ++views) {
-			const auto view     = QueryView(current);
+			const auto view     = FindView(current);
 			const auto part_end = std::min(end, view.base + view.size);
 			UnmapOne(view, current, part_end - current);
 			current = part_end;
@@ -413,6 +413,24 @@ private:
 		DWORD    protect = 0;
 	};
 
+	// From our own list: to tell where a view ends, Windows looks at all its pages, with the state lock held.
+	[[nodiscard]] View FindView(uint64_t vaddr) const {
+		const auto next = m_host_views.upper_bound(vaddr);
+		EXIT_IF(next == m_host_views.begin());
+		const auto view = std::prev(next)->second;
+		EXIT_IF(vaddr >= view.base + view.size);
+		return view;
+	}
+
+#if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+public:
+	[[nodiscard]] bool KnowsView(uint64_t vaddr) const {
+		const auto known = FindView(vaddr);
+		const auto real  = QueryView(vaddr);
+		return known.base == real.base && known.size == real.size && known.protect == real.protect;
+	}
+
+private:
 	// The OS records a view as the regions sharing its allocation base; guest and tracker
 	// protections split it into several.
 	static View QueryView(uint64_t vaddr) {
@@ -428,6 +446,7 @@ private:
 		view.size = end - view.base;
 		return view;
 	}
+#endif
 
 	void UnmapOne(const View& view, uint64_t vaddr, uint64_t size) {
 		const uint64_t offset     = uint64_t {LoadPage(view.base >> PageBits) - 1u} << PageBits;
@@ -445,6 +464,7 @@ private:
 		QueryProtections(right_addr, right_size, mode, &protections);
 
 		EXIT_IF(!UnmapViewPreservePlaceholder(reinterpret_cast<void*>(view.base), view.size));
+		m_host_views.erase(view.base);
 		ClearPages(vaddr, size);
 		EXIT_IF(left_size != 0 && !SplitPlaceholder(view.base, left_size));
 		EXIT_IF(right_size != 0 && !SplitPlaceholder(vaddr, size));
@@ -476,6 +496,7 @@ private:
 			SetFailure(failure_reason, FailureReason::ProtectFailed);
 			return false;
 		}
+		m_host_views[vaddr] = {vaddr, size, map_protect};
 		return true;
 	}
 
@@ -525,6 +546,7 @@ private:
 	bool   m_lazy_commit = false;
 	static constexpr uint64_t            CommitChunk = 64 * 1024;
 	std::unique_ptr<std::atomic<bool>[]> m_committed; // Per chunk, with lazy commit only.
+	std::map<uint64_t, View>             m_host_views; // By base. Changed as mappings are.
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 	static int GetProtect(VirtualMemory::Mode mode) {
 		switch (mode) {
@@ -656,6 +678,9 @@ public:
 	}
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	[[nodiscard]] bool KnowsView(uint64_t vaddr) const { return m_backing->KnowsView(vaddr); }
+#endif
 	[[nodiscard]] bool OverlapsOwned(uint64_t vaddr, uint64_t size) const {
 		return std::any_of(m_owned.begin(), m_owned.end(), [vaddr, size](const auto& range) {
 			return VirtualRangesOverlap(vaddr, size, range.first, range.second);

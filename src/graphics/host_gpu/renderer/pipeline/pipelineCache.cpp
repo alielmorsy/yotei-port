@@ -713,11 +713,48 @@ const ShaderModule* PipelineCache::Program::FindModule(
 	return &*best;
 }
 
+const char* TessDropReasonName(TessDropReason reason) {
+	switch (reason) {
+		case TessDropReason::None: return "none";
+		case TessDropReason::Disabled: return "disabled";
+		case TessDropReason::GeometryShader: return "gs";
+		case TessDropReason::MissingShader: return "missing_shader";
+		case TessDropReason::Layout: return "layout";
+		case TessDropReason::UnsupportedMode: return "unsupported_mode";
+		case TessDropReason::Compile: return "compile";
+		case TessDropReason::PackedUnorm: return "packed_unorm";
+		case TessDropReason::NoTarget: return "no_target";
+		case TessDropReason::Other:
+		case TessDropReason::Count: break;
+	}
+	return "other";
+}
+
+void PipelineCache::LogTessDropOnce(TessDropReason reason, uint64_t ls_hash, uint64_t hs_hash,
+                                    uint64_t tes_hash, uint64_t ps_hash, uint32_t tf_param,
+                                    const char* detail, const Common::CheckFailed& check) {
+	// Shaders without a hash are named by their address, of which there can be any number.
+	constexpr size_t MaxLines    = 256;
+	const uint64_t   key_words[] = {static_cast<uint64_t>(reason), ls_hash, hs_hash, tes_hash, ps_hash};
+	if (m_tess_drop_logged.size() >= MaxLines ||
+	    !m_tess_drop_logged.insert(XXH3_64bits(key_words, sizeof(key_words))).second) {
+		return;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "TESS_DROP: reason={} ls=0x{:016x} hs=0x{:016x} tes=0x{:016x} ps=0x{:016x} tf_param=0x{:x} at {}:{} "
+	    "({})\n",
+	    TessDropReasonName(reason), ls_hash, hs_hash, tes_hash, ps_hash, tf_param, check.file, check.line,
+	    detail));
+}
+
 bool PipelineCache::Program::SharesModules() const {
-	// Where the push data of a later vertex stage starts depends on the size of an earlier one's.
+	// Every way to a module goes through FitsPushData or compares the whole window, so one that serves
+	// another variant has its push data where a new one would have it.
 	const auto stage = resource_plan.stage;
 	return call_source == nullptr &&
-	       (stage == ShaderType::Compute || stage == ShaderType::Pixel || stage == ShaderType::Vertex);
+	       (stage == ShaderType::Compute || stage == ShaderType::Pixel || stage == ShaderType::Vertex ||
+	        stage == ShaderType::Local || stage == ShaderType::TessellationControl ||
+	        stage == ShaderType::TessellationEvaluation);
 }
 
 void PipelineCache::Program::GeneralizeSpecialization(bool stand_ins) {
@@ -777,16 +814,26 @@ PipelineCache::CompiledModule PipelineCache::CompileInputs(
 	return compiled;
 }
 
-ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
+ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& key,
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
-                                           ShaderRecompiler::IR::PushData::Window push_data) {
+                                           ShaderRecompiler::IR::PushData::Window push_data,
+                                           std::optional<Common::CheckFailed>*    failed) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
 	auto run_compile = [&] {
-		return CompileInputs(key, options, std::move(translated), program.specialization, push_data,
-		                     program.FunctionCode());
+		if (failed == nullptr) {
+			return CompileInputs(key, options, std::move(translated), program.specialization,
+			                     push_data, program.FunctionCode());
+		}
+		// Here, as FailedCheck holds for its own thread only.
+		CompiledModule out;
+		out.failed = Common::FailedCheck([&] {
+			out = CompileInputs(key, options, std::move(translated), program.specialization,
+			                    push_data, program.FunctionCode());
+		});
+		return out;
 	};
 
 	CompiledModule compiled;
@@ -805,6 +852,12 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		if (ShaderProgressEnabled()) {
 			GetShaderProgress().in_flight.fetch_sub(1, std::memory_order_relaxed);
 		}
+	}
+	if (compiled.failed) [[unlikely]] {
+		Common::GuestPause::EndCompile(compile);
+		EndLiveShaderCompile(compiled.compile_ms, false);
+		*failed = compiled.failed;
+		return nullptr;
 	}
 	Common::GuestPause::NoteCompile(
 	    fmt::format("{} {:016x} variant {} translated", ShaderRecompiler::StageName(key.stage), key.hash,
@@ -828,7 +881,7 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	if (program.call_source == nullptr) {
 		StoreModule(key, program, module, compiled.spirv);
 	}
-	return module;
+	return &module;
 }
 
 std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs) const {
@@ -971,11 +1024,21 @@ void PipelineCache::ListModule(const ShaderParams& params, const InputInfo& inpu
 	ListInputs(inputs);
 }
 
+// ServeSrtWalkerLoad within Common::FailedCheck. The generated code that calls it cannot be unwound, so a
+// check that fails here ends the emulator as elsewhere.
+static uint64_t KYTY_SYSV_ABI ServeUnderCheck(uint64_t rip, uint64_t address) {
+	const bool throws      = std::exchange(Common::t_checks_throw, false);
+	const auto value       = Libs::LibKernel::Memory::ServeSrtWalkerLoad(rip, address);
+	Common::t_checks_throw = throws;
+	return value;
+}
+
 template <typename InputInfo>
 const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputInfo& input_info,
                                               ShaderRecompiler::IR::PushData::Window& push_data,
                                               std::vector<std::pair<uint64_t, uint64_t>>* missing,
-                                              ProgramEntry** known) {
+                                              ProgramEntry** known,
+                                              std::optional<Common::CheckFailed>* failed) {
 	const auto user_data = std::span(params.user_data).first(params.user_data_count);
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data                  = user_data,
@@ -985,7 +1048,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	                                                          : m_image_heap,
 	    .can_bind_unreached         = Libs::LibKernel::Memory::CanBindUnreachedBuffer,
 	    .page_watchers              = Libs::LibKernel::Memory::PageWatchers(),
-	    .serve_load                 = Libs::LibKernel::Memory::ServeSrtWalkerLoad,
+	    .serve_load                 = failed != nullptr ? ServeUnderCheck
+	                                                    : Libs::LibKernel::Memory::ServeSrtWalkerLoad,
 	};
 	auto options = StageOptions(input_info, m_profile);
 	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
@@ -1008,6 +1072,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			entry = &*found;
 		}
 	}
+	// A failure is remembered for the variant alone, as another one may well compile or be stored.
+	uint64_t   wanted  = 0;
+	const auto variant = [&](const Program& program) {
+		const uint64_t words[] = {ShaderRecompiler::IR::HashSpecialization(program.specialization),
+		                          uint64_t {push_data.begin} << 32u | push_data.end};
+		return XXH3_64bits(words, sizeof(words));
+	};
 	auto       reader = DescriptorReader::GpuThread;
 	const auto bind   = [&](const ShaderModule& module) {
 		if (known != nullptr && entry->first.plan == 0) [[likely]] *known = entry;
@@ -1029,29 +1100,45 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		auto& cached = entry->second;
 		if (cached.skip_dispatch) return nullptr;
 		const ShaderModule* module = nullptr;
-		if (cached.call_source) {
-			source_changed = cached.RefreshCallSource(runtime);
-			if (!source_changed) module = cached.FindModule<true>(runtime, push_data, m_readers);
-		} else {
-			uint64_t hash         = 0;
-			bool     materialized = m_read_ahead != nullptr &&
-			    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources, cached.specialization,
-			                       &hash);
-			if (materialized) reader = DescriptorReader::Helper;
-			if (m_read_ahead != nullptr) m_read_ahead->Learn(cached.resource_plan, runtime);
-			if (!materialized && missing != nullptr && cached.needs_readbacks) {
-				materialized = ShaderRecompiler::IR::ProbeResources(
-				    cached.resource_plan, runtime, *missing, cached.resources, cached.specialization);
-				if (!missing->empty()) return nullptr;
-				materialized &= g_dispatch_fast;
-				if (materialized) hash = ShaderRecompiler::IR::HashSpecialization(cached.specialization);
+		bool                waited = false;
+		const auto          lookup = [&] {
+			if (cached.call_source) {
+				source_changed = cached.RefreshCallSource(runtime);
+				if (!source_changed) module = cached.FindModule<true>(runtime, push_data, m_readers);
+			} else {
+				uint64_t hash         = 0;
+				bool     materialized = m_read_ahead != nullptr &&
+				    m_read_ahead->Take(cached.resource_plan, runtime, cached.resources,
+				                       cached.specialization, &hash);
+				if (materialized) reader = DescriptorReader::Helper;
+				if (m_read_ahead != nullptr) m_read_ahead->Learn(cached.resource_plan, runtime);
+				if (!materialized && missing != nullptr && cached.needs_readbacks) {
+					materialized = ShaderRecompiler::IR::ProbeResources(
+					    cached.resource_plan, runtime, *missing, cached.resources,
+					    cached.specialization);
+					if (!missing->empty()) {
+						waited = true;
+						return;
+					}
+					materialized &= g_dispatch_fast;
+					if (materialized)
+						hash = ShaderRecompiler::IR::HashSpecialization(cached.specialization);
+				}
+				auto& needed = ShaderRecompiler::IR::t_srt_readbacks.needed;
+				needed       = false;
+				module       = cached.FindModule<false>(
+				    runtime, push_data, m_readers,
+				    materialized ? std::optional {hash} : std::nullopt);
+				cached.needs_readbacks |= needed;
 			}
-			auto& needed = ShaderRecompiler::IR::t_srt_readbacks.needed;
-			needed       = false;
-			module       = cached.FindModule<false>(
-			    runtime, push_data, m_readers, materialized ? std::optional {hash} : std::nullopt);
-			cached.needs_readbacks |= needed;
+		};
+		if (failed != nullptr) [[unlikely]] {
+			// What it reads may be there for the next draw, so the program stays good.
+			if ((*failed = Common::FailedCheck(lookup))) return nullptr;
+		} else {
+			lookup();
 		}
+		if (waited) return nullptr;
 		if (module != nullptr) [[likely]] {
 			const auto* bound = bind(*module);
 			// After the host has read back the words it needs itself.
@@ -1063,7 +1150,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		if (cached.newer != nullptr) [[unlikely]] {
 			if (known != nullptr && entry->first.plan == 0) *known = entry;
 			auto* newer = cached.newer;
-			return GetProgram(params, input_info, push_data, missing, &newer);
+			return GetProgram(params, input_info, push_data, missing, &newer, failed);
+		}
+		if (failed != nullptr && !source_changed) [[unlikely]] {
+			wanted = variant(cached);
+			if (std::ranges::find(cached.failed, wanted) != cached.failed.end()) return nullptr;
 		}
 	}
 
@@ -1072,74 +1163,114 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	options.back_code       = params.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
 	options.emit_debug_info = Config::GraphicsDebugDumpEnabled();
-	ShaderRecompiler::ShaderSource source;
-	if (entry == nullptr) {
-		DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
-		                                    ShaderRecompiler::StageName(options.stage), params.hash));
-		source = ShaderRecompiler::PrepareShaderSource(params.code, options);
-		if (source.unsupported_call_pc != UINT32_MAX) {
-			PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
-			                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
-			                 params.hash, source.unsupported_call_pc);
-			const std::scoped_lock lock {m_readers};
-			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
-			return nullptr;
-		}
-	}
-	auto* current = entry == nullptr ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
-	if (current != nullptr) {
-		if (!current->calls.empty()) {
-			if (entry == nullptr) ShaderRecompiler::RefreshShaderSource(*current, runtime);
-			translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
-			translated.program.source_reads = current->reads;
-		} else {
-			translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
-		}
-	} else {
-		translated = ShaderRecompiler::TranslateProgram(params.code, options);
-	}
-	if (entry != nullptr && entry->second.plan_hash != 0) {
-		// Another build may have stored the program. A variant fits only the plan it was made with.
-		const auto plan = ShaderRecompiler::IR::SaveResourcePlan(
-		    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
-		if (XXH3_64bits(plan.data(), plan.size()) != entry->second.plan_hash) [[unlikely]] {
-			{
-				const std::scoped_lock lock {m_readers};
-				entry = ProgramWithPlan(entry->first, plan);
-			}
-			EXIT_IF(entry == nullptr);
-			auto& program = entry->second;
-			EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
-			    program.resource_plan, runtime, program.resources, program.specialization));
-		}
-	}
-	if (entry == nullptr) {
-		auto retained = !source.calls.empty()
-		                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
-		                    : nullptr;
-		Program added {
-		    .call_source   = std::move(retained),
-		    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
-		};
-		{
-			const std::scoped_lock lock {m_readers};
-			entry = &*m_program_cache.emplace(m_lookup_key, std::move(added)).first;
-		}
+	const ShaderModule*               matched = nullptr;
+	bool                              skipped = false;
+	bool                              reading = false; // Guest memory: a check that fails may hold later.
+	const auto                        read    = [&] {
+		reading       = true;
 		auto& program = entry->second;
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization));
-	} else if (source_changed) {
-		entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
-		if (const auto* module = entry->second.FindModule<true>(runtime, push_data, m_readers)) {
-			return bind(*module);
+		reading = false;
+	};
+	const auto                        prepare = [&] {
+		ShaderRecompiler::ShaderSource source;
+		if (entry == nullptr) {
+			DumpShader(params.code, fmt::format("original/{}_{:016x}.bin",
+			                                    ShaderRecompiler::StageName(options.stage),
+			                                    params.hash));
+			source = ShaderRecompiler::PrepareShaderSource(params.code, options);
+			if (source.unsupported_call_pc != UINT32_MAX) {
+				PipelineCacheLog("!!! TEMPORARY COMPUTE DISPATCH SKIP !!! shader=0x{:016x} pc=0x{:08x} "
+				                 "reason=unsupported GPU-selected callable target; rendering is incomplete",
+				                 params.hash, source.unsupported_call_pc);
+				const std::scoped_lock lock {m_readers};
+				m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
+				skipped = true;
+				return;
+			}
 		}
+		auto* current = entry == nullptr ? &source : entry->second.call_source.get();
+		if (current != nullptr) {
+			if (!current->calls.empty()) {
+				if (entry == nullptr) {
+					reading = true;
+					ShaderRecompiler::RefreshShaderSource(*current, runtime);
+					reading = false;
+				}
+				translated = ShaderRecompiler::TranslateProgram(current->linked->decoded, options);
+				translated.program.source_reads = current->reads;
+			} else {
+				translated = ShaderRecompiler::TranslateProgram(current->decoded, options);
+			}
+		} else {
+			translated = ShaderRecompiler::TranslateProgram(params.code, options);
+		}
+		if (entry != nullptr && entry->second.plan_hash != 0) {
+			// Another build may have stored the program. A variant fits only the plan it was made with.
+			const auto plan = ShaderRecompiler::IR::SaveResourcePlan(
+			    ShaderRecompiler::IR::ExtractResourcePlan(translated.program));
+			if (XXH3_64bits(plan.data(), plan.size()) != entry->second.plan_hash) [[unlikely]] {
+				ProgramEntry* newer = nullptr;
+				{
+					const std::scoped_lock lock {m_readers};
+					newer = ProgramWithPlan(entry->first, plan);
+				}
+				EXIT_IF(newer == nullptr);
+				entry = newer;
+				read();
+			}
+		}
+		if (entry == nullptr) {
+			auto retained = !source.calls.empty()
+			                    ? std::make_unique<ShaderRecompiler::ShaderSource>(std::move(source))
+			                    : nullptr;
+			Program added {
+			    .call_source   = std::move(retained),
+			    .resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program),
+			};
+			{
+				const std::scoped_lock lock {m_readers};
+				entry = &*m_program_cache.emplace(m_lookup_key, std::move(added)).first;
+			}
+			read();
+		} else if (source_changed) {
+			entry->second.resource_plan = ShaderRecompiler::IR::ExtractResourcePlan(translated.program);
+			reading = true;
+			matched = entry->second.FindModule<true>(runtime, push_data, m_readers);
+			reading = false;
+			if (matched != nullptr) return;
+		}
+		if (failed != nullptr) [[unlikely]] wanted = variant(entry->second);
+		// Ghost of Yotei samples a 2D texture where a mesh lacks one of its 3D textures, and reads a
+		// buffer of stride 8 where the real one is not there yet.
+		entry->second.GeneralizeSpecialization(PipelineCacheTitleId() == "PPSA26344");
+	};
+	if (failed != nullptr) [[unlikely]] {
+		if ((*failed = Common::FailedCheck(prepare))) {
+			if (reading) return nullptr;
+			if (entry != nullptr && !source_changed) {
+				entry->second.failed.push_back(wanted);
+				return nullptr;
+			}
+			// The code alone decided it, and that stays the same.
+			const std::scoped_lock lock {m_readers};
+			(entry != nullptr ? entry->second : m_program_cache[m_lookup_key]).skip_dispatch = true;
+			return nullptr;
+		}
+	} else {
+		prepare();
 	}
-	// Ghost of Yotei samples a 2D texture where a mesh lacks one of its 3D textures, and reads a
-	// buffer of stride 8 where the real one is not there yet.
-	entry->second.GeneralizeSpecialization(PipelineCacheTitleId() == "PPSA26344");
-	return bind(CompileModule(entry->second, entry->first, options, std::move(translated),
-	                          push_data));
+	if (skipped) return nullptr;
+	if (matched != nullptr) return bind(*matched);
+	const auto* compiled = CompileModule(entry->second, entry->first, options, std::move(translated),
+	                                     push_data, failed);
+	if (compiled == nullptr) [[unlikely]] {
+		entry->second.failed.push_back(wanted);
+		return nullptr;
+	}
+	return bind(*compiled);
 }
 
 PipelineCache::PipelineCache(GraphicContext&                         graphics,
@@ -1777,7 +1908,8 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 	                               command.GetShaders()};
 	(void)PrepareGraphicsStages<true>(
 	    registers, state, m_last_pixel,
-	    [&](const ShaderParams& params, auto& input_info, auto& push_data, ProgramEntry** known) {
+	    [&](const ShaderParams& params, auto& input_info, auto& push_data, ProgramEntry** known,
+	        std::optional<Common::CheckFailed>* failed) {
 		    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input_info)>, ShaderPixelInputInfo>) {
 			    if (tables != nullptr && tables->pixel.module != nullptr &&
 			        FinishStage(*tables, tables->pixel)) {
@@ -1798,7 +1930,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 				    return module;
 			    }
 		    }
-		    return GetProgram(params, input_info, push_data, nullptr, known);
+		    return GetProgram(params, input_info, push_data, nullptr, known, failed);
 	    });
 }
 
@@ -1815,7 +1947,8 @@ bool PipelineCache::FindGraphicsPrograms(const DrawRegisters&         registers,
 	state.ps_input_info  = {};
 	return PrepareGraphicsStages<false>(
 	    registers, state, finder.last_pixel,
-	    [&](const ShaderParams& params, auto& input_info, auto& push_data, ProgramEntry** known) {
+	    [&](const ShaderParams& params, auto& input_info, auto& push_data, ProgramEntry** known,
+	        std::optional<Common::CheckFailed>* /*failed*/) {
 		    auto& stage = std::is_same_v<std::remove_cvref_t<decltype(input_info)>, ShaderPixelInputInfo>
 		                      ? tables.pixel
 		                      : tables.vertex;
@@ -1995,31 +2128,77 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 	if (!GpuThread && tess_active) {
 		return false; // The layouts may grow, and there are more stages than tables.
 	}
+	state.tess_drop = TessDropReason::None;
 	std::array<ShaderParams, 3> vertex_params;
-	if (tess_active) {
+	// Leaves none of the three stages bound. Without a check the reason was told before.
+	const auto drop_tess = [&](TessDropReason reason, const char* detail,
+	                           const std::optional<Common::CheckFailed>& check, uint64_t ps_hash = 0) {
+		for (auto& stage: vertex_info) {
+			stage.stage = {};
+		}
+		state.tess_drop = reason;
+		if (!check) return;
+		// By their address as long as they have no hash.
+		const auto name = [](uint64_t hash, uint64_t address) { return hash != 0 ? hash : address; };
+		LogTessDropOnce(reason, name(vertex_params[0].hash, vertex_regs.ls_regs.data_addr),
+		                name(vertex_params[1].hash, vertex_regs.hs_regs.data_addr),
+		                name(vertex_params[2].hash, vertex_regs.es_regs.data_addr),
+		                pixel_active ? name(ps_hash, pixel_regs.ps_regs.data_addr) : 0u, sh.m_vgtTfParam,
+		                detail, *check);
+	};
+	if (tess_active) [[unlikely]] {
 		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
 		if ((context.GetShaderStages() & 0x20u) != 0) {
-			static std::atomic_bool warned = false;
-			if (!warned.exchange(true, std::memory_order_relaxed)) {
-				Log::WriteToConsoleAndLog(
-				    "Warning: dropping tessellation draws with a geometry shader.\n");
-			}
+			drop_tess(TessDropReason::GeometryShader, "geometry shader",
+			          Common::CheckFailed {__FILE__, __LINE__});
 			return false;
 		}
-		vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
-		// Reflection decodes both programs; the key also covers the VGT fields in tess.
-		const uint64_t layout_key[] = {vertex_params[0].hash, vertex_params[1].hash,
-		                               uint64_t {sh.m_vgtLsHsConfig & 0xfff00u} << 32u |
-		                                   sh.m_vgtTfParam};
+		if (vertex_regs.ls_regs.data_addr == 0 || vertex_regs.hs_regs.data_addr == 0 ||
+		    vertex_regs.es_regs.data_addr == 0) {
+			drop_tess(TessDropReason::MissingShader, "no LS, HS or TES",
+			          Common::CheckFailed {__FILE__, __LINE__});
+			return false;
+		}
+		if (const auto failed = Common::FailedCheck([&] {
+			    vertex_params = PrepareTessellationPrograms(vertex_regs, context, vertex_info);
+		    })) {
+			drop_tess(TessDropReason::Layout, "PrepareTessellationPrograms", failed);
+			return false;
+		}
+		// Reflection decodes both programs. Of the VGT fields it depends on the control points alone.
+		// Bit 60, which older keys never had, leaves out the layouts stored until now.
+		const uint64_t layout_key[] = {
+		    vertex_params[0].hash, vertex_params[1].hash,
+		    uint64_t {sh.m_vgtLsHsConfig & 0xfff00u} | uint64_t {1} << 60u};
+		const auto vgt                = vertex_info[0].tess;
 		const auto [layout, inserted] = m_tess_layouts.try_emplace(
-		    XXH3_64bits(layout_key, sizeof(layout_key)), vertex_info[0].tess);
+		    XXH3_64bits(layout_key, sizeof(layout_key)), TessLayoutEntry {vgt, false});
 		if (inserted) {
-			ShaderRecompiler::AnalyzeTessellationPrograms(vertex_params[0].code,
-			                                              vertex_params[1].code, layout->second);
-			StoreLayout(layout->first, layout->second);
+			if (const auto failed = Common::FailedCheck([&] {
+				    ShaderRecompiler::AnalyzeTessellationPrograms(
+				        vertex_params[0].code, vertex_params[1].code, layout->second.layout);
+			    })) {
+				layout->second.failed = true;
+				drop_tess(TessDropReason::Layout, "AnalyzeTessellationPrograms", failed);
+				return false;
+			}
+			StoreLayout(layout->first, layout->second.layout);
+		} else if (layout->second.failed) {
+			drop_tess(TessDropReason::Layout, "", {});
+			return false;
+		}
+		// Isolines, points and power-of-two partitioning.
+		if ((vgt.domain != 1u && vgt.domain != 2u) || vgt.partitioning == 1u || vgt.partitioning > 3u ||
+		    (vgt.output_topology != 2u && vgt.output_topology != 3u)) {
+			drop_tess(TessDropReason::UnsupportedMode, "domain, partitioning or topology",
+			          Common::CheckFailed {__FILE__, __LINE__});
+			return false;
 		}
 		for (auto& stage: vertex_info) {
-			stage.tess = layout->second;
+			stage.tess                 = layout->second.layout;
+			stage.tess.domain          = vgt.domain;
+			stage.tess.partitioning    = vgt.partitioning;
+			stage.tess.output_topology = vgt.output_topology;
 		}
 	} else {
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
@@ -2030,14 +2209,26 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		vertex_info[0].indirect_draw    = state.indirect_draw;
 	}
 	if (object_primitive_id) {
-		// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
-		EXIT_NOT_IMPLEMENTED(sh.m_paClObjprimIdCntl != 2u || !pixel_active ||
-		                     (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
-		                     (!mesh_active && user_config.GetPrimType() != Prospero::PrimitiveType::kTriList));
-		const auto& target = context.GetRenderTarget(7);
-		EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
-		                                                       target.info.channel_type)
-		                         .buffer_format != Prospero::BufferFormat::k32UInt);
+		const auto check_objprim = [&] {
+			// PA_CL_OBJPRIM_ID_CNTL = 2: VGT_OBJECT_ID plus the pipelined 32-bit primitive ID.
+			EXIT_NOT_IMPLEMENTED(
+			    sh.m_paClObjprimIdCntl != 2u || !pixel_active ||
+			    (sh.m_vgtDrawPayloadCntl & 8u) == 0 ||
+			    (!mesh_active && !tess_active &&
+			     user_config.GetPrimType() != Prospero::PrimitiveType::kTriList));
+			const auto& target = context.GetRenderTarget(7);
+			EXIT_NOT_IMPLEMENTED(Prospero::ResolveRenderTargetFormat(target.info.format,
+			                                                         target.info.channel_type)
+			                         .buffer_format != Prospero::BufferFormat::k32UInt);
+		};
+		if (tess_active) [[unlikely]] {
+			if (const auto failed = Common::FailedCheck(check_objprim)) {
+				drop_tess(TessDropReason::Other, "object primitive ID", failed);
+				return false;
+			}
+		} else {
+			check_objprim();
+		}
 	}
 	if (mesh_active) {
 		EXIT_NOT_IMPLEMENTED(!m_graphics.mesh_shader_enabled);
@@ -2073,12 +2264,26 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 			std::copy_n(pixel_regs.ps_user_sgpr.value, last_pixel.params.user_data_count,
 			            last_pixel.params.user_data.begin());
 		} else {
-			last_pixel.shader_map = 0; // Matches nothing if a check fails below.
-			last_pixel.info       = {};
-			last_pixel.params  = PreparePixelStage(m_graphics, context, pixel_regs, color_output_mask,
-			                                       parameter_mode, last_pixel.info);
-			last_pixel.program = nullptr;
-			last_pixel.Remember(version, context, pixel_regs, parameter_mode);
+			const auto prepare_pixel = [&] {
+				last_pixel.shader_map = 0; // Matches nothing if a check fails below.
+				last_pixel.info       = {};
+				last_pixel.params = PreparePixelStage(m_graphics, context, pixel_regs,
+				                                      color_output_mask, parameter_mode,
+				                                      last_pixel.info);
+				last_pixel.program = nullptr;
+				last_pixel.Remember(version, context, pixel_regs, parameter_mode);
+			};
+			if (tess_active) [[unlikely]] {
+				if (const auto failed = Common::FailedCheck(prepare_pixel)) {
+					// The one check of this file there.
+					const bool packed = std::string_view(failed->file).ends_with("pipelineCache.cpp");
+					drop_tess(packed ? TessDropReason::PackedUnorm : TessDropReason::Other,
+					          "PreparePixelStage", failed);
+					return false;
+				}
+			} else {
+				prepare_pixel();
+			}
 		}
 		pixel_info = last_pixel.info;
 	}
@@ -2099,18 +2304,27 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		clip.enabled = true;
 	} else if (clip_control.user_clip_planes != 0) {
 		// CLIP_DISABLE also disables user planes. How they combine with shader clip and cull
-		// distances is unverified; draw push constants only reach VS/mesh and PS, and the
-		// generated RECTLIST stages do not forward clip distances.
-		EXIT_NOT_IMPLEMENTED((last_stage.pa_cl_vs_out_cntl & 0xffffu) != 0 || tess_active ||
+		// distances is unverified; the generated RECTLIST stages do not forward clip distances.
+		if (tess_active && (last_stage.pa_cl_vs_out_cntl & 0xffffu) != 0) [[unlikely]] {
+			drop_tess(TessDropReason::Other, "user clip planes with shader clip/cull distances",
+			          Common::CheckFailed {__FILE__, __LINE__}, last_pixel.params.hash);
+			return false;
+		}
+		EXIT_NOT_IMPLEMENTED((last_stage.pa_cl_vs_out_cntl & 0xffffu) != 0 ||
 		                     Prospero::IsRectList(user_config.GetPrimType()));
 		last_stage.user_clip_planes = clip_control.user_clip_planes;
 	}
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
+	std::optional<Common::CheckFailed> stage_failed;
 	if (pixel_active) {
 		const auto* pixel_module =
-		    program(last_pixel.params, pixel_info, push_data, &last_pixel.program);
-		if (!GpuThread && pixel_module == nullptr) {
+		    program(last_pixel.params, pixel_info, push_data, &last_pixel.program,
+		            tess_active ? &stage_failed : nullptr);
+		if (pixel_module == nullptr) [[unlikely]] {
+			if (tess_active) {
+				drop_tess(TessDropReason::Compile, "pixel", stage_failed, last_pixel.params.hash);
+			}
 			return false;
 		}
 		for (const auto& output: pixel_module->info.info.outputs) {
@@ -2122,7 +2336,15 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		state.mrt_mask &= color_output_mask;
 	}
 	for (uint32_t i = 0; i < (tess_active ? 3u : 1u); i++) {
-		if (program(vertex_params[i], vertex_info[i], push_data, nullptr) == nullptr) [[unlikely]] {
+		stage_failed.reset();
+		if (program(vertex_params[i], vertex_info[i], push_data, nullptr,
+		            tess_active ? &stage_failed : nullptr) == nullptr) [[unlikely]] {
+			if (tess_active) {
+				drop_tess(TessDropReason::Compile,
+				          ShaderRecompiler::StageName(vertex_info[i].logical_stage), stage_failed,
+				          last_pixel.params.hash);
+				return false;
+			}
 			if (!GpuThread) return false;
 		}
 	}
@@ -2345,6 +2567,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	}
 	if (!inserted) [[likely]] {
 		return pipeline;
+	}
+	if (tessellation) [[unlikely]] {
+		m_tess_pipelines_created++;
 	}
 
 	if (graphics_debug_dump_enabled()) {

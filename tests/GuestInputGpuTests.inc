@@ -47,6 +47,8 @@
         stamp = LibKernel::Memory::WatchedPageStamp(base);
         Require(name, "close", stamp != 0 && !cache.IsRegionCpuModified(base, page),
                 "the upload did not close the page");
+        Require(name, "close", LibKernel::Memory::CanGuestWrite(base, size),
+                "the guest may write to a page that only the tracker closed");
       };
       const auto check = [&](const char *stage, int64_t got, uint64_t expected) {
         Require(name, stage, got == static_cast<int64_t>(expected) &&
@@ -108,6 +110,9 @@
       std::memset(mapped, 1, size);
       Require(name, "protect", LibKernel::Memory::KernelMprotect(last, page, 0x1) == 0, "mprotect failed");
       rejected("read-only", last, page);
+      Require(name, "read-only", LibKernel::Memory::CanGuestWrite(base, 2 * page) &&
+                  !LibKernel::Memory::CanGuestWrite(base, size),
+              "one read-only page must make only ranges with it read-only");
       Require(name, "protect", LibKernel::Memory::KernelMprotect(last, page, 0x3) == 0, "mprotect failed");
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
       // The page closes while the call waits, after Winsock has locked it.

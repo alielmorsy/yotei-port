@@ -4241,7 +4241,7 @@ uint64_t KYTY_SYSV_ABI AgcDcbWaitOnAddressGetSize(uint32_t size) {
 	}
 }
 
-uint32_t* KYTY_SYSV_ABI AgcDcbPushMarker(CommandBuffer* buf, const char* str, uint32_t /*color*/) {
+static uint32_t* write_marker(CommandBuffer* buf, const char* str, uint32_t code) {
 	if (buf == nullptr) {
 		return nullptr;
 	}
@@ -4259,15 +4259,20 @@ uint32_t* KYTY_SYSV_ABI AgcDcbPushMarker(CommandBuffer* buf, const char* str, ui
 		return nullptr;
 	}
 
-	WriteCmdDw(cmd, KYTY_PM4(size, Pm4::IT_NOP, Pm4::R_PUSH_MARKER));
+	WriteCmdDw(cmd, KYTY_PM4(size, Pm4::IT_NOP, code));
 	WriteCmdZero(cmd + 1, static_cast<size_t>(size - 1) * sizeof(uint32_t));
 	WriteCmdBytes(cmd + 1, str, len);
 
 	return cmd;
 }
 
-uint32_t* KYTY_SYSV_ABI AgcDcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
-	return AgcDcbPushMarker(buf, str, color);
+uint32_t* KYTY_SYSV_ABI AgcDcbPushMarker(CommandBuffer* buf, const char* str, uint32_t /*color*/) {
+	return write_marker(buf, str, Pm4::R_PUSH_MARKER);
+}
+
+// A marker of its own, which no pop follows.
+uint32_t* KYTY_SYSV_ABI AgcDcbSetMarker(CommandBuffer* buf, const char* str, uint32_t /*color*/) {
+	return write_marker(buf, str, Pm4::R_SET_MARKER);
 }
 
 uint32_t* KYTY_SYSV_ABI AgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {

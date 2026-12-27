@@ -6,6 +6,7 @@
 #include "common/stringUtils.h"
 
 #include <filesystem>
+#include <vector>
 
 namespace Emulator {
 
@@ -13,7 +14,7 @@ struct RunOptions {
 	Config::ConfigOptions                config;
 	std::filesystem::path                app0_dir;
 	std::filesystem::path                elf;
-	std::filesystem::path                game_patch;
+	std::vector<std::filesystem::path>   game_patches;
 	std::filesystem::path                addcont_dir;
 	std::vector<Common::AddContentEntry> addcont;
 };

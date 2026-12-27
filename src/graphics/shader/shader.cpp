@@ -677,7 +677,6 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	                     evaluation.type != Prospero::ShaderBinaryType::kGs);
 	const auto stages = context.GetShaderStages();
 	EXIT_NOT_IMPLEMENTED((stages & 0x4u) == 0);
-	EXIT_IF(regs.hs_regs.user_data_addr == 0);
 
 	const auto local_users      = std::span(regs.hs_user_sgpr.value, regs.hs_regs.rsrc2.user_sgpr);
 	const auto evaluation_users = std::span(regs.gs_user_sgpr.value, regs.gs_regs.rsrc2.user_sgpr);
@@ -696,6 +695,8 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	                                    regs.hs_regs.rsrc2.user_sgpr, sh, local, input_info[0])) {
 		EXIT("failed to prepare local shader program\n");
 	}
+	// LS never exports positions, so PA_CL_VS_OUT_CNTL belongs only to TES.
+	input_info[0].pa_cl_vs_out_cntl   = 0;
 	// LS and HS share the HS wave; the TES runs in the GS wave.
 	input_info[0].float_mode          = regs.hs_regs.rsrc1.float_mode;
 	input_info[0].logical_stage       = ShaderType::Local;
@@ -714,8 +715,8 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	    .input_control_points  = (sh.m_vgtLsHsConfig >> 8u) & 0x3fu,
 	    .output_control_points = (sh.m_vgtLsHsConfig >> 14u) & 0x3fu,
 	    .domain                = sh.m_vgtTfParam & 0x3u,
-	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x3u,
-	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x3u,
+	    .partitioning          = (sh.m_vgtTfParam >> 2u) & 0x7u,
+	    .output_topology       = (sh.m_vgtTfParam >> 5u) & 0x7u,
 	};
 	EXIT_IF(tess.input_control_points == 0 || tess.input_control_points > 32 ||
 	        tess.output_control_points == 0 || tess.output_control_points > 32);

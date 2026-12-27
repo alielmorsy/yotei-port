@@ -18,7 +18,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace Libs::Graphics {
@@ -288,6 +290,21 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 		    !Fsr::Enabled() || (Fsr::Reads(request, inputs) && raw(input, 3) &&
 		                        raw(*dlss_bindings[0], 1) && raw(*dlss_bindings[1], 2) &&
 		                        (!dlss_bindings[2] || raw(*dlss_bindings[2], 1)) && raw(output, 3));
+		if (readable) {
+			const auto checked = [&](const TextureBinding& binding, UpscaleGuard::Kind kind) {
+				const auto& view   = binding.desc.view_info;
+				const auto  extent = binding.desc.info.MipExtent(view.base_level);
+				return UpscaleGuard::Input {&cache.GetImage(binding.image_id), view, kind,
+				                            std::min(extent.width, request.x + request.width),
+				                            std::min(extent.height, request.y + request.height)};
+			};
+			std::array checks {checked(input, UpscaleGuard::Color),
+			                   checked(*dlss_bindings[1], UpscaleGuard::Motion),
+			                   checked(dlss_bindings[2] ? *dlss_bindings[2] : input, UpscaleGuard::Exposure)};
+			m_upscale_guard.Check(m_context.GetCommandScheduler(),
+			                      std::span(checks).first(dlss_bindings[2] ? 3 : 2),
+			                      request.motion_scale, request.width, request.height, m_frame);
+		}
 		if (readable && Upscale(command, request, inputs)) {
 			ResetBindings();
 			return true;
@@ -416,9 +433,32 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		        .height = extent.height};
 	}
 	if (whole) {
+		// Before the upscaler, which finds them clean then.
+		const UpscaleGuard::Input motion {&cache.GetImage(bindings[1].image_id),
+		                                  bindings[1].desc.view_info, UpscaleGuard::Motion,
+		                                  request.width, request.height};
+		m_upscale_guard.Check(m_context.GetCommandScheduler(), {&motion, 1}, request.motion_scale,
+		                      request.width, request.height, m_frame);
 		generator->Prepare(m_context.GetCommandScheduler(), resources[0], resources[1]);
 	}
 	ResetBindings();
+}
+
+void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
+	const auto hash = pixel.module->info.shader_hash;
+	if (hash != HUDLESS_TONE_MAPPING && hash != HUDLESS_LAST_PASS) [[likely]] {
+		return;
+	}
+	auto* generator = GetFrameGenerator();
+	if (generator == nullptr) {
+		return;
+	}
+	if (hash == HUDLESS_LAST_PASS) {
+		generator->NoteLastPass(pixel.resources->flattened_srt);
+	} else if (m_targets.color_count != 0 && m_targets.colors[0].image_id) {
+		generator->CopyPicture(m_context.GetCommandScheduler(),
+		                       m_context.GetTextureCache().GetImage(m_targets.colors[0].image_id));
+	}
 }
 
 bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer) {
@@ -443,6 +483,11 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 			if (!m_context.GetBufferCache().HasGpuDirtyBytes(address, sizeof(constants)) &&
 			    LibKernel::Memory::TryReadBacking(address, &constants, sizeof(constants)) &&
 			    Fsr3::Translate(constants, m_fsr3_pre_exposure, request)) {
+				if (constants.frame_index != 0.0f &&
+				    !(constants.delta_pre_exposure > 0.0f && std::isfinite(constants.delta_pre_exposure)))
+				    [[unlikely]] {
+					m_upscale_guard.Note(UpscaleGuard::PreExposure, m_frame, 1, 0, 0);
+				}
 				std::copy_n(image(0), 8, request.depth);
 				std::copy_n(image(1), 8, request.motion);
 				std::copy_n(image(3), 8, request.input);

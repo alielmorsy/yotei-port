@@ -1,5 +1,6 @@
 #include "graphics/host_gpu/renderer/memoryMap.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -38,6 +39,29 @@ constexpr uint64_t SampleStride = 193;
 
 constexpr uint32_t QuietSeconds = 30;
 
+// With less RAM than this available, textures leave it. Pages of theirs that Windows has written to its page
+// file count as available, so this ends by itself.
+constexpr uint64_t LowRam     = 8ull << 30u;
+constexpr auto     TrimPeriod = std::chrono::seconds(20);
+// The game reads its files from the same SSD, and Windows holds locks of the process during a call: little
+// at a time, and at most 128 MB a second. What was listed gets old, so each time ends after 8 s.
+constexpr uint64_t TrimPerCall  = 256ull << 10u;
+constexpr uint64_t TrimPerPause = 16ull << 20u;
+constexpr uint64_t TrimPerLook  = 1024ull << 20u;
+constexpr auto     TrimPause    = std::chrono::milliseconds(125);
+constexpr uint32_t Trimmed      = UINT32_MAX;
+constexpr uint32_t RestSeconds  = 300; // For what came back.
+
+bool IsRamLow() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	MEMORYSTATUSEX status {};
+	status.dwLength = sizeof(status);
+	return GlobalMemoryStatusEx(&status) != 0 && status.ullAvailPhys < LowRam;
+#else
+	return false;
+#endif
+}
+
 uint64_t HashSample(uint64_t sample) {
 	return XXH3_64bits(Memory::GuestBacking().data() + sample * SampleStride * SampleSize, SampleSize);
 }
@@ -73,24 +97,29 @@ namespace Libs::Graphics {
 namespace Pages = MemoryPages;
 
 MemoryMap::MemoryMap(GraphicContext& graphics, TextureCache& textures, const PageManager& page_manager)
-    : m_graphics(graphics), m_textures(textures), m_page_manager(page_manager) {
-	const auto pages = Memory::GuestBacking().size() / SampleSize * (SampleSize / Pages::PageSize);
-	m_pages.resize(pages);
-	m_stamps.resize(pages);
-	m_since.resize(pages);
-	m_samples.resize(FileHashes().size());
-	// Growing them would keep locks for longer.
-	m_images.reserve(size_t {1} << 16u);
-	m_buffers.reserve(size_t {1} << 14u);
+    : m_graphics(graphics), m_textures(textures), m_page_manager(page_manager),
+      m_next_print(Memory::g_memory_map_seconds != 0 ? Clock::time_point::min() : Clock::time_point::max()),
+      m_next_trim(Memory::g_trims_textures ? m_start + TrimPeriod : Clock::time_point::max()) {
 	m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
 }
 
 void MemoryMap::OnFrame(const BufferCache& buffers) {
-	const auto now = Clock::now();
-	if (now < m_next) [[likely]] {
+	const auto now   = Clock::now();
+	const bool print = now >= m_next_print;
+	bool       trim  = now >= m_next_trim;
+	if (!print && !trim) [[likely]] {
 		return;
 	}
-	m_next = now + std::chrono::seconds(Memory::g_memory_map_seconds);
+	if (print) {
+		m_next_print = now + std::chrono::seconds(Memory::g_memory_map_seconds);
+	}
+	if (trim) {
+		m_next_trim = now + TrimPeriod;
+		trim        = IsRamLow();
+	}
+	if (!print && !trim) {
+		return;
+	}
 	{
 		std::scoped_lock lock(m_mutex);
 		if (m_due) {
@@ -101,7 +130,9 @@ void MemoryMap::OnFrame(const BufferCache& buffers) {
 	buffers.ListBuffers(m_buffers);
 	{
 		std::scoped_lock lock(m_mutex);
-		m_due = true;
+		m_print = print;
+		m_trim  = trim;
+		m_due   = true;
 	}
 	m_wake.notify_one();
 }
@@ -112,7 +143,9 @@ void MemoryMap::Run(const std::stop_token& stop) {
 	std::unique_lock lock(m_mutex);
 	while (m_wake.wait(lock, stop, [this] { return m_due; }) && !stop.stop_requested()) {
 		lock.unlock();
-		Look();
+		Look(static_cast<uint32_t>(
+		         std::chrono::duration_cast<std::chrono::seconds>(Clock::now() - m_start).count()),
+		     m_print, m_trim, stop);
 		lock.lock();
 		m_due = false;
 	}
@@ -185,13 +218,21 @@ void MemoryMap::Mark(const GuestRange& range, uint16_t flags) {
 	});
 }
 
-void MemoryMap::Look() {
-	const auto start = Clock::now();
-	const auto now   = static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::seconds>(start - m_start).count());
-	ListUses();
-	const auto listed  = Clock::now();
+void MemoryMap::Look(uint32_t now, bool print, bool trim, const std::stop_token& stop) {
+	const auto start   = Clock::now();
 	const auto backing = Memory::GuestBacking();
+	if (m_pages.empty()) { // Not before: a PC with RAM to spare needs none of it.
+		const auto pages = backing.size() / SampleSize * (SampleSize / Pages::PageSize);
+		m_pages.resize(pages);
+		m_stamps.resize(pages);
+		m_since.resize(pages);
+		m_trims.resize(pages);
+		m_samples.resize(FileHashes().size());
+		// Growing it would keep a lock for longer.
+		m_images.reserve(size_t {1} << 16u);
+	}
+	ListUses();
+	const auto listed = Clock::now();
 
 	std::ranges::fill(m_pages, uint16_t {0});
 	for (const auto& [offset, size]: m_unused) {
@@ -202,9 +243,14 @@ void MemoryMap::Look() {
 	}
 	// A page the guest used last need not be in the working set through the emulator's address, and the
 	// other way round.
-	FindInRam(reinterpret_cast<uint64_t>(backing.data()), 0, m_pages.size() * Pages::PageSize, Pages::InRam);
+	if (print) {
+		FindInRam(reinterpret_cast<uint64_t>(backing.data()), 0, m_pages.size() * Pages::PageSize,
+		          Pages::InRam);
+	}
 	Memory::VisitBacking([&](uint64_t vaddr, uint64_t offset, uint64_t size) {
-		FindInRam(vaddr, offset, size, Pages::InRamGuest);
+		if (print) {
+			FindInRam(vaddr, offset, size, Pages::InRamGuest);
+		}
 		FindQuiet(vaddr, offset, size, now);
 	});
 	for (const auto& image: m_images) {
@@ -216,7 +262,98 @@ void MemoryMap::Look() {
 	for (const auto& buffer: m_buffers) {
 		Mark(buffer, Pages::Buffer);
 	}
+	if (print) {
+		Print(now, start, listed);
+	}
+	if (trim) {
+		Trim(now, stop);
+	}
+}
 
+bool MemoryMap::MayTrim(uint64_t page, uint32_t now) {
+	auto& trim = m_trims[page];
+	if (!Pages::IsInRam(m_pages[page])) {
+		return false;
+	}
+	if (trim == Trimmed) {
+		trim = now + RestSeconds;
+		m_returned_pages.fetch_add(1, std::memory_order_relaxed);
+	}
+	return now >= trim && Pages::CanTrim(m_pages[page]);
+}
+
+void MemoryMap::Trim(uint32_t now, const std::stop_token& stop) {
+	constexpr uint64_t MaxPages = TrimPerLook / Pages::PageSize;
+	const auto         start    = Clock::now();
+	const auto         base     = reinterpret_cast<uint64_t>(Memory::GuestBacking().data());
+	uint64_t           done     = 0; // Pages.
+	uint64_t           paused   = 0; // How many were done at the last pause.
+	Clock::duration    pauses {};
+
+	const auto trim = [&](uint64_t vaddr, uint64_t offset, uint64_t size) {
+		FindInRam(base + offset, offset, size, Pages::InRam);
+		FindInRam(vaddr, offset, size, Pages::InRamGuest);
+		const auto end = (offset + size) / Pages::PageSize;
+		for (auto page = offset / Pages::PageSize; page < end && done < MaxPages && !stop.stop_requested();) {
+			const auto first = page;
+			while (page < end && page - first < TrimPerCall / Pages::PageSize && MayTrim(page, now)) {
+				m_trims[page] = Trimmed;
+				m_pages[page] &= static_cast<uint16_t>(~(Pages::InRam | Pages::InRamGuest));
+				++page;
+			}
+			if (page == first) {
+				++page;
+				continue;
+			}
+			Memory::TrimBacking(vaddr + first * Pages::PageSize - offset, first * Pages::PageSize,
+			                    (page - first) * Pages::PageSize);
+			done += page - first;
+			if (done - paused >= TrimPerPause / Pages::PageSize) {
+				paused            = done;
+				const auto before = Clock::now();
+				std::unique_lock lock(m_mutex);
+				m_wake.wait_for(lock, stop, TrimPause, [] { return false; });
+				pauses += Clock::now() - before;
+			}
+		}
+	};
+	// What the images have no room for goes first: nothing reads that again as long as it stays so.
+	for (const bool left_out: {true, false}) {
+		for (const auto& image: m_images) {
+			if (done >= MaxPages || stop.stop_requested()) {
+				break;
+			}
+			const auto& range = left_out ? image.left_out : image.data;
+			const auto  begin = Common::AlignUp(range.address, Pages::PageSize);
+			const auto  end   = Common::AlignDown(range.End(), Pages::PageSize);
+			if (!image.changed && begin < end) {
+				Memory::VisitBacking(begin, end - begin, trim);
+			}
+		}
+	}
+	m_trimmed_pages.fetch_add(done, std::memory_order_relaxed);
+	m_trim_ns.fetch_add(
+	    std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start - pauses).count(),
+	    std::memory_order_relaxed);
+}
+
+void MemoryMap::PrintTrims() const {
+	if (!Memory::g_trims_textures) {
+		return;
+	}
+	const auto  mb       = [](uint64_t pages) { return pages * Pages::PageSize >> 20u; };
+	const auto& prefetch = Memory::g_prefetch_counts;
+	const auto  text     = fmt::format(
+        "[PERF_DIAG] TRIM_TEXTURES: {} MB taken out of RAM in {} ms, at least {} MB of it came back | {} "
+        "prefetches of {} MB took {} ms\n",
+        mb(m_trimmed_pages.load()), m_trim_ns.load() / 1'000'000u, mb(m_returned_pages.load()),
+        prefetch.calls.load(), prefetch.bytes.load() >> 20u, prefetch.ns.load() / 1'000'000u);
+	std::fputs(text.c_str(), stderr);
+	std::fflush(stderr);
+}
+
+void MemoryMap::Print(uint32_t now, Clock::time_point start, Clock::time_point listed) {
+	const auto     backing = Memory::GuestBacking();
 	Pages::Samples samples;
 	const auto&    files       = FileHashes();
 	constexpr auto SamplePages = SampleSize / Pages::PageSize;

@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/virtualMemory.h"
 
+#include <atomic>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -54,6 +55,16 @@ inline const uint32_t g_memory_map_seconds = [] {
 	return 0u; // It asks Windows for the pages in RAM.
 #endif
 }();
+// Whether Graphics::MemoryMap gives RAM back to Windows, while the PC is short of it, that holds textures
+// which are on the card as well. KYTY_TRIM_TEXTURES=0 turns it off.
+inline const bool g_trims_textures = [] {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	const char* value = std::getenv("KYTY_TRIM_TEXTURES");
+	return value == nullptr || value[0] != '0';
+#else
+	return false;
+#endif
+}();
 // Any thread, with the memory map only: a file was read to the range.
 void NoteFileRead(uint64_t vaddr, uint64_t size);
 
@@ -67,6 +78,18 @@ using BackingVisitor = std::function<void(uint64_t vaddr, uint64_t offset, uint6
 void VisitBacking(uint64_t vaddr, uint64_t size, const BackingVisitor& visit);
 // The same for all that is mapped.
 void VisitBacking(const BackingVisitor& visit);
+// Any thread, takes no lock: lets Windows take whole pages out of RAM that have one address in guest
+// memory. They keep their bytes, and any access brings them back.
+void TrimBacking(uint64_t vaddr, uint64_t offset, uint64_t size);
+// Before a large range is read or overwritten: gets what of it is in the page file in few large reads
+// instead of one for every few pages. Does nothing until TrimBacking was called.
+void PrefetchBacking(uint64_t vaddr, uint64_t size);
+struct PrefetchCounts {
+	std::atomic<uint64_t> calls = 0;
+	std::atomic<uint64_t> bytes = 0;
+	std::atomic<uint64_t> ns    = 0;
+};
+inline PrefetchCounts g_prefetch_counts;
 
 struct Lifecycle {
 	static constexpr const char* name       = "Memory";
@@ -247,7 +270,8 @@ bool                   CopySparseMemory(uint64_t vaddr, void* data, uint64_t siz
 // is not committed.
 [[nodiscard]] uint64_t ClampRangeSize(uint64_t vaddr, uint64_t size, bool span_holes = false);
 void                   WriteBacking(uint64_t vaddr, const void* data, uint64_t size) noexcept;
-void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
+// Returns whether GPU results in the range made it wait for the GPU or its thread.
+bool                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 void                   InstallGpuResources(Graphics::RenderContext* renderer) noexcept;
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 // See RenderContext.

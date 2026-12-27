@@ -20,6 +20,7 @@ constexpr auto MakeRegisterNames() {
 	names[R_ZERO]          = "R_ZERO";
 	names[R_PUSH_MARKER]   = "R_PUSH_MARKER";
 	names[R_POP_MARKER]    = "R_POP_MARKER";
+	names[R_SET_MARKER]    = "R_SET_MARKER";
 	names[R_CONTEXT_STATE] = "R_CONTEXT_STATE";
 	return names;
 }

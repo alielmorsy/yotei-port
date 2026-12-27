@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/guestPause.h"
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -502,6 +503,9 @@ void GpuTimer::BeginGroup(uint64_t shader, uint64_t number) {
 	s_parted         = false;
 	if (shader != 0) {
 		group.uses.push_back({shader, 1, number});
+		if (g_guest_markers) {
+			group.detail += " \"" + GuestMarkers::Current() + "\"";
+		}
 	}
 	m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
 	                                              (m_next * m_spans + span) * 2);
@@ -538,8 +542,9 @@ uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute, uint64_t number, boo
 	if (LabelsEnabled()) {
 		char name[24];
 		std::snprintf(name, sizeof(name), "0x%016llx", static_cast<unsigned long long>(shader));
+		const auto text = g_guest_markers ? GuestMarkers::Current() + " " + name : std::string {name};
 		vk::DebugUtilsLabelEXT label {};
-		label.pLabelName = name;
+		label.pLabelName = text.c_str();
 		m_scheduler.Buffer().Native().beginDebugUtilsLabelEXT(&label);
 	}
 	if (this == s_groups) [[unlikely]] {
@@ -569,6 +574,9 @@ uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute, uint64_t number, boo
 	auto&      spans = m_blocks[m_next].spans;
 	const auto span  = static_cast<uint32_t>(spans.size());
 	spans.push_back({shader, std::exchange(s_between, 0u), compute});
+	if (g_guest_markers) [[unlikely]] {
+		spans.back().marker = GuestMarkers::Current();
+	}
 	m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
 	                                              (m_next * m_spans + span) * 2);
 	return span;
@@ -648,6 +656,11 @@ void GpuTimer::Collect() {
 			for (auto* total: {&m_shaders[span.shader], &m_stages[span.compute ? 1 : 0]}) {
 				total->first += own;
 				total->second++;
+			}
+			if (g_guest_markers) {
+				auto& total = m_markers[span.marker];
+				total.first += own;
+				total.second++;
 			}
 		}
 		if (ProfileEnabled()) {
@@ -857,10 +870,23 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 			             m_shaders[shader].second);
 		}
 	}
+	if (!m_markers.empty()) {
+		std::vector<std::pair<std::pair<uint64_t, uint32_t>, std::string_view>> top;
+		for (const auto& [path, time]: m_markers) top.emplace_back(time, path);
+		std::ranges::sort(top, std::greater {});
+		std::fprintf(out, "  GPU_MARKERS: %zu paths, draws and dispatches without what lies between them:\n",
+		             top.size());
+		top.resize(std::min<size_t>(top.size(), 60));
+		for (const auto& [time, path]: top) {
+			std::fprintf(out, "    %7.2f ms/frame in %u spans: %.*s\n", ms(time.first) / per, time.second,
+			             static_cast<int>(path.size()), path.data());
+		}
+	}
 	m_busy = m_buffers = m_skipped = m_untimed = 0;
 	m_stages                                   = {};
 	m_between.clear();
 	m_shaders.clear();
+	m_markers.clear();
 }
 
 void CommandScheduler::Shutdown() {

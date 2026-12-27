@@ -1234,20 +1234,32 @@ KYTY_CP_OP_PARSER(CpOpNumInstances) {
 	return 1;
 }
 
+static uint32_t CpMarker(CommandProcessor& cp, GuestMarkers::Kind kind, uint32_t cmd_id,
+                         const uint32_t* buffer, uint32_t dw) {
+	const auto payload = KYTY_PM4_LEN(cmd_id) - 1u;
+	if (GuestMarkers::Count(kind)) [[unlikely]] {
+		// The length of the packet is checked only after it.
+		cp.GetMarkers().Note(kind, {buffer, std::min(payload, dw - 1u)});
+	}
+	return payload;
+}
+
 KYTY_CP_OP_PARSER(CpOpPopMarker) {
 	KYTY_PROFILER_FUNCTION();
 
-	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
-
-	return dw_num + 1;
+	return CpMarker(cp, GuestMarkers::Kind::Pop, cmd_id, buffer, dw);
 }
 
 KYTY_CP_OP_PARSER(CpOpPushMarker) {
 	KYTY_PROFILER_FUNCTION();
 
-	auto dw_num = (cmd_id >> 16u) & 0x3fffu;
+	return CpMarker(cp, GuestMarkers::Kind::Push, cmd_id, buffer, dw);
+}
 
-	return dw_num + 1;
+KYTY_CP_OP_PARSER(CpOpSetMarker) {
+	KYTY_PROFILER_FUNCTION();
+
+	return CpMarker(cp, GuestMarkers::Kind::Set, cmd_id, buffer, dw);
 }
 
 KYTY_CP_OP_PARSER(CpOpReleaseMem) {
@@ -1489,7 +1501,8 @@ static bool CondExecBlockHasNoEffect(const uint32_t* block, uint32_t size_dw) {
 				break;
 			case Pm4::IT_NOP: {
 				const auto code = KYTY_PM4_R(header);
-				if (code != Pm4::R_ZERO && code != Pm4::R_PUSH_MARKER && code != Pm4::R_POP_MARKER) {
+				if (code != Pm4::R_ZERO && code != Pm4::R_PUSH_MARKER && code != Pm4::R_POP_MARKER &&
+				    code != Pm4::R_SET_MARKER) {
 					return false;
 				}
 				break;
@@ -1917,8 +1930,6 @@ static constexpr auto MakeContextIndirectTable() {
 	                             Pm4::SPI_SHADER_IDX_FORMAT,
 	                             Pm4::VGT_GS_INSTANCE_CNT,
 	                             Pm4::VGT_GS_ONCHIP_CNTL,
-	                             Pm4::VGT_HOS_MAX_TESS_LEVEL,
-	                             Pm4::VGT_HOS_MIN_TESS_LEVEL,
 	                             Pm4::VGT_ESGS_RING_ITEMSIZE,
 	                             Pm4::VGT_REUSE_OFF,
 	                             Pm4::VGT_TESS_DISTRIBUTION,
@@ -1956,6 +1967,12 @@ static constexpr auto MakeContextIndirectTable() {
 		cp.GetCtx().SetGsOutPrimType(value);
 	};
 	table[Pm4::VGT_TF_PARAM]          = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetTfParam(value); };
+	table[Pm4::VGT_HOS_MAX_TESS_LEVEL] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetHosMaxTessLevel(*reinterpret_cast<const float*>(&value));
+	};
+	table[Pm4::VGT_HOS_MIN_TESS_LEVEL] = [](KYTY_HW_REG_ARGS) {
+		cp.GetCtx().SetHosMinTessLevel(*reinterpret_cast<const float*>(&value));
+	};
 	table[Pm4::VGT_PRIMITIVEID_EN] = [](KYTY_HW_REG_ARGS) { cp.GetCtx().SetPrimitiveIdEnable(value & 1u); };
 	table[Pm4::VGT_DRAW_PAYLOAD_CNTL] = [](KYTY_HW_REG_ARGS) {
 		cp.GetCtx().SetDrawPayloadControl(value);

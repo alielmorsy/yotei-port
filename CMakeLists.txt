@@ -427,6 +427,8 @@ add_gpu_blit_shader(gpu_blit_depth_writes gpu_blit_depth_writes.frag --target-en
 add_gpu_blit_shader(gpu_video_out_overlay gpu_video_out_overlay.frag)
 add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
+add_gpu_blit_shader(gpu_hudless gpu_hudless.comp)
+add_gpu_blit_shader(gpu_upscale_guard gpu_upscale_guard.comp)
 add_gpu_blit_shader(gpu_thread_counts gpu_thread_counts.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
@@ -917,7 +919,9 @@ if (WIN32)
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/vulkanCommon.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/dlss.cpp"
 		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/frameGeneration.cpp"
-		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp")
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/fsr.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/upscaler/hudlessPass.cpp"
+		"${gpu_blit_generated_dir}/gpu_hudless_spv.h")
 	target_link_libraries(frame_generation_tests common Vulkan::Headers SDL3::SDL3-static kyty_test_gtest)
 	target_include_directories(frame_generation_tests PRIVATE ${inc_headers})
 endif()

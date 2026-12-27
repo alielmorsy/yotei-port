@@ -1543,6 +1543,59 @@ void TestHostStores() {
   Check(written.Contains(0x1000, 0x60), "a taken store still hid a download");
 }
 
+// Two threads store into neighbouring pages while a third takes the stores and lands downloads of
+// what the GPU has, some of them longer than a store spins for the lock.
+void TestHostStoresThreaded() {
+  constexpr uint64_t Base = 0x10000, Words = 2048, PageWords = Words / 2;
+  constexpr uint32_t Rounds = 20000;
+  Libs::Graphics::HostStores stores;
+  std::vector<std::atomic<uint32_t>> memory(Words);
+  std::vector<uint32_t> gpu(Words);
+  std::atomic<uint32_t> running{2};
+  const auto take = [&] {
+    stores.Take().ForEach([&](uint64_t begin, uint64_t end) {
+      for (auto word = (begin - Base) / 4; word < (end - Base) / 4; ++word) {
+        gpu[word] = memory[word].load(std::memory_order_relaxed);
+      }
+    });
+  };
+  const auto store = [&](uint64_t page) {
+    for (uint32_t round = 1; round <= Rounds; ++round) {
+      // Next to the border of the two pages, each word again and again.
+      const auto word = page * PageWords + (page == 0 ? PageWords - 1 - round % 61 : round % 61);
+      Check(stores.Store(Base + word * 4, 4, [&] {
+              memory[word].store(round, std::memory_order_relaxed);
+              return true;
+            }),
+            "a store was refused");
+    }
+    running--;
+  };
+  std::thread first(store, 0), second(store, 1);
+  for (uint32_t round = 0; running != 0; ++round) {
+    take();
+    stores.Publish(Base, Words * 4, [&](uint64_t begin, uint64_t end) {
+      for (auto word = (begin - Base) / 4; word < (end - Base) / 4; ++word) {
+        memory[word].store(gpu[word], std::memory_order_relaxed);
+      }
+      if (round % 512 == 0 && round < 4096) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+      }
+    });
+  }
+  first.join();
+  second.join();
+  take();
+  for (uint64_t page = 0; page < 2; ++page) {
+    for (uint32_t round = Rounds - 60; round <= Rounds; ++round) {
+      const auto word = page * PageWords + (page == 0 ? PageWords - 1 - round % 61 : round % 61);
+      Check(memory[word] == round, "a download replaced a store, or a store was lost");
+      Check(gpu[word] == round, "a store was taken before its bytes were there, or never");
+    }
+  }
+  Check(!stores.Pending(), "a store is left");
+}
+
 void TestRepeatedFaults() {
   using Libs::Graphics::RepeatedFaults;
   constexpr uint64_t Page = 0x2010243000;
@@ -2400,6 +2453,7 @@ int main(int argc, char **argv) {
   TestFullRegionGpuUnmarkBatching();
   TestClosedDirtyPages();
   TestHostStores();
+  TestHostStoresThreaded();
   TestRepeatedFaults();
   TestStoresPastPages();
   TestStorePastIsOneStep();

@@ -178,6 +178,16 @@ public:
 	[[nodiscard]] uint64_t AccountedSize() const noexcept {
 		return backing.image == nullptr ? 0 : Common::AlignUp(info.data.size, 1024);
 	}
+	// The guest bytes of the levels that have no memory, or an empty range. The chain runs backwards, so
+	// the finest levels are the end of it.
+	[[nodiscard]] GuestRange LeftOut() const noexcept {
+		if (backing.first_level == 0) {
+			return {};
+		}
+		const auto& last = info.mip_layout[backing.first_level - 1u];
+		const auto& mip0 = info.mip_layout[0];
+		return {info.data.address + last.offset, mip0.offset + mip0.size - last.offset};
+	}
 	[[nodiscard]] uint64_t HashGuestEdges() const;
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
 		// A color image can record a stencil plane that its depth image holds.

@@ -1,6 +1,8 @@
 # Game patches for Ghost of Yōtei (PPSA26344, version 01.512.000)
 
-Pass one with `--game-patch <file>`. Only one file at a time. Leave the option out to undo it.
+Pass one with `--game-patch <file>`. Leave the option out to undo it. It can be given several times, but
+only the first of two files that change the same place is applied, and all files below set the
+resolution, so use one of them.
 
 "Output 2560x1440" below means the game's output is 2560x1440 instead of 4K.
 

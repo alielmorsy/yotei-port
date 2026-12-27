@@ -216,6 +216,53 @@
       Require(name, "resolved source mip", run(input, output, 64, 32) ==
           std::vector<u32>(64 * 32, green),
           "upscaling read mip zero instead of the resolved mip");
+      { // UpscaleGuard: only bad texels change, and each kind is counted.
+        const float scale[2] = {4.0f, 2.0f}; // Motion vectors are in parts of the 4x2 picture.
+        const auto color = descriptor(base + 0x14000, 4, 2,
+            Prospero::BufferFormat::k16_16_16_16Float, linear);
+        const auto motion = descriptor(base + 0x18000, 4, 2, Prospero::BufferFormat::k16_16Float, linear);
+        const auto exposure = descriptor(base + 0x1c000, 1, 1, Prospero::BufferFormat::k32Float, linear);
+        write_linear(color, std::array<u32, 16>{
+            0x00003c00, 0x3c000000, // Red.
+            0x38007e00, 0x3c003800, // NaN in red.
+            0x38003800, 0x3c007c00, // Inf in blue.
+            0xfc003800, 0x3c003800, // -Inf in green.
+            0x38003800, 0x7e013800, // NaN in alpha, which upscalers ignore.
+            0x0001bc00, 0x3c008001, // Negative and denormal.
+            0x7bff7bff, 0x3c007bff, // The largest.
+            0, 0});
+        write_linear(motion, std::array<u32, 8>{
+            0, 0x38007e00, 0x7c000000, 0x00004000,  // Still; NaN in x; Inf in y; 8 pixels to the right.
+            0x00003c00, 0x3400b800, 0x7e007e00, 0xc2000000}); // 4 pixels; short; NaN; 6 pixels up.
+        write_linear(exposure, std::array<u32, 1>{0x7fc00000});
+        UpscaleGuard guard;
+        const auto check = [&](const ShaderTextureResource &texture, UpscaleGuard::Kind kind) {
+          auto binding = resolve(texture);
+          (void)cache.FindTexture(binding.image_id, binding.desc);
+          const UpscaleGuard::Input checked{&cache.GetImage(binding.image_id), binding.desc.view_info,
+                                            kind, texture.Width5() + 1u, texture.Height5() + 1u};
+          guard.Check(scheduler, {&checked, 1}, scale, 4, 2, 7);
+          return ReadCachedTexel(name, context, binding.image_id, {},
+              {texture.Width5() + 1u, texture.Height5() + 1u, 1});
+        };
+        Require(name, "guarded color", check(color, UpscaleGuard::Color) == std::vector<u32>{
+            0x00003c00, 0x3c000000, 0x38000000, 0x3c003800, 0x38003800, 0x3c007bff,
+            0x00003800, 0x3c003800, 0x38003800, 0x7e013800, 0x0001bc00, 0x3c008001,
+            0x7bff7bff, 0x3c007bff, 0, 0}, "a bad color stayed or a good one changed");
+        Require(name, "guarded motion", check(motion, UpscaleGuard::Motion) == std::vector<u32>{
+            0, 0, 0, 0, 0x00003c00, 0x3400b800, 0, 0}, "a bad vector stayed or a good one changed");
+        Require(name, "guarded exposure", check(exposure, UpscaleGuard::Exposure) ==
+            std::vector<u32>{0x3f800000}, "a bad exposure stayed");
+        (void)check(color, UpscaleGuard::Color); // Clean by now.
+        scheduler.PopPendingOperations();
+        const auto counted = [&](UpscaleGuard::Kind kind, uint64_t texels) {
+          const auto &total = guard.GetTotal(kind);
+          return total.frames == 1 && total.texels == texels;
+        };
+        Require(name, "guard counts", counted(UpscaleGuard::Color, 3) && counted(UpscaleGuard::Motion, 3) &&
+            counted(UpscaleGuard::LongMotion, 2) && counted(UpscaleGuard::Exposure, 1),
+            "bad texels were counted wrongly");
+      }
       context.UnmapMemory(base, size);
       scheduler.Finish();
     });

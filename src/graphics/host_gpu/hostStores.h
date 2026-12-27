@@ -13,6 +13,12 @@
 #include <mutex>
 #include <utility>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__)
+#include <xmmintrin.h>
+#endif
+
 namespace Libs::Graphics {
 
 // Bytes host threads stored in guest memory on pages that still wait for GPU-written bytes. The
@@ -26,7 +32,7 @@ public:
 	// `write` stores the bytes and returns whether it could.
 	template <typename Write>
 	[[nodiscard]] bool Store(uint64_t vaddr, uint64_t size, Write&& write) {
-		std::lock_guard lock(m_mutex);
+		const auto lock = Lock();
 		if (!write()) {
 			return false;
 		}
@@ -38,8 +44,8 @@ public:
 	// Calls write(begin, end) for the parts of a download that no store replaced.
 	template <typename Write>
 	void Publish(uint64_t vaddr, uint64_t size, Write&& write) {
-		std::lock_guard lock(m_mutex);
-		auto            begin = vaddr;
+		const auto lock  = Lock();
+		auto       begin = vaddr;
 		m_ranges.ForEachInRange(vaddr, size, [&](uint64_t first, uint64_t last) {
 			if (begin < first) {
 				write(begin, first);
@@ -56,17 +62,41 @@ public:
 	}
 
 	[[nodiscard]] RangeSet Take() {
-		std::lock_guard lock(m_mutex);
+		const auto lock = Lock();
 		m_pending.store(false, std::memory_order_relaxed);
 		return std::exchange(m_ranges, {});
 	}
 
 	void Drop(uint64_t vaddr, uint64_t size) {
-		std::lock_guard lock(m_mutex);
+		const auto lock = Lock();
 		m_ranges.Subtract(vaddr, size);
 	}
 
 private:
+	// A store holds the lock for well under a microsecond. A thread that sleeps for it takes many times
+	// as long to come back, and its waker, often the GPU thread, pays for a system call. So waiters try
+	// for some 10 to 40 us first. Only a large Publish or a holder without a core takes longer.
+	[[nodiscard]] std::unique_lock<std::mutex> Lock() {
+		std::unique_lock lock(m_mutex, std::try_to_lock);
+		for (uint32_t tries = 0; !lock.owns_lock(); ++tries) {
+			if (tries == 64) [[unlikely]] {
+				lock.lock();
+				break;
+			}
+			for (int i = 0; i < 16; ++i) {
+#if defined(__x86_64__) || defined(_M_X64)
+				_mm_pause();
+#elif defined(_M_ARM64)
+				__yield();
+#elif defined(__aarch64__)
+				asm volatile("yield");
+#endif
+			}
+			(void)lock.try_lock();
+		}
+		return lock;
+	}
+
 	std::mutex        m_mutex;
 	RangeSet          m_ranges;
 	std::atomic<bool> m_pending {false};

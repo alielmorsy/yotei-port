@@ -397,6 +397,26 @@ TEST(Agc, WorkloadBlocksMatchDriver) {
 	}
 }
 
+// The guest sizes its buffers by these, so a set marker takes what a push takes.
+TEST(Agc, MarkersKeepTheirSizes) {
+	for (const auto [marker, code]:
+	     {std::pair {&Agc::AgcDcbPushMarker, Pm4::R_PUSH_MARKER},
+	      std::pair {&Agc::AgcAcbPushMarker, Pm4::R_PUSH_MARKER},
+	      std::pair {&Agc::AgcDcbSetMarker, Pm4::R_SET_MARKER},
+	      std::pair {&Agc::AgcAcbSetMarker, Pm4::R_SET_MARKER}}) {
+		// With its end the text is one word, then two.
+		for (const auto [text, words]: {std::pair {"abc", 2u}, std::pair {"abcd", 3u}, std::pair {"", 2u}}) {
+			Packet<4> cb;
+			EXPECT_EQ(marker(cb.Buf(), text, 0), cb.dw.data());
+			EXPECT_EQ(cb.dw[0], KYTY_PM4(words, Pm4::IT_NOP, code)) << text;
+			EXPECT_EQ(cb.layout.cursor_up, cb.dw.data() + words) << text;
+		}
+	}
+	Packet<2> pop;
+	Agc::AgcDcbPopMarker(pop.Buf());
+	EXPECT_EQ(pop.dw[0], KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER));
+}
+
 TEST(Agc, IndexedMultiDrawsAreTagged) {
 	Packet<15> instanced;
 	EXPECT_EQ(Agc::AgcDcbDrawIndexMultiInstanced(instanced.Buf(), 2, reinterpret_cast<const volatile void*>(0x1000),

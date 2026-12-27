@@ -80,6 +80,11 @@ bool SpecializationFail(std::string_view message) {
 		return false;
 	}
 	if (t_srt_readbacks.missing != nullptr) return false; // A probe's zeros may make no sense.
+	if (Common::t_checks_throw) {
+		// The caller goes on, so the same may fail in every draw.
+		static std::atomic<uint32_t> lines {0};
+		if (lines.fetch_add(1, std::memory_order_relaxed) >= 16u) return false;
+	}
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
 	return false;

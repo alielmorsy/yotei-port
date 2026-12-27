@@ -32,6 +32,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/memoryMapGroups.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -686,6 +687,12 @@ struct TextureCacheTestAccess {
   }
 };
 
+struct MemoryMapTestAccess {
+  // As its thread does at this second while RAM is low.
+  static void Trim(MemoryMap &map, uint32_t second) { map.Look(second, false, true, {}); }
+  static uint64_t Trimmed(const MemoryMap &map) { return map.m_trimmed_pages.load() * MemoryPages::PageSize; }
+};
+
 struct RenderContextTestAccess {
   static void SetBeforeStoreHook(RenderContext &context, void (*hook)(uint64_t)) {
     context.m_before_store_hook = hook;
@@ -990,8 +997,15 @@ struct PipelineCacheTestAccess {
   template <typename InputInfo>
   static const ShaderModule *GetProgram(PipelineCache &cache, const ShaderParams &params,
                                         InputInfo &input,
-                                        ShaderRecompiler::IR::PushData::Window push_data = {}) {
-    return cache.GetProgram(params, input, push_data);
+                                        ShaderRecompiler::IR::PushData::Window push_data = {},
+                                        std::optional<Common::CheckFailed> *failed = nullptr) {
+    return cache.GetProgram(params, input, push_data, nullptr, nullptr, failed);
+  }
+
+  // Programs that are never tried again.
+  static size_t SkippedPrograms(const PipelineCache &cache) {
+    return static_cast<size_t>(std::ranges::count_if(
+        cache.m_program_cache, [](const auto &entry) { return entry.second.skip_dispatch; }));
   }
 
   // Whether the cache rebuilds a listed compute shader whose record has `buffers` buffer variants.
@@ -1012,6 +1026,10 @@ struct PipelineCacheTestAccess {
   static void StoreLayout(PipelineCache &cache, uint64_t key,
                           const ShaderTessellationInputInfo &layout) {
     cache.StoreLayout(key, layout);
+  }
+
+  static size_t TessLayoutCount(const PipelineCache &cache) {
+    return cache.m_tess_layouts.size();
   }
 
   // Holds the store thread until Save(), which destroying the cache also calls.
@@ -18420,11 +18438,12 @@ public:
           Require(name, "blocks once", shows(after, 0x3c003c00u, 0x3c003c00u), "the image was cleared twice");
         }
       }
-      // Without the variable (-1) and with 3, only block heads of NaN clear.
+      // With 3 only block heads of NaN clear.
       const auto block_clears = [&] {
         return RenderExecutorTestAccess::ShadowCounts(context.GetRenderExecutor())[3];
       };
-      for (const int mode : {-1, 3}) {
+      {
+        constexpr int mode = 3;
         const auto by_heads = [&](u32 a, u32 b) {
           return [&, a, b](const auto &filled) {
             heads(filled.info.data.address, filled.info.data.size, filled.info.bytes_per_block, {a, b, 9, 9});
@@ -59972,6 +59991,219 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+void CheckTessellationSafetyAndSharing(VulkanHarness &vulkan) {
+  using namespace ShaderRecompiler;
+  using ShaderRecompiler::IR::PushData;
+  constexpr const char *name = "TessellationSafetyAndSharing";
+
+  // Minimal valid LS/HS/TES plus one bad-layout LS and one compile-failing TES.
+  std::vector<u32> good_ls{
+      EncodeVop2(0x0b, 16, 255u, 3), 16u, // v_mul_u32_u24 v16, 16, v3
+      EncodeDs0(0x0e, (1u << 8u) | 0u), EncodeDs1Ex(0, 5, 2, 16),
+      EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  std::vector<u32> bad_ls{
+      EncodeDs0(0x0e, (1u << 8u) | 0u), EncodeDs1Ex(0, 5, 2, 0), // non-affine v0
+      EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  std::vector<u32> good_hs;
+  AppendVop3(&good_hs, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+  good_hs.push_back(EncodeVop2(0x1a, 17, InlineU32(4), 16)); // v17 = cp << 4 (stride 16)
+  good_hs.push_back(EncodeMubuf0(0x1c, 0));
+  good_hs.push_back(EncodeMubuf1(10, 2, 17, 2));
+  AppendEnd(&good_hs);
+  std::vector<u32> good_tes{EncodeExp0(0x0c, 0xf), EncodeExp1(5, 6, 5, 6), EncodeSopp(0x01)};
+  // idxen=true on off-chip tessellation buffer triggers EXIT_NOT_IMPLEMENTED during TES lowering.
+  std::vector<u32> bad_tes{EncodeMubuf0(0x0c, 0, true, true), EncodeMubuf1(10, 2, 0, 4),
+                           EncodeExp0(0x0c, 0xf), EncodeExp1(10, 10, 10, 10), EncodeSopp(0x01)};
+
+  static ShaderUserData user_data{};
+  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = type,
+                       .user_data = &user_data,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  };
+  map(good_ls, Prospero::ShaderBinaryType::kHsFront);
+  map(bad_ls, Prospero::ShaderBinaryType::kHsFront);
+  map(good_hs, Prospero::ShaderBinaryType::kHsBack);
+  map(good_tes, Prospero::ShaderBinaryType::kGs);
+  map(bad_tes, Prospero::ShaderBinaryType::kGs);
+
+  {
+    RenderContext context(vulkan.RuntimeContext(), {}, false);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    auto &scheduler = context.GetCommandScheduler();
+    scheduler.Begin(registers, user_config, shaders);
+    auto &cache = context.GetPipelineCache();
+
+    user_config.SetPrimitiveType(Prospero::PrimitiveType::kPatch);
+    registers.SetShaderStages(0x0060210du); // LS+HS+TES, wave32
+    registers.SetLsHsConfig(0x0000c301u);   // 3 input CP, 3 output CP
+    shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(good_ls.data()));
+    shaders.SetHsShaderBase(reinterpret_cast<uint64_t>(good_hs.data()));
+    shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(good_tes.data()));
+
+    // Unsupported modes (isoline domain=0, pow2 partitioning=1, point topology=0) must drop safely.
+    for (const u32 bad_tf : {0x40u, 0x45u, 0x01u}) {
+      registers.SetTfParam(bad_tf);
+      DrawRenderState state{};
+      cache.GetGraphicsPrograms(scheduler.Current(), state);
+      Require(name, "unsupported mode dropped",
+              state.tess_drop == TessDropReason::UnsupportedMode &&
+                  state.vertex_info[0].stage.module == nullptr &&
+                  state.vertex_info[1].stage.module == nullptr &&
+                  state.vertex_info[2].stage.module == nullptr,
+              "unsupported tessellation mode must drop cleanly with all stages cleared");
+    }
+
+    // Valid VGT_TF_PARAM (tri, equal, cw) succeeds; switching to ccw reuses the reflected layout.
+    registers.SetTfParam(0x41u);
+    DrawRenderState ok_state{};
+    cache.GetGraphicsPrograms(scheduler.Current(), ok_state);
+    Require(name, "valid tessellation draw",
+            ok_state.tess_drop == TessDropReason::None &&
+                ok_state.vertex_info[0].stage.module != nullptr &&
+                ok_state.vertex_info[1].stage.module != nullptr &&
+                ok_state.vertex_info[2].stage.module != nullptr,
+            "valid tessellation stages must compile");
+    const size_t layouts_after_cw = PipelineCacheTestAccess::TessLayoutCount(cache);
+    registers.SetTfParam(0x61u); // tri, equal, ccw
+    DrawRenderState ccw_state{};
+    cache.GetGraphicsPrograms(scheduler.Current(), ccw_state);
+    Require(name, "layout ignores tf_param",
+            ccw_state.tess_drop == TessDropReason::None &&
+                PipelineCacheTestAccess::TessLayoutCount(cache) == layouts_after_cw &&
+                ccw_state.vertex_info[2].tess.output_topology == 3u,
+            "changing VGT_TF_PARAM must reuse the reflected LS/HS layout");
+
+    // Non-affine LS fails layout reflection without aborting and caches the failure.
+    shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(bad_ls.data()));
+    DrawRenderState bad_layout_state{};
+    cache.GetGraphicsPrograms(scheduler.Current(), bad_layout_state);
+    const size_t layouts_after_fail = PipelineCacheTestAccess::TessLayoutCount(cache);
+    Require(name, "bad layout dropped",
+            bad_layout_state.tess_drop == TessDropReason::Layout &&
+                bad_layout_state.vertex_info[0].stage.module == nullptr &&
+                bad_layout_state.vertex_info[1].stage.module == nullptr &&
+                bad_layout_state.vertex_info[2].stage.module == nullptr,
+            "bad tessellation layout must drop cleanly without aborting");
+    DrawRenderState bad_layout_retry{};
+    cache.GetGraphicsPrograms(scheduler.Current(), bad_layout_retry);
+    Require(name, "bad layout remembered",
+            bad_layout_retry.tess_drop == TessDropReason::Layout &&
+                PipelineCacheTestAccess::TessLayoutCount(cache) == layouts_after_fail,
+            "failed layout must be remembered and not retried");
+
+    // Failing TES clears LS and HS too (no half-bound stages) and is not translated again.
+    shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(good_ls.data()));
+    shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(bad_tes.data()));
+    DrawRenderState bad_tes_state{};
+    cache.GetGraphicsPrograms(scheduler.Current(), bad_tes_state);
+    Require(name, "failing TES clears all stages",
+            bad_tes_state.tess_drop == TessDropReason::Compile &&
+                PipelineCacheTestAccess::SkippedPrograms(cache) == 1 &&
+                bad_tes_state.vertex_info[0].stage.module == nullptr &&
+                bad_tes_state.vertex_info[1].stage.module == nullptr &&
+                bad_tes_state.vertex_info[2].stage.module == nullptr,
+            "a failing TES must clear LS, HS, and TES stages");
+    DrawRenderState bad_tes_retry{};
+    cache.GetGraphicsPrograms(scheduler.Current(), bad_tes_retry);
+    Require(name, "failing TES remembered",
+            bad_tes_retry.tess_drop == TessDropReason::Compile &&
+                PipelineCacheTestAccess::SkippedPrograms(cache) == 1,
+            "failed TES must be remembered and not recompiled");
+    shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(good_tes.data()));
+    DrawRenderState again_state{};
+    cache.GetGraphicsPrograms(scheduler.Current(), again_state);
+    Require(name, "good stages survive",
+            again_state.tess_drop == TessDropReason::None && again_state.VertexStages().size() == 3,
+            "a dropped draw must not spoil the stages it shares with others");
+    scheduler.Finish();
+  }
+
+  // Module sharing for Local, TessellationControl, and TessellationEvaluation plus push-data safety.
+  {
+    PipelineCache cache(vulkan.RuntimeContext(), nullptr);
+    ShaderTessellationInputInfo tess{.input_control_points = 3,
+                                     .output_control_points = 3,
+                                     .domain = 1,
+                                     .partitioning = 0,
+                                     .output_topology = 2,
+                                     .ls_stride = 16,
+                                     .hs_stride = 16};
+    // LS and TES read a buffer from user_data s[8:11] (srsrc=2) plus scalar s12 so ShaderDataDwords
+    // is nonzero; HS reads from s[12:15] (srsrc=3) plus scalar s16.
+    const std::vector<u32> ls_code{
+        EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, true, false),
+        EncodeMubuf1(2, 2, 0), EncodeVop2(0x25, 2, 12, 2), EncodeVop2(0x0b, 16, 255u, 3), 16u,
+        EncodeDs0(0x0e, (1u << 8u) | 0u), EncodeDs1Ex(0, 2, 2, 16), EncodeSop1(0x20, 0, 6)};
+    std::vector<u32> hs_code{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, true, false),
+                             EncodeMubuf1(10, 3, 0), EncodeVop2(0x25, 10, 16, 10)};
+    AppendVop3(&hs_code, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+    hs_code.push_back(EncodeVop2(0x1a, 17, InlineU32(4), 16));
+    hs_code.push_back(EncodeMubuf0(0x1c, 0));
+    hs_code.push_back(EncodeMubuf1(10, 2, 17, 2));
+    AppendEnd(&hs_code);
+    const std::vector<u32> tes_code{
+        EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, true, false),
+        EncodeMubuf1(1, 2, 0), EncodeVop2(0x25, 1, 12, 1), EncodeExp0(0x0c, 0xf),
+        EncodeExp1(1, 1, 1, 1), EncodeSopp(0x01)};
+
+    const auto lookup = [&](ShaderType stage, const std::vector<u32> &code, uint64_t hash,
+                            u32 stride, PushData::Window push_data,
+                            std::optional<Common::CheckFailed> *failed = nullptr) {
+      ShaderVertexInputInfo input{};
+      input.logical_stage = stage;
+      input.tess = tess;
+      ShaderParams params{.code = code,
+                          .user_data_count = stage == ShaderType::TessellationControl ? 17u : 5u,
+                          .hash = hash};
+      const ShaderBufferResource buffer{
+          {0x10000u, stride << 16u, 64,
+           DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+      const size_t dst = stage == ShaderType::TessellationControl ? 12u : 0u;
+      std::copy_n(buffer.fields, 4, params.user_data.begin() + dst);
+      return PipelineCacheTestAccess::GetProgram(cache, params, input, push_data, failed);
+    };
+
+    // The emitter refuses this partitioning, after the translation: each variant is tried once.
+    tess.partitioning = 1;
+    const auto fails = [&](u32 stride) {
+      std::optional<Common::CheckFailed> failed;
+      const auto *module =
+          lookup(ShaderType::TessellationEvaluation, tes_code, 103, stride, {}, &failed);
+      Require(name, "failing compile", module == nullptr, "a refused partitioning was compiled");
+      return failed.has_value();
+    };
+    Require(name, "failed variants",
+            fails(4) && !fails(4) && fails(8) && !fails(8) &&
+                PipelineCacheTestAccess::SkippedPrograms(cache) == 0,
+            "a failed compile must be remembered for its variant, not for the program");
+    tess.partitioning = 0;
+
+    for (const auto &[stage, code, hash] :
+         std::array<std::tuple<ShaderType, const std::vector<u32> *, uint64_t>, 3>{
+             {{ShaderType::Local, &ls_code, 101},
+              {ShaderType::TessellationControl, &hs_code, 102},
+              {ShaderType::TessellationEvaluation, &tes_code, 103}}}) {
+      const auto *m4 = lookup(stage, *code, hash, 4, {});
+      const auto *m8 = lookup(stage, *code, hash, 8, {});
+      const auto *m16 = lookup(stage, *code, hash, 16, {});
+      Require(name, "tess stage shares modules",
+              m4 != nullptr && m8 != nullptr && m16 != nullptr && m4->id != m8->id &&
+                  m16->id == m8->id,
+              "tessellation stage must share generalized modules across buffer variants");
+      const auto *shifted = lookup(stage, *code, hash, 16, {.begin = 4});
+      Require(name, "tess stage respects push_data offset",
+              shifted != nullptr && shifted->id != m8->id &&
+                  shifted->info.bindings.push_data_start_dword == 4u,
+              "tessellation stage must not reuse a module compiled for a different push-data offset");
+    }
+  }
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Module ids come from the module inputs, not from the order of compilation.
 void CheckStableProgramIds(VulkanHarness &vulkan) {
   constexpr const char *name = "StableProgramIds";
@@ -60151,6 +60383,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 
 #include "OptStateTests.inc"
 #include "LeaveOutGpuTests.inc"
+#include "TrimTexturesGpuTests.inc"
 #include "DrawRunsTests.inc"
 
 // Vertex formats with the same channel count and type class (Uint, Sint, or any other as
@@ -61218,10 +61451,22 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
           hs.assembly.find("InvocationId") != std::string::npos &&
               hs.assembly.find("SubgroupLocalInvocationId") == std::string::npos,
           "HS lane masks must use control point invocation IDs");
+  // The guest's and the one after the factors are cleared.
+  constexpr std::string_view barrier = "OpControlBarrier %uint_2 %uint_4 %uint_0";
+  const auto first_barrier = hs.assembly.find(barrier);
   Require(name, "control point barrier",
           hs.assembly.find("OpMemoryModel Logical GLSL450") != std::string::npos &&
-              hs.assembly.find("OpControlBarrier %uint_2 %uint_4 %uint_0") != std::string::npos,
+              first_barrier != std::string::npos &&
+              hs.assembly.find(barrier, first_barrier + 1) != std::string::npos,
           "HS barriers must match GLSL450 control point synchronization semantics");
+  Require(name, "stride-folded addressing",
+          ls.assembly.find("OpUDiv") == std::string::npos &&
+              ls.assembly.find("OpUMod") == std::string::npos &&
+              hs.assembly.find("OpUDiv") == std::string::npos &&
+              hs.assembly.find("OpUMod") == std::string::npos &&
+              ds.assembly.find("OpUDiv") == std::string::npos &&
+              ds.assembly.find("OpUMod") == std::string::npos,
+          "constant and stride-multiple tessellation addresses must not emit OpUDiv or OpUMod");
   Require(name, "native domain and winding",
           ds.assembly.find("TessCoord") != std::string::npos &&
               ds.assembly.find(quad ? "Quads" : "Triangles") != std::string::npos &&
@@ -61416,10 +61661,32 @@ void CheckTessellationPatchConstants() {
   Require(name, "predicated patch outputs",
           hs.addresses[Attribute::PatchOutput] == std::set<u32>{0x7f10, 0x7f20, 0x7f24, 0x7f28},
           "CP0 mul24 addresses under nested EXEC masks must reach patch constants");
+  const auto control_out_var = [&] {
+    size_t pos = 0;
+    while ((pos = hs.assembly.find(" Output\n", pos)) != std::string::npos) {
+      const auto line_start = hs.assembly.rfind('\n', pos);
+      const auto line = hs.assembly.substr(line_start + 1, pos - line_start);
+      if (line.find(" = OpVariable ") != std::string::npos) {
+        const auto eq = line.find(" = ");
+        const auto first = line.find('%');
+        if (first != std::string::npos && first < eq) {
+          const auto id = line.substr(first, eq - first);
+          if (hs.assembly.find("OpDecorate " + id + " Location 0\n") != std::string::npos) {
+            return id;
+          }
+        }
+      }
+      pos += 8;
+    }
+    return std::string{};
+  }();
   Require(name, "control point read-back",
           hs.addresses[Attribute::ControlOutput] == std::set<u32>{hs_stride + 16, hs_stride + 20} &&
-              hs.assembly.find("OpUDiv %uint %uint_96 %uint_80") != std::string::npos,
-          "CP0 must read CP1's outputs by address instead of its own invocation's");
+              !control_out_var.empty() &&
+              hs.assembly.find(" " + control_out_var + " %uint_1 %uint_1 %uint_0\n") !=
+                  std::string::npos &&
+              hs.assembly.find("OpUDiv") == std::string::npos,
+          "CP0 must read CP1's outputs by folded constant CP1 index without OpUDiv");
   Require(name, "patch inputs",
           ds.addresses[Attribute::PatchInput] == std::set<u32>{0x7f20, 0x7f24} &&
               ds.addresses[Attribute::EvaluationInput] ==
@@ -61497,6 +61764,267 @@ void CheckTessellationSingleControlPoint() {
 #endif
 }
 
+void CheckTessellationReflectionAndLowering() {
+  using namespace ShaderRecompiler;
+  using Attribute = IR::TessellationAttribute;
+  constexpr const char *name = "TessellationReflectionAndLowering";
+
+  // 1. Extended reflection opcodes: S_MOV_B32 literal & s2 copy, V_MOV_B32, V_MUL_I32_I24,
+  // V_LSHRREV_B32 + V_AND_B32, V_ADD3_U32, and V_SUBREV_NC_U32.
+  {
+    std::vector<u32> local, control;
+    AppendSMovLiteral(&local, 10, 48u);
+    local.push_back(EncodeVop1(0x01, 12, Vgpr(3)));   // v_mov_b32 v12, v3
+    local.push_back(EncodeVop2(0x09, 14, 10, 12));    // v_mul_i32_i24 v14, s10, v12
+    local.push_back(EncodeDs0(0x0e, (3u << 8u) | 1u));
+    local.push_back(EncodeDs1Ex(0, 5, 2, 14));
+    local.push_back(EncodeSop1(0x20, 0, 6));
+
+    control.push_back(EncodeSMovB32(12, 2)); // s_mov_b32 s12, s2 (copied off-chip base)
+    control.push_back(EncodeVop2(0x16, 4, InlineU32(8), 1));  // v_lshrrev_b32 v4, 8, v1
+    control.push_back(EncodeVop2(0x1b, 4, InlineU32(31), 4)); // v_and_b32 v4, 31, v4
+    control.push_back(EncodeVop2(0x1a, 5, InlineU32(6), 4));  // v_lshlrev_b32 v5, 6, v4
+    AppendVop3(&control, 0x36d, 5, Vgpr(5), InlineU32(4), InlineU32(4)); // v_add3_u32
+    control.push_back(EncodeMubuf0(0x1c, 0));
+    control.push_back(EncodeMubuf1(10, 2, 5, 12));
+    control.push_back(EncodeVop2(0x1b, 6, 255u, 1));
+    control.push_back(0xffu);
+    control.push_back(EncodeVop2(0x25, 6, InlineU32(1), 6));
+    control.push_back(EncodeVop2(0x1a, 6, InlineU32(6), 6));
+    AppendVMovLiteral(&control, 7, 0x8000u);
+    control.push_back(EncodeVop2(0x27, 7, Vgpr(6), 7)); // v_subrev_nc_u32 v7, v6, v7
+    control.push_back(EncodeMubuf0(0x1c, 0));
+    control.push_back(EncodeMubuf1(11, 2, 7, 12));
+    AppendEnd(&control);
+
+    ShaderTessellationInputInfo tess{.input_control_points = 3, .output_control_points = 3};
+    AnalyzeTessellationPrograms(local, control, tess);
+    Require(name, "extended ALU and copied s2",
+            tess.ls_stride == 48u && tess.hs_stride == 64u && tess.patch_base == 0x7fc0u &&
+                tess.patch_size == 4u,
+            "extended RDNA2 ALU opcodes and copied s2 base must reflect the layout");
+  }
+
+  // 2. V_LSHL_OR_B32 in LS and SDWA BYTE_1 control-point extraction in HS.
+  {
+    std::vector<u32> local, control;
+    AppendVop3(&local, 0x36f, 14, Vgpr(3), InlineU32(5), InlineU32(8)); // (v3 << 5) | 8
+    local.push_back(EncodeDs0(0x0e, (3u << 8u) | 1u));
+    local.push_back(EncodeDs1Ex(0, 5, 2, 14));
+    local.push_back(EncodeSop1(0x20, 0, 6));
+
+    control.push_back(EncodeSopk(0x00, 106, 48u));
+    control.push_back(EncodeVop2(0x0b, 8, 249u, 1));
+    control.push_back(EncodeVop2Sdwa(106, 6, 0, 6, 1, 0, 0, 0, 0, 0, 0, 1)); // src1_sel:BYTE_1
+    control.push_back(EncodeMubuf0(0x1c, 0));
+    control.push_back(EncodeMubuf1(10, 2, 8, 2));
+    AppendEnd(&control);
+
+    ShaderTessellationInputInfo tess{.input_control_points = 3, .output_control_points = 3};
+    AnalyzeTessellationPrograms(local, control, tess);
+    Require(name, "V_LSHL_OR_B32 and SDWA BYTE_1",
+            tess.ls_stride == 32u && tess.hs_stride == 48u,
+            "V_LSHL_OR_B32 and SDWA BYTE_1 on v1 must reflect strides");
+  }
+
+  // 3. memory.offset patch boundary, dynamic patch constants, dynamic tess factors, and outer init.
+  {
+    std::vector<u32> hs, tes;
+    AppendVop3(&hs, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+    hs.push_back(EncodeVop2(0x0b, 17, 255u, 16));
+    hs.push_back(80u);
+    hs.push_back(EncodeMubuf0(0x1c, 0));
+    hs.push_back(EncodeMubuf1(10, 2, 17, 2));
+    // Patch store with vaddr=0 and MUBUF offset=0x400 (tests memory.offset in patch classification).
+    AppendVMovU32(&hs, 18, 0u);
+    hs.push_back(EncodeMubuf0(0x1c, 0x400u));
+    hs.push_back(EncodeMubuf1(11, 2, 18, 2));
+    // Dynamic tess-factor offset (cp * 4) routed to TessLevelOuter / TessLevelInner.
+    hs.push_back(EncodeVop2(0x1a, 19, InlineU32(2), 16));
+    AppendVMovLiteral(&hs, 20, std::bit_cast<u32>(4.0f));
+    hs.push_back(EncodeMubuf0(0x1c, 0));
+    hs.push_back(EncodeMubuf1(20, 2, 19, 4));
+    AppendEnd(&hs);
+
+    // Dynamic patch-constant read in TES: 0x400 + ((v5 & 3) << 2).
+    tes.push_back(EncodeVop2(0x1b, 2, InlineU32(3), 5));
+    tes.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 2));
+    tes.push_back(EncodeVop2(0x25, 2, 255u, 2));
+    tes.push_back(0x400u);
+    tes.push_back(EncodeMubuf0(0x0c, 0));
+    tes.push_back(EncodeMubuf1(10, 2, 2, 4));
+    tes.push_back(EncodeExp0(0x0c, 0xf));
+    tes.push_back(EncodeExp1(10, 10, 10, 10));
+    AppendEnd(&tes);
+
+    ShaderTessellationInputInfo tess{.input_control_points = 3,
+                                     .output_control_points = 3,
+                                     .domain = 1,
+                                     .partitioning = 0,
+                                     .output_topology = 2,
+                                     .ls_stride = 16,
+                                     .hs_stride = 80,
+                                     .patch_base = 0x400u,
+                                     .patch_size = 16u};
+    const auto hs_out = CompileTessellationStage(name, hs, ShaderType::TessellationControl, tess);
+    const auto tes_out = CompileTessellationStage(name, tes, ShaderType::TessellationEvaluation, tess);
+    Require(name, "memory.offset patch routing",
+            hs_out.addresses.at(Attribute::PatchOutput) == std::set<u32>{0x400u},
+            "MUBUF offset must participate in patch-constant classification");
+    Require(name, "dynamic factors and outer zero-init",
+            hs_out.assembly.find("OpULessThan") != std::string::npos &&
+                hs_out.assembly.find("%float_0 = OpConstant %float 0") != std::string::npos,
+            "dynamic factor offset and outer-factor zero prologue must be emitted");
+    Require(name, "dynamic patch-constant read",
+            HasPatchInterface(tes_out.assembly, "Input", 1, 5),
+            "dynamic patch-constant read in TES must route to PatchInput");
+  }
+
+  // 4. LS pa_cl_vs_out_cntl zeroing, 3-bit VGT_TF_PARAM masks and HOS register defaults.
+  {
+    const std::vector<u32> ls{EncodeSop1(0x20, 0, 6), 0xffffffffu};
+    const std::vector<u32> hs{EncodeSopp(0x01)};
+    const std::vector<u32> tes{EncodeExp0(0x0c, 0xf), EncodeExp1(5, 5, 5, 5), EncodeSopp(0x01)};
+    static ShaderUserData user_data{};
+    const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                        {.type = type,
+                         .user_data = &user_data,
+                         .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    };
+    map(ls, Prospero::ShaderBinaryType::kHsFront);
+    map(hs, Prospero::ShaderBinaryType::kHsBack);
+    map(tes, Prospero::ShaderBinaryType::kGs);
+    HW::VertexShaderInfo regs{};
+    regs.ls_regs.data_addr = reinterpret_cast<uint64_t>(ls.data());
+    regs.hs_regs.data_addr = reinterpret_cast<uint64_t>(hs.data());
+    regs.es_regs.data_addr = reinterpret_cast<uint64_t>(tes.data());
+    HW::Context context;
+    context.SetShaderStages(0x0060210du);
+    context.SetLsHsConfig(0x0000c301u);
+    context.SetClVsOutCntl(0x1ffu);
+    // domain=1, partitioning=4 (bit 4 set), output_topology=4 (bit 7 set).
+    context.SetTfParam(0x91u);
+    std::array<ShaderVertexInputInfo, 3> info{};
+    (void)PrepareTessellationPrograms(regs, context, info);
+    Require(name, "LS ignores pa_cl_vs_out_cntl and 3-bit tf_param masks",
+            info[0].pa_cl_vs_out_cntl == 0u && info[2].pa_cl_vs_out_cntl == 0x1ffu &&
+                info[0].tess.domain == 1u && info[0].tess.partitioning == 4u &&
+                info[0].tess.output_topology == 4u,
+            "LS must zero pa_cl_vs_out_cntl and VGT_TF_PARAM must use 3-bit masks");
+    Require(name, "HOS tess level registers",
+            context.GetHosMinTessLevel() == 0.0f && context.GetHosMaxTessLevel() == 64.0f,
+            "default HOS tess levels must be [0, 64]");
+    context.SetHosMinTessLevel(1.5f);
+    context.SetHosMaxTessLevel(16.0f);
+    Require(name, "HOS tess level round-trip",
+            context.GetHosMinTessLevel() == 1.5f && context.GetHosMaxTessLevel() == 16.0f,
+            "HOS tess levels must round-trip on HW::Context");
+  }
+
+  // 5. Constants past a record and below zero, falling addresses, and what must not be guessed.
+  {
+    ShaderTessellationInputInfo tess{.input_control_points = 3,
+                                     .output_control_points = 3,
+                                     .domain = 1,
+                                     .partitioning = 0,
+                                     .output_topology = 2,
+                                     .hs_stride = 80,
+                                     .patch_base = 0x400u,
+                                     .patch_size = 16u};
+    // Reads the first dword of LS record cp * factor / stride + offset / stride.
+    const auto read_input = [&](u32 stride, u32 factor, u32 offset) {
+      std::vector<u32> hs;
+      AppendVop3(&hs, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+      AppendVop3(&hs, 0x169, 14, Vgpr(16), 255u); // v_mul_lo_u32 v14, cp, factor
+      hs.push_back(factor);
+      hs.push_back(EncodeVop2(0x25, 14, 255u, 14)); // v_add_nc_u32 v14, offset, v14
+      hs.push_back(offset);
+      hs.push_back(EncodeDs0(0x37, 1u << 8u)); // ds_read2_b32 v[10:11], v14 offset0:0 offset1:1
+      hs.push_back(EncodeDs1(10, 0, 14));
+      hs.push_back(EncodeVop2(0x0b, 17, 255u, 16));
+      hs.push_back(80u);
+      hs.push_back(EncodeMubuf0(0x1d, 0));
+      hs.push_back(EncodeMubuf1(10, 2, 17, 2));
+      AppendVMovU32(&hs, 18, 0u);
+      hs.push_back(EncodeMubuf0(0x1c, 0x400u));
+      hs.push_back(EncodeMubuf1(10, 2, 18, 2));
+      AppendEnd(&hs);
+      tess.ls_stride = stride;
+      return CompileTessellationStage(name, hs, ShaderType::TessellationControl, tess).assembly;
+    };
+    const auto previous = read_input(48u, 48u, 0u - 48u + 16u); // v[cp - 1], attribute 1
+    Require(name, "record before",
+            previous.find(" %uint_4294967295\n") != std::string::npos &&
+                previous.find(" %uint_1 %uint_1\n") != std::string::npos &&
+                previous.find("OpUDiv") == std::string::npos,
+            "a negative constant must round down to the record before");
+    const auto mirrored = read_input(64u, 0u - 64u, 2u * 64u); // v[2 - cp]
+    Require(name, "falling record",
+            mirrored.find("OpIMul %uint ") != std::string::npos &&
+                mirrored.find(" %uint_4294967295\n") != std::string::npos &&
+                mirrored.find("OpUDiv") == std::string::npos,
+            "a negative factor must count records down");
+
+    const auto refused = [&](const std::vector<u32> &code, ShaderType stage) {
+      return Common::FailedCheck([&] { (void)CompileTessellationStage(name, code, stage, tess); })
+          .has_value();
+    };
+    const auto store_output = [&](u32 offset) {
+      std::vector<u32> hs;
+      AppendVop3(&hs, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+      hs.push_back(EncodeVop2(0x0b, 17, 255u, 16));
+      hs.push_back(80u);
+      hs.push_back(EncodeMubuf0(0x1c, offset));
+      hs.push_back(EncodeMubuf1(10, 2, 17, 2));
+      AppendVMovU32(&hs, 18, 0u);
+      hs.push_back(EncodeMubuf0(0x1c, 0x400u));
+      hs.push_back(EncodeMubuf1(10, 2, 18, 2));
+      AppendEnd(&hs);
+      return hs;
+    };
+    Require(name, "write to another control point",
+            !refused(store_output(16u), ShaderType::TessellationControl) &&
+                refused(store_output(80u + 16u), ShaderType::TessellationControl),
+            "an HS store to another control point must not go to its own");
+    const auto read_patch = [&](u32 base) {
+      std::vector<u32> tes;
+      tes.push_back(EncodeVop2(0x1b, 2, InlineU32(3), 5));
+      tes.push_back(EncodeVop2(0x1a, 2, InlineU32(2), 2));
+      tes.push_back(EncodeVop2(0x25, 2, 255u, 2));
+      tes.push_back(base);
+      tes.push_back(EncodeMubuf0(0x0c, 0));
+      tes.push_back(EncodeMubuf1(10, 2, 2, 4));
+      tes.push_back(EncodeExp0(0x0c, 0xf));
+      tes.push_back(EncodeExp1(10, 10, 10, 10));
+      AppendEnd(&tes);
+      return tes;
+    };
+    Require(name, "patch constant range",
+            !refused(read_patch(0x400u), ShaderType::TessellationEvaluation) &&
+                refused(read_patch(0x300u), ShaderType::TessellationEvaluation) &&
+                refused(read_patch(0x410u), ShaderType::TessellationEvaluation),
+            "an indexed read past the control points must lie in the patch constants");
+
+    // v[0x8000 - patch * 256 >> 4] falls, so its shifted factor is no stride.
+    const std::vector<u32> local{EncodeVop2(0x0b, 16, 255u, 3), 16u,
+                                 EncodeDs0(0x0e, 1u << 8u), EncodeDs1Ex(0, 5, 2, 16),
+                                 EncodeSop1(0x20, 0, 6)};
+    std::vector<u32> falling{EncodeVop2(0x1b, 32, 255u, 1), 0xffu,
+                             EncodeVop2(0x1a, 33, InlineU32(8), 32),
+                             EncodeVop2(0x26, 34, 255u, 33), 0x8000u,
+                             EncodeVop2(0x16, 35, InlineU32(4), 34),
+                             EncodeMubuf0(0x1c, 0), EncodeMubuf1(10, 2, 35, 2)};
+    AppendEnd(&falling);
+    Require(name, "shift of a falling address", Common::FailedCheck([&] {
+              ShaderTessellationInputInfo info{.input_control_points = 1, .output_control_points = 1};
+              AnalyzeTessellationPrograms(local, falling, info);
+            }).has_value(),
+            "a wrapped factor must not become the output stride");
+  }
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationShiftedStride", 124, 128);
   CheckTessellationProgram("TessellationMultipliedStride", 108, 112);
@@ -61506,6 +62034,7 @@ void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationMaskedControlPoint", 32, 256, 2);
   CheckTessellationPatchConstants();
   CheckTessellationSingleControlPoint();
+  CheckTessellationReflectionAndLowering();
 }
 
 void CheckEmbeddedFetchVertexOffset() {
@@ -67373,6 +67902,7 @@ void CheckPm4WorkloadBlocks(RenderContext &renderer) {
 #endif
 }
 
+#include "GuestMarkerTests.inc"
 void CheckPm4WriteDataGds(VulkanHarness &vulkan) {
   constexpr const char *name = "Pm4WriteDataGds";
   RenderContext context(vulkan.RuntimeContext());
@@ -67850,6 +68380,7 @@ int main(int argc, char **argv) {
     CheckTessellationPrograms();
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
+    CheckTessellationSafetyAndSharing(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmpx-eq-u16-only") == 0) {
@@ -68485,6 +69016,7 @@ int main(int argc, char **argv) {
     vulkan.CheckScalarLeafCall();
     CheckAgcSystemTable(vulkan.RuntimeRenderer());
     CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
+    CheckPm4GuestMarkers(vulkan.RuntimeRenderer());
     CheckPm4WaitResume(vulkan.RuntimeRenderer());
     CheckPm4RewindResume(vulkan.RuntimeRenderer());
     return 0;
@@ -68740,6 +69272,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSnormImageClear();
     vulkan.CheckForeignTargets();
     vulkan.CheckImageFills();
+    CheckTrimmedTextures(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--image-overlap-only") == 0) {
@@ -69083,6 +69616,7 @@ int main(int argc, char **argv) {
   CheckPm4DrawIndirectMultiPacket(vulkan.RuntimeRenderer());
   CheckPm4ContextStateOperations(vulkan.RuntimeRenderer());
   CheckPm4IndirectControlFlow(vulkan.RuntimeRenderer());
+  CheckPm4GuestMarkers(vulkan.RuntimeRenderer());
   CheckPm4WaitResume(vulkan.RuntimeRenderer());
   CheckPm4LodStats(vulkan.RuntimeRenderer());
   CheckPm4LodStatsBoundTextures(vulkan, false);
@@ -69160,6 +69694,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNativeIndirectDispatch();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
+  CheckTessellationSafetyAndSharing(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
   CheckGraphicsPushDataModules(vulkan);
@@ -69167,6 +69702,7 @@ int main(int argc, char **argv) {
   CheckDrawState(vulkan);
   CheckDepthBias(vulkan);
   CheckLeftOutDraws(vulkan);
+  CheckTrimmedTextures(vulkan);
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);

@@ -1,0 +1,45 @@
+#version 450 core
+#extension GL_EXT_samplerless_texture_functions : require
+
+// The picture from before the UI becomes what the game's last pass would have made of it, so that it differs
+// from the finished one where the UI is and nowhere else.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D finished;
+layout(binding = 1) uniform texture2D picture;
+layout(binding = 2) writeonly uniform image2D hudless; // The same image as picture.
+layout(binding = 3) buffer Count {
+	uint differing;
+};
+layout(push_constant) uniform Parameters {
+	vec4 curve; // Slope near black, exponent, factor, offset.
+	uvec2 size;
+	float tolerance;
+} parameters;
+
+shared uint group_differing;
+
+// Pixel shader 0x2932e66999cd9b1a of Ghost of Yotei, without its noise.
+vec3 last_pass(vec3 x) {
+	vec3 linear = x * ((5.87339210510 * x + 0.25339320302) * x + 0.07841727138) /
+	              (((0.14704149961 * x - 1.28698754311) * x + 6.35948276520) * x + 1.0);
+	return mix(pow(linear, vec3(parameters.curve.y)) * parameters.curve.z + parameters.curve.w,
+	           linear * parameters.curve.x, lessThanEqual(linear, vec3(0.00313080009)));
+}
+
+void main() {
+	if (gl_LocalInvocationIndex == 0) group_differing = 0;
+	barrier();
+	ivec2 at = ivec2(gl_GlobalInvocationID.xy);
+	if (all(lessThan(gl_GlobalInvocationID.xy, parameters.size))) {
+		vec3 shown = texelFetch(finished, at, 0).rgb;
+		vec3 bare = clamp(last_pass(texelFetch(picture, at, 0).rgb), 0.0, 1.0);
+		if (any(greaterThan(abs(shown - bare), vec3(parameters.tolerance)))) {
+			atomicAdd(group_differing, 1);
+		} else {
+			bare = shown; // With the noise.
+		}
+		imageStore(hudless, at, vec4(bare, 1.0));
+	}
+	barrier();
+	if (gl_LocalInvocationIndex == 0 && group_differing != 0) atomicAdd(differing, group_differing);
+}

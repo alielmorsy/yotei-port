@@ -910,6 +910,37 @@ static void* KYTY_SYSV_ABI libc_memset(void* dest, int c, size_t n) {
 	return LibcInternal::FastMemset(dest, c, n);
 }
 
+// With overlapping ranges, memcpy_s may do anything, so it can be memmove_s. A call that breaks the rules
+// clears the destination and fails, as the standard asks, but a handler the game set with
+// set_constraint_handler_s is not called: only the guest's libc knows it.
+static int KYTY_SYSV_ABI libc_memmove_s(void* dest, size_t size, const void* src, size_t n) {
+	constexpr size_t MaxSize = SIZE_MAX >> 1u;
+	if (dest == nullptr || src == nullptr || size > MaxSize || n > size) [[unlikely]] {
+		if (dest != nullptr && size <= MaxSize) {
+			LibcInternal::FastMemset(dest, 0, size);
+		}
+		return Posix::POSIX_EINVAL;
+	}
+	LibcInternal::FastMemmove(dest, src, n);
+	return 0;
+}
+
+static int KYTY_SYSV_ABI libc_memset_s(void* dest, size_t size, int c, size_t n) {
+	if (dest == nullptr || size > SIZE_MAX >> 1u) [[unlikely]] {
+		return Posix::POSIX_EINVAL;
+	}
+	LibcInternal::FastMemset(dest, c, std::min(n, size));
+	return n > size ? Posix::POSIX_EINVAL : 0;
+}
+
+static void KYTY_SYSV_ABI libc_bzero(void* dest, size_t n) {
+	LibcInternal::FastMemset(dest, 0, n);
+}
+
+static void KYTY_SYSV_ABI libc_bcopy(const void* src, void* dest, size_t n) {
+	LibcInternal::FastMemmove(dest, src, n);
+}
+
 LIB_DEFINE(InitLibC_1) {
 	LibcInternal::InitLibcInternal_1(s);
 
@@ -919,6 +950,11 @@ LIB_DEFINE(InitLibC_1) {
 		LIB_FUNC("Q3VBxCXhUHs", LibC::libc_memcpy);
 		LIB_FUNC("+P6FRGH4LfA", LibC::libc_memmove);
 		LIB_FUNC("8zTFvBIAIN8", LibC::libc_memset);
+		LIB_FUNC("NFLs+dRJGNg", LibC::libc_memmove_s); // memcpy_s
+		LIB_FUNC("B59+zQQCcbU", LibC::libc_memmove_s);
+		LIB_FUNC("h8GwqPFbu6I", LibC::libc_memset_s);
+		LIB_FUNC("9oiX1kyeedA", LibC::libc_bzero);
+		LIB_FUNC("RMo7j0iTPfA", LibC::libc_bcopy);
 	}
 
 	LIB_FUNC("uMei1W9uyNo", LibC::exit);

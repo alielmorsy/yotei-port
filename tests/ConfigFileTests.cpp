@@ -115,7 +115,8 @@ TEST_F(ConfigFile, FullExample) {
 	ASSERT_TRUE(g_run.has_value());
 	const auto& config = g_run->config;
 	EXPECT_TRUE(std::filesystem::equivalent(g_run->app0_dir, m_root / "game"));
-	EXPECT_TRUE(std::filesystem::equivalent(g_run->game_patch, m_root / "game_patch.json"));
+	ASSERT_EQ(g_run->game_patches.size(), 1u);
+	EXPECT_TRUE(std::filesystem::equivalent(g_run->game_patches[0], m_root / "game_patch.json"));
 	EXPECT_EQ(g_run->elf, "/app0/eboot.bin");
 	EXPECT_EQ(config.screen_width, 2560u);
 	EXPECT_EQ(config.gpu_index, -1);
@@ -158,7 +159,7 @@ TEST_F(ConfigFile, LaterSourcesWin) {
 	          0);
 	ASSERT_TRUE(g_run.has_value());
 	EXPECT_EQ(g_run->app0_dir, "other");
-	EXPECT_EQ(g_run->game_patch, "other.json");
+	EXPECT_EQ(g_run->game_patches, (std::vector<std::filesystem::path> {"other.json"}));
 	EXPECT_EQ(g_run->addcont_dir, "mine");
 	EXPECT_EQ(g_run->config.screen_width, 800u);
 	EXPECT_EQ(g_run->config.screen_height, 1200u);
@@ -168,6 +169,10 @@ TEST_F(ConfigFile, LaterSourcesWin) {
 	EXPECT_EQ(Variable("KYTY_SHADER_THREADS"), "3");
 	EXPECT_EQ(Variable("KYTY_READ_AHEAD"), "2");
 	EXPECT_EQ(Variable("KYTY_LAZY_LRU"), "0");
+
+	AddFile("more.json", "{}");
+	ASSERT_EQ(Launch({"--game", "other", "--game-patch", "other.json", "--game-patch", "more.json"}), 0);
+	EXPECT_EQ(g_run->game_patches, (std::vector<std::filesystem::path> {"other.json", "more.json"}));
 
 	EXPECT_EQ(Launch(), 1);
 	EXPECT_TRUE(Printed("wrong value for game.folder"));

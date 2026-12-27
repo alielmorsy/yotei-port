@@ -41,6 +41,15 @@ using PerGroup              = std::array<uint64_t, GroupCount>;
 	                               : Group::Other;
 }
 
+// Whether nothing is likely to need the page in RAM soon: its images are on the card with the same bytes,
+// no buffer has it, and it has a single address, where stores trap. Bytes of levels that are left out may
+// go at once, others after a while without a store.
+[[nodiscard]] constexpr bool CanTrim(uint16_t page) noexcept {
+	return IsInRam(page) &&
+	       (page & (Texture | Closed | Changed | Buffer | Unused)) == (Texture | Closed) &&
+	       (page & (LeftOut | Quiet)) != 0;
+}
+
 // Pages in RAM.
 struct Counts {
 	uint64_t all   = 0;

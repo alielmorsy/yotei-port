@@ -100,6 +100,7 @@ private:
 		uint32_t                 queue = 0; // The guest's.
 		std::string              detail;
 		PerfDiag::ComputeBarrier cause = PerfDiag::ComputeBarrier::Count; // Of the barrier before it.
+		std::string              marker; // The guest's, with KYTY_GUEST_MARKERS.
 	};
 	struct Block {
 		uint64_t          tick  = 0; // 0 while its queries are unused.
@@ -159,6 +160,7 @@ private:
 	std::array<std::pair<uint64_t, uint32_t>, 2>                m_stages {}; // Draws, dispatches.
 	std::unordered_map<uint32_t, uint64_t>                      m_between;   // Ticks by Work.
 	std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> m_shaders; // Ticks, spans.
+	std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> m_markers; // The same.
 };
 
 class CommandScheduler {

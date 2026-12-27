@@ -55,7 +55,11 @@ ShaderBuild g_shader_build {
     .contract = KYTY_SHADER_LAYOUT == KYTY_STORED_LAYOUT ? 20 : KYTY_SHADER_LAYOUT,
     .code     = KYTY_SHADER_CODE,
     .fixes    = {
-        // [](const ShaderModule& module) { return module.info.shader_hash == 0x0123456789abcdef; }, // Why.
+        [](const ShaderModule& module) {
+            return module.info.stage == ShaderType::Local ||
+                   module.info.stage == ShaderType::TessellationControl ||
+                   module.info.stage == ShaderType::TessellationEvaluation;
+        }, // Tessellation layout/lowering fixes, dynamic factors, outer-factor init, and stride folding.
     }};
 
 namespace {
@@ -875,7 +879,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 				}
 				cached++; // Needs no rebuild.
 				m_listed.insert(key);
-				if (m_tess_layouts.try_emplace(key, layout).second) {
+				if (m_tess_layouts.try_emplace(key, TessLayoutEntry {layout, false}).second) {
 					StoreLayout(key, layout);
 				}
 				break;
@@ -903,8 +907,10 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	for (const auto& key: m_known_graphics) {
 		ListPipeline(key);
 	}
-	for (const auto& [key, layout]: m_tess_layouts) {
-		ListLayout(key, layout);
+	for (const auto& [key, entry]: m_tess_layouts) {
+		if (!entry.failed) {
+			ListLayout(key, entry.layout);
+		}
 	}
 
 	// Of records with the same identity one is enough.
@@ -1089,7 +1095,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, uint64_t offse
 			if (!complete()) {
 				return false;
 			}
-			m_tess_layouts.try_emplace(key, layout);
+			m_tess_layouts.try_emplace(key, TessLayoutEntry {layout, false});
 			break;
 		}
 		default: return false;

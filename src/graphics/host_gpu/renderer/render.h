@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/upscaler/upscaleGuard.h"
 #include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -309,12 +310,22 @@ namespace Pssr {
 struct Request;
 }
 
-// What may explain wrong shadows. Told when first seen, and in all when the window closes.
+// What may explain wrong shadows, plus tessellation session stats. Told when first seen, and in all
+// when the window closes.
 class ShadowProbes {
 public:
+	ShadowProbes() = default;
+	explicit ShadowProbes(RenderContext* context): m_context(context) {}
+
 	void NoteDepthBias(vk::Format format, const HW::PolyOffset& offset);
 	// A tessellation draw that was dropped.
-	void NoteDroppedPatches(const CommandBuffer& buffer);
+	void NoteDroppedPatches(const CommandBuffer& buffer, TessDropReason reason, uint64_t cpu_ns);
+	// A tessellation draw that was recorded.
+	void NoteTessDraw(const CommandBuffer& buffer, uint32_t vertex_count, uint32_t instance_count,
+	                  const DrawRenderState& state, const DrawTargets& targets, bool indirect_gpu,
+	                  bool indirect_cpu, uint64_t cpu_ns);
+	// An indirect tessellation draw that fell back to the CPU to expand its records.
+	void NoteTessIndirectAttempt(const CommandBuffer& buffer, uint64_t cpu_ns);
 	// An image is to be cleared, as its DCC spreads the texel stored at the start of each block.
 	void NoteBlockClear(uint64_t address);
 	void Print() const;
@@ -327,21 +338,45 @@ private:
 
 		[[nodiscard]] std::string Describe() const;
 	};
+	struct TessStats {
+		uint64_t draws                  = 0;
+		uint64_t direct_draws           = 0;
+		uint64_t indirect_gpu_draws     = 0;
+		uint64_t indirect_cpu_draws     = 0;
+		uint64_t indirect_cpu_fallbacks = 0;
+		uint64_t patches                = 0;
+		uint64_t depth_only_draws       = 0;
+		uint64_t color_draws            = 0;
+		uint64_t color_depth_draws      = 0;
+		uint64_t cpu_ns                 = 0;
+		std::array<uint64_t, static_cast<size_t>(TessDropReason::Count)> drops {};
+		bool  hos_seen   = false;
+		float hos_min_lo = 0.0f;
+		float hos_min_hi = 0.0f;
+		float hos_max_lo = 0.0f;
+		float hos_max_hi = 0.0f;
+		std::unordered_set<uint64_t> seen_combos;
+	};
 	static constexpr size_t MaxBiases = 16;
 
+	void NoteHosTessLevels(const HW::Context& hw);
+
+	RenderContext*         m_context = nullptr;
 	std::vector<DepthBias> m_biases;
 	size_t                 m_last_bias     = 0; // Of the last draw that is in the list.
 	uint64_t               m_other_biases  = 0; // Draws once the list was full.
 	uint64_t               m_patches       = 0;
 	uint64_t               m_depth_patches = 0; // Of them in passes without a color target.
 	uint64_t               m_block_clears  = 0;
+	TessStats              m_tess;
 
 	friend struct RenderExecutorTestAccess;
 };
 
 class RenderExecutor {
 public:
-	explicit RenderExecutor(RenderContext& context): m_context(context) {}
+	explicit RenderExecutor(RenderContext& context)
+	    : m_context(context), m_shadow_probes(&context) {}
 	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
@@ -362,6 +397,7 @@ public:
 	void EndFrame() { m_frame++; }
 	[[nodiscard]] LeaveOut::Stats& GetLeaveOutStats() { return m_leave_out_stats; }
 	[[nodiscard]] const ShadowProbes& GetShadowProbes() const { return m_shadow_probes; }
+	[[nodiscard]] const UpscaleGuard& GetUpscaleGuard() const { return m_upscale_guard; }
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	// Fetches what recording a prepared draw or dispatch of a run will look up. Changes nothing.
@@ -459,6 +495,8 @@ private:
 	// Gives frame generation what the game's FSR3 is given for this frame.
 	void PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::Request& request,
 	                            const float (&device_to_view_depth)[4], float meters);
+	// After a draw: gives frame generation the picture before the game's UI.
+	void NoteFrameGenerationPass(const ShaderStageRuntime& pixel);
 	// With --fsr3-to-dlss, true when DLSS takes the place of this dispatch of the game's FSR3.
 	[[nodiscard]] bool        ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer);
 
@@ -538,6 +576,7 @@ private:
 	// Shaders by address whose thread counts have to be read by the CPU.
 	std::unordered_set<uint64_t>          m_cpu_thread_counts;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
+	UpscaleGuard                          m_upscale_guard;
 	// Of the FSR3 frame being recorded; its images are what the game passed in.
 	std::optional<Pssr::Request>          m_fsr3_request;
 	float                                 m_fsr3_pre_exposure = 1.0f;
