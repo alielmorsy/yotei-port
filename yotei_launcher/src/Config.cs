@@ -17,6 +17,10 @@ public static class Config
         ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"),
         ("frameGen", "upscaling.frameGeneration.enabled"), ("frameGenMax", "upscaling.frameGeneration.maxPercent"),
         ("rayTracing", "graphics.rayTracing"), ("textureSkip", "graphics.skipTextureLevels"),
+        ("asyncCompute", "graphics.asyncCompute"), ("tessellation", "graphics.tessellation"), ("lastParticleCount", "graphics.lastParticleCount"), ("backgroundShaders", "shaders.background"),
+        ("asyncEarlyLabels", "advanced.asyncEarlyLabels"), ("upscaleGuard", "advanced.upscaleGuard"), ("fastImageClears", "advanced.fastImageClears"), ("narrowImageStages", "advanced.narrowImageStages"),
+        ("skipEmptySubmits", "advanced.skipEmptySubmits"), ("loadInPlace", "advanced.loadInPlace"), ("emitterLoads", "advanced.emitterLoads"), ("rayTracingEarly", "advanced.rayTracingEarly"),
+        ("uniformDescriptors", "advanced.uniformDescriptors"), ("vectorLoads", "advanced.vectorLoads"), ("drawSpin", "advanced.drawSpin"), ("protectGapPages", "advanced.protectGapPages"), ("uploadGapPages", "advanced.uploadGapPages"),
         ("shaderThreads", "shaders.threads"), ("compile", "shaders.pauseOnCompile.mode"),
         ("waitWords", "shaders.pauseOnCompile.auto.waitWords"), ("drawWords", "shaders.pauseOnCompile.auto.drawWords"), ("sumWords", "shaders.pauseOnCompile.auto.sumWords"),
         ("leaveOutDraws", "shaders.pauseOnCompile.auto.leaveOutDraws"), ("skipNonPausing", "shaders.pauseOnCompile.auto.skipNonPausing"),
@@ -30,7 +34,7 @@ public static class Config
     ];
     // What the launcher has no switch for: only written when missing, so an edit by hand stays.
     static readonly (string Path, bool On)[] Usual =
-        [("graphics.readbackLinearImages", true), ("graphics.asyncCompute", false), ("shaders.cache", true), ("shaders.list", true), ("shaders.readAhead", true)];
+        [("graphics.readbackLinearImages", true), ("shaders.cache", true), ("shaders.list", true), ("shaders.readAhead", true)];
 
     /// Null when this is no JSON object. Comments and commas too many are fine; of a key that is there twice the last one counts.
     public static JsonObject? Parse(string text)

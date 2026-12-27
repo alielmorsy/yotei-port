@@ -22,9 +22,10 @@ public sealed class Settings : INotifyPropertyChanged
     string emulatorExe = "", gameDir = "", dlssDir = "", fsrDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "",
         detail = "full", presentMode = "Mailbox", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
-        trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true;
-    int fps = 60, textureSkip = 1, gpu = -1, language = 1;
-    double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000;
+        trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
+        asyncCompute, tessellation, lastParticleCount, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
+    int fps = 60, textureSkip = 1, gpu = -1, language = 1, upscaleGuard = 1, emitterLoads = 3;
+    double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
     string[] patches = [];
     Dictionary<string, string> keys = Logic.Preset("mouse"), padKeys = Logic.Preset("pad");
 
@@ -88,6 +89,30 @@ public sealed class Settings : INotifyPropertyChanged
     public bool LeaveOutDraws { get => leaveOutDraws; set => Set(ref leaveOutDraws, value); }
     public bool SkipNonPausing { get => skipNonPausing; set => Set(ref skipNonPausing, value); }
 
+    // Advanced: the start values are the emulator's own, see docs/config.md. Names here are also in Advanced.
+    public bool AsyncCompute { get => asyncCompute; set => Set(ref asyncCompute, value); }
+    public bool Tessellation { get => tessellation; set => Set(ref tessellation, value); }
+    public bool LastParticleCount { get => lastParticleCount; set => Set(ref lastParticleCount, value); }
+    public bool AsyncEarlyLabels { get => asyncEarlyLabels; set => Set(ref asyncEarlyLabels, value); }
+    public bool FastImageClears { get => fastImageClears; set => Set(ref fastImageClears, value); }
+    public bool NarrowImageStages { get => narrowImageStages; set => Set(ref narrowImageStages, value); }
+    public bool SkipEmptySubmits { get => skipEmptySubmits; set => Set(ref skipEmptySubmits, value); }
+    public bool LoadInPlace { get => loadInPlace; set => Set(ref loadInPlace, value); }
+    public bool RayTracingEarly { get => rayTracingEarly; set => Set(ref rayTracingEarly, value); }
+    public bool UniformDescriptors { get => uniformDescriptors; set => Set(ref uniformDescriptors, value); }
+    public bool VectorLoads { get => vectorLoads; set => Set(ref vectorLoads, value); }
+    public bool BackgroundShaders { get => backgroundShaders; set => Set(ref backgroundShaders, value); }
+    public int UpscaleGuard { get => upscaleGuard; set => Set(ref upscaleGuard, value); }
+    public int EmitterLoads { get => emitterLoads; set => Set(ref emitterLoads, value); }
+    public double DrawSpin { get => drawSpin; set => Set(ref drawSpin, Math.Round(value)); }
+    public double ProtectGapPages { get => protectGapPages; set => Set(ref protectGapPages, Math.Round(value)); }
+    public double UploadGapPages { get => uploadGapPages; set => Set(ref uploadGapPages, Math.Round(value)); }
+    public static readonly string[] Advanced =
+    [
+        "asyncCompute", "tessellation", "lastParticleCount", "asyncEarlyLabels", "fastImageClears", "narrowImageStages", "skipEmptySubmits", "loadInPlace",
+        "rayTracingEarly", "uniformDescriptors", "vectorLoads", "backgroundShaders", "upscaleGuard", "emitterLoads", "drawSpin", "protectGapPages", "uploadGapPages",
+    ];
+
     public JsonObject ToNode() => JsonSerializer.SerializeToNode(this, SettingsJson.Default.Settings)!.AsObject();
     public string ToJson() => JsonSerializer.Serialize(this, SettingsJson.Default.Settings);
     public Settings Copy() => Parse(ToJson());
@@ -103,8 +128,9 @@ public sealed class Settings : INotifyPropertyChanged
         ["frameGenMax"] = (1, 100), ["textureSkip"] = (0, 4), ["mouseSpeed"] = (0.1, 5), ["vibration"] = (0, 100), ["speaker"] = (0, 100),
         ["shaderThreads"] = (1, 64), ["trophySeconds"] = (5, 10), ["language"] = (0, 30), ["gpu"] = (-1, 16),
         ["waitWords"] = (0, 1000000), ["drawWords"] = (0, 1000000), ["sumWords"] = (0, 1000000),
+        ["upscaleGuard"] = (0, 2), ["emitterLoads"] = (0, 3), ["drawSpin"] = (0, 1000), ["protectGapPages"] = (0, 1024), ["uploadGapPages"] = (0, 256),
     };
-    static readonly string[] Whole = ["textureSkip", "language", "gpu"];
+    static readonly string[] Whole = ["textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads"];
 
     /// A damaged or older settings file must never stop the launcher: bad values fall back one by one.
     public static Settings Parse(string text) => Config.Parse(text) is { } saved ? Parse(saved) : new Settings();

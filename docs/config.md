@@ -34,6 +34,10 @@ These are the launcher's settings, not the built-in defaults.
     "frameGeneration": { "enabled": true, "maxPercent": 20 }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
+  "advanced": {
+    "asyncEarlyLabels": true, "upscaleGuard": 1, "fastImageClears": true, "narrowImageStages": true, "skipEmptySubmits": true, "loadInPlace": true, "emitterLoads": 3,
+    "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32
+  },
   "shaders": {
     "cache": true, "list": true, "background": true, "onDemand": true, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
@@ -62,6 +66,19 @@ These are the launcher's settings, not the built-in defaults.
 | `upscaling.dlss.folder` | Folder with `nvngx_dlss.dll`. Not set: `dlss`, then the folder of `config.json`, then `dlss` next to the program. |
 | `upscaling.fsr.folder` | Folder with `amd_fidelityfx_loader_vk.dll`. Not set: `fsr`, then the folder of `config.json`, then `fsr` next to the program. |
 | `graphics.lastParticleCount` | Only Ghost of Yotei 1.512. The game reads how many particles are alive in each effect and waits for the graphics card to know. `true` gives it the last finished count plus what was added since, so it does not wait; some effects still make it wait. Particles then stop or start again a few frames late. Off by default; also `KYTY_LAST_PARTICLE_COUNT=1`, and `2` waits as usual and compares the counts in the performance log. |
+| `graphics.asyncCompute` | Runs the cloth work of Ghost of Yotei on a separate queue of the card, beside the picture. Off by default; also `KYTY_ASYNC_COMPUTE=1`. |
+| `advanced` | Fine tuning of the emulator. The values above are the built-in ones and right for most; change them to look for a fault or to compare speed. |
+| `advanced.asyncEarlyLabels` | Only with `graphics.asyncCompute`: lets the card wait for the separate queue, instead of the emulator. |
+| `advanced.upscaleGuard` | Replaces broken numbers in what DLSS, FSR and frame generation are given; they can turn the scene black. `0`: off. `1`: in the motion vectors, once per frame. `2`: also in colour and exposure, slower. |
+| `advanced.fastImageClears` | Clears images of the format R16G16 SNORM directly instead of loading them. |
+| `advanced.narrowImageStages` | Lets the card wait for fewer stages between passes. `false`: the older, wider waits. |
+| `advanced.skipEmptySubmits` | Sends no empty command lists to the card. |
+| `advanced.loadInPlace` | Reads what only the processor wrote without waiting for the card. |
+| `advanced.emitterLoads` | The same for the particle emitters of Ghost of Yotei 1.512. `0`: off, `1`: only the proven places, `3`: all. |
+| `advanced.rayTracingEarly` | Treats ray tracing geometry as still again once it has not changed for a while. |
+| `advanced.uniformDescriptors`, `advanced.vectorLoads` | Shorter shader code. A change builds shaders anew. |
+| `advanced.drawSpin` | Microseconds a helper thread stays awake for the next draw, up to 100000. |
+| `advanced.protectGapPages`, `advanced.uploadGapPages` | Memory pages between two changed places up to which both are handled in one step: when pages are protected again (`0`: no limit), and when data goes to the card. |
 | `shaders.threads` | Threads that build shaders. `0`: one less than the processor has. |
 | `shaders.background` | An update of the emulator can change how shaders are built. The game then starts with the stored ones, and new ones are built at low priority while you play; the next start uses them. Needs `shaders.cache` and `shaders.list`. `false`: the stored ones stay as they are. On by default; also `KYTY_BACKGROUND_SHADERS=0` or `--no-background-shaders`. To build everything anew before the game starts, delete the `.shaders` files in `_PipelineCache`, but keep the `.shaderlist`. The work stops when the `.bin` file there comes near its size limit (3.5 GiB, or `KYTY_DRIVER_CACHE_COMPACT_MB`); the log says so. Keep the folder `GLCache` beside it: with it a start makes a `.bin` that has grown to twice its size (and over 1 GiB) anew in seconds, without it only at the limit, which takes many minutes. Do not run older versions of the emulator on the same folder: they throw most of the stored shaders away. |
 | `shaders.onDemand` | A start loads the shader pipelines that the last four sessions used, and the game loads any other from `_PipelineCache` when it needs it, which takes a few milliseconds at most. `false` loads all at the start, which takes several GB of memory. Needs `shaders.cache`. On by default; also `KYTY_PIPELINES_ON_DEMAND=0` or `--no-pipelines-on-demand`. The file `.shaders.used` there names what was used; it can be deleted, and the next start then checks every pipeline. |

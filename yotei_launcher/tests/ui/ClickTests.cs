@@ -70,6 +70,17 @@ static class ClickTests
         ClickIn(w, RowOf(w, "PauseReset"), c => c is Button);
         Yes(m.S.LeaveOutDraws && !m.PauseChanged, "back to standard");
 
+        Yes(!RowOf(w, "AsyncCompute").IsEffectivelyVisible, "advanced values are folded away");
+        ClickIn(w, RowOf(w, "Advanced"), c => c is Button { Content: "Show" });
+        Yes(!RowOf(w, "AsyncEarlyLabels").Usable && !m.AdvancedChanged, "early labels need async compute");
+        ClickIn(w, RowOf(w, "AsyncCompute"), c => c is CheckBox);
+        Yes(m.S.AsyncCompute && RowOf(w, "AsyncEarlyLabels").Usable && m.AdvancedChanged, "an advanced switch");
+        m.S.Hdr = true; m.S.UpscaleGuard = 2; Tests.Settle(w, 60);
+        ClickIn(w, RowOf(w, "Advanced"), c => c is Button { Content: "Back to standard" });
+        Yes(m.S is { AsyncCompute: false, UpscaleGuard: 1, Hdr: true } && !m.AdvancedChanged, "advanced back to standard, the rest stays");
+        ClickIn(w, RowOf(w, "Advanced"), c => c is Button { Content: "Hide" });
+        Yes(!RowOf(w, "AsyncCompute").IsEffectivelyVisible, "folded again");
+
         m.S.DlssDir = "C:\\"; Tests.Settle(w, 60);
         ClickIn(w, RowOf(w, "DlssDir"), c => c is Button { Content: "Automatic" });
         Yes(m.S.DlssDir == "", "back to automatic");
@@ -170,6 +181,10 @@ static class ClickTests
             w.Close();
         }
 
+        // Play shows its links only with a game.
+        var game = Directory.CreateDirectory(Path.Combine(Emulator.Root, "game", "sce_sys")).FullName;
+        File.WriteAllText(Path.Combine(game, "..", "eboot.bin"), "");
+        File.WriteAllText(Path.Combine(game, "param.json"), """{"titleId":"PPSA26344","contentVersion":"01.512.000"}""");
         var window = Tests.Open(1280, 800);
         Tests.Settle(window, 200);
         var model = (Model)window.DataContext!;
@@ -194,6 +209,7 @@ static class ClickTests
         model.S.Hdr = !model.S.Hdr;
         window.Close();
         Yes(Config.Read(Config.Parse(File.ReadAllText(Emulator.ConfigFile))!).Hdr == model.S.Hdr, "a change right before closing is saved");
+        Directory.Delete(Path.Combine(Emulator.Root, "game"), true); // the rest starts without one
         SystemPage();
         Scrolling();
         PictureAtOnce();

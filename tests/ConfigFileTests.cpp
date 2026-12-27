@@ -44,7 +44,20 @@ protected:
 		                        "KYTY_AUTO_PAUSE_SUM_WORDS", "KYTY_AUTO_PAUSE_SKIP",
 		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU",
 		                        "KYTY_BACKGROUND_SHADERS", "KYTY_PIPELINES_ON_DEMAND",
-		                        "KYTY_LAST_PARTICLE_COUNT"}) {
+		                        "KYTY_LAST_PARTICLE_COUNT",
+		                        "KYTY_ASYNC_EARLY_LABELS",
+		                        "KYTY_UPSCALE_GUARD",
+		                        "KYTY_SNORM_IMAGE_CLEARS",
+		                        "KYTY_NARROW_IMAGE_STAGES",
+		                        "KYTY_SKIP_EMPTY_SUBMITS",
+		                        "KYTY_LOAD_IN_PLACE",
+		                        "KYTY_EMITTER_LOADS",
+		                        "KYTY_RT_EARLY",
+		                        "KYTY_UNIFORM_DESCRIPTORS",
+		                        "KYTY_VECTOR_LOADS",
+		                        "KYTY_DRAW_SPIN",
+		                        "KYTY_PROTECT_MAX_GAP_PAGES",
+		                        "KYTY_BDA_MAX_GAP_PAGES"}) {
 			SetVariable(name, "");
 		}
 	}
@@ -98,6 +111,10 @@ TEST_F(ConfigFile, FullExample) {
     "frameGeneration": { "enabled": true, "maxPercent": 20 }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
+  "advanced": {
+    "asyncEarlyLabels": false, "upscaleGuard": 2, "fastImageClears": false, "narrowImageStages": true, "skipEmptySubmits": false, "loadInPlace": true, "emitterLoads": 3,
+    "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48
+  },
   "shaders": {
     "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
@@ -137,6 +154,19 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_AUTO_PAUSE_SUM_WORDS"), "270000");
 	EXPECT_EQ(Variable("KYTY_AUTO_PAUSE_SKIP"), "1");
 	EXPECT_EQ(Variable("KYTY_ASYNC_SKIP_NONPAUSING"), "1");
+	EXPECT_EQ(Variable("KYTY_ASYNC_EARLY_LABELS"), "0");
+	EXPECT_EQ(Variable("KYTY_UPSCALE_GUARD"), "2");
+	EXPECT_EQ(Variable("KYTY_SNORM_IMAGE_CLEARS"), "0");
+	EXPECT_EQ(Variable("KYTY_NARROW_IMAGE_STAGES"), "1");
+	EXPECT_EQ(Variable("KYTY_SKIP_EMPTY_SUBMITS"), "0");
+	EXPECT_EQ(Variable("KYTY_LOAD_IN_PLACE"), "1");
+	EXPECT_EQ(Variable("KYTY_EMITTER_LOADS"), "3");
+	EXPECT_EQ(Variable("KYTY_RT_EARLY"), "0");
+	EXPECT_EQ(Variable("KYTY_UNIFORM_DESCRIPTORS"), "1");
+	EXPECT_EQ(Variable("KYTY_VECTOR_LOADS"), "0");
+	EXPECT_EQ(Variable("KYTY_DRAW_SPIN"), "100");
+	EXPECT_EQ(Variable("KYTY_PROTECT_MAX_GAP_PAGES"), "0");
+	EXPECT_EQ(Variable("KYTY_BDA_MAX_GAP_PAGES"), "48");
 	EXPECT_EQ(Variable("KYTY_PERF_LOG"), "0");
 
 	ASSERT_EQ(Launch({"--background-shaders", "--pipelines-on-demand"}), 0);

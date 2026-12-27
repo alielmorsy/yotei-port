@@ -37,6 +37,8 @@ static class LogicTests
             ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "20"), ("graphics.skipTextureLevels", "1"), ("shaders.threads", "8"),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
+            ("graphics.asyncCompute", "false"), ("graphics.tessellation", "false"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
+            ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"),
         }) Same(At(plain, path), value, path);
         Same(At(Written(new Settings(), pad: false), "controller.keymap.MouseLook"), "\"On\"", "mouse look without a controller");
 
@@ -47,10 +49,14 @@ static class LogicTests
             RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
             Backup = false, Minimize = false, Language = 4, Audio = "Headphones", Audio3d = true, SkipIntro = false, Overlay = false, Logs = true, TrophyNotice = false, TrophySeconds = 9, Above = true, Compile = "never", ShaderThreads = 15, AmdCpu = true,
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
+            AsyncCompute = true, Tessellation = true, LastParticleCount = true, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
+            UpscaleGuard = 2, EmitterLoads = 1, DrawSpin = 250, ProtectGapPages = 0, UploadGapPages = 48,
         };
         full.Keys = new(full.Keys) { ["Cross"] = "=", ["L1"] = "" };
         full.PadKeys = new(full.PadKeys) { ["Cross"] = "East", ["Circle"] = "South" };
         Same(Config.Read(Written(full)).ToJson(), full.ToJson(), "round trip through config.json");
+        var standard = new Settings().ToNode();
+        foreach (var key in Settings.Advanced) Yes(!JsonNode.DeepEquals(full.ToNode()[key], standard[key]), "the round trip changes " + key);
         foreach (var look in new[] { "auto", "always", "never" }) foreach (var pad in new[] { false, true })
             Same(Config.Read(Written(With(x => x.MouseLook = look), pad: pad)).MouseLook, look, "mouse look with a controller: " + pad);
         var none = With(x => { x.Keys = x.Keys.ToDictionary(p => p.Key, _ => ""); x.PadKeys = x.PadKeys.ToDictionary(p => p.Key, _ => ""); });

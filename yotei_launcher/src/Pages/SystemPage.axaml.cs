@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Text.Json.Nodes;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Controls.Documents;
@@ -12,6 +13,8 @@ namespace Yotei;
 public partial class SystemPage : Page
 {
     public static readonly Choice[] Holds = [new("auto", "Hold only for big ones"), new("always", "Always hold"), new("never", "Never hold")];
+    public static readonly Choice[] Guards = [new(0, "Off"), new(1, "Motion only"), new(2, "Everything (slower)")];
+    public static readonly Choice[] Emitters = [new(0, "Off"), new(1, "Proven places"), new(3, "All places")];
     public static readonly Choice[] Outputs = [new("TV", "TV or stereo speakers"), new("Headphones", "Headphones"), new("SoundBar", "Sound bar (5.1)"), new("AVReceiver", "Receiver (7.1)")];
     public static readonly Choice[] Languages =
     [
@@ -112,6 +115,17 @@ public partial class SystemPage : Page
         m.StandardPause();
         m.Toast("The standard values are back.", "Undo", () => { m.Use(before); m.Save(); });
     }
+    void OnAdvanced(object? sender, RoutedEventArgs e)
+    {
+        AdvancedValues.IsVisible = !AdvancedValues.IsVisible;
+        AdvancedButton.Content = AdvancedValues.IsVisible ? "Hide" : "Show";
+    }
+    void OnAdvancedReset(object? sender, RoutedEventArgs e)
+    {
+        var (m, before) = (M, M.S.Copy());
+        m.StandardAdvanced();
+        m.Toast("The standard values are back.", "Undo", () => { m.Use(before); m.Save(); });
+    }
     async void OnCopy(object? sender, RoutedEventArgs e) => await Clipboards.Put(this, M, M.CommandText);
 }
 
@@ -139,6 +153,17 @@ public sealed partial class Model
     public bool PauseChanged => (S.WaitWords, S.DrawWords, S.SumWords, S.LeaveOutDraws, S.SkipNonPausing) != (Standard.WaitWords, Standard.DrawWords, Standard.SumWords, Standard.LeaveOutDraws, Standard.SkipNonPausing);
     public string PauseTitle => PauseChanged ? "You changed these values" : "These are the standard values";
     public void StandardPause() => (S.WaitWords, S.DrawWords, S.SumWords, S.LeaveOutDraws, S.SkipNonPausing) = (Standard.WaitWords, Standard.DrawWords, Standard.SumWords, Standard.LeaveOutDraws, Standard.SkipNonPausing);
+
+    // ---- the advanced settings ----
+    public bool AdvancedChanged { get { var (now, standard) = (S.ToNode(), Standard.ToNode()); return Settings.Advanced.Any(k => !JsonNode.DeepEquals(now[k], standard[k])); } }
+    public string AdvancedTitle => AdvancedChanged ? "You changed advanced values" : "Speed and faults";
+    public void StandardAdvanced()
+    {
+        var (now, standard) = (S.ToNode(), Standard.ToNode());
+        foreach (var key in Settings.Advanced) now[key] = standard[key]!.DeepClone();
+        Use(Settings.Parse(now));
+        Save();
+    }
 
     // ---- extra game patches ----
     /// File name and the reason for every one that cannot be used now.

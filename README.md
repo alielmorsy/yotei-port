@@ -104,7 +104,7 @@ Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F7` lets the mou
 
 ### Environment variables
 
-Most speed-ups are on by default. These are worth knowing:
+Most speed-ups are on by default. The launcher has the most useful switches under System, Advanced; they are kept in `config.json`. These are worth knowing:
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -119,7 +119,7 @@ Most speed-ups are on by default. These are worth knowing:
 | `KYTY_FAST_WRITES=0` | on | Goes back to exceptions for the game's copies. Try it if objects flicker. |
 | `KYTY_FULL_ROWS=0` | on | Lets the CPU read which table rows the tile shaders use. Try it if light is wrong. |
 | `KYTY_IMAGE_FILLS` | `0` | `3` clears the game's motion vectors as on the console. Under suspicion of turning the picture black for good. `1` also clears other images directly instead of loading them. |
-| `KYTY_UPSCALE_GUARD=0` | on | Stops replacing broken numbers (NaN, infinity) in what DLSS, FSR and frame generation are given. They can turn the scene black for good. |
+| `KYTY_UPSCALE_GUARD` | `1` | Replaces broken numbers (NaN, infinity) in what DLSS, FSR and frame generation are given. They can turn the scene black for good. `1` checks the motion vectors, `2` also colour and exposure, `0` nothing. |
 | `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
 | `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
 

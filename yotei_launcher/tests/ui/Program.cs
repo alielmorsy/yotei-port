@@ -2,10 +2,11 @@
 // clicks                                clicks and keys through all pages
 // controls [folder]                     the Controls page in detail, with pictures of its states if there is a folder
 // updates [real|shots <folder>]         new versions and downloads, see UpdatesTests.cs
-// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other
+// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other advanced (System unfolded, to=<row>)
 //                                       Reads the folders in the player's own settings, writes only into a temporary folder.
 using System.Text.Json.Nodes;
 using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Input;
 using Avalonia.Threading;
@@ -97,6 +98,14 @@ static class Tests
             var window = Open(size[0], size[1], flags);
             window.Show(place[0], flags.FirstOrDefault(f => f.StartsWith("row="))?[4..]);
             Settle(window);
+            if (flags.Contains("advanced"))
+            {
+                var button = ClickTests.Find<Avalonia.Controls.Button>(window, b => b.Name == "AdvancedButton");
+                button.BringIntoView(); Settle(window, 100);
+                ClickTests.Click(window, button);
+                window.GetVisualDescendants().OfType<Row>().First(r => r.Name == (flags.FirstOrDefault(f => f.StartsWith("to="))?[3..] ?? "RayTracingEarly")).BringIntoView();
+                Settle(window);
+            }
             var file = Path.Combine(folder, spec.Replace('@', '_').Replace('+', '_').Replace('=', '-') + ".png");
             window.CaptureRenderedFrame()!.Save(file);
             Console.WriteLine(file);

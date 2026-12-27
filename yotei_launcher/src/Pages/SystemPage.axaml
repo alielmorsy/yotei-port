@@ -119,6 +119,73 @@
         </ui:Row>
       </StackPanel>
     </Border>
+
+    <TextBlock Classes="h2" Text="Advanced"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Advanced" Classes="last" Title="{Binding AdvancedTitle}" Help="For comparing speed and finding faults. The standard ones are right for most. They count from the next start and need emulator 0.4.0.">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Content="Back to standard" IsVisible="{Binding AdvancedChanged}" Click="OnAdvancedReset" AutomationProperties.Name="Advanced settings back to standard"/>
+            <Button x:Name="AdvancedButton" Content="Show" Click="OnAdvanced" AutomationProperties.Name="Show or hide the advanced settings"/>
+          </StackPanel>
+        </ui:Row>
+        <Border x:Name="AdvancedValues" IsVisible="False" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0">
+          <StackPanel Margin="24,0,0,0">
+            <ui:Row x:Name="AsyncCompute" Title="Cloth beside the picture" Help="A separate queue of the card moves cloth. A little faster in our rides.&#x0a;graphics.asyncCompute">
+              <CheckBox IsChecked="{Binding S.AsyncCompute}"/>
+            </ui:Row>
+            <ui:Row x:Name="AsyncEarlyLabels" Usable="{Binding S.AsyncCompute}" Title="Let the card wait for the cloth" Help="Instead of the emulator. Try both, off was faster in some rides.&#x0a;advanced.asyncEarlyLabels">
+              <CheckBox IsChecked="{Binding S.AsyncEarlyLabels}"/>
+            </ui:Row>
+            <ui:Row x:Name="Tessellation" Title="Tessellation" Help="Finer ground and surfaces, as on the console. Costs some speed.&#x0a;graphics.tessellation">
+              <CheckBox IsChecked="{Binding S.Tessellation}"/>
+            </ui:Row>
+            <ui:Row x:Name="LastParticleCount" Title="Do not wait for particle counts" Help="Particles can stop or start a few frames late.&#x0a;graphics.lastParticleCount">
+              <CheckBox IsChecked="{Binding S.LastParticleCount}"/>
+            </ui:Row>
+            <ui:Row x:Name="UpscaleGuard" Title="Protection against a black picture" Help="Removes broken numbers before DLSS, FSR and frame generation.&#x0a;advanced.upscaleGuard">
+              <ComboBox ItemsSource="{x:Static ui:SystemPage.Guards}" ui:Pick.Value="{Binding S.UpscaleGuard}"/>
+            </ui:Row>
+            <ui:Row x:Name="BackgroundShaders" Title="Renew effects while playing" Help="After an update of the emulator, with spare processor time.&#x0a;shaders.background">
+              <CheckBox IsChecked="{Binding S.BackgroundShaders}"/>
+            </ui:Row>
+            <ui:Row x:Name="LoadInPlace" Title="Read memory without waiting" Help="Only what the processor itself wrote.&#x0a;advanced.loadInPlace">
+              <CheckBox IsChecked="{Binding S.LoadInPlace}"/>
+            </ui:Row>
+            <ui:Row x:Name="EmitterLoads" Title="Read particle data without waiting" Help="advanced.emitterLoads">
+              <ComboBox ItemsSource="{x:Static ui:SystemPage.Emitters}" ui:Pick.Value="{Binding S.EmitterLoads}"/>
+            </ui:Row>
+            <ui:Row x:Name="FastImageClears" Title="Clear images directly" Help="Instead of loading the emptied memory.&#x0a;advanced.fastImageClears">
+              <CheckBox IsChecked="{Binding S.FastImageClears}"/>
+            </ui:Row>
+            <ui:Row x:Name="NarrowImageStages" Title="Shorter waits between passes" Help="Turn it off if parts of the picture flicker.&#x0a;advanced.narrowImageStages">
+              <CheckBox IsChecked="{Binding S.NarrowImageStages}"/>
+            </ui:Row>
+            <ui:Row x:Name="SkipEmptySubmits" Title="Leave out empty work for the card" Help="advanced.skipEmptySubmits">
+              <CheckBox IsChecked="{Binding S.SkipEmptySubmits}"/>
+            </ui:Row>
+            <ui:Row x:Name="RayTracingEarly" Title="Reuse still ray tracing geometry" Help="Turn it off if reflections or shadows lag behind.&#x0a;advanced.rayTracingEarly">
+              <CheckBox IsChecked="{Binding S.RayTracingEarly}"/>
+            </ui:Row>
+            <ui:Row x:Name="UniformDescriptors" Title="Shorter texture access in effects" Help="A change prepares effects anew.&#x0a;advanced.uniformDescriptors">
+              <CheckBox IsChecked="{Binding S.UniformDescriptors}"/>
+            </ui:Row>
+            <ui:Row x:Name="VectorLoads" Title="Shorter memory access in effects" Help="A change prepares effects anew.&#x0a;advanced.vectorLoads">
+              <CheckBox IsChecked="{Binding S.VectorLoads}"/>
+            </ui:Row>
+            <ui:Row x:Name="DrawSpin" Title="Helper threads stay awake for" Help="Longer reacts faster and uses more processor.&#x0a;advanced.drawSpin, in microseconds">
+              <ui:Slide Minimum="0" Maximum="1000" Step="50" Value="{Binding S.DrawSpin}"/>
+            </ui:Row>
+            <ui:Row x:Name="ProtectGapPages" Title="Join memory protection across" Help="0 has no limit.&#x0a;advanced.protectGapPages, in pages of memory">
+              <ui:Slide Minimum="0" Maximum="1024" Step="16" Value="{Binding S.ProtectGapPages}"/>
+            </ui:Row>
+            <ui:Row x:Name="UploadGapPages" Classes="last" Title="Join uploads to the card across" Help="advanced.uploadGapPages, in pages of memory">
+              <ui:Slide Minimum="0" Maximum="256" Step="8" Value="{Binding S.UploadGapPages}"/>
+            </ui:Row>
+          </StackPanel>
+        </Border>
+      </StackPanel>
+    </Border>
   </StackPanel>
 
   <ui:Page.Stage>
