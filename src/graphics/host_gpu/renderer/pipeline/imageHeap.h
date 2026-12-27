@@ -192,7 +192,16 @@ private:
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
 	std::vector<uint32_t>                             m_scratch;
-	std::vector<Image::HeapChange>                    m_changes;
+	struct SlotCopy {
+		vk::Buffer dst;
+		uint64_t   src_offset = 0;
+		uint64_t   dst_offset = 0;
+		uint64_t   size       = 0;
+	};
+	std::vector<SlotCopy>                              m_slot_copies;
+	std::vector<vk::WriteDescriptorSet>                m_vk_writes;
+	std::vector<vk::ImageMemoryBarrier2>               m_away_barriers;
+	std::vector<Image::HeapChange>                     m_changes;
 	std::vector<std::pair<uint32_t, vk::DescriptorImageInfo>> m_writes;
 	vk::DescriptorSetLayout                           m_layout = nullptr;
 	vk::DescriptorPool                                m_pool   = nullptr;

@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -633,9 +634,11 @@ void ImageHeap::Repoint() {
 
 void ImageHeap::TakeChanges() {
 	m_changes.clear();
+	if (!Image::heap_has_changes.load(std::memory_order_acquire)) return;
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		std::swap(m_changes, Image::heap_changes);
+		Image::heap_has_changes.store(false, std::memory_order_release);
 	}
 	std::ranges::sort(m_changes, {}, &Image::HeapChange::serial);
 	const auto [first, last] = std::ranges::unique(m_changes, {}, &Image::HeapChange::serial);
@@ -840,46 +843,82 @@ void ImageHeap::ReportBadTexture(const Element& element, const Common::CheckFail
 
 void ImageHeap::WriteDescriptors() {
 	if (m_writes.empty()) return;
-	std::vector<vk::WriteDescriptorSet> writes(m_writes.size());
+	m_vk_writes.resize(m_writes.size());
 	for (size_t write = 0; write < m_writes.size(); ++write) {
-		writes[write].dstSet          = m_set;
-		writes[write].dstArrayElement = m_writes[write].first;
-		writes[write].descriptorCount = 1;
-		writes[write].descriptorType  = vk::DescriptorType::eSampledImage;
-		writes[write].pImageInfo      = &m_writes[write].second;
+		m_vk_writes[write]                 = vk::WriteDescriptorSet {};
+		m_vk_writes[write].dstSet          = m_set;
+		m_vk_writes[write].dstArrayElement = m_writes[write].first;
+		m_vk_writes[write].descriptorCount = 1;
+		m_vk_writes[write].descriptorType  = vk::DescriptorType::eSampledImage;
+		m_vk_writes[write].pImageInfo      = &m_writes[write].second;
 	}
-	m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(writes.size()),
-	                                                    writes.data(), 0, nullptr);
+	m_context.GetGraphics().device.updateDescriptorSets(static_cast<uint32_t>(m_vk_writes.size()),
+	                                                    m_vk_writes.data(), 0, nullptr);
 	m_writes.clear();
 }
 
 void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
                        vk::PipelineLayout layout) {
 	KYTY_PROFILER_FUNCTION();
+	m_slot_copies.clear();
+	StreamBuffer* stream_buffer = nullptr;
 	for (auto* view: m_active) {
 		if (view->dirty_begin == view->dirty_end) continue;
-		const auto slots  = std::span(view->slots).subspan(view->dirty_begin,
-		                                                   view->dirty_end - view->dirty_begin);
-		auto&      stream = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
-		const auto offset = stream.Copy(slots.data(), slots.size_bytes(), sizeof(uint32_t));
-		view->buffer->CopyFrom(buffer, stream, offset, view->dirty_begin * sizeof(uint32_t),
-		                       slots.size_bytes());
+		const auto slots = std::span(view->slots).subspan(view->dirty_begin,
+		                                                  view->dirty_end - view->dirty_begin);
+		if (stream_buffer == nullptr) {
+			stream_buffer = &m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream);
+		}
+		const auto offset = stream_buffer->Copy(slots.data(), slots.size_bytes(), sizeof(uint32_t));
+		m_slot_copies.push_back({view->buffer->Handle(), offset,
+		                         view->dirty_begin * sizeof(uint32_t), slots.size_bytes()});
 		view->dirty_begin = view->dirty_end = 0;
 	}
 	m_active.clear();
+	if (!m_slot_copies.empty()) {
+		buffer.EndRendering();
+		const auto native = g_one_barrier ? buffer.SyncAll(PerfDiag::ComputeBarrier::Command)
+		                                  : buffer.Handle();
+		if (!g_one_barrier) [[unlikely]] {
+			const vk::MemoryBarrier2 before {
+			    .srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
+			    .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
+			    .dstStageMask  = vk::PipelineStageFlagBits2::eTransfer,
+			    .dstAccessMask = vk::AccessFlagBits2::eTransferWrite};
+			native.pipelineBarrier2(
+			    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &before});
+		}
+		GpuTimer::Note(GpuTimer::BufferCopy);
+		for (const auto& copy: m_slot_copies) {
+			const vk::BufferCopy region {copy.src_offset, copy.dst_offset, copy.size};
+			native.copyBuffer(stream_buffer->Handle(), copy.dst, 1, &region);
+		}
+		const vk::MemoryBarrier2 after {
+		    .srcStageMask  = vk::PipelineStageFlagBits2::eTransfer,
+		    .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+		    .dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader |
+		                     vk::PipelineStageFlagBits2::eAllGraphics,
+		    .dstAccessMask = vk::AccessFlagBits2::eShaderRead};
+		native.pipelineBarrier2(
+		    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &after});
+	}
 	Retire();
 	// Images that left the read layout since discovery, such as by its own uploads, return to it
 	// now, freed ones too; the next discovery still takes their changes.
-	{
-		std::scoped_lock lock {Image::heap_mutex};
-		m_changes.assign(Image::heap_changes.begin(), Image::heap_changes.end());
+	if (Image::heap_has_changes.load(std::memory_order_acquire)) {
+		{
+			std::scoped_lock lock {Image::heap_mutex};
+			m_changes.assign(Image::heap_changes.begin(), Image::heap_changes.end());
+		}
+		std::ranges::sort(m_changes, {}, &Image::HeapChange::serial);
+		std::erase_if(m_changes, [&](const Image::HeapChange& change) {
+			const auto id = CurrentImage(change);
+			if (id) m_away.emplace_back(change.serial, id);
+			return static_cast<bool>(id);
+		});
+	} else {
+		m_changes.clear();
 	}
-	std::ranges::sort(m_changes, {}, &Image::HeapChange::serial);
-	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
-		const auto id = CurrentImage(change);
-		if (id) m_away.emplace_back(change.serial, id);
-		return static_cast<bool>(id);
-	});
 	ForEachChanged([&](uint32_t index) {
 		m_away.emplace_back(m_elements[index].serial, m_elements[index].image);
 	});
@@ -888,6 +927,8 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	// This draw's own bindings own the layouts of its attachments and storage images. An image
 	// this draw's discovery freed lives until the tick ends, and its slots still select it.
 	auto& textures = m_context.GetTextureCache();
+	auto& scheduler = m_context.GetCommandScheduler();
+	m_away_barriers.clear();
 	std::erase_if(m_away, [&](const std::pair<uint64_t, ImageId>& away) {
 		auto* image = textures.m_slot_images.try_get(away.second);
 		if (image == nullptr || image->serial != away.first ||
@@ -898,10 +939,33 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		    image->binding.force_general) {
 			return false;
 		}
-		image->Transit(image->ReadLayout(), vk::AccessFlagBits2::eShaderRead, std::nullopt,
-		               buffer.Native());
+		auto barriers = image->GetBarriers(
+		    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader,
+		    std::nullopt);
+		if (!barriers.empty()) {
+			if (std::ranges::all_of(barriers, [](const auto& b) {
+				    return b.oldLayout == vk::ImageLayout::eUndefined;
+			    })) {
+				buffer.EndRendering();
+				for (const auto& b: barriers) {
+					scheduler.BarrierFirst(b);
+				}
+			} else {
+				m_away_barriers.insert(m_away_barriers.end(), barriers.begin(), barriers.end());
+			}
+		}
 		return true;
 	});
+	if (!m_away_barriers.empty()) {
+		buffer.EndRendering();
+		buffer.Handle().pipelineBarrier2(vk::DependencyInfo {
+		    .imageMemoryBarrierCount = static_cast<uint32_t>(m_away_barriers.size()),
+		    .pImageMemoryBarriers    = m_away_barriers.data()});
+		if (buffer.ComputePending()) {
+			PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
+		}
+	}
 	buffer.Native().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
 }
@@ -916,6 +980,7 @@ void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
 	{
 		std::scoped_lock lock {Image::heap_mutex};
 		std::ranges::copy_if(m_changes, std::back_inserter(Image::heap_changes), other);
+		Image::heap_has_changes.store(!Image::heap_changes.empty(), std::memory_order_release);
 	}
 	std::erase_if(m_changes, other);
 	std::scoped_lock lock {m_mutex};

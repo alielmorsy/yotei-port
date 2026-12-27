@@ -386,18 +386,22 @@ uint32_t ImageViewSizeType(EmitterState& state, ImageDimension dimension);
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                                 uint32_t array_index = 0);
 
-uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
-                             uint32_t array_index = 0);
+bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int depth = 0);
 
-uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index = 0);
+uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
+                             uint32_t array_index = 0, bool non_uniform = true);
+
+uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index = 0,
+                               bool non_uniform = true);
 
 uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id,
                           uint32_t mip = 0, uint32_t array_index = 0,
-                          bool sampler_dynamic = false);
+                          bool sampler_dynamic = false, bool non_uniform = true);
 
 // sample is 0 (no id) for single-sampled images.
 void EmitStorageImageWrite(EmitterState& state, uint32_t resource, uint32_t mip_lod, uint32_t coord,
-                           uint32_t texel, uint32_t array_index, uint32_t sample);
+                           uint32_t texel, uint32_t array_index, uint32_t sample,
+                           bool non_uniform = true);
 
 spv::ExecutionModel ExecutionModelForStage(ShaderType stage);
 
@@ -493,6 +497,7 @@ struct MemoryResourceAccess {
 	uint32_t              byte_offset      = 0;
 	uint32_t              element_bits     = 32;
 	bool                  non_uniform      = false;
+	bool                  dynamic_index    = false;
 	spv::MemoryAccessMask memory_access    = spv::MemoryAccessMaskNone;
 };
 
@@ -505,7 +510,8 @@ uint32_t EmitIndirectResourceIndex(EmitterState& state, uint32_t key, uint32_t m
 uint32_t LoadFlattenedSrt(EmitterState& state, uint32_t index);
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset);
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
-                                                 uint32_t array_index = 0u, bool load = false);
+                                                 uint32_t array_index = 0u, bool load = false,
+                                                 bool non_uniform = true);
 
 // Whether the block can run again with no barrier, cache invalidation or buffer atomic in between.
 bool LoopsWithoutSync(EmitterState& state, const IR::Block* block);
@@ -519,7 +525,8 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState&         st
                                                         const IR::MemoryInfo& mem,
                                                         BufferDefinition& buffer,
                                                         uint32_t array_index = 0,
-                                                        bool     load        = false);
+                                                        bool     load        = false,
+                                                        bool     non_uniform = true);
 
 uint32_t EmitMemoryElementInBounds(EmitterState& state, const MemoryResourceAccess& access,
                                    uint32_t index);

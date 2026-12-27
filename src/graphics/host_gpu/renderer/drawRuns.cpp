@@ -37,7 +37,7 @@ constexpr uint64_t WorthWaking = 8;
 // A thread that sleeps between two runs is late for the next one: the GPU thread has done the short ones
 // by itself before it wakes. So the threads stay awake while the GPU thread is at a frame.
 // KYTY_DRAW_SPIN=<us>, 0 for the 30 us of before.
-constexpr long     DefaultSpin = 1000;
+constexpr long     DefaultSpin = 100;
 constexpr auto     ShortWait   = std::chrono::microseconds(30);
 
 std::chrono::microseconds SpinTime() {

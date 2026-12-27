@@ -378,7 +378,8 @@ static spv::MemoryAccessMask CoherentMemoryAccess(EmitterState& state, const IR:
 MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
                                                          const IR::MemoryInfo& mem,
                                                          BufferDefinition& buffer,
-                                                         uint32_t array_index, bool load) {
+                                                         uint32_t array_index, bool load,
+                                                         bool non_uniform) {
 	if (buffer.variable == 0) {
 		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Buffers, mem.resource,
 		                             "storage buffer descriptor array was not emitted");
@@ -386,26 +387,30 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	if (buffer.pointer_type == 0) {
 		buffer.pointer_type = TypePointer(state, spv::StorageClassStorageBuffer, buffer.type);
 	}
-	const bool non_uniform = array_index != 0u;
+	const bool dynamic_index = array_index != 0u;
+	const bool decorate_non_uniform = dynamic_index && non_uniform;
 	const auto static_index = state.program.info.buffers.at(mem.resource).descriptor_index;
-	if (!non_uniform) array_index = ConstantU32(state, static_index);
+	if (!dynamic_index) array_index = ConstantU32(state, static_index);
 	MemoryResourceAccess access {.kind             = mem.kind,
 	                             .descriptor_index = array_index,
-	                             .non_uniform      = non_uniform,
+	                             .non_uniform      = decorate_non_uniform,
+	                             .dynamic_index    = dynamic_index,
 	                             .memory_access    = CoherentMemoryAccess(state, mem, load)};
 	// Loads of a buffer this shader writes stay coherent, so they see what other lanes stored.
 	const auto& buffers = state.program.info.buffers;
-	const bool  written = non_uniform ? std::ranges::any_of(buffers, &IR::BufferResource::written)
-	                                  : buffers.at(mem.resource).written;
+	const bool  written = dynamic_index ? std::ranges::any_of(buffers, &IR::BufferResource::written)
+	                                    : buffers.at(mem.resource).written;
 	const bool  plain   = load && !mem.coherent && !written && buffer.plain_variable != 0;
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
 	                          plain ? buffer.plain_variable : buffer.variable, array_index);
-	if (non_uniform) {
+	if (decorate_non_uniform) {
 		state.builder.RequireExtension("SPV_EXT_descriptor_indexing");
 		state.builder.RequireCapability(spv::CapabilityShaderNonUniform);
 		state.builder.RequireCapability(spv::CapabilityStorageBufferArrayNonUniformIndexing);
 		state.builder.AddAnnotation(spv::OpDecorate, access.object_pointer, spv::DecorationNonUniform);
+	}
+	if (dynamic_index) {
 		const auto& bindings   = state.program.bindings;
 		const auto  data_start = bindings.UsesPushData() ? bindings.push_data_start_dword : 0u;
 		const auto word = EmitShaderDataDwordLoadAt(state, EmitAddU32(
@@ -432,7 +437,8 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 }
 
 MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::MemoryInfo& mem,
-                                                 uint32_t array_index, bool load) {
+                                                 uint32_t array_index, bool load,
+                                                 bool non_uniform) {
 	MemoryResourceAccess access {.kind = mem.kind};
 	switch (mem.kind) {
 		case IR::ResourceKind::Lds:
@@ -472,7 +478,8 @@ MemoryResourceAccess PrepareMemoryResourceAccess(EmitterState& state, const IR::
 			} else if (bits == 16u) {
 				buffer = &state.storage_buffers[1];
 			}
-			access = PrepareStorageBufferResourceAccess(state, mem, *buffer, array_index, load);
+			access = PrepareStorageBufferResourceAccess(state, mem, *buffer, array_index, load,
+			                                            non_uniform);
 			access.element_bits = bits;
 			return access;
 		}

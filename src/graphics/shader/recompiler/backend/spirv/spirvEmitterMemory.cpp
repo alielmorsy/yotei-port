@@ -411,6 +411,7 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 	const auto& buffer = state.program.info.buffers[root_resource];
 	const auto& handle = *inst.Arg(0).ResolveInstruction();
 	const auto selected = ctx.Arg(handle, 0);
+	const bool key_non_uniform = !IsProvablyUniformDescriptorKey(ctx, handle.Arg(0));
 	const auto representative = SharedIndirectBufferResource(state, root_resource);
 	const auto shared = representative != UINT32_MAX;
 	const auto empty_root = shared && buffer.packed_stride == 0u;
@@ -426,7 +427,8 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 				    ConstantU32(state, root_slot), slot);
 			}
 			mem.resource = representative;
-			return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, has_result));
+			return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, has_result,
+			                                             key_non_uniform));
 		}
 		const auto type = has_result ? TypeU32Composite(state, components) : 0u;
 		if (table.entries.empty()) {
@@ -442,7 +444,8 @@ auto EmitBufferAccess(ValueEmitContext& ctx, const IR::Inst& inst, IR::MemoryInf
 		    [&](uint32_t item) {
 			    if (!table.kinds[item].dynamic) return access(table.kinds[item].resource);
 			    mem.resource = table.kinds[item].resource;
-			    return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, has_result));
+			    return emit(mem, PrepareMemoryResourceAccess(state, mem, slot, has_result,
+			                                                 key_non_uniform));
 		    });
 	};
 	if constexpr (!has_result) {
@@ -1478,7 +1481,8 @@ uint32_t LoadRawBuffer(ValueEmitContext& ctx, const IR::Inst& inst, const IR::Me
 	const auto second = ByteAddress(ctx, inst, RebaseRawComponent(mem, 1), resource.byte_offset);
 	const auto wide =
 	    PrepareStorageBufferResourceAccess(state, mem, state.storage_buffers[3],
-	                                       resource.non_uniform ? resource.descriptor_index : 0u);
+	                                       resource.dynamic_index ? resource.descriptor_index : 0u,
+	                                       false, resource.non_uniform);
 	const auto index =
 	    Binary(state, spv::OpShiftRightLogical, TypeU32(state), first, ConstantU32(state, 3));
 	auto atomic =

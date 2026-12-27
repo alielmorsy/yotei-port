@@ -160,15 +160,69 @@ ImageDefinition& ImageDescriptorDefinition(EmitterState& state, const IR::ImageR
 }
 } // namespace
 
+bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int depth) {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_UNIFORM_DESCRIPTORS");
+		return env == nullptr || env[0] != '0';
+	}();
+	if (!enabled || depth > 8) return false;
+	if (value.IsImmediate()) return true;
+	const auto* inst = value.ResolveInstruction();
+	if (inst == nullptr) return false;
+	using Op = IR::ValueOpcode;
+	switch (inst->GetOpcode()) {
+		case Op::GetUserData:
+		case Op::ReadConstBuffer:
+		case Op::GetDispatchThreadExtent:
+		case Op::GetShaderBase:
+		case Op::MeshDrawParameter:
+		case Op::ReadFirstLane:
+		case Op::Ballot:
+		case Op::SubgroupReduceU32: return true;
+		case Op::ReadConst:
+			return ctx.state.flattened_srt_uniform_variable != 0 ||
+			       inst->Arg(1).Resolve().IsImmediate();
+		case Op::GetBuiltin: {
+			if (!inst->Arg(0).Resolve().IsImmediate()) return false;
+			const auto kind = static_cast<IR::StageInputKind>(inst->Arg(0).Resolve().U32());
+			return kind == IR::StageInputKind::WorkgroupId ||
+			       kind == IR::StageInputKind::NumWorkgroups;
+		}
+		case Op::LoadAddressU32:
+			return ctx.Memory(*inst).kind == IR::ResourceKind::ScalarAddress;
+		case Op::IAdd32:
+		case Op::ISub32:
+		case Op::IMul32:
+		case Op::BitwiseAnd32:
+		case Op::BitwiseOr32:
+		case Op::BitwiseXor32:
+		case Op::ShiftLeftLogical32:
+		case Op::ShiftRightLogical32:
+		case Op::BitFieldUExtract:
+		case Op::BitFieldSExtract:
+		case Op::SelectU1:
+		case Op::SelectF32:
+		case Op::SelectF64:
+		case Op::BitCastU32F32:
+		case Op::BitCastF32U32:
+			if (inst->NumArgs() == 0) return false;
+			for (size_t i = 0; i < inst->NumArgs(); ++i) {
+				if (!IsProvablyUniformDescriptorKey(ctx, inst->Arg(i), depth + 1)) return false;
+			}
+			return true;
+		default: return false;
+	}
+}
+
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip,
-                             uint32_t array_index) {
+                             uint32_t array_index, bool non_uniform) {
 	const auto pointer = ImageDescriptorPointer(state, resource, mip, array_index);
 	const auto image = state.builder.AllocateId();
 	const auto& resource_info = state.program.info.images[resource];
 	const auto kind = *IR::DescriptorBindingForImage(resource_info);
 	state.builder.AddFunction(spv::OpLoad, ImageDescriptorDefinition(state, resource_info, kind).type,
 	                          image, pointer);
-	if (array_index != 0u) {
+	if (array_index != 0u && non_uniform) {
 		DecorateNonUniformDescriptor(state, image,
 		    IR::ImageBindingResourceClass(kind) == IR::ImageResourceClass::Storage
 		        ? spv::CapabilityStorageImageArrayNonUniformIndexing
@@ -177,7 +231,8 @@ uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mi
 	return image;
 }
 
-uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index) {
+uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t array_index,
+                               bool non_uniform) {
 	if (sampler >= state.program.info.samplers.size()) {
 		ExitDescriptorBindingFailure(state, IR::DescriptorBindingKind::Samplers, sampler,
 		                             "sampler resource index is out of range");
@@ -188,16 +243,16 @@ uint32_t LoadSamplerDescriptor(EmitterState& state, uint32_t sampler, uint32_t a
 	    IR::DescriptorBindingKind::Samplers, sampler, "sampler descriptor array was not emitted");
 	const auto sampler_id = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, state.sampler_type, sampler_id, pointer);
-	if (array_index != 0u)
+	if (array_index != 0u && non_uniform)
 		DecorateNonUniformDescriptor(state, sampler_id, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	return sampler_id;
 }
 
 uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampler_id, uint32_t mip,
-                          uint32_t array_index, bool sampler_dynamic) {
+                          uint32_t array_index, bool sampler_dynamic, bool non_uniform) {
 	const auto& image_resource = state.program.info.images.at(resource);
 	EXIT_IF(image_resource.resource_class != IR::ImageResourceClass::Sampled);
-	const auto  image          = LoadImageDescriptor(state, resource, mip, array_index);
+	const auto  image          = LoadImageDescriptor(state, resource, mip, array_index, non_uniform);
 	const auto  sampled_image = state.builder.AllocateId();
 	auto& definition = ImageDescriptorDefinition(state, image_resource,
 	                                             *IR::DescriptorBindingForImage(image_resource));
@@ -206,7 +261,7 @@ uint32_t MakeSampledImage(EmitterState& state, uint32_t resource, uint32_t sampl
 	}
 	state.builder.AddFunction(spv::OpSampledImage, definition.sampled_type, sampled_image, image,
 	                          sampler_id);
-	if (array_index != 0u || sampler_dynamic) {
+	if ((array_index != 0u && non_uniform) || sampler_dynamic) {
 		DecorateNonUniformDescriptor(state, sampled_image, spv::CapabilitySampledImageArrayNonUniformIndexing);
 	}
 	return sampled_image;
@@ -228,14 +283,15 @@ uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t
 }
 
 void EmitStorageImageWrite(EmitterState& state, uint32_t resource, uint32_t mip_lod, uint32_t coord,
-                           uint32_t texel, uint32_t array_index, uint32_t sample) {
+                           uint32_t texel, uint32_t array_index, uint32_t sample,
+                           bool non_uniform) {
 	const auto& image = state.program.info.images.at(resource);
 	EXIT_IF(image.resource_class != IR::ImageResourceClass::Storage);
 	if (!image.atomic) {
 		state.builder.RequireCapability(spv::CapabilityStorageImageWriteWithoutFormat);
 	}
 	const auto EmitWrite = [&](uint32_t mip) {
-		const auto descriptor = LoadImageDescriptor(state, resource, mip, array_index);
+		const auto descriptor = LoadImageDescriptor(state, resource, mip, array_index, non_uniform);
 		if (sample == 0u) {
 			state.builder.AddFunction(spv::OpImageWrite, descriptor, coord, texel);
 		} else {

@@ -143,15 +143,14 @@ StateLayout Layout(size_t blases, size_t pairs, size_t walks, uint32_t instance_
 	        missing + 32ull * std::min(instance_slots, MissingSlots)};
 }
 
-// Each step consumes what the one before wrote, the last one on the host.
-void Barrier(vk::CommandBuffer command) {
-	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
-	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands |
-	                                                   vk::PipelineStageFlagBits2::eHost,
-	                                  .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
-	                                                   vk::AccessFlagBits2::eMemoryWrite |
-	                                                   vk::AccessFlagBits2::eHostRead};
+// Narrow stage barrier between consecutive ray-tracing build steps.
+void StageBarrier(vk::CommandBuffer command, vk::PipelineStageFlags2 src_stage,
+                  vk::AccessFlags2 src_access, vk::PipelineStageFlags2 dst_stage,
+                  vk::AccessFlags2 dst_access) {
+	const vk::MemoryBarrier2 barrier {.srcStageMask  = src_stage,
+	                                  .srcAccessMask = src_access,
+	                                  .dstStageMask  = dst_stage,
+	                                  .dstAccessMask = dst_access};
 	command.pipelineBarrier2(
 	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
 }
@@ -698,13 +697,24 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 
 	m_scheduler.EndRendering();
 	const auto command = m_scheduler.Current().Handle();
-	Barrier(command);
+	StageBarrier(command,
+	             vk::PipelineStageFlagBits2::eComputeShader |
+	                 vk::PipelineStageFlagBits2::eAllGraphics |
+	                 vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR |
+	                 vk::PipelineStageFlagBits2::eTransfer,
+	             vk::AccessFlagBits2::eMemoryWrite,
+	             vk::PipelineStageFlagBits2::eTransfer,
+	             vk::AccessFlagBits2::eTransferWrite);
 	const Context header {.valid = 1, .structure = top.structure.address};
 	command.updateBuffer(m_state->Handle(), 0, sizeof(header), &header);
 	command.fillBuffer(m_state->Handle(), sizeof(header), layout.size - sizeof(header), 0);
 	// Entries past the visible instances are inactive.
 	command.fillBuffer(top.instances->Handle(), 0, 64ull * top.capacity, 0);
-	Barrier(command);
+	StageBarrier(command,
+	             vk::PipelineStageFlagBits2::eTransfer,
+	             vk::AccessFlagBits2::eTransferWrite,
+	             vk::PipelineStageFlagBits2::eComputeShader,
+	             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite);
 
 	const auto*                    page_table = m_buffer_cache.GetBdaPageTableBuffer();
 	const auto*                    faults     = m_buffer_cache.GetFaultBuffer();
@@ -735,7 +745,14 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	if (!box_chunks.empty()) {
 		dispatch(Boxes, box_chunks.size());
 	}
-	Barrier(command);
+	StageBarrier(command,
+	             vk::PipelineStageFlagBits2::eComputeShader,
+	             vk::AccessFlagBits2::eShaderWrite,
+	             vk::PipelineStageFlagBits2::eComputeShader |
+	                 vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+	             vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite |
+	                 vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+	                 vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
 	dispatch(Instances, (top.instance_slots + GroupSize - 1) / GroupSize);
 
 	// BLAS builds in one call over disjoint scratch ranges, then the TLAS over the first.
@@ -750,7 +767,16 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
 		                                       range_pointers.data());
 	}
-	Barrier(command);
+	StageBarrier(command,
+	             vk::PipelineStageFlagBits2::eComputeShader |
+	                 vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+	             vk::AccessFlagBits2::eShaderWrite |
+	                 vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+	             vk::PipelineStageFlagBits2::eTransfer |
+	                 vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+	             vk::AccessFlagBits2::eTransferRead |
+	                 vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+	                 vk::AccessFlagBits2::eAccelerationStructureWriteKHR);
 	if (!held.empty()) {
 		command.copyBuffer(m_state->Handle(), m_held->Handle(), static_cast<uint32_t>(held.size()),
 		                   held.data());
@@ -768,7 +794,17 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
 	GpuTimer::Note(GpuTimer::RayTracing);
 	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
-	Barrier(command);
+	StageBarrier(command,
+	             vk::PipelineStageFlagBits2::eTransfer |
+	                 vk::PipelineStageFlagBits2::eAccelerationStructureBuildKHR,
+	             vk::AccessFlagBits2::eTransferWrite |
+	                 vk::AccessFlagBits2::eAccelerationStructureWriteKHR,
+	             vk::PipelineStageFlagBits2::eComputeShader |
+	                 vk::PipelineStageFlagBits2::eAllGraphics |
+	                 vk::PipelineStageFlagBits2::eTransfer,
+	             vk::AccessFlagBits2::eShaderRead |
+	                 vk::AccessFlagBits2::eAccelerationStructureReadKHR |
+	                 vk::AccessFlagBits2::eTransferRead);
 
 	if (readback) {
 		const auto held_size = area.checks.empty() ? 0 : HeldSize * m_pairs.size();
@@ -780,7 +816,11 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		}
 		const vk::BufferCopy copy {0, 0, layout.size};
 		command.copyBuffer(m_state->Handle(), area.buffer->Handle(), 1, &copy);
-		Barrier(command);
+		StageBarrier(command,
+		             vk::PipelineStageFlagBits2::eTransfer,
+		             vk::AccessFlagBits2::eTransferWrite,
+		             vk::PipelineStageFlagBits2::eHost,
+		             vk::AccessFlagBits2::eHostRead);
 	}
 	area.tick           = m_scheduler.CurrentTick();
 	area.serial         = serial;

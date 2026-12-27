@@ -520,7 +520,7 @@ size_t RenderContext::TryFillGuest(uint64_t vaddr, uint8_t value, uint64_t size,
 static int LoadInPlaceMode() noexcept {
 	static const int mode = [] {
 		const char* value = std::getenv("KYTY_LOAD_IN_PLACE");
-		return value == nullptr ? 0 : std::atoi(value);
+		return value == nullptr ? 1 : std::atoi(value);
 	}();
 	return mode;
 }

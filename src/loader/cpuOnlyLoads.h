@@ -32,7 +32,7 @@ public:
 	// KYTY_EMITTER_LOADS. Check waits as without this class and compares, at all three places.
 	enum class Mode { Off, Proven, Check, All };
 	[[nodiscard]] static Mode ParseMode(const char* text) noexcept {
-		switch (text != nullptr ? text[0] : '1') {
+		switch (text != nullptr ? text[0] : '3') {
 			case '0': return Mode::Off;
 			case '2': return Mode::Check;
 			case '3': return Mode::All;

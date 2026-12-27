@@ -291,10 +291,11 @@ uint32_t ResultVector(ValueEmitContext& ctx, uint32_t value,
 }
 
 uint32_t QueryDimensions(ValueEmitContext& ctx, const IR::MemoryInfo& mem,
-                         const IR::Inst& address, uint32_t resource, uint32_t array_index) {
+                         const IR::Inst& address, uint32_t resource, uint32_t array_index,
+                         bool non_uniform) {
 	const auto  dimension = ctx.state.program.info.images.at(resource).dimension;
 	const auto& info      = ImageDimensionInfoFor(dimension);
-	const auto  image     = LoadImageDescriptor(ctx.state, resource, 0u, array_index);
+	const auto  image     = LoadImageDescriptor(ctx.state, resource, 0u, array_index, non_uniform);
 	const auto  size      = ctx.state.builder.AllocateId();
 	if (info.multisampled != 0u) {
 		ctx.state.builder.AddFunction(spv::OpImageQuerySize,
@@ -696,7 +697,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	auto& state = ctx.state;
 	const auto& mem = ctx.Memory(inst);
 	const auto& image = state.program.info.images.at(mem.resource);
-	if (image.indirect_root != mem.resource) return emit(mem.resource, 0u);
+	if (image.indirect_root != mem.resource) return emit(mem.resource, 0u, false);
 	const bool either = image.indirect_search_iterations == IR::ImageResource::EitherDimension;
 	const auto* handle = inst.Arg(0).ResolveInstruction();
 	const auto* source = image.source < state.program.descriptor_sources.size()
@@ -707,6 +708,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		ctx.Fail(inst, "has invalid indirect image key provenance");
 	}
 	const auto key = either ? 0u : ctx.Def(handle->Arg(0));
+	const bool key_non_uniform = !either && !IsProvablyUniformDescriptorKey(ctx, handle->Arg(0));
 	if (state.flattened_srt_variable == 0 ||
 	    image.indirect_resources.size() < 2u) {
 		ctx.Fail(inst, "has no indirect image runtime mapping");
@@ -715,11 +717,11 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 		const auto entry = EmitImageHeapEntry(state, key, EmitTableOffset(state, &image));
 		const auto kinds = static_cast<uint32_t>(image.indirect_resources.size()) - 1u;
 		// One kind leaves every slot word a bare element.
-		if (kinds == 1u) return emit(image.indirect_resources[1], entry);
+		if (kinds == 1u) return emit(image.indirect_resources[1], entry, key_non_uniform);
 		const auto element = Binary(state, spv::OpBitwiseAnd, TypeU32(state), entry,
 		                            ConstantU32(state, (1u << IR::ImageHeapKindShift) - 1u));
 		const auto EmitKind = [&](uint32_t kind) {
-			return emit(image.indirect_resources[kind + 1u], element);
+			return emit(image.indirect_resources[kind + 1u], element, key_non_uniform);
 		};
 		return EmitIndexSwitch(state,
 		                       Binary(state, spv::OpShiftRightLogical, TypeU32(state), entry,
@@ -776,7 +778,7 @@ auto EmitImageAccess(ValueEmitContext& ctx, const IR::Inst& inst, uint32_t resul
 	    ? Binary(state, spv::OpIAdd, TypeU32(state), selected, slot_bias) : 0u;
 	const auto EmitGroup = [&](uint32_t index) {
 		const auto& group = groups[index];
-		return emit(group.resource, group.count == 1u ? 0u : slot);
+		return emit(group.resource, group.count == 1u ? 0u : slot, key_non_uniform);
 	};
 	return groups.size() == 1u
 	           ? EmitGroup(0u)
@@ -816,8 +818,8 @@ uint32_t EmitImageResult(ValueEmitContext& ctx, const IR::Inst& inst, const Emit
 	// numeric classes; homogeneous accesses keep their single conversion after it.
 	const auto value = EmitImageAccess(
 	    ctx, inst, mixed ? TypeU32Vector(state, 4) : native_type(mem.resource),
-	    [&](uint32_t resource, uint32_t array_index) {
-		    const auto native = emit(resource, array_index, native_type(resource));
+	    [&](uint32_t resource, uint32_t array_index, bool non_uniform) {
+		    const auto native = emit(resource, array_index, native_type(resource), non_uniform);
 		    return mixed ? result_bits(resource, native) : native;
 	    });
 	return mixed ? value : result_bits(mem.resource, value);
@@ -867,11 +869,13 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 			index = static_cast<uint32_t>(found - samplers.begin());
 		}
 		uint32_t array_index = 0;
+		bool sampler_non_uniform = false;
 		const auto& candidates = samplers[index].indirect_resources;
 		if (!candidates.empty()) {
 			const auto* handle = inst.Arg(1).ResolveInstruction();
 			if (handle == nullptr || handle->GetOpcode() != IR::ValueOpcode::GetSamplerResource)
 				ctx.Fail(inst, "has invalid finite sampler key provenance");
+			sampler_non_uniform = !IsProvablyUniformDescriptorKey(ctx, handle->Arg(0));
 			auto selected = ctx.Def(handle->Arg(0));
 			if (samplers[index].indirect_root != IR::SamplerResource::NoIndirectSampler)
 				selected = EmitIndirectResourceIndex(state, selected,
@@ -879,7 +883,8 @@ std::array<ImageSampler, 2> LoadImageSamplers(ValueEmitContext& ctx, const IR::I
 				    samplers[index].indirect_search_iterations, 0u);
 			array_index = SamplerArrayIndex(state, selected, candidates);
 		}
-		sampler = {LoadSamplerDescriptor(state, index, array_index), array_index != 0u};
+		sampler = {LoadSamplerDescriptor(state, index, array_index, sampler_non_uniform),
+		           array_index != 0u && sampler_non_uniform};
 	};
 	const auto& image = state.program.info.images[mem.resource];
 	load(image);
@@ -901,8 +906,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (op == IR::ValueOpcode::ImageQueryDimensions) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
 		ctx.Define(inst, EmitImageAccess(ctx, inst, TypeU32Vector(state, 4),
-		    [&](uint32_t resource, uint32_t array_index) {
-			    return QueryDimensions(ctx, mem, *address, resource, array_index);
+		    [&](uint32_t resource, uint32_t array_index, bool non_uniform) {
+			    return QueryDimensions(ctx, mem, *address, resource, array_index, non_uniform);
 		    }));
 		return;
 	}
@@ -926,12 +931,12 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		state.builder.RequireCapability(spv::CapabilityImageQuery);
 		const auto sampler = LoadSamplerDescriptor(state, mem.sampler);
 		const auto lod = EmitImageAccess(ctx, inst, TypeF32Vector(state, 2),
-		    [&](uint32_t resource, uint32_t array_index) {
+		    [&](uint32_t resource, uint32_t array_index, bool non_uniform) {
 			    const auto& candidate = state.program.info.images[resource];
 			    const auto query = state.builder.AllocateId();
 			    state.builder.AddFunction(
 			        spv::OpImageQueryLod, TypeF32Vector(state, 2), query,
-			        MakeSampledImage(state, resource, sampler, 0u, array_index),
+			        MakeSampledImage(state, resource, sampler, 0u, array_index, false, non_uniform),
 			        CoordF32(ctx, mem, *address, 0,
 			                 ImageDimensionInfoFor(candidate.dimension).spatial_components,
 			                 candidate.cube, RowCenter(state, candidate.dimension)));
@@ -959,11 +964,14 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 		        state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4),
 		        [&]() {
 			        return EmitImageResult(
-			            ctx, inst, [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+			            ctx, inst,
+			            [&](uint32_t resource, uint32_t array_index, uint32_t result_type,
+			                bool non_uniform) {
 				        const auto& candidate = state.program.info.images[resource];
 				        const auto dimension = candidate.dimension;
 				        const auto& dimension_info = ImageDimensionInfoFor(dimension);
-				        const auto descriptor = LoadImageDescriptor(state, resource, 0u, array_index);
+				        const auto descriptor =
+				            LoadImageDescriptor(state, resource, 0u, array_index, non_uniform);
 				        const auto fetched = state.builder.AllocateId();
 				        const auto coord = CoordU32(ctx, mem, *address, dimension);
 				        if (dimension_info.multisampled != 0u) {
@@ -984,7 +992,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	if (op == IR::ValueOpcode::ImageWrite) {
 		EmitIfCondition(state, ctx.Arg(inst, 3), [&]() {
-			EmitImageAccess(ctx, inst, 0u, [&](uint32_t resource, uint32_t array_index) {
+			EmitImageAccess(ctx, inst, 0u,
+			                [&](uint32_t resource, uint32_t array_index, bool non_uniform) {
 				const auto& candidate = state.program.info.images[resource];
 				auto selected = mem;
 				selected.resource = resource;
@@ -996,7 +1005,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				    ? AddressU32(ctx, mem, *address, dimension_info.coordinate_components) : 0u;
 				const auto texel = StoreTexel(ctx, selected, ctx.Arg(inst, 2),
 				    candidate.numeric_class == Prospero::TextureNumericClass::Uint);
-				EmitStorageImageWrite(state, resource, mip_lod, coord, texel, array_index, sample);
+				EmitStorageImageWrite(state, resource, mip_lod, coord, texel, array_index, sample,
+				                      non_uniform);
 			});
 		});
 		return;
@@ -1027,7 +1037,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				component_or_dref = ConstantU32(state, ImageGatherSource(state, mem));
 			}
 			const auto samplers = LoadImageSamplers(ctx, inst);
-			const auto EmitGather = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+			const auto EmitGather = [&](uint32_t resource, uint32_t array_index,
+			                            uint32_t result_type, bool non_uniform) {
 				const auto& candidate = state.program.info.images[resource];
 				const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 				const auto dimension = candidate.dimension;
@@ -1044,7 +1055,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				}
 				const auto EmitMip = [&](uint32_t mip) {
 					const auto sampled = MakeSampledImage(state, resource, sampler.id, mip, array_index,
-					                                      sampler.dynamic);
+					                                      sampler.dynamic, non_uniform);
 					const auto sample = state.builder.AllocateId();
 					const std::array operands {operand_mask, offset};
 					state.builder.AddFunction(
@@ -1144,7 +1155,8 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 			ctx.Fail(inst, "requires maintenance8 for a dynamic sample texel offset");
 		}
 		const auto samplers = LoadImageSamplers(ctx, inst);
-		const auto EmitSample = [&](uint32_t resource, uint32_t array_index, uint32_t result_type) {
+		const auto EmitSample = [&](uint32_t resource, uint32_t array_index,
+		                            uint32_t result_type, bool non_uniform) {
 			const auto& candidate = state.program.info.images[resource];
 			const auto sampler = samplers[candidate.numeric_class != Prospero::TextureNumericClass::Float];
 			auto sample_operands = operands;
@@ -1169,7 +1181,7 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				coord = FoldUnnormalizedOffset(ctx, coord, offset_value, candidate.dimension);
 			}
 			const auto sampled = MakeSampledImage(state, resource, sampler.id, 0u, array_index,
-			                                      sampler.dynamic);
+			                                      sampler.dynamic, non_uniform);
 			const auto sample = state.builder.AllocateId();
 			state.builder.AddFunction(opcode, result_type, sample, sampled, coord,
 			                          std::span(&dref_value, dref ? 1u : 0u),

@@ -6805,7 +6805,7 @@ void TestCpuOnlyLoads() {
 	std::ranges::copy(Loads::StoreFirst, code + 0x11dc03e);
 	std::ranges::copy(Loads::Load2, code + 0x11f00aa);
 	Check(test,
-	      Loads::ParseMode(nullptr) == Mode::Proven && Loads::ParseMode("1") == Mode::Proven &&
+	      Loads::ParseMode(nullptr) == Mode::All && Loads::ParseMode("1") == Mode::Proven &&
 	          Loads::ParseMode("0") == Mode::Off && Loads::ParseMode("2") == Mode::Check &&
 	          Loads::ParseMode("3") == Mode::All,
 	      "the switch");
