@@ -47,6 +47,11 @@ constexpr uint64_t RetiredImageFrames     = 4;
 // RetiredImageFrames, only this much stays for them.
 constexpr uint64_t UnmappedImageFrames = 16;
 constexpr uint64_t MaxUnmappedBytes    = 64ull << 20u;
+// PPSA26344 fills four 2048 and 512 texel targets at another of four places every 1.3 s, and freeing and
+// allocating their 26 MB stopped the card for 100 ms and more each time. So images with memory of their own
+// stay for the next of their kind, as long as they take little together.
+constexpr uint64_t MaxLargeBytes     = 96ull << 20u;
+constexpr uint64_t MaxLargeBytesFull = 32ull << 20u; // On a full card.
 // Color metadata slices consist of complete blocks of this size.
 constexpr uint64_t MetadataBlockSize = 0x1000;
 // The DCC code of a block of one color, which its first texel holds.
@@ -275,11 +280,14 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		const bool partial = ImageOps::FirstLoadedLevel(m_graphics, info) != 0;
 		const bool sparse  = partial && !m_graphics.OverlaysLevels(info.pixel_format, info.extent,
 		                                                           info.resources.levels);
-		auto       native  = sparse ? TakeIdleTexture(info) : VulkanImage {};
+		auto       native  = sparse ? TakeIdleTexture(info) : TakeRetiredImage(info);
 		const bool taken   = native.image != nullptr;
 		const auto start   = std::chrono::steady_clock::now();
 		id = m_slot_images.insert(m_graphics, m_scheduler, info, std::move(native));
-		if (taken) {
+		if (taken && !partial) {
+			m_reused_images++;
+			ZeroImage(m_slot_images[id]);
+		} else if (taken) {
 			m_taken_textures++;
 		} else if (info.IsBlock()) {
 			const std::chrono::nanoseconds time = std::chrono::steady_clock::now() - start;
@@ -347,17 +355,18 @@ void TextureCache::PrintCreatedTextures() {
 	std::scoped_lock lock {m_lock};
 	const auto       ms = [](std::chrono::nanoseconds time) { return time.count() / 1e6; };
 	const auto       mb = [](uint64_t bytes) { return bytes >> 20u; };
-	const auto [used, blocks] = m_graphics.GetTextureBlocks();
+	const auto [used, blocks]             = m_graphics.GetTextureBlocks();
+	const auto [other_used, other_blocks] = m_graphics.GetBlocks();
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Large textures without their finest level: {} got a new image ({} of them plain with that level "
 	    "over other textures, {} sparse as few were idle), {:.1f} ms together, {:.1f} ms at most, {} took "
 	    "the image of an idle one; other compressed textures: {} new, {:.1f} ms together, {:.1f} ms at "
-	    "most; their blocks of memory: {} of {} MB in use; {} pieces of memory were allocated for "
-	    "everything together\n",
+	    "most; their blocks of memory: {} of {} MB in use; blocks for buffers and small images: {} of {} MB in "
+	    "use; finding the places of levels took {:.1f} ms; {} pieces of memory were allocated for everything together\n",
 	    m_created_partial.count, m_graphics.overlaid_images.load(), m_few_idle, ms(m_created_partial.time),
 	    ms(m_created_partial.longest), m_taken_textures, m_created_whole.count, ms(m_created_whole.time),
-	    ms(m_created_whole.longest), mb(used), mb(blocks),
-	    m_graphics.memories_made.load()));
+	    ms(m_created_whole.longest), mb(used), mb(blocks), mb(other_used), mb(other_blocks),
+	    m_graphics.measured_ns.load() / 1e6, m_graphics.memories_made.load()));
 }
 
 ImageId TextureCache::ReuseImage(const ImageInfo& info) {
@@ -375,9 +384,45 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 	// Image heap elements without an image retry as they do for a new one.
 	Image::serials.fetch_add(1u, std::memory_order_relaxed);
 	m_reused_images++;
-	if (info.IsBlock()) {
-		return id; // Cannot be cleared, and starts with an upload of all it holds.
+	if (!info.IsBlock()) { // Cannot be cleared, and starts with an upload of all it holds.
+		ZeroImage(image);
 	}
+	return id;
+}
+
+// KYTY_KEEP_LARGE_IMAGES=0 frees large images as soon as small ones.
+static const bool g_keep_large_images = [] {
+	const char* value = std::getenv("KYTY_KEEP_LARGE_IMAGES");
+	return value == nullptr || value[0] != '0';
+}();
+
+static bool IsLargeImage(const Image& image) {
+	return g_keep_large_images && !image.info.IsBlock() && image.backing.own_memory;
+}
+
+VulkanImage TextureCache::TakeRetiredImage(const ImageInfo& info) {
+	if (info.IsBlock() || !m_scheduler.Active()) {
+		return {};
+	}
+	const auto retired = std::ranges::find_if(m_retired_images, [&](const auto& entry) {
+		const auto& image = m_slot_images[entry.first];
+		// An image that this draw or a table found before it was replaced still serves them.
+		return IsLargeImage(image) && HasNativeLayout(image.backing, info) &&
+		       image.tick_accessed_last != m_gc_tick && !image.binding.is_bound &&
+		       !image.binding.is_target && image.heap_refs.load(std::memory_order_relaxed) == 0u;
+	});
+	if (retired == m_retired_images.end()) {
+		return {};
+	}
+	const auto id = retired->first;
+	m_retired_images.erase(retired);
+	// A new image gets it, as something may remember this one by its id. The views go with this one.
+	auto native = std::exchange(m_slot_images[id].backing, {});
+	m_scheduler.DeferOperation([this, id] { m_slot_images.erase(id); });
+	return native;
+}
+
+void TextureCache::ZeroImage(Image& image) {
 	m_scheduler.EndRendering();
 	const auto command = m_scheduler.Current().Handle();
 	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
@@ -395,7 +440,6 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 		command.clearDepthStencilImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
 		                               &zero, 1, &all);
 	}
-	return id;
 }
 
 void TextureCache::RetireImage(ImageId id) {
@@ -404,22 +448,29 @@ void TextureCache::RetireImage(ImageId id) {
 }
 
 void TextureCache::TrimRetiredImages() {
-	uint64_t bytes = 0;
+	uint64_t bytes = 0, large_bytes = 0;
 	for (const auto& [id, retired_tick]: m_retired_images) {
 		const auto& image = m_slot_images[id];
 		if (image.info.IsBlock()) {
 			bytes += KeptSize(image);
+		} else if (IsLargeImage(image) && m_gc_tick - retired_tick > RetiredImageFrames) {
+			large_bytes += image.AccountedSize(); // Without those that take turns in every frame.
 		}
 	}
+	const auto max_large = m_card_full ? MaxLargeBytesFull : MaxLargeBytes;
 	std::erase_if(m_retired_images, [&](const auto& entry) { // Oldest first.
 		const auto& image = m_slot_images[entry.first];
 		const auto  age   = m_gc_tick - entry.second;
+		const bool  large = IsLargeImage(image);
 		if (age <= RetiredImageFrames ||
-		    (image.info.IsBlock() && age <= UnmappedImageFrames && bytes <= MaxUnmappedBytes)) {
+		    (image.info.IsBlock() && age <= UnmappedImageFrames && bytes <= MaxUnmappedBytes) ||
+		    (large && large_bytes <= max_large)) {
 			return false;
 		}
 		if (image.info.IsBlock()) {
 			bytes -= KeptSize(image);
+		} else if (large) {
+			large_bytes -= image.AccountedSize();
 		}
 		if (m_scheduler.Active()) {
 			m_scheduler.DeferOperation([this, id = entry.first] { m_slot_images.erase(id); });
@@ -548,7 +599,14 @@ void TextureCache::FreeImage(ImageId id, std::source_location from) {
 		}
 	}
 	image.ClearGpuModified();
-	DeleteImage(id);
+	const auto in_table = [&](ImageId plane) {
+		return m_slot_images[plane].heap_refs.load(std::memory_order_relaxed) != 0u;
+	};
+	const bool keep = IsLargeImage(image) && image.tick_accessed_last != m_gc_tick &&
+	                  !image.binding.is_bound && !image.binding.is_target && !in_table(id) &&
+	                  std::ranges::none_of(image.stencil_ids, in_table) &&
+	                  image.AccountedSize() <= (m_card_full ? MaxLargeBytesFull : MaxLargeBytes);
+	DeleteImage(id, keep);
 }
 
 // KYTY_LAZY_LRU=0 moves an image to the end of the collector's list in every frame that uses it.

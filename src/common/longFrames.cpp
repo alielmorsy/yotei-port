@@ -100,6 +100,7 @@ struct Sample {
 	uint64_t                      upload_bytes = 0;
 	uint64_t                      file_bytes   = 0;
 	uint64_t                      page_faults  = 0;
+	uint64_t                      allocated = 0, allocated_bytes = 0, freed = 0, freed_bytes = 0;
 	uint64_t                      longest      = 0; // Of the completion thread.
 };
 
@@ -144,6 +145,10 @@ Sample Take() {
 	sample.paused_ns    = GuestPause::PausedInAllNs();
 	sample.upload_bytes = Detail::g_upload_bytes.load(std::memory_order_relaxed);
 	sample.file_bytes   = Detail::g_file_bytes.load(std::memory_order_relaxed);
+	sample.allocated       = Detail::g_allocated.pieces.load(std::memory_order_relaxed);
+	sample.allocated_bytes = Detail::g_allocated.bytes.load(std::memory_order_relaxed);
+	sample.freed           = Detail::g_freed.pieces.load(std::memory_order_relaxed);
+	sample.freed_bytes     = Detail::g_freed.bytes.load(std::memory_order_relaxed);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	PROCESS_MEMORY_COUNTERS memory {};
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) != 0) {
@@ -178,6 +183,10 @@ Frame Compare(const Sample& before, const Sample& after) {
 	frame.submission_ms    = ms(after.longest);
 	frame.upload_bytes     = since(before.upload_bytes, after.upload_bytes);
 	frame.file_bytes       = since(before.file_bytes, after.file_bytes);
+	frame.allocated        = since(before.allocated, after.allocated);
+	frame.allocated_bytes  = since(before.allocated_bytes, after.allocated_bytes);
+	frame.freed            = since(before.freed, after.freed);
+	frame.freed_bytes      = since(before.freed_bytes, after.freed_bytes);
 	frame.page_faults      = static_cast<uint32_t>(after.page_faults - before.page_faults); // Windows counts to 2^32.
 	frame.card_over_budget = Detail::g_card_over_budget.load(std::memory_order_relaxed);
 	Attribute(frame);
@@ -189,7 +198,7 @@ struct Lines {
 	std::atomic<uint32_t>                count {0};
 };
 Lines      g_lines;
-std::mutex g_summary_mutex; // Only for long frames and at shutdown.
+std::mutex g_summary_mutex; // Of the present thread, and taken by another only at shutdown.
 Summary    g_summary;
 bool       g_summary_printed = false;
 
@@ -330,8 +339,10 @@ std::string Describe(const Frame& frame) {
 		fmt::format_to(std::back_inserter(text), " | game paused {:.0f}", frame.paused_ms);
 	}
 	fmt::format_to(std::back_inserter(text),
-	               " | longest wait for one submission {:.0f}, uploads {} MB, files {} MB, {} page faults{}", frame.submission_ms,
-	               frame.upload_bytes >> 20u, frame.file_bytes >> 20u, frame.page_faults,
+	               " | longest wait for one submission {:.0f}, uploads {} MB, files {} MB, {} page faults, video memory "
+	               "allocated {}x {} MB, freed {}x {} MB{}", frame.submission_ms,
+	               frame.upload_bytes >> 20u, frame.file_bytes >> 20u, frame.page_faults, frame.allocated,
+	               frame.allocated_bytes >> 20u, frame.freed, frame.freed_bytes >> 20u,
 	               frame.card_over_budget ? ", video memory over its budget" : "");
 	return text;
 }
@@ -350,6 +361,12 @@ bool Summary::Add(const Frame& frame) {
 		*place = {frame.at_s, frame.ms, frame.cause};
 	}
 	return m_all.frames <= MaxLines;
+}
+
+void Summary::Count(bool is_long, bool memory) {
+	auto& share = m_shares[is_long ? 1 : 0];
+	share.frames++;
+	share.memory += memory ? 1 : 0;
 }
 
 std::string Summary::Text() const {
@@ -372,6 +389,16 @@ std::string Summary::Text() const {
 		fmt::format_to(std::back_inserter(text), "Long frames: {} of {:.1f} s mainly by {}\n", sum.frames,
 		               sum.ms / 1000.0, Name(cause));
 	}
+	if (const auto& [ordinary, slow] = m_shares; ordinary.frames != 0 && slow.frames != 0) {
+		const auto percent = [](const Share& share) {
+			return 100.0 * static_cast<double>(share.memory) / static_cast<double>(share.frames);
+		};
+		fmt::format_to(std::back_inserter(text),
+		               "Long frames: video memory was allocated or freed in {} of {} ({:.1f} %), and in {} of {} "
+		               "other frames ({:.1f} %)\n",
+		               slow.memory, slow.frames, percent(slow), ordinary.memory, ordinary.frames,
+		               percent(ordinary));
+	}
 	for (const auto& frame: m_longest) {
 		if (frame.ms > 0) {
 			fmt::format_to(std::back_inserter(text), "Long frames: {:.0f} ms at {:.1f} s, {}\n", frame.ms, frame.at_s,
@@ -387,7 +414,12 @@ void OnFlip() {
 	const auto    now        = Take();
 	if (last.ticks != 0) {
 		const auto ms = std::chrono::duration<double, std::milli>(now.time - last.time).count();
-		if (IsLong(ms, average_ms)) [[unlikely]] {
+		const bool is_long = IsLong(ms, average_ms);
+		{
+			std::scoped_lock lock(g_summary_mutex);
+			g_summary.Count(is_long, now.allocated != last.allocated || now.freed != last.freed);
+		}
+		if (is_long) [[unlikely]] {
 			Note(Compare(last, now));
 		}
 		average_ms = average_ms > 0 ? average_ms * 0.95 + ms * 0.05 : ms;

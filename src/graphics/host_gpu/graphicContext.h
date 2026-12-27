@@ -102,6 +102,7 @@ struct GraphicContext {
 	bool                               overlaid_levels = true;
 	std::atomic<uint64_t>              overlaid_images {0}; // Made so far.
 	std::atomic<uint64_t>              memories_made {0};   // VkDeviceMemory objects, for whatever.
+	std::atomic<uint64_t>              measured_ns {0};     // Spent in MeasureLevels.
 	// Counts the binds of memory to such textures, and the semaphore signaled with the number of each.
 	// The first submission of a scheduler after a bind waits for it, see CommandScheduler::Submit.
 	std::atomic<uint64_t>              texture_binds {0};
@@ -203,6 +204,15 @@ struct GraphicContext {
 	// Whether CreateImageFromLevel makes plain images, as fast as CreateImage, at all and for a kind.
 	[[nodiscard]] bool     OverlaysLevels() const;
 	[[nodiscard]] bool     OverlaysLevels(vk::Format format, vk::Extent3D extent, uint32_t levels) const;
+	// Memory of the card in blocks that stay, for what takes at most half of one. Whenever memory is
+	// allocated or freed, however little, Windows takes several steps of 16 ms, and the card stands still
+	// meanwhile. KYTY_KEEP_BLOCKS=0 leaves it to VMA, which gives back every second block that gets empty.
+	[[nodiscard]] VkResult AllocateInBlock(const VkMemoryRequirements& requirements,
+	                                       VmaAllocation& allocation, VmaAllocationInfo& allocated);
+	[[nodiscard]] bool     CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuffer& buffer,
+	                                           VmaAllocation& allocation, VmaAllocationInfo& allocated);
+	// Bytes in use of those blocks, and of the blocks.
+	[[nodiscard]] std::pair<uint64_t, uint64_t> GetBlocks();
 	// Bytes in use of the blocks that hold block-compressed textures, and of the blocks.
 	[[nodiscard]] std::pair<uint64_t, uint64_t> GetTextureBlocks() const;
 	void                   DeleteImage(VulkanImage& image);
@@ -265,6 +275,7 @@ private:
 		uint64_t      device     = 0; // Bytes of the card that it surely gives back.
 		std::vector<vk::ImageView> views {};
 	};
+	void TrimBlocks(); // Frees empty ones beyond a few.
 	void Free(Freed freed);
 	void FreeThread(const std::stop_token& stop);
 
@@ -282,7 +293,15 @@ private:
 
 	// GPU thread, as it creates the textures. By format, width, height, levels, usage, flags and first level.
 	std::map<std::array<uint32_t, 7>, uint64_t>           m_levels; // See FindLevels.
+	// What MeasureLevels reads back into. Kept, as memory that comes and goes stops the card.
+	vk::Buffer        m_measure_buffer = nullptr;
+	VmaAllocation     m_measure_memory = nullptr;
+	VmaAllocationInfo m_measure_info {};
+	uint64_t          m_measure_size = 0;
 	std::array<std::atomic<VmaPool>, VK_MAX_MEMORY_TYPES> m_texture_pools {}; // By memory type.
+
+	std::mutex                                m_blocks_mutex;
+	std::vector<std::pair<VmaPool, uint32_t>> m_blocks; // A pool with one block each, and its memory type.
 
 	std::mutex                  m_free_mutex;
 	std::condition_variable_any m_free_added;
@@ -320,6 +339,7 @@ struct VulkanImage {
 	VulkanImageState              state;
 	std::vector<VulkanImageState> subresource_states;
 	VmaAllocation                allocation = nullptr;
+	bool                         own_memory = false; // Not a part of a shared block.
 	uint64_t                     texture_device_bytes = 0; // Counted against the textures' share.
 	uint64_t                     bind = 0; // Of its memory, in GraphicContext::texture_binds, or 0.
 };

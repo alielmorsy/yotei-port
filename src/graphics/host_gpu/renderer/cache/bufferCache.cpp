@@ -234,6 +234,9 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 		VmaAllocationInfo memory {};
 		RequireVulkanSuccess(m_graphics.Allocate([&] {
+			if (m_graphics.AllocateInBlock(requirements, backing, memory) == VK_SUCCESS) {
+				return VK_SUCCESS;
+			}
 			return vmaAllocateMemory(m_graphics.allocator, &requirements, &allocation_info, &backing,
 			                         &memory);
 		}),

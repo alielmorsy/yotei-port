@@ -335,6 +335,10 @@ private:
 	// Frees the idle texture that no frame used for the longest time among those whose native image fits
 	// info, and returns that image, or none. The GPU may still read it.
 	[[nodiscard]] VulkanImage TakeIdleTexture(const ImageInfo& info);
+	// The native image of a retired one that is large, was at any address and fits info, or none. It holds
+	// what it did, and the GPU may still use it.
+	[[nodiscard]] VulkanImage TakeRetiredImage(const ImageInfo& info);
+	void                      ZeroImage(Image& image);
 	// Drops an image whose contents moved to its replacement, but keeps it and its stencil planes a
 	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
 	void                      RetireImage(ImageId id);

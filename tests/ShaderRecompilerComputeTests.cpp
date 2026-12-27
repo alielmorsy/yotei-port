@@ -2988,6 +2988,41 @@ public:
                 graphics.GetTextureBlocks() == std::pair{used, held},
             "a texture did not get the place of one that left");
     for (size_t i = 0; i < 3; ++i) graphics.DeleteImage(images[i]);
+    // Buffers in blocks that stay when all of them are gone, but not in any number.
+    std::vector<std::pair<VkBuffer, VmaAllocation>> buffers;
+    const auto fill = [&](size_t count, uint64_t bytes) {
+      const vk::BufferCreateInfo info{.size = bytes, .usage = vk::BufferUsageFlagBits::eStorageBuffer};
+      for (size_t i = 0; i < count; ++i) {
+        VmaAllocationInfo allocated{};
+        auto &[buffer, allocation] = buffers.emplace_back();
+        if (!graphics.CreateBufferInBlock(info, buffer, allocation, allocated)) {
+          buffers.pop_back();
+          return false;
+        }
+      }
+      return true;
+    };
+    const auto empty = [&] {
+      for (const auto &[buffer, allocation] : buffers) graphics.DeleteBuffer(buffer, allocation);
+      buffers.clear();
+      graphics.WaitForFrees();
+    };
+    if (fill(20, 2u << 20u)) {
+      empty();
+      const auto made = graphics.memories_made.load();
+      Require(name, "blocks that stay", fill(20, 2u << 20u) && graphics.memories_made == made,
+              "buffers got new memory although a block was empty");
+      empty();
+      const auto before_all = graphics.GetBlocks();
+      const bool filled = fill(10, GraphicContext::MemoryBlockSize / 2);
+      const auto most = graphics.GetBlocks().second;
+      empty();
+      Require(name, "empty blocks", filled && most >= 5 * GraphicContext::MemoryBlockSize &&
+                  graphics.GetBlocks().second < most && graphics.GetBlocks().first == before_all.first,
+              "all empty blocks stayed");
+    } else {
+      empty();
+    }
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -17718,6 +17753,64 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // A large image whose memory the guest gave to another stays for the next of its kind, at any address,
+  // which starts as empty as with new memory.
+  void CheckKeptLargeImages(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "KeptLargeImages";
+    if (const auto *value = std::getenv("KYTY_KEEP_LARGE_IMAGES"); value != nullptr && value[0] == '0') {
+      std::printf("[host]    %-32s skipped: turned off\n", name);
+      return;
+    }
+    auto &cache = context.GetTextureCache();
+    constexpr uint64_t size = 0x200000;
+    cache.UnmapMemory(base, 2 * size);
+    std::memset(memory, 0x33, size);
+    std::memset(memory + size, 0x5a, size);
+    const auto describe = [&](uint64_t offset, uint32_t side, vk::Format format,
+                              Prospero::BufferFormat guest, uint32_t bytes) {
+      auto desc = MakeLinearDesc(base + offset, uint64_t{side} * side * bytes, format, guest,
+                                 Prospero::ImageType::kColor2D, {side, side, 1}, 1, bytes, 1);
+      desc.info.UpdateSize();
+      return desc;
+    };
+    const auto large = [&](uint64_t offset) {
+      return describe(offset, 704, vk::Format::eR8G8B8A8Unorm, Prospero::BufferFormat::k8_8_8_8UNorm, 4);
+    };
+    auto first_desc = large(0);
+    const auto first = cache.FindImage(first_desc);
+    (void)cache.FindTexture(first, first_desc);
+    const auto native = cache.GetImage(first).backing.image;
+    if (!cache.GetImage(first).backing.own_memory) {
+      cache.UnmapMemory(base, 2 * size);
+      std::printf("[gpu]     %-32s skipped: the driver wants no memory of its own for it\n", name);
+      return;
+    }
+    Require(name, "loaded", ReadCachedTexel(name, context, first).front() == 0x33333333u,
+            "the first image does not hold its memory");
+    TextureCacheTestAccess::SkipFrames(cache, 40);
+    const auto retired = TextureCacheTestAccess::RetiredImages(cache);
+    auto other_desc = describe(0, 256, vk::Format::eR16G16B16A16Sfloat,
+                               Prospero::BufferFormat::k16_16_16_16Float, 8);
+    const auto other = cache.FindImage(other_desc);
+    (void)cache.FindTexture(other, other_desc);
+    Require(name, "replaced", !TextureCacheTestAccess::Contains(cache, first) &&
+                TextureCacheTestAccess::RetiredImages(cache) == retired + 1,
+            "an idle image whose memory holds another one did not leave, or was not kept aside");
+    auto second_desc = large(size);
+    const auto second = cache.FindImage(second_desc);
+    Require(name, "next of its kind", cache.GetImage(second).backing.image == native && second != first &&
+                TextureCacheTestAccess::RetiredImages(cache) == retired,
+            "an image at another address did not get the native one kept aside");
+    Require(name, "empty", ReadCachedTexel(name, context, second).front() == 0,
+            "an image starts with the contents of the one before it");
+    (void)cache.FindTexture(second, second_desc);
+    Require(name, "own contents", ReadCachedTexel(name, context, second).front() == 0x5a5a5a5au,
+            "an image that got a kept native one does not hold its memory");
+    context.GetCommandScheduler().Finish();
+    cache.UnmapMemory(base, 2 * size);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // On a full card, block textures no frame used for 3 s go before the 80 frames others get.
   void CheckFullCardTextures(RenderContext &context, uint8_t *memory, uint64_t base) {
     constexpr const char *name = "FullCardTextures";
@@ -18219,6 +18312,7 @@ public:
     CheckStencilPlaneMoves(context, memory + 0x200000, base + 0x200000);
     CheckFullCardTextures(context, memory + 0x380000, base + 0x380000);
     CheckScratchShrink(context);
+    CheckKeptLargeImages(context, memory, base);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);

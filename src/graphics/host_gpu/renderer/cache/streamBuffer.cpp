@@ -104,6 +104,10 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		graphics.WaitForRoom(size);
 	}
 	const auto result = graphics.Allocate([&] {
+		if (usage == MemoryUsage::DeviceLocal &&
+		    graphics.CreateBufferInBlock(buffer_info, native_buffer, m_allocation, allocation_result)) {
+			return VK_SUCCESS;
+		}
 		return vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
 		                       &allocation_info, &native_buffer, &m_allocation, &allocation_result);
 	});

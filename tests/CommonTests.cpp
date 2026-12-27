@@ -482,7 +482,12 @@ TEST(LongFrames, NamesTheLargestPartAndWhatIsLeft) {
 	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Unknown), 30.0f);
 	// Nothing is known of the game's thread, and the line says so.
 	EXPECT_FLOAT_EQ(frame.Of(Who::Game, Part::Unknown), 300.0f);
+	frame.allocated       = 3;
+	frame.allocated_bytes = 26u << 20u;
+	frame.freed           = 1;
+	frame.freed_bytes     = 16u << 20u;
 	const auto line = Describe(frame);
+	EXPECT_NE(line.find("video memory allocated 3x 26 MB, freed 1x 16 MB"), std::string::npos) << line;
 	EXPECT_NE(line.find("300 ms, GPU thread: readbacks"), std::string::npos) << line;
 	EXPECT_NE(line.find("GPU thread: readbacks 180, running 70, unknown 30, unmaps 20"), std::string::npos) << line;
 	EXPECT_NE(line.find("game's frame thread: unknown 300"), std::string::npos) << line;
@@ -553,8 +558,12 @@ TEST(LongFrames, SummaryCountsPastTheLastLine) {
 		frame.cause = i <= 50 ? Common::LongFrames::Cause {Who::Files, Part::Files}
 		                      : Common::LongFrames::Cause {Who::Gpu, Part::Unmap};
 		EXPECT_EQ(summary.Add(frame), i <= Common::LongFrames::Summary::MaxLines);
+		summary.Count(true, i <= 200);
+		summary.Count(false, i <= 5);
 	}
 	const auto text = summary.Text();
+	EXPECT_NE(text.find("allocated or freed in 200 of 250 (80.0 %), and in 5 of 250 other frames (2.0 %)"),
+	          std::string::npos) << text;
 	EXPECT_NE(text.find("Long frames: 250, 68.9 s together, the first 200 have a line\n"), std::string::npos) << text;
 	EXPECT_LT(text.find("200 of 60.1 s mainly by GPU thread: unmaps"), text.find("50 of 8.8 s mainly by file reads"))
 	    << text;

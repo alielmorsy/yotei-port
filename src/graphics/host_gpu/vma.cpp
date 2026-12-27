@@ -50,6 +50,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice             
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &prioritized, callbacks, memory);
 }
 
+static bool DisabledByEnvironment(const char* name);
+
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(instance == nullptr || physical_device == nullptr || device == nullptr ||
@@ -58,7 +60,8 @@ bool GraphicContext::CreateAllocator() {
 	VmaVulkanFunctions functions {};
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
-	if (memory_priority_enabled) {
+	// Windows makes one or two more of its slow steps for it with every allocation.
+	if (memory_priority_enabled && !DisabledByEnvironment("KYTY_MEMORY_PRIORITY")) {
 		g_device_local_types = 0;
 		for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
 			g_device_local_types |= static_cast<uint32_t>(IsDeviceLocal(type)) << type;
@@ -87,6 +90,7 @@ bool GraphicContext::CreateAllocator() {
 		auto& context = *static_cast<GraphicContext*>(data);
 		context.m_device_memories++;
 		context.memories_made++;
+		Common::LongFrames::AddVideoMemory(size, false);
 		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
 			context.m_hidden_host_blocks += size;
 		}
@@ -94,6 +98,7 @@ bool GraphicContext::CreateAllocator() {
 	callbacks.pfnFree = [](VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* data) {
 		auto& context = *static_cast<GraphicContext*>(data);
 		context.m_device_memories--;
+		Common::LongFrames::AddVideoMemory(size, true);
 		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
 			context.m_hidden_host_blocks -= size;
 		}
@@ -135,11 +140,19 @@ void GraphicContext::DestroyAllocator() {
 	device.destroySemaphore(texture_bind_semaphore, nullptr);
 	texture_bind_semaphore = nullptr;
 	texture_binds          = 0;
+	vmaDestroyBuffer(allocator, m_measure_buffer, m_measure_memory);
+	m_measure_buffer = nullptr;
+	m_measure_memory = nullptr;
+	m_measure_size   = 0;
 	for (auto& pool: m_texture_pools) {
 		if (pool != nullptr) {
 			vmaDestroyPool(allocator, pool.exchange(nullptr));
 		}
 	}
+	for (const auto& [pool, type]: m_blocks) {
+		vmaDestroyPool(allocator, pool);
+	}
+	m_blocks.clear();
 	m_levels.clear();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
@@ -370,11 +383,16 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
 	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
-	const auto size  = device.getImageMemoryRequirements(query).memoryRequirements.size;
+	vk::MemoryDedicatedRequirements         own {};
+	vk::MemoryRequirements2                 requirements {.pNext = &own};
+	device.getImageMemoryRequirements(&query, &requirements);
+	const auto size  = requirements.memoryRequirements.size;
 	static const bool in_blocks = !DisabledByEnvironment("KYTY_TEXTURE_BLOCKS");
 	const bool        share     = texture && in_blocks && texture_blocks && size <= MemoryBlockSize / 2;
 	alloc_info.flags = share ? 0 : DedicatedFlag(size);
-	if (!texture && alloc_info.flags != 0) {
+	// NVIDIA's driver wants memory of their own for images from 2 MB on.
+	const bool in_block = !texture && !own.prefersDedicatedAllocation && !own.requiresDedicatedAllocation;
+	if (!texture && !in_block && alloc_info.flags != 0) {
 		WaitForRoom(size);
 	}
 
@@ -385,6 +403,18 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 		                      &alloc_info, &native_image, &image.allocation, &allocated);
 	};
 	auto result = Allocate([&] {
+		if (vk::Image plain = nullptr;
+		    in_block && device.createImage(&image_info, nullptr, &plain) == vk::Result::eSuccess) {
+			if (AllocateInBlock(static_cast<VkMemoryRequirements>(requirements.memoryRequirements),
+			                    image.allocation, allocated) == VK_SUCCESS) [[likely]] {
+				RequireVulkanSuccess(device.bindImageMemory(plain, allocated.deviceMemory, allocated.offset),
+				                     "bind an image in a block");
+				native_image = plain;
+				return VK_SUCCESS;
+			}
+			image.allocation = nullptr;
+			device.destroyImage(plain, nullptr);
+		}
 		if (share) {
 			uint32_t   type  = 0;
 			const auto found = vmaFindMemoryTypeIndexForImageInfo(
@@ -440,6 +470,94 @@ VmaPool GraphicContext::GetTexturePool(uint32_t type) {
 	return pool;
 }
 
+VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirements,
+                                         VmaAllocation& allocation, VmaAllocationInfo& allocated) {
+	static const bool       enabled = !DisabledByEnvironment("KYTY_KEEP_BLOCKS");
+	VmaAllocationCreateInfo info {};
+	info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	uint32_t type      = 0;
+	if (!enabled || requirements.size > MemoryBlockSize / 2 ||
+	    vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &info, &type) != VK_SUCCESS) {
+		return VK_ERROR_FEATURE_NOT_PRESENT;
+	}
+	{
+		std::scoped_lock lock(m_blocks_mutex);
+		for (const auto& [pool, pool_type]: m_blocks) { // In order, so that the last ones get empty.
+			info.pool = pool;
+			if (pool_type == type && vmaAllocateMemory(allocator, &requirements, &info, &allocation,
+			                                           &allocated) == VK_SUCCESS) {
+				return VK_SUCCESS;
+			}
+		}
+	}
+	WaitForRoom(MemoryBlockSize); // Without the lock, as the thread that frees takes it too.
+	VmaPoolCreateInfo pool_info {};
+	pool_info.memoryTypeIndex = type;
+	pool_info.blockSize       = MemoryBlockSize;
+	pool_info.minBlockCount   = 1;
+	pool_info.maxBlockCount   = 1;
+	info.pool                 = nullptr;
+	if (const auto result = vmaCreatePool(allocator, &pool_info, &info.pool); result != VK_SUCCESS) {
+		return result;
+	}
+	const auto result = vmaAllocateMemory(allocator, &requirements, &info, &allocation, &allocated);
+	std::scoped_lock lock(m_blocks_mutex);
+	m_blocks.emplace_back(info.pool, type);
+	return result;
+}
+
+bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuffer& buffer,
+                                         VmaAllocation& allocation, VmaAllocationInfo& allocated) {
+	vk::Buffer native = nullptr;
+	if (info.size > MemoryBlockSize / 2 ||
+	    device.createBuffer(&info, nullptr, &native) != vk::Result::eSuccess) {
+		return false;
+	}
+	const auto requirements = static_cast<VkMemoryRequirements>(device.getBufferMemoryRequirements(native));
+	if (AllocateInBlock(requirements, allocation, allocated) != VK_SUCCESS) [[unlikely]] {
+		allocation = nullptr;
+		device.destroyBuffer(native, nullptr);
+		return false;
+	}
+	RequireVulkanSuccess(device.bindBufferMemory(native, allocated.deviceMemory, allocated.offset),
+	                     "bind a buffer in a block");
+	buffer = native;
+	return true;
+}
+
+void GraphicContext::TrimBlocks() {
+	const size_t         max_empty = IsCardFull() ? 1 : 3;
+	size_t               empty     = 0;
+	std::vector<VmaPool> unused;
+	{
+		std::scoped_lock lock(m_blocks_mutex);
+		std::erase_if(m_blocks, [&](const auto& block) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, block.first, &statistics);
+			if (statistics.allocationCount != 0 || ++empty <= max_empty) {
+				return false;
+			}
+			unused.push_back(block.first);
+			return true;
+		});
+	}
+	for (const auto pool: unused) {
+		vmaDestroyPool(allocator, pool);
+	}
+}
+
+std::pair<uint64_t, uint64_t> GraphicContext::GetBlocks() {
+	uint64_t         used = 0, blocks = 0;
+	std::scoped_lock lock(m_blocks_mutex);
+	for (const auto& [pool, type]: m_blocks) {
+		VmaStatistics statistics {};
+		vmaGetPoolStatistics(allocator, pool, &statistics);
+		used += statistics.allocationBytes;
+		blocks += statistics.blockBytes;
+	}
+	return {used, blocks};
+}
+
 std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
 	uint64_t used = 0, blocks = 0;
 	for (const auto& pool: m_texture_pools) {
@@ -455,8 +573,8 @@ std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
 
 std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo& info,
                                                       uint32_t first_level) {
-	// The image has memory of its own here, with a buffer over it. Whatever is not zero there after the
-	// levels were filled is theirs.
+	// The image has memory for all levels here, with a buffer over it. Whatever is not zero there after the
+	// levels were filled is theirs. It comes from the textures' blocks, so Windows is not asked for any.
 	vk::Image native = nullptr;
 	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
 		return 0;
@@ -474,24 +592,45 @@ std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo&
 	vk::Buffer over = nullptr;
 	RequireVulkanSuccess(device.createBuffer(&buffer_info, nullptr, &over), "create a buffer over an image");
 	const auto over_requirements = device.getBufferMemoryRequirements(over);
-	requirements.memoryTypeBits &= over_requirements.memoryTypeBits;
-	requirements.size = std::max<uint64_t>(requirements.size, over_requirements.size);
+	const auto alignment = requirements.alignment;
+	requirements.size      = std::max<uint64_t>(requirements.size, over_requirements.size);
+	requirements.alignment = std::max<uint64_t>(requirements.alignment, over_requirements.alignment);
 	VmaAllocationCreateInfo memory_info {};
-	memory_info.flags          = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-	memory_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	memory_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
+	                                 ? 0
+	                                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	uint32_t   type = 0;
+	const bool found =
+	    vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &memory_info, &type) == VK_SUCCESS;
+	requirements.memoryTypeBits &= over_requirements.memoryTypeBits;
+	if (found && (requirements.memoryTypeBits >> type & 1u) != 0) {
+		memory_info.pool = GetTexturePool(type);
+	} else {
+		memory_info.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // Blocks of that type would stay unused.
+	}
+	if (m_measure_size < size) {
+		// Enough for a texture of 4096 x 4096 with 16 bytes per block, so that it seldom has to grow.
+		constexpr uint64_t         Usual = 24ull << 20u;
+		const vk::BufferCreateInfo host_buffer {.size  = std::max(size, Usual), .usage = buffer_info.usage};
+		VmaAllocationCreateInfo    host_info {};
+		host_info.usage = VMA_MEMORY_USAGE_AUTO;
+		host_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
+		                  VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+		vmaDestroyBuffer(allocator, m_measure_buffer, m_measure_memory);
+		vk::Buffer::CType created = VK_NULL_HANDLE;
+		m_measure_memory          = nullptr;
+		const auto result         = vmaCreateBuffer(
+            allocator, static_cast<const vk::BufferCreateInfo::NativeType*>(host_buffer), &host_info, &created,
+            &m_measure_memory, &m_measure_info);
+		m_measure_buffer = created;
+		m_measure_size   = result == VK_SUCCESS ? host_buffer.size : 0;
+	}
+	const auto              host   = m_measure_buffer;
 	VmaAllocation           memory = nullptr;
 	VmaAllocationInfo       allocated {};
-	VmaAllocationCreateInfo host_info {};
-	host_info.usage = VMA_MEMORY_USAGE_AUTO;
-	host_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
-	vk::Buffer::CType     host = VK_NULL_HANDLE;
-	VmaAllocation         host_memory = nullptr;
-	VmaAllocationInfo     mapped {};
 	std::optional<uint64_t> begin;
-	if (requirements.memoryTypeBits != 0 &&
-	    vmaAllocateMemory(allocator, &requirements, &memory_info, &memory, &allocated) == VK_SUCCESS &&
-	    vmaCreateBuffer(allocator, static_cast<const vk::BufferCreateInfo::NativeType*>(buffer_info),
-	                    &host_info, &host, &host_memory, &mapped) == VK_SUCCESS) {
+	if (requirements.memoryTypeBits != 0 && m_measure_size >= size &&
+	    vmaAllocateMemory(allocator, &requirements, &memory_info, &memory, &allocated) == VK_SUCCESS) {
 		RequireVulkanSuccess(device.bindImageMemory(native, allocated.deviceMemory, allocated.offset),
 		                     "bind an image to measure");
 		RequireVulkanSuccess(device.bindBufferMemory(over, allocated.deviceMemory, allocated.offset),
@@ -509,9 +648,9 @@ std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo&
 			          ((extent.height + block[1] - 1u) / block[1]) * vk::blockSize(info.format);
 		}
 		EXIT_IF(filled > size);
-		std::memset(mapped.pMappedData, 0xff, filled);
+		std::memset(m_measure_info.pMappedData, 0xff, filled);
 		RequireVulkanSuccess(
-		    static_cast<vk::Result>(vmaFlushAllocation(allocator, host_memory, 0, VK_WHOLE_SIZE)),
+		    static_cast<vk::Result>(vmaFlushAllocation(allocator, m_measure_memory, 0, VK_WHOLE_SIZE)),
 		    "flush an image to measure");
 
 		const vk::CommandPoolCreateInfo pool_info {.flags = vk::CommandPoolCreateFlagBits::eTransient,
@@ -561,19 +700,18 @@ std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo&
 		}
 		RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for a measured image");
 		RequireVulkanSuccess(
-		    static_cast<vk::Result>(vmaInvalidateAllocation(allocator, host_memory, 0, VK_WHOLE_SIZE)),
+		    static_cast<vk::Result>(vmaInvalidateAllocation(allocator, m_measure_memory, 0, VK_WHOLE_SIZE)),
 		    "read a measured image");
-		const std::span bytes {static_cast<const uint8_t*>(mapped.pMappedData), size};
+		const std::span bytes {static_cast<const uint8_t*>(m_measure_info.pMappedData), size};
 		const auto      first = static_cast<uint64_t>(
             std::ranges::find_if(bytes, [](uint8_t byte) { return byte != 0; }) - bytes.begin());
 		// Taken places at the start of a block can end one byte before `first`, so there is room for two.
-		const bool fits = first % requirements.alignment == 0 && size - first >= filled &&
+		const bool fits = first % alignment == 0 && size - first >= filled &&
 		                  first + 2 * (size - first) <= MemoryBlockSize;
 		begin = fits ? first : 0;
 		device.destroyFence(fence, nullptr);
 		device.destroyCommandPool(pool, nullptr);
 	}
-	vmaDestroyBuffer(allocator, host, host_memory);
 	device.destroyBuffer(over, nullptr);
 	device.destroyImage(native, nullptr);
 	if (memory != nullptr) {
@@ -593,7 +731,10 @@ uint64_t GraphicContext::FindLevels(const vk::ImageCreateInfo& info, uint32_t fi
 	auto known = m_levels.find(kind);
 	if (known == m_levels.end()) [[unlikely]] {
 		const Common::LongFrames::Scope measuring(Common::LongFrames::Part::VideoMemory);
+		const auto                      start = std::chrono::steady_clock::now();
 		const auto                      begin = MeasureLevels(info, first_level);
+		measured_ns += static_cast<uint64_t>(
+		    std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count());
 		if (!begin) {
 			return 0;
 		}
@@ -778,6 +919,9 @@ void GraphicContext::DescribeImage(const vk::ImageCreateInfo& image_info,
 		image.texture_device_bytes = allocated.size;
 		m_texture_device_bytes += allocated.size;
 	}
+	VmaAllocationInfo2 details {};
+	vmaGetAllocationInfo2(allocator, image.allocation, &details);
+	image.own_memory = details.dedicatedMemory;
 	image.format     = image_info.format;
 	image.image_type = image_info.imageType;
 	image.extent     = image_info.extent;
@@ -896,6 +1040,11 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 			}
 		}
 		lock.lock();
+		if (m_to_free.size() == 1) {
+			lock.unlock();
+			TrimBlocks();
+			lock.lock();
+		}
 		m_to_free.pop();
 		m_freeing_bytes -= freed.size;
 		m_freeing_device_bytes -= freed.device;

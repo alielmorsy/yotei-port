@@ -92,6 +92,11 @@ struct Frame {
 	uint64_t upload_bytes    = 0;
 	uint64_t file_bytes      = 0;
 	uint64_t page_faults     = 0;
+	// Pieces of memory for the card that Windows gave and took back.
+	uint64_t allocated       = 0;
+	uint64_t allocated_bytes = 0;
+	uint64_t freed           = 0;
+	uint64_t freed_bytes     = 0;
 	bool     card_over_budget = false;
 	Cause    cause;
 
@@ -113,6 +118,8 @@ public:
 
 	// Whether the frame gets a line of its own.
 	bool                      Add(const Frame& frame);
+	// Every frame, for the share of those with video memory allocated or freed.
+	void                      Count(bool is_long, bool memory);
 	[[nodiscard]] std::string Text() const;
 
 private:
@@ -128,6 +135,11 @@ private:
 	std::array<std::array<Sum, PartCount>, WhoCount> m_causes {};
 	std::array<Longest, 10>                          m_longest {};
 	Sum                                              m_all;
+	struct Share {
+		uint64_t frames = 0;
+		uint64_t memory = 0;
+	};
+	std::array<Share, 2> m_shares {}; // Of the ordinary frames and of the long ones.
 };
 
 namespace Detail {
@@ -149,6 +161,11 @@ inline thread_local Track*         t_track = nullptr;
 inline std::atomic<uint64_t>       g_upload_bytes {0};
 inline std::atomic<uint64_t>       g_file_bytes {0};
 inline std::atomic<bool>           g_card_over_budget {false};
+struct Memory {
+	std::atomic<uint64_t> pieces {0};
+	std::atomic<uint64_t> bytes {0};
+};
+inline Memory                      g_allocated, g_freed;
 
 inline uint64_t Ticks() noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
@@ -222,6 +239,12 @@ inline void AddUpload(uint64_t bytes) noexcept {
 }
 inline void AddFileRead(uint64_t bytes) noexcept {
 	Detail::g_file_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+// Any thread, for each VkDeviceMemory of the emulator. Upscalers have more of their own.
+inline void AddVideoMemory(uint64_t bytes, bool freed) noexcept {
+	auto& memory = freed ? Detail::g_freed : Detail::g_allocated;
+	memory.pieces.fetch_add(1, std::memory_order_relaxed);
+	memory.bytes.fetch_add(bytes, std::memory_order_relaxed);
 }
 inline void NoteCard(bool over_budget) noexcept {
 	Detail::g_card_over_budget.store(over_budget, std::memory_order_relaxed);
