@@ -10,6 +10,8 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <filesystem>
+#include <future>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -97,12 +99,16 @@ struct GraphicContext {
 	// changes the card's address space all the time as they come and go, and the card's work and the
 	// driver wait for each other then. KYTY_TEXTURE_BLOCKS=0 turns it off, and this for tests.
 	bool                               texture_blocks = true;
+	// Whether NVIDIA's render targets and storage images share blocks too, against the driver's wish.
+	// KYTY_TARGET_BLOCKS=0 turns it off, and this for tests.
+	bool                               target_blocks = true;
 	// Whether those levels may lie over the memory of other textures, see CreateOverlaidImage.
 	// KYTY_OVERLAID_LEVELS=0 turns it off, and this for tests.
 	bool                               overlaid_levels = true;
 	std::atomic<uint64_t>              overlaid_images {0}; // Made so far.
 	std::atomic<uint64_t>              memories_made {0};   // VkDeviceMemory objects, for whatever.
-	std::atomic<uint64_t>              measured_ns {0};     // Spent in MeasureLevels.
+	std::atomic<uint64_t>              measured_ns {0};     // Spent in MeasureLevels, by any thread.
+	std::atomic<uint32_t>              measured_kinds {0};
 	// Counts the binds of memory to such textures, and the semaphore signaled with the number of each.
 	// The first submission of a scheduler after a bind waits for it, see CommandScheduler::Submit.
 	std::atomic<uint64_t>              texture_binds {0};
@@ -198,9 +204,18 @@ struct GraphicContext {
 		                         vk::MemoryPropertyFlagBits::eDeviceLocal);
 	}
 	// A compressed texture whose levels before first_level have no memory: writes to them are
-	// dropped, so views must not read them. False if the device cannot do it.
+	// dropped, so views must not read them. False if the device cannot do it, or not yet.
 	[[nodiscard]] bool     CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
 	                                            VulkanImage& image);
+	// Format, width, height, levels, usage, flags and first level of a large texture.
+	using LevelKind = std::array<uint32_t, 7>;
+	// Before the card is busy: reads what earlier runs found out from the file, measures the usual kinds that
+	// are missing there, and allocates the blocks that the last run needed (KYTY_FIRST_BLOCKS=0: not). An idle
+	// card takes 0.1 s for all that, where one that draws stood still for seconds. Without a file, nothing
+	// stays, and CreateImageFromLevel waits for kinds it does not know.
+	void PrepareTextures(const std::filesystem::path& path, std::span<const LevelKind> usual);
+	// At the end of a run, for the next one. No thread may create textures meanwhile.
+	void SaveTextures();
 	// Whether CreateImageFromLevel makes plain images, as fast as CreateImage, at all and for a kind.
 	[[nodiscard]] bool     OverlaysLevels() const;
 	[[nodiscard]] bool     OverlaysLevels(vk::Format format, vk::Extent3D extent, uint32_t levels) const;
@@ -256,15 +271,27 @@ private:
 	                   bool texture, VulkanImage& image);
 
 	// A plain image of the whole size whose levels before first_level have no memory of their own: they lie
-	// over that of other textures in the same block, so nothing may read or write them. False if the
-	// device or the kind of image does not allow it.
+	// over that of other textures in the same block, so nothing may read or write them. The others begin at
+	// `begin` in the memory of a whole image, see FindLevels.
 	[[nodiscard]] bool CreateOverlaidImage(const vk::ImageCreateInfo& info, uint32_t first_level,
-	                                       VulkanImage& image);
+	                                       uint64_t begin, VulkanImage& image);
 	[[nodiscard]] VmaPool GetTexturePool(uint32_t type);
+	using Levels = std::map<LevelKind, uint64_t>;
 	// Where the levels from first_level on begin in the memory of such an image, or 0 if it cannot be one.
-	[[nodiscard]] uint64_t FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level);
-	// Nothing if there is no memory for it now.
-	[[nodiscard]] std::optional<uint64_t> MeasureLevels(const vk::ImageCreateInfo& info, uint32_t first_level);
+	// Nothing while another thread still finds it out.
+	[[nodiscard]] std::optional<uint64_t> FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level);
+	// Adds the kinds, unless there is no memory for it now.
+	void MeasureLevels(std::span<const LevelKind> kinds, Levels& levels);
+	struct LastBlocks { // Numbers of shared blocks, and their types of memory.
+		uint32_t texture_type = 0;
+		uint32_t textures     = 0;
+		uint32_t other_type   = 0;
+		uint32_t others       = 0;
+	};
+	// False if there is no file or anything about it is odd.
+	[[nodiscard]] bool ReadLevels(Levels& levels, LastBlocks& blocks) const;
+	void               WriteLevels(const Levels& levels, const LastBlocks& blocks) const;
+	void               ReserveBlocks(const LastBlocks& last);
 
 	struct Freed {
 		vk::Image     image      = nullptr; // Or a buffer.
@@ -291,17 +318,16 @@ private:
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	    m_image_format_properties;
 
-	// GPU thread, as it creates the textures. By format, width, height, levels, usage, flags and first level.
-	std::map<std::array<uint32_t, 7>, uint64_t>           m_levels; // See FindLevels.
-	// What MeasureLevels reads back into. Kept, as memory that comes and goes stops the card.
-	vk::Buffer        m_measure_buffer = nullptr;
-	VmaAllocation     m_measure_memory = nullptr;
-	VmaAllocationInfo m_measure_info {};
-	uint64_t          m_measure_size = 0;
+	// GPU thread, as it creates the textures.
+	Levels                m_levels;    // See FindLevels.
+	std::future<Levels>   m_measuring; // The same with one more.
+	std::filesystem::path m_levels_path;
+	LastBlocks            m_last_blocks;
 	std::array<std::atomic<VmaPool>, VK_MAX_MEMORY_TYPES> m_texture_pools {}; // By memory type.
 
-	std::mutex                                m_blocks_mutex;
+	mutable std::mutex                        m_blocks_mutex;
 	std::vector<std::pair<VmaPool, uint32_t>> m_blocks; // A pool with one block each, and its memory type.
+	size_t                                    m_first_blocks = 0; // Made ahead. They stay while there is room.
 
 	std::mutex                  m_free_mutex;
 	std::condition_variable_any m_free_added;

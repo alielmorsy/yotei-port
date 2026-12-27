@@ -973,6 +973,8 @@ std::filesystem::path ShaderStorePath();
 constexpr uint32_t kShaderListVersion = 1;
 // The shader list of the running title; empty unless --shader-list is on.
 std::filesystem::path ShaderListPath();
+// What GraphicContext::PrepareTextures keeps of the running title; empty without one.
+std::filesystem::path TextureLevelsPath();
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 

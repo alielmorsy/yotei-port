@@ -14,6 +14,7 @@
 #pragma clang diagnostic pop
 #endif
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
@@ -26,8 +27,14 @@
 #include <cinttypes>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fmt/format.h>
+#include <fstream>
+#include <iterator>
+#include <string>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -51,6 +58,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice             
 }
 
 static bool DisabledByEnvironment(const char* name);
+
+constexpr uint32_t NvidiaId = 0x10de;
 
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
@@ -137,13 +146,13 @@ void GraphicContext::DestroyAllocator() {
 		m_free_thread.request_stop(); // It frees what is left first.
 		m_free_thread.join();
 	}
+	if (m_measuring.valid()) {
+		m_measuring.wait();
+		m_measuring = {};
+	}
 	device.destroySemaphore(texture_bind_semaphore, nullptr);
 	texture_bind_semaphore = nullptr;
 	texture_binds          = 0;
-	vmaDestroyBuffer(allocator, m_measure_buffer, m_measure_memory);
-	m_measure_buffer = nullptr;
-	m_measure_memory = nullptr;
-	m_measure_size   = 0;
 	for (auto& pool: m_texture_pools) {
 		if (pool != nullptr) {
 			vmaDestroyPool(allocator, pool.exchange(nullptr));
@@ -248,7 +257,17 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 		host.budget += budgets[heap].budget;
 	}
 	usage -= MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
-	return usage - std::min<uint64_t>(usage, m_freeing_device_bytes);
+	// What was allocated ahead is no reason to collect anything.
+	uint64_t unused = m_freeing_device_bytes;
+	{
+		std::scoped_lock lock(m_blocks_mutex);
+		for (const auto& [pool, type]: m_blocks) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, pool, &statistics);
+			unused += statistics.allocationCount == 0 ? MemoryBlockSize : 0;
+		}
+	}
+	return usage - std::min(usage, unused);
 }
 
 bool GraphicContext::IsCardFull() const {
@@ -390,9 +409,14 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	static const bool in_blocks = !DisabledByEnvironment("KYTY_TEXTURE_BLOCKS");
 	const bool        share     = texture && in_blocks && texture_blocks && size <= MemoryBlockSize / 2;
 	alloc_info.flags = share ? 0 : DedicatedFlag(size);
-	// NVIDIA's driver wants memory of their own for images from 2 MB on.
-	const bool in_block = !texture && !own.prefersDedicatedAllocation && !own.requiresDedicatedAllocation;
-	if (!texture && !in_block && alloc_info.flags != 0) {
+	// NVIDIA's driver prefers memory of their own for images from 2 MB on, but on an RTX 3070 Ti drawing to
+	// them, blending, depth tests and copies take the same time in a block.
+	static const bool targets_in_blocks = !DisabledByEnvironment("KYTY_TARGET_BLOCKS");
+	const bool        prefers_own = own.prefersDedicatedAllocation &&
+	                         !(targets_in_blocks && target_blocks && physical_device_properties.vendorID == NvidiaId);
+	const bool in_block = !texture && size <= MemoryBlockSize / 2 && !prefers_own &&
+	                      !own.requiresDedicatedAllocation;
+	if (!texture && alloc_info.flags != 0) {
 		WaitForRoom(size);
 	}
 
@@ -444,8 +468,7 @@ bool GraphicContext::OverlaysLevels() const {
 	static const bool enabled = !DisabledByEnvironment("KYTY_OVERLAID_LEVELS");
 	// Only its drivers are known to leave a level alone that no command names, whatever happens to the
 	// rest of the image.
-	constexpr uint32_t Nvidia = 0x10de;
-	return enabled && overlaid_levels && physical_device_properties.vendorID == Nvidia &&
+	return enabled && overlaid_levels && physical_device_properties.vendorID == NvidiaId &&
 	       ready_transfer_queue != nullptr;
 }
 
@@ -463,8 +486,10 @@ VmaPool GraphicContext::GetTexturePool(uint32_t type) {
 		info.memoryTypeIndex = type;
 		info.blockSize       = MemoryBlockSize;
 		VmaPool created      = nullptr;
-		if (vmaCreatePool(allocator, &info, &created) == VK_SUCCESS) {
-			pool = created;
+		VmaPool other        = nullptr;
+		if (vmaCreatePool(allocator, &info, &created) == VK_SUCCESS &&
+		    !pool.compare_exchange_strong(other, created)) {
+			vmaDestroyPool(allocator, created); // The thread that measures was faster.
 		}
 	}
 	return pool;
@@ -526,7 +551,8 @@ bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuf
 }
 
 void GraphicContext::TrimBlocks() {
-	const size_t         max_empty = IsCardFull() ? 1 : 3;
+	const bool           full      = IsCardFull();
+	const size_t         max_empty = full ? 1 : 3;
 	size_t               empty     = 0;
 	std::vector<VmaPool> unused;
 	{
@@ -534,7 +560,8 @@ void GraphicContext::TrimBlocks() {
 		std::erase_if(m_blocks, [&](const auto& block) {
 			VmaStatistics statistics {};
 			vmaGetPoolStatistics(allocator, block.first, &statistics);
-			if (statistics.allocationCount != 0 || ++empty <= max_empty) {
+			if (statistics.allocationCount != 0 || ++empty <= max_empty ||
+			    (!full && m_blocks.size() - unused.size() <= m_first_blocks)) {
 				return false;
 			}
 			unused.push_back(block.first);
@@ -571,88 +598,126 @@ std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
 	return {used, blocks};
 }
 
-std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo& info,
-                                                      uint32_t first_level) {
-	// The image has memory for all levels here, with a buffer over it. Whatever is not zero there after the
-	// levels were filled is theirs. It comes from the textures' blocks, so Windows is not asked for any.
-	vk::Image native = nullptr;
-	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
-		return 0;
-	}
-	auto       requirements = static_cast<VkMemoryRequirements>(device.getImageMemoryRequirements(native));
-	const auto size         = requirements.size;
-	if (size > MemoryBlockSize) {
-		device.destroyImage(native, nullptr);
-		return 0;
-	}
+static vk::ImageCreateInfo DescribeKind(const GraphicContext::LevelKind& kind) {
+	const auto [format, width, height, levels, usage, flags, first_level] = kind;
+	return {.flags       = static_cast<vk::ImageCreateFlags>(flags),
+	        .imageType   = vk::ImageType::e2D,
+	        .format      = static_cast<vk::Format>(format),
+	        .extent      = {width, height, 1},
+	        .mipLevels   = levels,
+	        .arrayLayers = 1,
+	        .samples     = vk::SampleCountFlagBits::e1,
+	        .tiling      = vk::ImageTiling::eOptimal,
+	        .usage       = static_cast<vk::ImageUsageFlags>(usage)};
+}
 
-	const vk::BufferCreateInfo buffer_info {.size  = size,
-	                                        .usage = vk::BufferUsageFlagBits::eTransferSrc |
-	                                                 vk::BufferUsageFlagBits::eTransferDst};
-	vk::Buffer over = nullptr;
+// Copies from tightly packed blocks to the levels that have memory, and their bytes.
+static std::pair<std::vector<vk::BufferImageCopy>, uint64_t> CopiesToLevels(const vk::ImageCreateInfo& info,
+                                                                            uint32_t first_level) {
+	std::vector<vk::BufferImageCopy> copies;
+	uint64_t                         bytes = 0;
+	const auto                       block = vk::blockExtent(info.format);
+	for (uint32_t level = first_level; level < info.mipLevels; level++) {
+		const vk::Extent3D extent {std::max(info.extent.width >> level, 1u),
+		                           std::max(info.extent.height >> level, 1u), 1u};
+		copies.push_back({.bufferOffset     = bytes,
+		                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
+		                  .imageExtent      = extent});
+		bytes += static_cast<uint64_t>((extent.width + block[0] - 1u) / block[0]) *
+		         ((extent.height + block[1] - 1u) / block[1]) * vk::blockSize(info.format);
+	}
+	return {std::move(copies), bytes};
+}
+
+// Whether the levels, of `bytes` bytes, can begin there. Taken places at the start of a block can end one
+// byte before `begin`, so there is room for two.
+static bool LevelsFit(const vk::MemoryRequirements& requirements, uint64_t begin, uint64_t bytes) {
+	return begin != 0 && begin < requirements.size && begin % requirements.alignment == 0 &&
+	       requirements.size - begin >= bytes &&
+	       begin + 2 * (requirements.size - begin) <= GraphicContext::MemoryBlockSize;
+}
+
+void GraphicContext::MeasureLevels(std::span<const LevelKind> kinds, Levels& levels) {
+	// One after the other, an image of each kind has the same memory here, enough for all its levels, with a
+	// buffer over it. Whatever is not zero there after the levels were filled is theirs.
+	struct Measured {
+		LevelKind                        kind;
+		vk::Image                        image;
+		vk::MemoryRequirements           requirements;
+		std::vector<vk::BufferImageCopy> copies;
+		uint64_t                         bytes = 0;
+	};
+	const auto            start = std::chrono::steady_clock::now();
+	std::vector<Measured> images;
+	uint64_t              all = 0, filled = 0;
+	VkMemoryRequirements  needed {.size = 0, .alignment = 16, .memoryTypeBits = ~0u};
+	for (const auto& kind: kinds) {
+		const auto info   = DescribeKind(kind);
+		vk::Image  native = nullptr;
+		if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
+			levels[kind] = 0;
+			continue;
+		}
+		const auto requirements = device.getImageMemoryRequirements(native);
+		if (requirements.size > MemoryBlockSize) {
+			device.destroyImage(native, nullptr);
+			levels[kind] = 0;
+			continue;
+		}
+		auto [copies, bytes] = CopiesToLevels(info, kind[6]);
+		needed.size          = std::max<uint64_t>(needed.size, requirements.size);
+		needed.alignment     = std::max<uint64_t>(needed.alignment, requirements.alignment);
+		needed.memoryTypeBits &= requirements.memoryTypeBits;
+		all += requirements.size;
+		filled = std::max(filled, bytes);
+		images.push_back({kind, native, requirements, std::move(copies), bytes});
+	}
+	if (images.empty()) {
+		return;
+	}
+	vk::BufferCreateInfo buffer_info {.size  = needed.size,
+	                                  .usage = vk::BufferUsageFlagBits::eTransferSrc |
+	                                           vk::BufferUsageFlagBits::eTransferDst};
+	vk::Buffer           over = nullptr;
 	RequireVulkanSuccess(device.createBuffer(&buffer_info, nullptr, &over), "create a buffer over an image");
 	const auto over_requirements = device.getBufferMemoryRequirements(over);
-	const auto alignment = requirements.alignment;
-	requirements.size      = std::max<uint64_t>(requirements.size, over_requirements.size);
-	requirements.alignment = std::max<uint64_t>(requirements.alignment, over_requirements.alignment);
+	needed.size      = std::max<uint64_t>(needed.size, over_requirements.size);
+	needed.alignment = std::max<uint64_t>(needed.alignment, over_requirements.alignment);
 	VmaAllocationCreateInfo memory_info {};
 	memory_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
 	                                 ? 0
 	                                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	uint32_t   type = 0;
 	const bool found =
-	    vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &memory_info, &type) == VK_SUCCESS;
-	requirements.memoryTypeBits &= over_requirements.memoryTypeBits;
-	if (found && (requirements.memoryTypeBits >> type & 1u) != 0) {
-		memory_info.pool = GetTexturePool(type);
+	    vmaFindMemoryTypeIndex(allocator, needed.memoryTypeBits, &memory_info, &type) == VK_SUCCESS;
+	needed.memoryTypeBits &= over_requirements.memoryTypeBits;
+	if (found && (needed.memoryTypeBits >> type & 1u) != 0) {
+		memory_info.pool = GetTexturePool(type); // So Windows is not asked for memory.
 	} else {
 		memory_info.flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT; // Blocks of that type would stay unused.
 	}
-	if (m_measure_size < size) {
-		// Enough for a texture of 4096 x 4096 with 16 bytes per block, so that it seldom has to grow.
-		constexpr uint64_t         Usual = 24ull << 20u;
-		const vk::BufferCreateInfo host_buffer {.size  = std::max(size, Usual), .usage = buffer_info.usage};
-		VmaAllocationCreateInfo    host_info {};
-		host_info.usage = VMA_MEMORY_USAGE_AUTO;
-		host_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
-		                  VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
-		vmaDestroyBuffer(allocator, m_measure_buffer, m_measure_memory);
-		vk::Buffer::CType created = VK_NULL_HANDLE;
-		m_measure_memory          = nullptr;
-		const auto result         = vmaCreateBuffer(
-            allocator, static_cast<const vk::BufferCreateInfo::NativeType*>(host_buffer), &host_info, &created,
-            &m_measure_memory, &m_measure_info);
-		m_measure_buffer = created;
-		m_measure_size   = result == VK_SUCCESS ? host_buffer.size : 0;
-	}
-	const auto              host   = m_measure_buffer;
-	VmaAllocation           memory = nullptr;
-	VmaAllocationInfo       allocated {};
-	std::optional<uint64_t> begin;
-	if (requirements.memoryTypeBits != 0 && m_measure_size >= size &&
-	    vmaAllocateMemory(allocator, &requirements, &memory_info, &memory, &allocated) == VK_SUCCESS) {
-		RequireVulkanSuccess(device.bindImageMemory(native, allocated.deviceMemory, allocated.offset),
-		                     "bind an image to measure");
+	// The host's side: what fills the levels, then what comes back of as many images as fit.
+	constexpr uint64_t      MaxReadBytes = 64ull << 20u;
+	const uint64_t          source       = Common::AlignUp(filled, 16);
+	VmaAllocationCreateInfo host_info {};
+	host_info.usage = VMA_MEMORY_USAGE_AUTO;
+	host_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT |
+	                  VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	buffer_info.size              = source + std::min(all, MaxReadBytes);
+	vk::Buffer::CType host        = VK_NULL_HANDLE;
+	VmaAllocation     host_memory = nullptr;
+	VmaAllocation     memory      = nullptr;
+	VmaAllocationInfo mapped {};
+	VmaAllocationInfo allocated {};
+	if (needed.memoryTypeBits != 0 &&
+	    vmaAllocateMemory(allocator, &needed, &memory_info, &memory, &allocated) == VK_SUCCESS &&
+	    vmaCreateBuffer(allocator, static_cast<const vk::BufferCreateInfo::NativeType*>(buffer_info),
+	                    &host_info, &host, &host_memory, &mapped) == VK_SUCCESS) {
 		RequireVulkanSuccess(device.bindBufferMemory(over, allocated.deviceMemory, allocated.offset),
 		                     "bind a buffer over an image");
-		std::vector<vk::BufferImageCopy> levels;
-		uint64_t                         filled = 0;
-		const auto                       block  = vk::blockExtent(info.format);
-		for (uint32_t level = first_level; level < info.mipLevels; level++) {
-			const vk::Extent3D extent {std::max(info.extent.width >> level, 1u),
-			                           std::max(info.extent.height >> level, 1u), 1u};
-			levels.push_back({.bufferOffset     = filled,
-			                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
-			                  .imageExtent      = extent});
-			filled += static_cast<uint64_t>((extent.width + block[0] - 1u) / block[0]) *
-			          ((extent.height + block[1] - 1u) / block[1]) * vk::blockSize(info.format);
-		}
-		EXIT_IF(filled > size);
-		std::memset(m_measure_info.pMappedData, 0xff, filled);
-		RequireVulkanSuccess(
-		    static_cast<vk::Result>(vmaFlushAllocation(allocator, m_measure_memory, 0, VK_WHOLE_SIZE)),
-		    "flush an image to measure");
-
+		std::memset(mapped.pMappedData, 0xff, source);
+		RequireVulkanSuccess(static_cast<vk::Result>(vmaFlushAllocation(allocator, host_memory, 0, source)),
+		                     "flush an image to measure");
 		const vk::CommandPoolCreateInfo pool_info {.flags = vk::CommandPoolCreateFlagBits::eTransient,
 		                                           .queueFamilyIndex = transfer_queue_family};
 		vk::CommandPool                 pool = nullptr;
@@ -662,97 +727,315 @@ std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo&
 		                                                  .commandBufferCount = 1};
 		vk::CommandBuffer                   command = nullptr;
 		RequireVulkanSuccess(device.allocateCommandBuffers(&command_info, &command), "allocate a command buffer");
-		const vk::CommandBufferBeginInfo begin_info {
-		    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
-		RequireVulkanSuccess(command.begin(&begin_info), "begin to measure an image");
-		constexpr auto          transfer = vk::PipelineStageFlagBits::eTransfer;
-		const vk::MemoryBarrier written {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-		                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead |
-		                                                  vk::AccessFlagBits::eTransferWrite};
-		const vk::ImageMemoryBarrier to_fill {
-		    .srcAccessMask       = vk::AccessFlagBits::eTransferWrite,
-		    .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
-		    .oldLayout           = vk::ImageLayout::eUndefined,
-		    .newLayout           = vk::ImageLayout::eTransferDstOptimal,
-		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-		    .image               = native,
-		    .subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, info.mipLevels, 0, 1}};
-		command.fillBuffer(over, 0, VK_WHOLE_SIZE, 0);
-		command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 1, &to_fill);
-		command.copyBufferToImage(host, native, vk::ImageLayout::eTransferDstOptimal,
-		                          static_cast<uint32_t>(levels.size()), levels.data());
-		command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 0, nullptr);
-		const vk::BufferCopy whole {.size = size};
-		command.copyBuffer(over, host, 1, &whole);
-		const vk::MemoryBarrier to_host {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
-		                                 .dstAccessMask = vk::AccessFlagBits::eHostRead};
-		command.pipelineBarrier(transfer, vk::PipelineStageFlagBits::eHost, {}, 1, &to_host, 0, nullptr, 0,
-		                        nullptr);
-		RequireVulkanSuccess(command.end(), "end measuring an image");
-		vk::Fence                   fence = nullptr;
-		const vk::FenceCreateInfo   fence_info {};
+		vk::Fence                 fence = nullptr;
+		const vk::FenceCreateInfo fence_info {};
 		RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &fence), "create a fence");
-		const vk::SubmitInfo submit {.commandBufferCount = 1, .pCommandBuffers = &command};
-		{
-			Common::LockGuard lock(ready_transfer_queue_mutex);
-			RequireVulkanSuccess(ready_transfer_queue.submit(1, &submit, fence), "measure an image");
+		for (size_t first = 0, last = 0; first < images.size(); first = last) {
+			const vk::CommandBufferBeginInfo begin_info {
+			    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+			RequireVulkanSuccess(command.begin(&begin_info), "begin to measure images");
+			constexpr auto          transfer = vk::PipelineStageFlagBits::eTransfer;
+			const vk::MemoryBarrier written {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+			                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead |
+			                                                  vk::AccessFlagBits::eTransferWrite};
+			uint64_t                read = source;
+			for (; last < images.size() && read + images[last].requirements.size <= buffer_info.size; last++) {
+				const auto& image = images[last];
+				RequireVulkanSuccess(
+				    device.bindImageMemory(image.image, allocated.deviceMemory, allocated.offset),
+				    "bind an image to measure");
+				const vk::ImageMemoryBarrier to_fill {
+				    .srcAccessMask       = vk::AccessFlagBits::eTransferWrite,
+				    .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
+				    .oldLayout           = vk::ImageLayout::eUndefined,
+				    .newLayout           = vk::ImageLayout::eTransferDstOptimal,
+				    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+				    .image               = image.image,
+				    .subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, image.kind[3], 0, 1}};
+				command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 0, nullptr);
+				command.fillBuffer(over, 0, image.requirements.size, 0);
+				command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 1, &to_fill);
+				command.copyBufferToImage(host, image.image, vk::ImageLayout::eTransferDstOptimal,
+				                          static_cast<uint32_t>(image.copies.size()), image.copies.data());
+				command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 0, nullptr);
+				const vk::BufferCopy whole {.dstOffset = read, .size = image.requirements.size};
+				command.copyBuffer(over, host, 1, &whole);
+				read += image.requirements.size;
+			}
+			const vk::MemoryBarrier to_host {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+			                                 .dstAccessMask = vk::AccessFlagBits::eHostRead};
+			command.pipelineBarrier(transfer, vk::PipelineStageFlagBits::eHost, {}, 1, &to_host, 0, nullptr, 0,
+			                        nullptr);
+			RequireVulkanSuccess(command.end(), "end measuring images");
+			const vk::SubmitInfo submit {.commandBufferCount = 1, .pCommandBuffers = &command};
+			{
+				Common::LockGuard lock(ready_transfer_queue_mutex);
+				RequireVulkanSuccess(ready_transfer_queue.submit(1, &submit, fence), "measure images");
+			}
+			RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for measured images");
+			RequireVulkanSuccess(device.resetFences(1, &fence), "reset a fence");
+			RequireVulkanSuccess(
+			    static_cast<vk::Result>(vmaInvalidateAllocation(allocator, host_memory, 0, VK_WHOLE_SIZE)),
+			    "read measured images");
+			const auto* bytes = static_cast<const uint8_t*>(mapped.pMappedData) + source;
+			for (size_t i = first; i < last; i++) {
+				const auto&     image = images[i];
+				const std::span words {reinterpret_cast<const uint64_t*>(bytes),
+				                       static_cast<size_t>(image.requirements.size / sizeof(uint64_t))};
+				const auto      used  = std::ranges::find_if(words, [](uint64_t word) { return word != 0; });
+				const uint64_t  begin = static_cast<uint64_t>(used - words.begin()) * sizeof(uint64_t);
+				levels[image.kind]    = LevelsFit(image.requirements, begin, image.bytes) ? begin : 0;
+				bytes += image.requirements.size;
+			}
+			RequireVulkanSuccess(device.resetCommandPool(pool, vk::CommandPoolResetFlags {}),
+			                     "reset a command pool");
 		}
-		RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for a measured image");
-		RequireVulkanSuccess(
-		    static_cast<vk::Result>(vmaInvalidateAllocation(allocator, m_measure_memory, 0, VK_WHOLE_SIZE)),
-		    "read a measured image");
-		const std::span bytes {static_cast<const uint8_t*>(m_measure_info.pMappedData), size};
-		const auto      first = static_cast<uint64_t>(
-            std::ranges::find_if(bytes, [](uint8_t byte) { return byte != 0; }) - bytes.begin());
-		// Taken places at the start of a block can end one byte before `first`, so there is room for two.
-		const bool fits = first % alignment == 0 && size - first >= filled &&
-		                  first + 2 * (size - first) <= MemoryBlockSize;
-		begin = fits ? first : 0;
 		device.destroyFence(fence, nullptr);
 		device.destroyCommandPool(pool, nullptr);
 	}
-	device.destroyBuffer(over, nullptr);
-	device.destroyImage(native, nullptr);
-	if (memory != nullptr) {
-		vmaFreeMemory(allocator, memory);
+	for (const auto& image: images) {
+		device.destroyImage(image.image, nullptr);
 	}
-	return begin;
+	device.destroyBuffer(over, nullptr);
+	vmaDestroyBuffer(allocator, host, host_memory);
+	vmaFreeMemory(allocator, memory);
+	measured_kinds += static_cast<uint32_t>(kinds.size());
+	measured_ns += static_cast<uint64_t>(
+	    std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count());
 }
 
-uint64_t GraphicContext::FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level) {
-	const std::array<uint32_t, 7> kind {static_cast<uint32_t>(info.format),
-	                                    info.extent.width,
-	                                    info.extent.height,
-	                                    info.mipLevels,
-	                                    static_cast<uint32_t>(info.usage),
-	                                    static_cast<uint32_t>(info.flags),
-	                                    first_level};
-	auto known = m_levels.find(kind);
-	if (known == m_levels.end()) [[unlikely]] {
-		const Common::LongFrames::Scope measuring(Common::LongFrames::Part::VideoMemory);
-		const auto                      start = std::chrono::steady_clock::now();
-		const auto                      begin = MeasureLevels(info, first_level);
-		measured_ns += static_cast<uint64_t>(
-		    std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count());
-		if (!begin) {
-			return 0;
-		}
-		known = m_levels.emplace(kind, *begin).first;
+std::optional<uint64_t> GraphicContext::FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level) {
+	const LevelKind kind {static_cast<uint32_t>(info.format), info.extent.width, info.extent.height,
+	                      info.mipLevels, static_cast<uint32_t>(info.usage), static_cast<uint32_t>(info.flags),
+	                      first_level};
+	if (const auto known = m_levels.find(kind); known != m_levels.end()) [[likely]] {
+		return known->second;
 	}
-	return known->second;
+	if (!m_measuring.valid()) {
+		// In a running game this can take seconds, as the card is busy.
+		m_measuring = std::async(std::launch::async, [this, kind, levels = m_levels]() mutable {
+			MeasureLevels({&kind, 1}, levels);
+			WriteLevels(levels, m_last_blocks);
+			return std::move(levels);
+		});
+	}
+	if (!m_levels_path.empty() &&
+	    m_measuring.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+		return {};
+	}
+	m_levels         = m_measuring.get();
+	const auto known = m_levels.find(kind);
+	return known != m_levels.end() ? std::optional(known->second) : std::nullopt;
+}
+
+// The file: a checksum of the rest, the version, the device with its driver, the shared blocks of the last run
+// (see LastBlocks), then every kind and where its levels begin.
+constexpr size_t LevelsHeader = 14;
+constexpr size_t LevelsRecord = std::tuple_size_v<GraphicContext::LevelKind> + 1;
+
+static std::array<uint32_t, LevelsHeader> DescribeDevice(const vk::PhysicalDeviceProperties& properties) {
+	constexpr uint32_t                 Version = 1;
+	std::array<uint32_t, LevelsHeader> words {0, 0, Version, properties.vendorID, properties.deviceID,
+	                                          properties.driverVersion};
+	std::memcpy(&words[6], properties.pipelineCacheUUID.data(), VK_UUID_SIZE);
+	return words;
+}
+
+static uint64_t LevelsChecksum(std::span<const uint32_t> words) {
+	return XXH3_64bits(words.data() + 2, words.size_bytes() - sizeof(uint64_t));
+}
+
+bool GraphicContext::ReadLevels(Levels& levels, LastBlocks& blocks) const {
+	std::ifstream     file(m_levels_path, std::ios::binary);
+	const std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+	std::vector<uint32_t> words(bytes.size() / sizeof(uint32_t));
+	if (bytes.size() % sizeof(uint32_t) != 0 || words.size() < LevelsHeader ||
+	    (words.size() - LevelsHeader) % LevelsRecord != 0) {
+		return false;
+	}
+	std::memcpy(words.data(), bytes.data(), bytes.size());
+	uint64_t checksum = 0;
+	std::memcpy(&checksum, words.data(), sizeof(checksum));
+	const auto expected = DescribeDevice(physical_device_properties);
+	if (checksum != LevelsChecksum(words) ||
+	    !std::equal(expected.begin() + 2, expected.begin() + 10, words.begin() + 2)) {
+		return false;
+	}
+	blocks = {words[10], words[11], words[12], words[13]};
+	if (blocks.texture_type >= physical_device_memory_properties.memoryTypeCount ||
+	    blocks.other_type >= physical_device_memory_properties.memoryTypeCount) {
+		return false;
+	}
+	// A wrong place would destroy other textures, so each has to suit what the driver says about its kind.
+	const auto max_size = physical_device_properties.limits.maxImageDimension2D;
+	for (size_t i = LevelsHeader; i < words.size(); i += LevelsRecord) {
+		LevelKind kind {};
+		std::copy_n(&words[i], kind.size(), kind.begin());
+		const auto info  = DescribeKind(kind);
+		const auto begin = words[i + kind.size()];
+		if (info.extent.width - 1u >= max_size || info.extent.height - 1u >= max_size ||
+		    info.mipLevels > 16 || kind[6] >= info.mipLevels ||
+		    GetImageFormatProperties(info.format, info.imageType, info.tiling, info.usage, info.flags,
+		                             nullptr) != vk::Result::eSuccess) {
+			return false;
+		}
+		const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &info};
+		if (begin != 0 && !LevelsFit(device.getImageMemoryRequirements(query).memoryRequirements, begin,
+		                             CopiesToLevels(info, kind[6]).second)) {
+			return false;
+		}
+		levels.emplace(kind, begin);
+	}
+	return true;
+}
+
+void GraphicContext::WriteLevels(const Levels& levels, const LastBlocks& blocks) const {
+	if (m_levels_path.empty()) {
+		return;
+	}
+	const auto            header = DescribeDevice(physical_device_properties);
+	std::vector<uint32_t> words(header.begin(), header.end());
+	words[10] = blocks.texture_type;
+	words[11] = blocks.textures;
+	words[12] = blocks.other_type;
+	words[13] = blocks.others;
+	for (const auto& [kind, begin]: levels) {
+		words.insert(words.end(), kind.begin(), kind.end());
+		words.push_back(static_cast<uint32_t>(begin));
+	}
+	const auto checksum = LevelsChecksum(words);
+	std::memcpy(words.data(), &checksum, sizeof(checksum));
+	auto temporary = m_levels_path;
+	temporary += ".tmp";
+	std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
+	file.write(reinterpret_cast<const char*>(words.data()),
+	           static_cast<std::streamsize>(words.size() * sizeof(uint32_t)));
+	file.close();
+	std::error_code error;
+	if (file) {
+		std::filesystem::rename(temporary, m_levels_path, error);
+	}
+	if (!file || error) {
+		LOGF("Could not write the places of texture levels\n");
+	}
+}
+
+void GraphicContext::PrepareTextures(const std::filesystem::path& path, std::span<const LevelKind> usual) {
+	EXIT_IF(allocator == nullptr);
+	if (m_measuring.valid()) {
+		m_measuring.wait();
+		m_measuring = {};
+	}
+	const auto start = std::chrono::steady_clock::now();
+	m_levels_path    = path;
+	m_levels.clear();
+	m_last_blocks = {};
+	if (!path.empty() && !ReadLevels(m_levels, m_last_blocks)) {
+		m_levels.clear();
+		m_last_blocks = {};
+	}
+	const auto read = m_levels.size();
+	ReserveBlocks(m_last_blocks); // First, as the images to measure take their memory from them.
+	const auto             reserved = std::chrono::steady_clock::now();
+	std::vector<LevelKind> missing;
+	std::ranges::copy_if(usual, std::back_inserter(missing),
+	                     [this](const auto& kind) { return !m_levels.contains(kind); });
+	if (OverlaysLevels() && !missing.empty()) {
+		MeasureLevels(missing, m_levels);
+		WriteLevels(m_levels, m_last_blocks);
+	}
+	const auto ms = [](auto time) { return std::chrono::duration<double, std::milli>(time).count(); };
+	Log::WriteToConsoleAndLog(
+	    fmt::format("Large textures: the places of levels of {} kinds were known, {} were found in {:.1f} ms; "
+	                "{} blocks of memory for textures and {} for others at the last end, reading that and "
+	                "allocating them ahead took {:.1f} ms\n",
+	                read, m_levels.size() - read, ms(std::chrono::steady_clock::now() - reserved),
+	                m_last_blocks.textures, m_last_blocks.others, ms(reserved - start)));
+}
+
+void GraphicContext::ReserveBlocks(const LastBlocks& last) {
+	static const bool enabled = !DisabledByEnvironment("KYTY_FIRST_BLOCKS");
+	const uint64_t    all     = uint64_t {last.textures} + last.others;
+	if (!enabled || !CanReportMemoryUsage() || all == 0) {
+		return;
+	}
+	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+	vmaGetHeapBudgets(allocator, budgets);
+	uint64_t size = 0, room = 0;
+	for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
+		const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
+		if ((properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && properties.size > size) {
+			size = properties.size;
+			room = budgets[heap].budget - std::min(budgets[heap].budget, budgets[heap].usage);
+		}
+	}
+	// The rest is for other programs, the driver, and what needs memory of its own.
+	const uint64_t    most     = room / 3 * 2 / MemoryBlockSize;
+	const uint64_t    textures = all > most ? last.textures * most / all : last.textures;
+	const uint64_t    others   = all > most ? last.others * most / all : last.others;
+	VmaPoolCreateInfo info {};
+	info.blockSize = MemoryBlockSize;
+	if (textures != 0 && m_texture_pools[last.texture_type] == nullptr) {
+		info.memoryTypeIndex = last.texture_type;
+		info.minBlockCount   = textures;
+		VmaPool pool         = nullptr;
+		if (vmaCreatePool(allocator, &info, &pool) == VK_SUCCESS) {
+			m_texture_pools[last.texture_type] = pool;
+		}
+	}
+	if (!IsDeviceLocal(last.other_type)) {
+		return;
+	}
+	std::scoped_lock lock(m_blocks_mutex);
+	info.memoryTypeIndex = last.other_type;
+	info.minBlockCount   = 1;
+	info.maxBlockCount   = 1;
+	while (m_blocks.size() < others) {
+		VmaPool pool = nullptr;
+		if (vmaCreatePool(allocator, &info, &pool) != VK_SUCCESS) {
+			break;
+		}
+		m_blocks.emplace_back(pool, last.other_type);
+	}
+	m_first_blocks = m_blocks.size();
+}
+
+void GraphicContext::SaveTextures() {
+	if (m_levels_path.empty()) {
+		return;
+	}
+	if (m_measuring.valid()) {
+		m_levels = m_measuring.get();
+	}
+	LastBlocks last {};
+	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
+		if (const auto pool = m_texture_pools[type].load(); pool != nullptr) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, pool, &statistics);
+			// Without those that stayed empty, or the number could only grow. An eighth is lost between textures.
+			const auto used = std::min<uint64_t>(
+			    statistics.blockCount, statistics.allocationBytes / 8 * 9 / MemoryBlockSize + 1);
+			if (used > last.textures) {
+				last.texture_type = type;
+				last.textures     = static_cast<uint32_t>(used);
+			}
+		}
+	}
+	{
+		std::scoped_lock lock(m_blocks_mutex);
+		for (const auto& [pool, type]: m_blocks) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, pool, &statistics);
+			last.others += statistics.allocationCount != 0 ? 1 : 0;
+			last.other_type = type;
+		}
+	}
+	WriteLevels(m_levels, last);
 }
 
 bool GraphicContext::CreateOverlaidImage(const vk::ImageCreateInfo& info, uint32_t first_level,
-                                         VulkanImage& image) {
-	if (info.arrayLayers != 1 || info.samples != vk::SampleCountFlagBits::e1 ||
-	    first_level >= info.mipLevels) {
-		return false;
-	}
-	const auto begin = FindLevels(info, first_level);
-	if (begin == 0) {
-		return false;
-	}
+                                         uint64_t begin, VulkanImage& image) {
 	vk::Image native = nullptr;
 	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
 		return false;
@@ -807,8 +1090,15 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
                                           VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
-	if (OverlaysLevels() && CreateOverlaidImage(info, first_level, image)) [[likely]] {
-		return true;
+	if (OverlaysLevels() && info.arrayLayers == 1 && info.samples == vk::SampleCountFlagBits::e1 &&
+	    first_level < info.mipLevels) [[likely]] {
+		const auto begin = FindLevels(info, first_level);
+		if (!begin) {
+			return false; // Not known yet. Until then, images of this kind get all levels.
+		}
+		if (*begin != 0 && CreateOverlaidImage(info, first_level, *begin, image)) [[likely]] {
+			return true;
+		}
 	}
 	info.flags |=
 	    vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency;

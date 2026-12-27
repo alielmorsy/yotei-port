@@ -14,6 +14,7 @@
 #include <format>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <fmt/format.h>
 #include <xxhash.h>
@@ -765,6 +766,44 @@ bool Supported(GraphicContext& graphics, const ImageInfo& info) {
 	       info.extent.height <= limits.maxExtent.height &&
 	       info.extent.depth <= limits.maxExtent.depth &&
 	       (info.IsVolume() || info.resources.layers <= limits.maxArrayLayers);
+}
+
+std::vector<GraphicContext::LevelKind> UsualLargeTextures(GraphicContext& graphics) {
+	using Guest = Prospero::BufferFormat;
+	constexpr std::pair<Guest, vk::Format> formats[] {{Guest::kBc1UNorm, vk::Format::eBc1RgbaUnormBlock},
+	                                                  {Guest::kBc1Srgb, vk::Format::eBc1RgbaSrgbBlock},
+	                                                  {Guest::kBc3UNorm, vk::Format::eBc3UnormBlock},
+	                                                  {Guest::kBc3Srgb, vk::Format::eBc3SrgbBlock},
+	                                                  {Guest::kBc4UNorm, vk::Format::eBc4UnormBlock},
+	                                                  {Guest::kBc4SNorm, vk::Format::eBc4SnormBlock},
+	                                                  {Guest::kBc5UNorm, vk::Format::eBc5UnormBlock},
+	                                                  {Guest::kBc5SNorm, vk::Format::eBc5SnormBlock},
+	                                                  {Guest::kBc6UFloat, vk::Format::eBc6HUfloatBlock},
+	                                                  {Guest::kBc6SFloat, vk::Format::eBc6HSfloatBlock},
+	                                                  {Guest::kBc7UNorm, vk::Format::eBc7UnormBlock},
+	                                                  {Guest::kBc7Srgb, vk::Format::eBc7SrgbBlock}};
+	constexpr vk::Extent2D sizes[] {{2048, 2048}, {4096, 4096}, {1024, 2048},
+	                                {2048, 1024}, {512, 2048},  {2048, 512}};
+	std::vector<GraphicContext::LevelKind> kinds;
+	ImageInfo                              info;
+	info.tile_mode = Prospero::TileMode::kStandard64KB;
+	for (const auto& [guest, format]: formats) {
+		for (const auto size: sizes) {
+			info.guest_format     = guest;
+			info.pixel_format     = format;
+			info.extent           = vk::Extent3D {size.width, size.height, 1};
+			info.resources.levels = static_cast<uint32_t>(std::bit_width(std::max(size.width, size.height)));
+			const auto first = FirstLoadedLevel(graphics, info);
+			if (first == 0 || !Supported(graphics, info)) {
+				continue;
+			}
+			const auto usage = ImageUsageFlags(graphics, info);
+			kinds.push_back({static_cast<uint32_t>(format), size.width, size.height, info.resources.levels,
+			                 static_cast<uint32_t>(usage),
+			                 static_cast<uint32_t>(ImageCreateFlags(graphics, info, usage)), first});
+		}
+	}
+	return kinds;
 }
 
 Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {

@@ -586,6 +586,12 @@ std::filesystem::path ShaderListPath() {
 	       fmt::format("{}.v{}.shaderlist", title_id, kShaderListVersion);
 }
 
+std::filesystem::path TextureLevelsPath() {
+	const auto title_id = PipelineCacheTitleId();
+	return title_id.empty() ? std::filesystem::path {}
+	                        : std::filesystem::path("_PipelineCache") / (title_id + ".levels");
+}
+
 bool GraphicsPipelineKey::operator==(const GraphicsPipelineKey& other) const {
 	return std::memcmp(this, &other, sizeof(*this)) == 0;
 }

@@ -17763,6 +17763,7 @@ public:
     }
     auto &cache = context.GetTextureCache();
     constexpr uint64_t size = 0x200000;
+    m_runtime_context.target_blocks = false; // Where they are, nothing has to be kept.
     cache.UnmapMemory(base, 2 * size);
     std::memset(memory, 0x33, size);
     std::memset(memory + size, 0x5a, size);
@@ -17781,6 +17782,7 @@ public:
     (void)cache.FindTexture(first, first_desc);
     const auto native = cache.GetImage(first).backing.image;
     if (!cache.GetImage(first).backing.own_memory) {
+      m_runtime_context.target_blocks = true;
       cache.UnmapMemory(base, 2 * size);
       std::printf("[gpu]     %-32s skipped: the driver wants no memory of its own for it\n", name);
       return;
@@ -17806,6 +17808,7 @@ public:
     (void)cache.FindTexture(second, second_desc);
     Require(name, "own contents", ReadCachedTexel(name, context, second).front() == 0x5a5a5a5au,
             "an image that got a kept native one does not hold its memory");
+    m_runtime_context.target_blocks = true;
     context.GetCommandScheduler().Finish();
     cache.UnmapMemory(base, 2 * size);
     std::printf("[gpu]     %-32s ok\n", name);
@@ -17991,6 +17994,92 @@ public:
     cache.GetImage(table).heap_refs--;
     TextureCacheTestAccess::SetMaxKeptBytes(cache, 512ull << 20u);
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // What is found out about large textures stays in a file, and nothing odd is taken from it.
+  void CheckTextureLevelsFile() {
+    constexpr const char *name = "TextureLevelsFile";
+    EnsureRuntimeContext();
+    auto &graphics = m_runtime_context;
+    if (!graphics.OverlaysLevels()) {
+      std::printf("[host]    %-32s skipped: not this device, or turned off\n", name);
+      return;
+    }
+    const auto previous = std::exchange(graphics.skipped_texture_levels, 1u);
+    const auto usual = ImageOps::UsualLargeTextures(graphics);
+    Require(name, "usual kinds", usual.size() >= 3, "the device has none of the usual textures");
+    const std::span kinds(usual.data(), 2);
+    const auto path = std::filesystem::temp_directory_path() / "kyty_texture_levels_test.levels";
+    std::filesystem::remove(path);
+    const auto measured = [&] {
+      const auto before = graphics.measured_kinds.load();
+      graphics.PrepareTextures(path, kinds);
+      return graphics.measured_kinds - before;
+    };
+    const auto load = [&] {
+      std::ifstream file(path, std::ios::binary);
+      return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+    };
+    const auto store = [&](const std::string &bytes) {
+      std::ofstream(path, std::ios::binary | std::ios::trunc).write(bytes.data(), bytes.size());
+    };
+    Require(name, "first start", measured() == 2, "the kinds were not measured without a file");
+    const auto good = load();
+    Require(name, "second start", !good.empty() && measured() == 0 && load() == good,
+            "known kinds were measured again");
+    auto bad = good;
+    bad.back() ^= 1;
+    store(bad);
+    Require(name, "wrong byte", measured() == 2 && load() == good, "a damaged file was used");
+    store(good.substr(0, good.size() - 4));
+    Require(name, "truncated", measured() == 2 && load() == good, "a truncated file was used");
+    store(good + "abcd");
+    Require(name, "too long", measured() == 2 && load() == good, "a file with more behind it was used");
+    // A place that no image can have, with a checksum that is right.
+    bad = good;
+    uint32_t begin = 0;
+    std::memcpy(&begin, &bad[bad.size() - 4], 4);
+    Require(name, "place", begin != 0, "the levels of a usual texture have no place");
+    begin += 1;
+    std::memcpy(&bad[bad.size() - 4], &begin, 4);
+    const uint64_t checksum = XXH3_64bits(bad.data() + 8, bad.size() - 8);
+    std::memcpy(bad.data(), &checksum, 8);
+    store(bad);
+    Require(name, "wrong place", measured() == 2 && load() == good, "a wrong place was used");
+    auto &driver = graphics.physical_device_properties.driverVersion;
+    driver ^= 1;
+    Require(name, "other driver", measured() == 2 && load() != good,
+            "places that another driver chose were used");
+    driver ^= 1;
+    Require(name, "driver again", measured() == 2 && load() == good, "the places did not come back");
+
+    // A kind nobody knows yet: no wait, and the place later.
+    const auto &kind = usual[2];
+    vk::ImageCreateInfo create{};
+    create.flags = static_cast<vk::ImageCreateFlags>(kind[5]);
+    create.imageType = vk::ImageType::e2D;
+    create.format = static_cast<vk::Format>(kind[0]);
+    create.extent = vk::Extent3D{kind[1], kind[2], 1};
+    create.mipLevels = kind[3];
+    create.arrayLayers = 1;
+    create.usage = static_cast<vk::ImageUsageFlags>(kind[4]);
+    VulkanImage image;
+    const bool at_once = graphics.CreateImageFromLevel(create, kind[6], image);
+    Require(name, "new kind", !at_once && image.image == nullptr, "a new kind was not left to the caller");
+    bool made = false;
+    for (int i = 0; i < 1000 && !made; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      made = graphics.CreateImageFromLevel(create, kind[6], image);
+    }
+    Require(name, "new kind later", made && image.first_level == kind[6] && load().size() > good.size(),
+            "the place of a new kind was not found or not kept");
+    graphics.DeleteImage(image);
+    graphics.SaveTextures();
+    Require(name, "after a run", measured() == 0, "the file of a whole run was not used");
+    graphics.PrepareTextures({}, {});
+    std::filesystem::remove(path);
+    graphics.skipped_texture_levels = previous;
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The finest level of a large compressed texture gets no memory, and samples read the next one.
@@ -70114,6 +70203,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
     vulkan.CheckImageFlips();
+    vulkan.CheckTextureLevelsFile();
     for (const bool overlaid : {false, true}) vulkan.CheckSkippedTextureLevels(overlaid);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();

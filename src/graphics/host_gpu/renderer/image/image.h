@@ -282,6 +282,8 @@ void                                 Validate(const ImageInfo& info);
 [[nodiscard]] bool                   Supported(GraphicContext& graphics, const ImageInfo& info);
 // The finest level that an Image of this kind gets memory for.
 [[nodiscard]] uint32_t               FirstLoadedLevel(const GraphicContext& graphics, const ImageInfo& info);
+// Kinds of large textures that a game is likely to have, if some of their levels get no memory.
+[[nodiscard]] std::vector<GraphicContext::LevelKind> UsualLargeTextures(GraphicContext& graphics);
 [[nodiscard]] Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element);
 
 } // namespace ImageOps

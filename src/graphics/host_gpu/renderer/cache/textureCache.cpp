@@ -362,11 +362,13 @@ void TextureCache::PrintCreatedTextures() {
 	    "over other textures, {} sparse as few were idle), {:.1f} ms together, {:.1f} ms at most, {} took "
 	    "the image of an idle one; other compressed textures: {} new, {:.1f} ms together, {:.1f} ms at "
 	    "most; their blocks of memory: {} of {} MB in use; blocks for buffers and small images: {} of {} MB in "
-	    "use; finding the places of levels took {:.1f} ms; {} pieces of memory were allocated for everything together\n",
+	    "use; finding the places of levels of {} kinds took {:.1f} ms; {} pieces of memory were allocated for everything together\n",
 	    m_created_partial.count, m_graphics.overlaid_images.load(), m_few_idle, ms(m_created_partial.time),
 	    ms(m_created_partial.longest), m_taken_textures, m_created_whole.count, ms(m_created_whole.time),
 	    ms(m_created_whole.longest), mb(used), mb(blocks), mb(other_used), mb(other_blocks),
-	    m_graphics.measured_ns.load() / 1e6, m_graphics.memories_made.load()));
+	    m_graphics.measured_kinds.load(), m_graphics.measured_ns.load() / 1e6,
+	    m_graphics.memories_made.load()));
+	m_graphics.SaveTextures(); // Here, as the lock keeps the GPU thread from creating more.
 }
 
 ImageId TextureCache::ReuseImage(const ImageInfo& info) {

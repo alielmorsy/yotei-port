@@ -10,6 +10,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
@@ -1197,6 +1198,7 @@ void WindowContext::CreateVulkan() {
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");
 	}
+	graphic_ctx.PrepareTextures(TextureLevelsPath(), ImageOps::UsualLargeTextures(graphic_ctx));
 
 	const auto shader_store = ShaderStorePath();
 	const auto shader_list  = ShaderListPath();
