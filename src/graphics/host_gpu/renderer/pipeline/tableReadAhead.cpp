@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include <algorithm>
 #include <bitset>
@@ -561,6 +562,8 @@ void TableReadAhead::Note(uint64_t key, Why why) {
 }
 
 void TableReadAhead::CountUnserved(const ResourcePlan& plan, uint64_t shader_base, Why why) {
+	// Only the log empties these.
+	if (!PerfDiag::g_enabled && !m_check) return;
 	auto& shader           = m_unserved[shader_base];
 	shader.base            = shader_base;
 	shader.hash            = plan.shader_hash;
