@@ -18,6 +18,9 @@ inline constexpr uint64_t SHADING_CHANGE     = 0x7b7968e13e2ac77f;
 inline constexpr uint64_t PREPARE_REACTIVITY = 0x76540e9e1249b53f;
 inline constexpr uint64_t LUMA_INSTABILITY   = 0x5acd6dff30aed170;
 inline constexpr uint64_t ACCUMULATE         = 0x287e3361f0763e54;
+// The one of version 2.002, whose bindings are the same. The passes for inputs, shading change and luma
+// instability did not change; the other two did, and still run there, which only costs their time.
+inline constexpr uint64_t ACCUMULATE_2_002 = 0xe2e65237da8e78dd;
 
 // The start of cbFSR3Upscaler (ffx_fsr3upscaler_callbacks_hlsl.h).
 struct Constants {

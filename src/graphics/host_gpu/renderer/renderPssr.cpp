@@ -509,7 +509,8 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 		case Fsr3::SHADING_CHANGE:
 		case Fsr3::PREPARE_REACTIVITY:
 		case Fsr3::LUMA_INSTABILITY: break;
-		case Fsr3::ACCUMULATE: {
+		case Fsr3::ACCUMULATE:
+		case Fsr3::ACCUMULATE_2_002: {
 			auto request = std::exchange(m_fsr3_request, std::nullopt);
 			// Both passes read the color image, so their bindings are in the expected order.
 			if (request && std::equal(request->input, request->input + 8, image(6))) {

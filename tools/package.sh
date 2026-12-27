@@ -33,6 +33,9 @@ done
 if find "$out" \( -iname 'nvngx*' -o -name '*.shaderlist' -o -name '*.shaders' -o -name 'eboot.bin' -o -name '*.pdb' -o -name '_*' \) | grep .; then echo "must not be in the package"; exit 1; fi
 if [ -n "${USERNAME:-}" ] && grep -rlaF -- "$USERNAME" "$out" | grep .; then echo "the files above name this PC's user"; exit 1; fi
 
+# Empty, for the shader list and caches that the player makes or brings along. An update of the launcher leaves it alone.
+mkdir "$out/_PipelineCache"
+
 # The launcher looks for exactly this name in the release with the tag v<version>.
 version="$(sed -nE 's/^project\(.* VERSION ([0-9]+\.[0-9]+\.[0-9]+)\)$/\1/p' "$repo/CMakeLists.txt")"
 [ -n "$version" ] || { echo "no version x.y.z in CMakeLists.txt"; exit 1; }

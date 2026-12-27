@@ -6,7 +6,7 @@
 Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
 > [!IMPORTANT]
-> Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 01.512.000).
+> Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 01.512.000). The launcher also knows version 02.002.000, which is hardly tested yet.
 
 ## Status
 
