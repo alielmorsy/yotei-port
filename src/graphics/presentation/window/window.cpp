@@ -902,6 +902,7 @@ void WindowRun() {
 		generator->Print();
 	}
 	g_window->render_context->PrintTrims();
+	g_window->render_context->GetTextureCache().PrintCreatedTextures();
 	Common::LongFrames::PrintSummary();
 	GuestMarkers::Print();
 	GuestQueryStats::Print();

@@ -49,7 +49,9 @@ struct ImageBinding {
 
 class Image final {
 public:
-	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info);
+	// native: an image that fits info already, instead of a new one. Its older uses stay in its state.
+	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
+	      VulkanImage native = {});
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 

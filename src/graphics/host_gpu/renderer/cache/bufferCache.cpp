@@ -186,14 +186,28 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 void BufferCache::DeleteBuffer(BufferId id) {
 	Unregister(id);
 	if (m_scheduler.Active()) {
-		m_scheduler.DeferOperation([this, id] {
-			WaitGuestTransfers();
-			m_slot_buffers.erase(id);
-		});
+		m_scheduler.DeferOperation([this, id] { RetireBuffer(id); });
 	} else {
-		WaitGuestTransfers();
-		m_slot_buffers.erase(id);
+		RetireBuffer(id);
 	}
+}
+
+void BufferCache::RetireBuffer(BufferId id) {
+	m_retired_buffers.push_back(id);
+	FreeRetiredBuffers();
+}
+
+void BufferCache::FreeRetiredBuffers() {
+	std::erase_if(m_retired_buffers, [&](BufferId id) {
+		const auto* buffer = &m_slot_buffers[id];
+		if (std::ranges::any_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+			    return transfer.busy && transfer.source == buffer && !HasLanded(transfer);
+		    })) {
+			return false;
+		}
+		m_slot_buffers.erase(id);
+		return true;
+	});
 }
 
 void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
@@ -586,9 +600,10 @@ BufferCache::GuestTransfer* BufferCache::RecordGuestTransfer(const Buffer& buffe
 		RequireVulkanSuccess(m_graphics.device.createFence(&fence_info, nullptr, &slot->own_fence),
 		                     "create guest readback fence");
 	}
-	slot->start = start;
-	slot->size  = size;
-	slot->tick  = write_tick;
+	slot->source = &buffer;
+	slot->start  = start;
+	slot->size   = size;
+	slot->tick   = write_tick;
 	// The span may hold older writes of the compute queue, which later ticks do not wait for.
 	slot->compute_tick = PendingComputeTick(start, size);
 	slot->first = slot->ranges.front().first;
@@ -643,6 +658,10 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 		}
 	}
 	transfer.busy = false;
+	if (!m_retired_buffers.empty()) [[unlikely]] {
+		const CommandRecorder::FinishedWork finished; // Their ticks were when they were retired.
+		FreeRetiredBuffers();
+	}
 	RangeSet   rewritten;
 	const auto add = [&rewritten](uint64_t begin, uint64_t end) { rewritten.Add(begin, end - begin); };
 	m_unstamped_writes.ForEachInRange(transfer.start, transfer.size, add);
@@ -808,8 +827,7 @@ void BufferCache::PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t 
 
 void BufferCache::WaitGuestTransfers() {
 	for (const auto& transfer: m_guest_transfers) {
-		// The writes a transfer waits for precede its buffer's deletion, so a transfer that still
-		// waits reads another buffer.
+		// One whose tick was never submitted would not land.
 		if (transfer.busy && m_scheduler.IsFree(transfer.tick)) {
 			WaitLanded(transfer);
 		}
@@ -2353,8 +2371,7 @@ void BufferCache::RunGarbageCollector() {
 		UnmarkGpuModified(buffer.CpuAddress(), buffer.Size());
 		m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 		Unregister(id);
-		WaitGuestTransfers();
-		m_slot_buffers.erase(id);
+		RetireBuffer(id);
 	}
 }
 

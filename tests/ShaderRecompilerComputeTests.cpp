@@ -552,6 +552,15 @@ struct TextureCacheTestAccess {
 
   static uint64_t KeptBytes(const TextureCache &cache) { return cache.m_kept_bytes; }
 
+  static VulkanImage TakeIdleTexture(TextureCache &cache, const ImageInfo &info) {
+    std::lock_guard lock(cache.m_lock);
+    return cache.TakeIdleTexture(info);
+  }
+
+  static void SetLastAccess(TextureCache &cache, ImageId id, uint64_t tick) {
+    cache.m_slot_images[id].tick_accessed_last = tick;
+  }
+
   static bool IsBufferModified(TextureCache &cache, ImageId id) {
     return cache.m_slot_images[id].IsBufferModified();
   }
@@ -17791,7 +17800,7 @@ public:
   void CheckSkippedTextureLevels() {
     constexpr const char *name = "SkippedTextureLevels";
     constexpr uintptr_t base = 0x0000000206000000ull;
-    constexpr uint64_t allocation_size = 0xc00000;
+    constexpr uint64_t allocation_size = 0x1800000;
     EnsureRuntimeContext();
     if (!m_sparse_images) {
       std::printf("[host]    %-32s skipped: no sparse images\n", name);
@@ -17935,6 +17944,51 @@ public:
               "a sample made the full texture again without level 0");
       (void)check("small texture", sampled_only, describe(0x400000, 1024, 0, 11), 0, 0);
       (void)check("one level", sampled_only, describe(0x500000, 2048, 0, 1), 0, 0);
+
+      // Once enough textures are idle, a new one gets the native image of an idle one of its kind. All
+      // levels of these three have one red.
+      const auto plain = [&](uint64_t offset, uint32_t level) {
+        const auto value = describe(offset, 2048, 0, 12);
+        std::fill_n(reinterpret_cast<uint64_t *>(static_cast<uint8_t *>(mapped) + offset), 0x2c0000 / 8,
+                    static_cast<uint64_t>(red(level)) << 11u);
+        return value;
+      };
+      const auto idle_value = plain(0xc00000, 4);
+      const auto idle = check("texture that gets idle", sampled_only, idle_value, 1, 4);
+      const auto native = cache.GetImage(idle).backing.image;
+      const auto idle_info = cache.GetImage(idle).info;
+      TextureCacheTestAccess::SetMaxKeptBytes(cache, 512ull << 20u);
+      TextureCacheTestAccess::ConfigureGarbageCollection(cache, std::array{idle}, 1000, 0);
+      cache.RunGarbageCollector();
+      Require(name, "idle texture", TextureCacheTestAccess::KeptBytes(cache) != 0 &&
+                  TextureCacheTestAccess::Contains(cache, idle),
+              "an idle texture was not kept");
+      const auto other = check("while few are idle", sampled_only, plain(0x1000000, 6), 1, 6);
+      Require(name, "while few are idle", cache.GetImage(other).backing.image != native &&
+                  TextureCacheTestAccess::Contains(cache, idle),
+              "a texture lost its image though few were idle");
+      TextureCacheTestAccess::SetMaxKeptBytes(cache, 1);
+      const auto other_info = cache.GetImage(other).info;
+      const auto takes = [&](const ImageInfo &info) {
+        return TextureCacheTestAccess::TakeIdleTexture(cache, info).image != nullptr;
+      };
+      TextureCacheTestAccess::HeapRefs(cache, idle)++;
+      Require(name, "image of a table", !takes(other_info), "a table lost the image it selects");
+      TextureCacheTestAccess::HeapRefs(cache, idle)--;
+      TextureCacheTestAccess::SetLastAccess(cache, idle, TextureCacheTestAccess::GcTick(cache));
+      Require(name, "image found in this frame", !takes(other_info),
+              "a texture lost its image after a lookup of this frame");
+      TextureCacheTestAccess::SetLastAccess(cache, idle, 0);
+      Require(name, "image over the same memory", !takes(idle_info),
+              "a texture got the image of one that it overlaps");
+      const auto taker_value = plain(0x1400000, 8);
+      const auto taker = check("takes an idle image", sampled_only, taker_value, 1, 8);
+      Require(name, "takes an idle image", cache.GetImage(taker).backing.image == native &&
+                  !TextureCacheTestAccess::Contains(cache, idle) &&
+                  TextureCacheTestAccess::KeptBytes(cache) == 0,
+              "a new texture did not take over the idle one of its kind");
+      (void)check("back without its image", sampled_only, idle_value, 1, 4);
+      (void)check("taken image again", sampled_only, taker_value, 1, 8);
 
       // A bind that is not done yet holds back what is submitted after it.
       const auto &bound = m_runtime_context.texture_bind_semaphore;

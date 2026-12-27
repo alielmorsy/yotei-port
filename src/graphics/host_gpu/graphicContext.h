@@ -189,6 +189,9 @@ struct GraphicContext {
 	[[nodiscard]] bool     CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
 	                                            VulkanImage& image);
 	void                   DeleteImage(VulkanImage& image);
+	// Likewise views the GPU is done with, before what is deleted after them. The driver lets nobody
+	// destroy one while it frees memory, for tens of milliseconds.
+	void                   DeleteViews(std::vector<vk::ImageView> views);
 	// Destroys a buffer the GPU is done with, as DeleteImage does. The driver takes long to free memory,
 	// so another thread does it, and the caller waits only while too much is left to free.
 	// KYTY_FREE_THREAD=0: the caller waits for it every time.
@@ -232,6 +235,7 @@ private:
 		uint64_t      bind       = 0; // See VulkanImage::bind.
 		uint64_t      size       = 0;
 		uint64_t      device     = 0; // Bytes of the card that it surely gives back.
+		std::vector<vk::ImageView> views {};
 	};
 	void Free(Freed freed);
 	void FreeThread(const std::stop_token& stop);
@@ -266,8 +270,10 @@ struct VulkanImageState {
 };
 
 struct VulkanImage {
-	VulkanImage() = default;
-	KYTY_CLASS_NO_COPY(VulkanImage);
+	// A move leaves the handles in its source, so take one with std::exchange(image, {}).
+	VulkanImage()                         = default;
+	VulkanImage(VulkanImage&&)            = default;
+	VulkanImage& operator=(VulkanImage&&) = default;
 
 	vk::Format                    format      = vk::Format::eUndefined;
 	vk::ImageType                 image_type  = vk::ImageType::e2D;

@@ -119,6 +119,9 @@ public:
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
 
+	// At the end of a session.
+	void PrintCreatedTextures();
+
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
 	// Marks the HTile slices that lie wholly inside the range as cleared, or as no longer cleared if
@@ -327,6 +330,11 @@ private:
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
 	// A retired image with info's guest range and native layout, zeroed as new memory is, or none.
 	[[nodiscard]] ImageId     ReuseImage(const ImageInfo& info);
+	// Whether the image is what Image would create for info.
+	[[nodiscard]] bool        HasNativeLayout(const VulkanImage& image, const ImageInfo& info) const;
+	// Frees the idle texture that no frame used for the longest time among those whose native image fits
+	// info, and returns that image, or none. The GPU may still read it.
+	[[nodiscard]] VulkanImage TakeIdleTexture(const ImageInfo& info);
 	// Drops an image whose contents moved to its replacement, but keeps it and its stencil planes a
 	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
 	void                      RetireImage(ImageId id);
@@ -342,6 +350,7 @@ private:
 	void                      KeepTexture(ImageId id, Image& image);
 	void                      ParkImage(Image& image);
 	void                      UnparkImage(ImageId id, Image& image);
+	[[nodiscard]] uint64_t    KeptLimit() const noexcept;
 	void                      TrimKeptTextures();
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -439,6 +448,14 @@ private:
 	uint64_t m_kept_bytes = 0, m_max_kept_bytes = 512ull << 20u;
 	uint64_t m_kept_cut   = 0; // How far a full card has lowered the limit, at most by half.
 	uint64_t m_lru_uses = 0, m_lru_moves = 0; // Since the last statistics.
+	// Of the whole session: block textures that got a new native image, and how long that took.
+	struct Created {
+		uint64_t                 count = 0;
+		std::chrono::nanoseconds time {}, longest {};
+	};
+	Created  m_created_partial, m_created_whole; // Without their finest levels, and with them.
+	uint64_t m_taken_textures = 0; // Got the image of an idle one.
+	uint64_t m_few_idle       = 0; // Got a new one as too few were idle.
 	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
 	uint32_t                                          m_reused_images = 0; // Since the last print.
 	std::unordered_set<ImageId>                       m_download_images;

@@ -775,7 +775,8 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 
 } // namespace ImageOps
 
-Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info)
+Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
+             VulkanImage native)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -809,8 +810,10 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	}
 
 	const auto first_level = ImageOps::FirstLoadedLevel(graphics, info);
-	if ((first_level == 0 || !graphics.CreateImageFromLevel(create, first_level, backing)) &&
-	    !graphics.CreateImage(create, backing, info.IsBlock())) {
+	if (native.image != nullptr) {
+		backing = std::move(native);
+	} else if ((first_level == 0 || !graphics.CreateImageFromLevel(create, first_level, backing)) &&
+	           !graphics.CreateImage(create, backing, info.IsBlock())) {
 		EXIT("failed to create image: extent=%ux%ux%u format=%d layers=%u levels=%u\n",
 		     create.extent.width, create.extent.height, create.extent.depth,
 		     static_cast<int>(create.format), create.arrayLayers, create.mipLevels);
@@ -844,8 +847,10 @@ uint64_t Image::HashGuestEdges() const {
 
 Image::~Image() {
 	KYTY_PROFILER_FUNCTION();
-	for (const auto& cached: views) {
-		m_graphics.device.destroyImageView(cached.view, nullptr);
+	if (!views.empty()) {
+		std::vector<vk::ImageView> native;
+		std::ranges::transform(views, std::back_inserter(native), &CachedImageView::view);
+		m_graphics.DeleteViews(std::move(native));
 	}
 	if (backing.image != nullptr) {
 		m_graphics.DeleteImage(backing);

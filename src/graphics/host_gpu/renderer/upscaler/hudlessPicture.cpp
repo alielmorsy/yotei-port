@@ -182,9 +182,9 @@ const Dlss::Resource* HudlessPicture::Finish(CommandScheduler&     scheduler,
 	}
 	m_ticks[index] = scheduler.CurrentTick();
 
-	const auto device = m_graphics->device;
-	const auto view   = CreateView(device, vk::Image(finished.image), static_cast<vk::Format>(finished.format));
-	scheduler.DeferOperation([device, view] { device.destroyImageView(view, nullptr); });
+	const auto view = CreateView(m_graphics->device, vk::Image(finished.image),
+	                             static_cast<vk::Format>(finished.format));
+	scheduler.DeferOperation([graphics = m_graphics, view] { graphics->DeleteViews({view}); });
 	auto& buffer = scheduler.Current();
 	buffer.EndRendering();
 	const auto command = buffer.Handle();

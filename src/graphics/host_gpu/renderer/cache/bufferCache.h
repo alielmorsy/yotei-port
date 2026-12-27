@@ -320,6 +320,10 @@ private:
 	template <bool insert>
 	void ChangeRegister(BufferId id);
 	void DeleteBuffer(BufferId id);
+	// Destroys an unregistered buffer whose last tick is done, once no guest transfer reads it. Waiting for
+	// one here held up the GPU thread for 100 ms and more, as it can land late.
+	void RetireBuffer(BufferId id);
+	void FreeRetiredBuffers();
 	void               RecordGpuClose(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
@@ -367,6 +371,7 @@ private:
 		vk::Fence                   fence   = nullptr; // Its batch's first slot's own one.
 		bool                        busy    = false; // Until its bytes are published.
 		uint32_t                    waiters = 0; // Threads that still use the fence.
+		const Buffer*               source  = nullptr; // Lives while the copy runs: see RetireBuffer.
 		uint64_t                    start   = 0; // The window it reads.
 		uint64_t                    size    = 0;
 		uint64_t                    first   = 0; // Guest address of staging's first byte.
@@ -405,7 +410,7 @@ private:
 	// Publishes the pages of a finished transfer that the GPU did not write meanwhile. Transfers can
 	// finish in any order: pages written or published since this one was submitted are left alone.
 	void FinishGuestTransfer(GuestTransfer& transfer);
-	// Buffers must outlive the transfers reading them.
+	// For the end, when nothing may be in flight.
 	void WaitGuestTransfers();
 	// Whether the transfer's copy has landed, and any thread's wait for it.
 	[[nodiscard]] bool HasLanded(const GuestTransfer& transfer) const;
@@ -457,6 +462,7 @@ private:
 	vk::Fence                                         m_transfer_fence   = nullptr;
 	std::array<GuestTransfer, 32>                     m_guest_transfers;
 	std::unique_ptr<TransferSubmits>                  m_transfer_submits; // Null: see Create.
+	std::vector<BufferId>                             m_retired_buffers;  // Not yet destroyed.
 	HotPages                                          m_hot_pages;
 	std::deque<GuestTransfer*>                        m_hot_transfers;
 	uint64_t                                          m_hot_tick  = 0; // Limit of the last start.

@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstdlib>
 #include <utility>
@@ -393,6 +394,8 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	                             nullptr) != vk::Result::eSuccess) {
 		return false;
 	}
+	// NVIDIA's driver already sleeps while it creates the image, for 10 ms and more in a running game.
+	const Common::LongFrames::Scope binding(Common::LongFrames::Part::SparseBind);
 	vk::Image native = nullptr;
 	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
 		return false;
@@ -455,7 +458,6 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	                              .imageBindCount       = level_binds.bindCount != 0 ? 1u : 0u,
 	                              .pImageBinds          = &level_binds};
 	const bool ready = ready_transfer_queue != nullptr; // Its copies never wait for the GPU.
-	const Common::LongFrames::Scope binding(Common::LongFrames::Part::SparseBind);
 	if (!ready) {
 		CommandRecorder::SyncQueue();
 	}
@@ -525,6 +527,13 @@ void GraphicContext::DeleteBuffer(vk::Buffer buffer, VmaAllocation allocation) {
 	Free({.buffer = buffer, .allocation = allocation});
 }
 
+void GraphicContext::DeleteViews(std::vector<vk::ImageView> views) {
+	EXIT_IF(allocator == nullptr);
+
+	CommandRecorder::DrainBeforeDestroy();
+	Free({.views = std::move(views)});
+}
+
 void GraphicContext::Free(Freed freed) {
 	// What is left to free still takes room on the card, and one frame can delete a whole scene.
 	constexpr uint64_t MaxFreeingBytes = 128ull << 20u;
@@ -544,11 +553,12 @@ void GraphicContext::Free(Freed freed) {
 			m_free_thread = std::jthread([this](const std::stop_token& stop) { FreeThread(stop); });
 		}
 		m_free_done.wait(lock, [&] {
-			return m_freeing_bytes == 0 || m_freeing_bytes + freed.size <= MaxFreeingBytes;
+			return freed.size == 0 || m_freeing_bytes == 0 ||
+			       m_freeing_bytes + freed.size <= MaxFreeingBytes;
 		});
 		m_freeing_bytes += freed.size;
 		m_freeing_device_bytes += freed.device;
-		m_to_free.push(freed);
+		m_to_free.push(std::move(freed));
 	}
 	m_free_added.notify_one();
 	static const bool ahead = !DisabledByEnvironment("KYTY_FREE_THREAD");
@@ -578,13 +588,18 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 	(void)Common::Thread::SetCurrentPriorityHighest();
 #endif
 	Common::LongFrames::Watch(Common::LongFrames::Who::Free);
+	const CommandRecorder::FinishedWork finished; // Who deleted it waited for the recorder.
 	std::unique_lock lock(m_free_mutex);
 	// Once stopped, what is left is still freed.
 	while (m_free_added.wait(lock, stop, [this] { return !m_to_free.empty(); })) {
-		const auto freed = m_to_free.front();
+		const auto freed = std::move(m_to_free.front());
 		lock.unlock();
+		const auto start = std::chrono::steady_clock::now();
 		{
 			const Common::LongFrames::Scope freeing(Common::LongFrames::Part::Free);
+			for (const auto view: freed.views) {
+				device.destroyImageView(view, nullptr);
+			}
 			if (freed.bind != 0) {
 				// No submission may have waited for it yet.
 				const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1,
@@ -594,7 +609,7 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 			}
 			if (freed.image != nullptr) {
 				vmaDestroyImage(allocator, freed.image, freed.allocation);
-			} else {
+			} else if (freed.buffer != nullptr) {
 				vmaDestroyBuffer(allocator, freed.buffer, freed.allocation);
 			}
 		}
@@ -603,6 +618,13 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 		m_freeing_bytes -= freed.size;
 		m_freeing_device_bytes -= freed.device;
 		m_free_done.notify_all();
+		// The driver holds a lock while it frees memory, and this thread would take it again before one that
+		// sleeps on it wakes up: the GPU thread waited for several frees in a row, 10 ms and more each.
+		if (!m_to_free.empty() && std::chrono::steady_clock::now() - start > std::chrono::milliseconds(1)) {
+			lock.unlock();
+			Common::Thread::SleepMicro(200);
+			lock.lock();
+		}
 	}
 }
 

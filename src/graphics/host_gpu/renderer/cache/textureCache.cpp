@@ -262,10 +262,30 @@ TextureCache::BindingType TextureCache::UploadBinding(const Image& image) {
 	return BindingType::Texture;
 }
 
+// KYTY_REUSE_TEXTURES=0 makes a new native image for every large texture.
+static const bool g_reuse_textures = [] {
+	const char* value = std::getenv("KYTY_REUSE_TEXTURES");
+	return value == nullptr || value[0] != '0';
+}();
+
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	auto id = ReuseImage(info);
 	if (!id) {
-		id = m_slot_images.insert(m_graphics, m_scheduler, info);
+		// Only these take the driver long to create, see GraphicContext::CreateImageFromLevel.
+		const bool partial = ImageOps::FirstLoadedLevel(m_graphics, info) != 0;
+		auto       native  = partial ? TakeIdleTexture(info) : VulkanImage {};
+		const bool taken   = native.image != nullptr;
+		const auto start   = std::chrono::steady_clock::now();
+		id = m_slot_images.insert(m_graphics, m_scheduler, info, std::move(native));
+		if (taken) {
+			m_taken_textures++;
+		} else if (info.IsBlock()) {
+			const std::chrono::nanoseconds time = std::chrono::steady_clock::now() - start;
+			auto& created   = partial ? m_created_partial : m_created_whole;
+			created.time += time;
+			created.longest = std::max(created.longest, time);
+			created.count++;
+		}
 	}
 	RegisterImage(id);
 	if (!PerfDiag::g_enabled) {
@@ -283,16 +303,60 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	return id;
 }
 
+bool TextureCache::HasNativeLayout(const VulkanImage& image, const ImageInfo& info) const {
+	return image.format == info.pixel_format &&
+	       (image.image_type == vk::ImageType::e3D) == info.IsVolume() && image.extent == info.extent &&
+	       image.mip_levels == info.resources.levels &&
+	       image.layers == (info.IsVolume() ? 1u : info.resources.layers) &&
+	       image.samples == info.samples &&
+	       image.first_level == ImageOps::FirstLoadedLevel(m_graphics, info);
+}
+
+VulkanImage TextureCache::TakeIdleTexture(const ImageInfo& info) {
+	if (!g_reuse_textures || !m_scheduler.Active()) {
+		return {};
+	}
+	// Some stay for a game that turns back to them. Loading one again takes far less time than a new image.
+	if (m_kept_bytes <= KeptLimit() / 4) {
+		m_few_idle++;
+		return {};
+	}
+	ImageId found;
+	m_kept_textures.ForEachItemBelow(m_gc_tick, [&](ImageId id) { // Oldest first.
+		const auto& image = m_slot_images[id];
+		// A kept lookup can already have found it for the draw being prepared.
+		if (HasNativeLayout(image.backing, info) && image.tick_accessed_last != m_gc_tick &&
+		    !image.binding.is_bound && image.heap_refs.load(std::memory_order_relaxed) == 0u &&
+		    !image.IsGpuModified() && !image.Overlaps(info.data.address, info.data.size)) {
+			found = id;
+		}
+		return static_cast<bool>(found);
+	});
+	if (!found) {
+		return {};
+	}
+	FreeImage(found);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+	// The slot stays until the GPU is done: nothing makes images once the scheduler shuts down.
+	return std::exchange(m_slot_images[found].backing, {});
+}
+
+void TextureCache::PrintCreatedTextures() {
+	std::scoped_lock lock {m_lock};
+	const auto       ms = [](std::chrono::nanoseconds time) { return time.count() / 1e6; };
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Large textures without their finest level: {} took the image of an idle one, {} got a new one "
+	    "({} as few were idle, the others found none of their kind), {:.1f} ms together, {:.1f} ms at most; "
+	    "other compressed textures: {} new, {:.1f} ms together, {:.1f} ms at most\n",
+	    m_taken_textures, m_created_partial.count, m_few_idle, ms(m_created_partial.time),
+	    ms(m_created_partial.longest), m_created_whole.count, ms(m_created_whole.time),
+	    ms(m_created_whole.longest)));
+}
+
 ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 	const auto retired = std::ranges::find_if(m_retired_images, [&](const auto& entry) {
-		const auto& image   = m_slot_images[entry.first];
-		const auto& backing = image.backing;
-		return image.info.data == info.data && backing.format == info.pixel_format &&
-		       (backing.image_type == vk::ImageType::e3D) == info.IsVolume() &&
-		       backing.extent == info.extent && backing.mip_levels == info.resources.levels &&
-		       backing.layers == (info.IsVolume() ? 1u : info.resources.layers) &&
-		       backing.samples == info.samples &&
-		       backing.first_level == ImageOps::FirstLoadedLevel(m_graphics, info);
+		const auto& image = m_slot_images[entry.first];
+		return image.info.data == info.data && HasNativeLayout(image.backing, info);
 	});
 	if (retired == m_retired_images.end()) {
 		return {};
@@ -540,13 +604,17 @@ void TextureCache::UnparkImage(ImageId id, Image& image) {
 	image.lru_id      = m_lru_cache.Insert(id, m_gc_tick);
 }
 
+uint64_t TextureCache::KeptLimit() const noexcept {
+	return m_max_kept_bytes - std::min(m_kept_cut, m_max_kept_bytes / 2);
+}
+
 void TextureCache::TrimKeptTextures() {
 	// Halved at once, the limit freed hundreds of textures in a few frames that the game then loaded again,
 	// whenever the card's usage crossed its budget.
 	constexpr uint64_t CutPerFrame = 8ull << 20u;
 	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, m_max_kept_bytes / 2)
 	                         : m_kept_cut - std::min(m_kept_cut, CutPerFrame);
-	const uint64_t limit = m_max_kept_bytes - std::min(m_kept_cut, m_max_kept_bytes / 2);
+	const uint64_t limit = KeptLimit();
 	if (m_kept_bytes <= limit) [[likely]] {
 		return;
 	}
