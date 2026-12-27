@@ -1,10 +1,12 @@
-"""Makes the patch "output 2560x1440, render 1792x1008, up to 60 FPS" for another version of the game:
-    python find_patch.py <eboot.bin> <version, like 02.002.000>
-Finds the places by the code around them, not by address. Only reads the eboot.bin; writes a .json into the current folder,
+"""Makes the launcher's patches (output, render size, 60 FPS, world detail) for another version of the game:
+    python find_patch.py <eboot.bin> <version, like 02.002.000> [--output 2560x1440] [--render 1792x1008] [--fps 60] [--detail full]
+Without --detail it writes one file for each: full, reduced, low. Render sizes are 16:9 in steps of 128x72, not above the output.
+Finds the places by the bytes around them, not by address. Only reads the eboot.bin; writes .json files into the current folder,
 and nothing when a place is missing or not the only one. Standard library only."""
-import json, re, struct, sys
+import argparse, json, re, struct, sys
 
-OUT, RENDER = (2560, 1440), (1792, 1008)
+# LOD scale, sun shadow views of 4, no shadows from very small objects and few lamp shadows. As in the launcher.
+DETAILS = {'full': None, 'reduced': (0.7, 3, False), 'low': (0.2, 2, True)}
 def u32(*n): return struct.pack(f'<{len(n)}I', *n)
 
 
@@ -40,17 +42,43 @@ def find(image, what, pattern, near=None, reach=0x1000):
     return hits[0]
 
 
+def size(text):
+    m = re.fullmatch(r'(\d+)x(\d+)', text)
+    w, h = (int(m[1]), int(m[2])) if m else (0, 0)
+    if not 0 < w <= 3840 or w % 128 or w * 9 != h * 16:
+        raise argparse.ArgumentTypeError('16:9 in steps of 128x72, at most 3840x2160')
+    return w, h
+
+
+def arguments():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('eboot')
+    p.add_argument('version')
+    p.add_argument('--output', type=size, default=(2560, 1440))
+    p.add_argument('--render', type=size, default=(1792, 1008))
+    p.add_argument('--fps', type=int, choices=(30, 60), default=60)
+    p.add_argument('--detail', choices=DETAILS)
+    a = p.parse_args()
+    if not re.fullmatch(r'\d\d\.\d\d\d\.\d\d\d', a.version):
+        p.error('give the version like 02.002.000')
+    if a.render > a.output:
+        p.error('the render size is above the output')
+    return a
+
+
 def main():
-    image, version = load(sys.argv[1]), sys.argv[2]
-    if not re.fullmatch(r'\d\d\.\d\d\d\.\d\d\d', version):
-        sys.exit('Give the version like 02.002.000')
-    esc = re.escape
+    args = arguments()
+    image, esc = load(args.eboot), re.escape
     w4, h4, size4 = u32(3840), u32(2160), u32(3840, 2160)
+    ow, oh, osize = u32(args.output[0]), u32(args.output[1]), u32(*args.output)
     writes = lambda *w: [{'offset': f'{va:X}', 'off': off.hex().upper(), 'on': on.hex().upper()} for va, off, on in w]
 
     stock = [(3840 - i * 128, 2160 - i * 72) for i in range(16)]
-    new = [min(s, OUT) for s in stock[:15]] + [RENDER]
-    old_table, new_table = (b''.join(u32(*s) for s in t) for t in (stock, new))
+    sizes = [min(s, args.output) for s in stock]
+    if args.render not in sizes:
+        sizes[15] = args.render
+    index = 15 - sizes[::-1].index(args.render)
+    old_table, new_table = (b''.join(u32(*s) for s in t) for t in (stock, sizes))
     table, _ = find(image, 'size table', esc(old_table))
 
     # The function that takes the size: compare with 4K, load 4K, and before both the read of the chosen entry.
@@ -68,32 +96,53 @@ def main():
     flag = m.group(1)
     early, _ = find(image, 'frame limit, first', esc(b'\x0f\xb6\xb3' + flag) + b'\xff\xc6', width, 0x1000)
 
-    ow, oh, osize = u32(OUT[0]), u32(OUT[1]), u32(*OUT)
-    mods = [
-        ('Size table: at most 2560x1440, last entry 1792x1008', writes((table, old_table, new_table))),
-        ('Output 2560x1440', writes(
+    # The detail levels: 18 rows of {int, LOD scale, sun shadow views added, small-caster cull, int}. The first four, and code that
+    # takes their address (lea reg, [rip+x]), so that no other table of the same numbers is taken.
+    level = lambda first, lod: struct.pack('<ififi', first, lod, 0, 0, 0)
+    detail, _ = find(image, 'detail levels', esc(level(0, 1) + level(1, 1) + level(1, 0.9) + level(1, 0.8)))
+    code, b = image[0]
+    leas = re.finditer(b'(?=[\x48\x4c]\x8d[\x05\x0d\x15\x1d\x25\x2d\x35\x3d](....))', b, re.S)
+    users = sum(code + m.start() + 7 + struct.unpack('<i', m[1])[0] == detail for m in leas)
+    print('  used by', users, 'places in the code')
+    if not users:
+        sys.exit('detail levels: no code uses them. Nothing written.')
+    lamps, _ = find(image, 'lamp shadows', esc(bytes.fromhex('41bf0800000083f808440f4cf8')))
+
+    base = []
+    if sizes != stock:
+        base.append((f'Size table: at most {args.output[0]}x{args.output[1]}', writes((table, old_table, new_table))))
+    if args.output != (3840, 2160):
+        base.append((f'Output {args.output[0]}x{args.output[1]}', writes(
             (output, b'\x48\xb9' + size4, b'\x48\xb9' + osize),
             (pair, b'\xc7\x05' + at_h + h4, b'\xc7\x05' + at_h + oh),
             (pair + 10, b'\xc7\x05' + at_w + w4, b'\xc7\x05' + at_w + ow),
             (width, b'\x81\x7b\x24' + w4, b'\x81\x7b\x24' + ow),
             (height, b'\x81\x7b\x28' + h4, b'\x81\x7b\x28' + oh),
-            (whole, b'\x48\xba' + size4, b'\x48\xba' + osize))),
-        ('Lock render size at 1792x1008', writes((lock, old_lock, b'\xb9' + u32(15) + b'\x90'))),
-        ('Unlock 30 FPS flip rate in Quality mode (60 FPS)', writes(
+            (whole, b'\x48\xba' + size4, b'\x48\xba' + osize))))
+    base.append((f'Lock render size at {args.render[0]}x{args.render[1]}', writes((lock, old_lock, b'\xb9' + u32(index) + b'\x90'))))
+    if args.fps == 60:
+        base.append(('Unlock 30 FPS flip rate in Quality mode (60 FPS)', writes(
             (late, b'\x0f\xb6\x83' + flag + b'\x8d\x74\x00\x01', b'\x0f\xb6\x83' + flag + b'\x89\xc6\x90\x90'),
-            (early, b'\x0f\xb6\xb3' + flag + b'\xff\xc6', b'\x0f\xb6\xb3' + flag + b'\x90\x90'))),
-    ]
-    name = f'v{int(version[:2])}.{version[3:6]}-q60-res1440-render1792x1008.json'
-    body = {'name': 'Ghost of Yotei', 'id': 'PPSA26344', 'version': version, 'process': 'eboot.bin',
-            'credits': 'Places found by find_patch.py. Resolution lock from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou)',
-            'mods': [{'name': n, 'memory': w} for n, w in mods]}
-    with open(name, 'w', encoding='utf-8', newline='\n') as f:
-        json.dump(body, f, indent=2)
-        f.write('\n')
-    print('written:', name)
+            (early, b'\x0f\xb6\xb3' + flag + b'\xff\xc6', b'\x0f\xb6\xb3' + flag + b'\x90\x90'))))
+
+    for name in [args.detail] if args.detail else DETAILS:
+        mods = list(base)
+        if DETAILS[name]:
+            lod, sun, small = DETAILS[name]
+            memory = [(detail + 4, struct.pack('<f', 1), struct.pack('<f', lod)), (detail + 8, bytes(4), struct.pack('<i', sun - 4))]
+            if small:
+                memory += [(detail + 12, bytes(4), struct.pack('<f', 0.05)), (lamps, bytes.fromhex('41bf0800000083f808'), bytes.fromhex('41bf0200000083f802'))]
+            mods.append((f'World detail: {name}', writes(*memory)))
+        file = 'v%d.%s-%sres%d-render%dx%d%s.json' % (int(args.version[:2]), args.version[3:6], 'q60-' if args.fps == 60 else '', args.output[1], *args.render,
+                                                      '' if name == 'full' else '-' + name)
+        body = {'name': 'Ghost of Yotei', 'id': 'PPSA26344', 'version': args.version, 'process': 'eboot.bin',
+                'credits': 'Places found by find_patch.py. Resolution lock and detail values from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou)',
+                'mods': [{'name': n, 'memory': w} for n, w in mods]}
+        with open(file, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(body, f, indent=2)
+            f.write('\n')
+        print('written:', file)
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
-        sys.exit(__doc__)
     main()
