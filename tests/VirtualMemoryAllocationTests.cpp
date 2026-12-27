@@ -6526,6 +6526,42 @@ void TestLoadEmulation() {
 		     for (int i = 1; i < 16; ++i) c.vorps(c.ymm0, c.ymm0, Xbyak::Ymm(i));
 	     },
 	     any},
+	    {"vbroadcastss xmm", [](Code& c) { c.vbroadcastss(c.xmm0, c.dword[c.rdi]); }, any},
+	    {"vbroadcastss ymm", [](Code& c) { c.vbroadcastss(c.ymm0, c.dword[c.rdi]); }, any},
+	    {"vxorps", [](Code& c) { c.vxorps(c.xmm0, c.xmm0, c.ptr[c.rdi]); }, any},
+	    {"vmulps",
+	     [](Code& c) {
+		     c.mov(c.ecx, 0x40490fdb);
+		     c.vmovd(c.xmm3, c.ecx);
+		     c.vbroadcastss(c.xmm3, c.xmm3);
+		     c.vmulps(c.xmm0, c.xmm3, c.ptr[c.rdi]);
+	     },
+	     any},
+	    {"vmulps, rounded up, denormals as zero",
+	     [](Code& c) {
+		     c.sub(c.rsp, 16);
+		     c.vstmxcsr(c.ptr[c.rsp]);
+		     c.mov(c.ecx, c.ptr[c.rsp]);
+		     c.mov(c.ptr[c.rsp + 4], c.ecx);
+		     c.or_(c.ecx, 0xc040);  // DAZ and FTZ
+		     c.and_(c.ecx, ~0x6000);
+		     c.or_(c.ecx, 0x4000); // up
+		     c.mov(c.ptr[c.rsp], c.ecx);
+		     c.vldmxcsr(c.ptr[c.rsp]);
+		     c.mov(c.ecx, 0x3eaaaaab);
+		     c.vmovd(c.xmm3, c.ecx);
+		     c.vbroadcastss(c.xmm3, c.xmm3);
+		     c.vmulps(c.xmm0, c.xmm3, c.ptr[c.rdi]);
+		     c.vldmxcsr(c.ptr[c.rsp + 4]);
+		     c.add(c.rsp, 16);
+	     },
+	     any},
+	    {"sub r32", [](Code& c) { c.sub(c.eax, c.dword[c.rdi]); }, any, true, true},
+	    {"sub r64", [](Code& c) { c.sub(c.rax, c.qword[c.rdi]); }, any, true, true},
+	    {"or r32", [](Code& c) { c.or_(c.eax, c.dword[c.rdi]); }, any, true, true},
+	    {"or r64", [](Code& c) { c.or_(c.rax, c.qword[c.rdi]); }, any, true, true},
+	    {"sub r8 refused", [](Code& c) { c.sub(c.al, c.byte[c.rdi]); }, {0x100}, false},
+	    {"vmulps ymm refused", [](Code& c) { c.vmulps(c.ymm0, c.ymm0, c.ptr[c.rdi]); }, {0x100}, false},
 	    {"vaddps ymm refused", [](Code& c) { c.vaddps(c.ymm0, c.ymm0, c.ptr[c.rdi]); }, {0x100}, false},
 	    {"add mem refused", [](Code& c) { c.add(c.dword[c.rdi], 1); }, {0x100}, false},
 	};

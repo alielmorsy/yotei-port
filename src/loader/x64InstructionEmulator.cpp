@@ -561,6 +561,18 @@ struct Context {
 		}
 	}
 
+	// The rounding and denormal modes of the thread's vector instructions; null if they are not known.
+	[[nodiscard]] uint32_t* Mxcsr() const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		static_assert(sizeof(native->MxCsr) == sizeof(uint32_t));
+		return reinterpret_cast<uint32_t*>(&native->MxCsr);
+#elif defined(__APPLE__)
+		return reinterpret_cast<uint32_t*>(&native->uc_mcontext->__fs.__fpu_mxcsr);
+#else
+		return native->uc_mcontext.fpregs != nullptr ? &native->uc_mcontext.fpregs->mxcsr : nullptr;
+#endif
+	}
+
 	[[nodiscard]] uint64_t GetFlags() const {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		return native->EFlags;
@@ -1178,6 +1190,96 @@ uint64_t ComputeCmpFlags(uint64_t lhs, uint64_t rhs, uint32_t bits) {
 	return flags;
 }
 
+constexpr uint64_t StatusFlags = 0x8d5u; // CF, PF, AF, ZF, SF, OF.
+
+// Loads that also compute: VMULPS and VXORPS of XMM registers, VBROADCASTSS, and SUB and OR into a
+// 32- or 64-bit register. `handled` tells whether the instruction is one of them.
+bool EmulateLoadOp(Context& context, const ZydisDecodedInstruction& instruction,
+                   const ZydisDecodedOperand* operands, uint64_t fault_vaddr, LoadReader read,
+                   bool& handled) {
+	const auto mnemonic  = instruction.mnemonic;
+	const bool packed    = mnemonic == ZYDIS_MNEMONIC_VMULPS || mnemonic == ZYDIS_MNEMONIC_VXORPS;
+	const bool broadcast = mnemonic == ZYDIS_MNEMONIC_VBROADCASTSS;
+	const bool integer   = mnemonic == ZYDIS_MNEMONIC_SUB || mnemonic == ZYDIS_MNEMONIC_OR;
+	if ((!packed && !broadcast && !integer) || instruction.operand_count_visible != (packed ? 3 : 2)) {
+		return false;
+	}
+	const auto& target = operands[0];
+	const auto& memory = operands[packed ? 2 : 1];
+	if (target.type != ZYDIS_OPERAND_TYPE_REGISTER || memory.type != ZYDIS_OPERAND_TYPE_MEMORY) {
+		return false;
+	}
+	const auto     kind    = ZydisRegisterGetClass(target.reg.value);
+	const auto     index   = static_cast<uint8_t>(ZydisRegisterGetId(target.reg.value));
+	const uint32_t bytes   = memory.size / 8u;
+	uint64_t       address = 0;
+	if (index >= 16 || !FindMemoryAccess(context, instruction, memory, fault_vaddr, address)) {
+		return false;
+	}
+	if (integer) {
+		if ((kind != ZYDIS_REGCLASS_GPR32 || bytes != 4) && (kind != ZYDIS_REGCLASS_GPR64 || bytes != 8)) {
+			return false;
+		}
+		handled        = true;
+		uint64_t value = 0;
+		if (!read(address, &value, bytes)) {
+			return false;
+		}
+		const bool     subtract = mnemonic == ZYDIS_MNEMONIC_SUB;
+		const uint64_t mask     = bytes == 8 ? ~0ull : 0xffffffffull;
+		const auto     before   = static_cast<uint64_t>(context.Gpr(index)) & mask;
+		const auto     result   = (subtract ? before - value : before | value) & mask;
+		// Those of OR are the flags of comparing its result with 0.
+		const auto flags = subtract ? ComputeCmpFlags(before, value, bytes * 8u)
+		                            : ComputeCmpFlags(result, 0, bytes * 8u);
+		context.SetFlags((context.GetFlags() & ~StatusFlags) | flags);
+		context.Gpr(index) = result;
+		context.Advance(instruction.length);
+		return true;
+	}
+	const bool wide = kind == ZYDIS_REGCLASS_YMM;
+	if ((kind != ZYDIS_REGCLASS_XMM && !(wide && broadcast)) || bytes != (broadcast ? 4u : 16u) ||
+	    context.Xmm(index) == nullptr || (wide && !context.HasYmm(index))) {
+		return false;
+	}
+	alignas(16) std::array<uint32_t, 4> value {}, result {};
+	auto* const                         mxcsr = context.Mxcsr();
+	if (packed) {
+		const auto source = static_cast<uint8_t>(ZydisRegisterGetId(operands[1].reg.value));
+		if (operands[1].type != ZYDIS_OPERAND_TYPE_REGISTER || source >= 16 ||
+		    context.Xmm(source) == nullptr || mxcsr == nullptr) {
+			return false;
+		}
+		std::memcpy(result.data(), context.Xmm(source), sizeof(result));
+	}
+	handled = true;
+	if (!read(address, value.data(), bytes)) {
+		return false;
+	}
+	if (broadcast) {
+		result.fill(value[0]);
+	} else if (mnemonic == ZYDIS_MNEMONIC_VXORPS) {
+		for (size_t i = 0; i < result.size(); ++i) result[i] ^= value[i];
+	} else {
+		// As one block, so that the compiler moves nothing in or out of the thread's modes.
+		uint32_t host  = _mm_getcsr();
+		auto     left  = _mm_load_ps(reinterpret_cast<const float*>(result.data()));
+		const auto right = _mm_load_ps(reinterpret_cast<const float*>(value.data()));
+		__asm__ volatile("ldmxcsr %[guest]\n\tmulps %[right], %[left]\n\tstmxcsr %[guest]\n\tldmxcsr %[host]"
+		                 : [left] "+x"(left), [guest] "+m"(*mxcsr)
+		                 : [right] "x"(right), [host] "m"(host));
+		_mm_store_ps(reinterpret_cast<float*>(result.data()), left);
+	}
+	std::memcpy(context.Xmm(index), result.data(), sizeof(result));
+	if (wide) {
+		std::memcpy(context.UpperYmm(index), result.data(), sizeof(result));
+	} else {
+		context.ClearUpperYmm(index);
+	}
+	context.Advance(instruction.length);
+	return true;
+}
+
 } // namespace
 
 // The approach and the list of moves follow TryEmulateStore by Jetsku, KytyPS5 25ff9635 (GPL-2.0),
@@ -1206,13 +1308,19 @@ bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read)
 	Context                 context {static_cast<decltype(Context::native)>(native_context)};
 	ZydisDecodedInstruction instruction {};
 	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
-	if (!DecodeInstruction(context, instruction, operands) ||
-	    instruction.operand_count_visible != 2) {
+	if (!DecodeInstruction(context, instruction, operands)) {
+		return false;
+	}
+	bool handled = false;
+	if (EmulateLoadOp(context, instruction, operands, fault_vaddr, read, handled)) {
+		return true;
+	}
+	if (handled) {
 		return false;
 	}
 	const auto& op0 = operands[0];
 	const auto& op1 = operands[1];
-	if (instruction.mnemonic == ZYDIS_MNEMONIC_CMP) {
+	if (instruction.mnemonic == ZYDIS_MNEMONIC_CMP && instruction.operand_count_visible == 2) {
 		const uint32_t bytes = op0.size / 8u;
 		if (op0.type != ZYDIS_OPERAND_TYPE_MEMORY || op1.type != ZYDIS_OPERAND_TYPE_IMMEDIATE ||
 		    (bytes != 4 && bytes != 8)) {
@@ -1233,15 +1341,11 @@ bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read)
 			case 32: rhs_signed = static_cast<int32_t>(op1.imm.value.u); break;
 			default: rhs_signed = op1.imm.value.s; break;
 		}
-		constexpr uint64_t StatusMask = 0x8d5u; // CF, PF, AF, ZF, SF, OF.
 		const auto         new_flags  = ComputeCmpFlags(lhs, static_cast<uint64_t>(rhs_signed),
 		                                                bytes * 8u);
-		context.SetFlags((context.GetFlags() & ~StatusMask) | new_flags);
+		context.SetFlags((context.GetFlags() & ~StatusFlags) | new_flags);
 		context.Advance(instruction.length);
 		return true;
-	}
-	if (op0.type != ZYDIS_OPERAND_TYPE_REGISTER || op1.type != ZYDIS_OPERAND_TYPE_MEMORY) {
-		return false;
 	}
 	bool vector = false;
 	bool sign   = false;
@@ -1257,14 +1361,20 @@ bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read)
 		case ZYDIS_MNEMONIC_VMOVDQA:
 		case ZYDIS_MNEMONIC_VMOVDQU: vector = true; break;
 		default: {
-			static std::atomic_bool logged[ZYDIS_MNEMONIC_MAX_VALUE + 1];
-			if (!logged[instruction.mnemonic].exchange(true, std::memory_order_relaxed)) {
+			// By place, as each can be the one that waits. A few of them share an entry.
+			static std::atomic_bool logged[256];
+			if (!logged[(context.Rip() ^ (context.Rip() >> 8u)) % std::size(logged)].exchange(
+			        true, std::memory_order_relaxed)) {
 				std::fprintf(stderr, "[PERF_DIAG] load of GPU data waits: %s at 0x%llx\n",
 				             ZydisMnemonicGetString(instruction.mnemonic),
 				             static_cast<unsigned long long>(context.Rip()));
 			}
 			return false;
 		}
+	}
+	if (instruction.operand_count_visible != 2 || op0.type != ZYDIS_OPERAND_TYPE_REGISTER ||
+	    op1.type != ZYDIS_OPERAND_TYPE_MEMORY) {
+		return false;
 	}
 	const auto     kind  = ZydisRegisterGetClass(op0.reg.value);
 	const uint32_t bytes = op1.size / 8u;
