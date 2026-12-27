@@ -1376,10 +1376,19 @@ int KYTY_SYSV_ABI KernelTruncate(const char* path, int64_t length) {
 
 	std::error_code error;
 	const auto      status = std::filesystem::status(real_name, error);
-	if (!error) {
-		if (!std::filesystem::exists(status)) {
-			return KERNEL_ERROR_ENOENT;
+	if (status.type() == std::filesystem::file_type::not_found) {
+		// Windows reports a path below a regular file as not found, so look at the nearest parent.
+		for (auto parent = real_name.parent_path(); parent != parent.parent_path();
+		     parent      = parent.parent_path()) {
+			const auto parent_status = std::filesystem::status(parent, error);
+			if (std::filesystem::exists(parent_status)) {
+				return std::filesystem::is_directory(parent_status) ? KERNEL_ERROR_ENOENT
+				                                                    : KERNEL_ERROR_ENOTDIR;
+			}
 		}
+		return KERNEL_ERROR_ENOENT;
+	}
+	if (!error) {
 		if (std::filesystem::is_directory(status)) {
 			return KERNEL_ERROR_EISDIR;
 		}
