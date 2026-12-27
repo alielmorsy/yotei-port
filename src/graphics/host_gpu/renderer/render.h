@@ -49,6 +49,17 @@ enum class DrawOffsetSource : uint8_t {
 	IndirectArgs,
 };
 
+// Why the CPU reads the records of an indirect draw.
+enum class CpuRecords : uint8_t {
+	None,
+	FirstIndex,    // The packet writes each record's first index or number to a register.
+	DrawIndex,
+	Register,      // It writes the offsets to registers of another stage.
+	NoIndexBuffer,
+	Shaders,       // Shaders that cannot take them from the GPU, see ResolveDrawEmit.
+	Count,
+};
+
 // Nonzero address: the GPU reads count Vulkan indirect draw records, stride bytes apart.
 struct DrawIndirectArgs {
 	uint64_t              address = 0;
@@ -56,6 +67,8 @@ struct DrawIndirectArgs {
 	uint32_t              stride  = 0;
 	ShaderIndirectOffsets offsets;
 	uint64_t              count_address = 0; // If nonzero, the GPU reads the count, up to count.
+	// Patches: the slots of the evaluation shader that the packet writes. Only the CPU could.
+	ShaderIndirectOffsets evaluation_offsets;
 };
 
 struct DrawIndexArgs {
@@ -324,8 +337,10 @@ public:
 	void NoteTessDraw(const CommandBuffer& buffer, uint32_t vertex_count, uint32_t instance_count,
 	                  const DrawRenderState& state, const DrawTargets& targets, bool indirect_gpu,
 	                  bool indirect_cpu, uint64_t cpu_ns);
-	// An indirect tessellation draw that fell back to the CPU to expand its records.
+	// An indirect tessellation draw that the GPU could not do.
 	void NoteTessIndirectAttempt(const CommandBuffer& buffer, uint64_t cpu_ns);
+	// One whose records the CPU reads.
+	void NoteTessCpuRecords(CpuRecords reason) { m_tess.cpu_records[static_cast<size_t>(reason)]++; }
 	// An image is to be cleared, as its DCC spreads the texel stored at the start of each block.
 	void NoteBlockClear(uint64_t address);
 	void Print() const;
@@ -343,7 +358,7 @@ private:
 		uint64_t direct_draws           = 0;
 		uint64_t indirect_gpu_draws     = 0;
 		uint64_t indirect_cpu_draws     = 0;
-		uint64_t indirect_cpu_fallbacks = 0;
+		std::array<uint64_t, static_cast<size_t>(CpuRecords::Count)> cpu_records {};
 		uint64_t patches                = 0;
 		uint64_t depth_only_draws       = 0;
 		uint64_t color_draws            = 0;
@@ -397,6 +412,7 @@ public:
 	void EndFrame() { m_frame++; }
 	[[nodiscard]] LeaveOut::Stats& GetLeaveOutStats() { return m_leave_out_stats; }
 	[[nodiscard]] const ShadowProbes& GetShadowProbes() const { return m_shadow_probes; }
+	[[nodiscard]] ShadowProbes&       GetShadowProbes() { return m_shadow_probes; }
 	[[nodiscard]] const UpscaleGuard& GetUpscaleGuard() const { return m_upscale_guard; }
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 

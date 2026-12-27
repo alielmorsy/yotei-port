@@ -149,6 +149,9 @@ public:
 	// Whether the host can read the bytes without waiting for the GPU. If not, the queue suspends
 	// and runs the current packet again once other queues had their turn.
 	[[nodiscard]] bool AwaitReadback(uint64_t address, uint64_t size);
+	// The same for bytes that the GPU rarely writes. The packet must not have done anything yet that it
+	// may do only once.
+	[[nodiscard]] bool CanRead(uint64_t address, uint64_t size);
 
 	Pm4ProcessResult Process(Pm4Execution& execution, std::span<const uint32_t> commands);
 	void             ProcessIndirectBuffer(std::span<const uint32_t> commands, bool chain);
@@ -176,7 +179,8 @@ private:
 	template <typename Dispatch>
 	void DispatchWithInputs(Dispatch&& dispatch);
 	void                CountDraw();
-	uint32_t            NumInstances();
+	// Nothing if the queue is suspended until the host can read it.
+	std::optional<uint32_t> NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;
 	CommandScheduler&   GetScheduler() const { return m_renderer.GetCommandScheduler(); }
 	CommandBuffer&      CurrentBuffer() { return GetScheduler().Current(); }

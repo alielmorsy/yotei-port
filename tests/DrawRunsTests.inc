@@ -835,6 +835,316 @@ void CheckRunsWithHostWords(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// Patches whose draw arguments only the GPU has. It draws them as they are drawn when the CPU reads the
+// arguments, with the offsets of each record, several records and instances and a count in memory, and
+// nothing is read back. Where the CPU has to read them the queue is suspended meanwhile.
+void CheckIndirectPatches(VulkanHarness &vulkan) {
+  constexpr const char *name = "IndirectPatches";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000;
+  constexpr uint64_t lists = base + 0x10000, indices = base + 0x20000, records = base + 0x80000;
+  constexpr uint64_t draw_count = base + 0xa0000, target = base + 0x100000;
+  constexpr u32 side = 32, stride = 32, max_records = 4;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  Config::Load({.printf_direction = Config::LogDirection::Silent, .tessellation_enabled = true});
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  constexpr std::array<u32, 8> index_data{2, 3, 4, 5, 0, 1, 2, 3};
+  std::memcpy(reinterpret_cast<void *>(indices), index_data.data(), sizeof(index_data));
+  LibKernel::Memory::InstallGpuResources(&context);
+
+  // Gives each control point its vertex number + s8 and its instance number + s9.
+  static const std::vector<u32> local{
+      EncodeVop2(0x25, 2, 8, 2), EncodeVop2(0x25, 5, 9, 5), EncodeVop2(0x0b, 16, 255u, 3), 16u,
+      EncodeDs0(0x0e, (1u << 8u) | 0u), EncodeDs1Ex(0, 5, 2, 16), EncodeSop1(0x20, 0, 6), 0xffffffffu};
+  // Every factor is 1 + vertex + 4 * instance of the first control point. The second one adds its own s8.
+  const auto make_control = [](bool reads_offset) {
+    std::vector<u32> code;
+    AppendVop3(&code, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5)); // Control point.
+    AppendVop3(&code, 0x148, 18, Vgpr(1), InlineU32(0), InlineU32(8)); // Patch.
+    code.insert(code.end(), {EncodeVop2(0x1a, 17, InlineU32(4), 16), EncodeDs0(0x37, (1u << 8u) | 0u),
+                             EncodeDs1Ex(10, 0, 0, 17)});
+    AppendVop3(&code, 0x346, 12, Vgpr(11), InlineU32(2), Vgpr(10));
+    code.push_back(EncodeVop2(0x25, 12, InlineU32(1), 12));
+    if (reads_offset) code.push_back(EncodeVop2(0x25, 12, 8, 12));
+    code.insert(code.end(), {EncodeVop1(0x06, 12, Vgpr(12)), EncodeMubuf0(0x1c, 0),
+                             EncodeMubuf1(16, 2, 17, 2), EncodeVopc(0xd4, InlineU32(1), 16),
+                             EncodeVop2(0x0b, 4, InlineU32(24), 18)});
+    for (const u32 reg : {0u, 1u, 2u, 3u, 6u, 7u}) code.push_back(EncodeVop1(0x01, reg, Vgpr(12)));
+    code.insert(code.end(), {EncodeMubuf0(0x1e), EncodeMubuf1(0, 2, 4, 4), EncodeMubuf0(0x1d, 16),
+                             EncodeMubuf1(6, 2, 4, 4)});
+    AppendEnd(&code);
+    return code;
+  };
+  static const std::array controls{make_control(false), make_control(true)};
+  // U^2 is interpolated between the vertices, so each pixel tells the number of segments.
+  static const auto evaluation = [] {
+    std::vector<u32> code{EncodeVop2(0x03, 0, Vgpr(5), 5), EncodeVop2(0x03, 0, 243u, 0),
+                          EncodeVop2(0x03, 1, Vgpr(6), 6), EncodeVop2(0x03, 1, 243u, 1),
+                          EncodeVop2(0x08, 2, Vgpr(5), 5)};
+    AppendVMovU32(&code, 3, 0);
+    AppendVMovLiteral(&code, 4, 0x3f800000u);
+    code.insert(code.end(), {EncodeExp0(0x0c, 0xf), EncodeExp1(0, 1, 3, 4), EncodeExp0(0x20, 0xf),
+                             EncodeExp1(2, 3, 3, 4)});
+    AppendEnd(&code);
+    return code;
+  }();
+  static const auto pixel = [] {
+    std::vector<u32> code;
+    for (u32 component = 0; component < 2; component++) {
+      code.push_back(EncodeVintrp(0, 20 + component, 0, component, 0));
+      code.push_back(EncodeVintrp(1, 20 + component, 0, component, 1));
+    }
+    AppendVMovU32(&code, 22, 0);
+    AppendVMovLiteral(&code, 23, 0x3f800000u);
+    code.insert(code.end(), {EncodeExp0(0, 0xf), EncodeExp1(20, 21, 22, 23)});
+    AppendEnd(&code);
+    return code;
+  }();
+  static ShaderUserData user_data{};
+  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = type,
+                       .user_data = type == Prospero::ShaderBinaryType::kPs ? nullptr : &user_data,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  };
+  map(local, Prospero::ShaderBinaryType::kHsFront);
+  for (const auto &control : controls) map(control, Prospero::ShaderBinaryType::kHsBack);
+  map(evaluation, Prospero::ShaderBinaryType::kGs);
+  map(pixel, Prospero::ShaderBinaryType::kPs);
+
+  // Vertices or indices, instances, first index, vertex offset, first instance.
+  struct Record {
+    u32 count, instances, first_index;
+    int32_t vertex;
+    u32 instance;
+  };
+  constexpr std::array<Record, max_records> drawn{
+      {{4, 1, 0, 3, 2}, {4, 2, 4, 5, 0}, {0, 1, 0, 0, 0}, {4, 1, 0, 1, 1}}};
+  constexpr u32 hs = Pm4::SPI_SHADER_USER_DATA_HS_0, gs = Pm4::SPI_SHADER_USER_DATA_GS_0;
+  constexpr u32 unpatched = 1; // What s8 and s9 hold where no packet writes them.
+
+  context.GetGpu().SendCommandSync([&] {
+    auto *ahead = context.GetPipelineCache().GetReadAhead();
+    Require(name, "threads", ahead != nullptr && context.GetDrawRuns() != nullptr, "nothing prepares draws");
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.MapMemory(base, size);
+    auto &cache = context.GetBufferCache();
+    auto &executor = context.GetRenderExecutor();
+    auto &scheduler = context.GetCommandScheduler();
+    auto &registers = processor.GetCtx();
+    auto &shaders = processor.GetShCtx();
+    registers.SetShaderStages(0x0060210du); // LS+HS+TES, wave32
+    registers.SetLsHsConfig(0x00010401u);   // Four control points in and out.
+    registers.SetTfParam(0x42u);            // Quads, whole factors, clockwise.
+    registers.SetHosMinTessLevel(1);
+    registers.SetHosMaxTessLevel(64);
+    registers.SetViewportTransformControl(0x300);
+    registers.SetViewportScaleOffset(0, side / 2, side / 2, side / 2, side / 2, 1, 0);
+    registers.SetViewportZMax(0, 1);
+    registers.SetScreenScissor(0, 0, side, side);
+    registers.SetWindowScissor(0, 0, side, side, false);
+    registers.SetGenericScissor(0, 0, side, side, false);
+    registers.SetRenderTargetMask(0xf);
+    registers.SetShaderMask(0xf);
+    registers.SetTargetOutputMode(0, 9);
+    registers.SetPsInControl(0x8001);
+    registers.SetPsInputEna(2);
+    registers.SetPsInputAddr(2);
+    registers.SetPsInputSettings(0, 0);
+    registers.SetColorBase(0, {.addr = target});
+    registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                               .channel_type = Prospero::ChannelType::kFloat,
+                               .channel_order = Prospero::ChannelOrder::kStandard});
+    registers.SetColorAttrib2(0, {.height = side - 1, .width = side - 1});
+    registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+    // Every instance covers the target, and adds up.
+    HW::BlendControl adds{};
+    adds.enable = true;
+    adds.color_srcblend = adds.color_destblend = adds.alpha_srcblend = adds.alpha_destblend =
+        static_cast<uint8_t>(Prospero::BlendFactor::kOne);
+    registers.SetBlendControl(0, adds);
+    processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kPatch);
+    processor.SetIndexType(1);
+    processor.SetIndexBaseAddress(indices);
+    processor.SetIndexBufferSize(static_cast<u32>(index_data.size()));
+    processor.SetDrawIndirectArgsBaseAddress(records);
+    shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(local.data()));
+    shaders.SetHsShaderResource2({.user_sgpr = 2});
+    shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(evaluation.data()));
+    shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(pixel.data()));
+
+    const auto write = [&](uint64_t address, u32 value) {
+      (void)cache.ObtainBuffer(address, sizeof(u32), true);
+      cache.FillBuffer(address, sizeof(u32), value, false);
+    };
+    struct Case {
+      bool indexed = false;
+      u32 vertex_register = Pm4::SH_NOP, instance_register = Pm4::SH_NOP;
+      std::optional<u32> count;    // In memory.
+      bool reads_offset = false;   // In the HS.
+      bool draw_index = false;     // Which only the CPU can write.
+      bool then_direct = false;    // A draw that takes over the last record's instance count.
+    };
+    u32 run_count = 0;
+    const auto run = [&](const Case &test) {
+      const bool by_cpu = test.reads_offset || test.draw_index;
+      const u32 listed = test.then_direct ? 2 : max_records;
+      const u32 used = test.count.value_or(listed);
+      const auto text = fmt::format("{} {:x}/{:x} count {} {}", test.indexed ? "indexed" : "auto",
+                                     test.vertex_register, test.instance_register, used,
+                                     test.reads_offset ? "offset read"
+                                     : test.draw_index ? "draw index"
+                                     : test.then_direct ? "then direct"
+                                                        : "by the GPU");
+      const char *label = text.c_str();
+      // Guest memory holds records that draw nothing.
+      static constexpr std::array<u32, max_records * stride / sizeof(u32)> zeros{};
+      Require(name, label, LibKernel::Memory::TryWriteBacking(records, zeros.data(), sizeof(zeros)) &&
+                               LibKernel::Memory::TryWriteBacking(draw_count, zeros.data(), sizeof(u32)),
+              "guest memory could not be cleared");
+      for (u32 i = 0; i < listed; ++i) {
+        const auto &record = drawn[i];
+        const auto at = records + i * stride;
+        write(at, record.count);
+        write(at + 4, record.instances);
+        if (test.indexed) write(at + 8, record.first_index);
+        write(at + (test.indexed ? 12 : 8), static_cast<u32>(record.vertex));
+        write(at + (test.indexed ? 16 : 12), record.instance);
+      }
+      if (test.count) write(draw_count, *test.count);
+      shaders.SetHsUserSgpr(0, unpatched);
+      shaders.SetHsUserSgpr(1, unpatched);
+      shaders.SetHsShaderBase(reinterpret_cast<uint64_t>(controls[test.reads_offset ? 1 : 0].data()));
+      processor.BufferInit();
+      RenderColorInfo resolved{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), resolved, 0);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      TextureCacheTestAccess::ClearImage(context.GetTextureCache(), scheduler.Current(), resolved.image_id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+
+      std::vector<u32> list{
+          KYTY_PM4(10, test.indexed ? Pm4::IT_DRAW_INDEX_INDIRECT_MULTI : Pm4::IT_DRAW_INDIRECT_MULTI, 0),
+          0, test.vertex_register, test.instance_register,
+          (test.draw_index ? 1u << 31u | (hs + 20) : Pm4::SH_NOP) | (test.count ? 1u << 30u : 0u),
+          listed, static_cast<u32>(draw_count), static_cast<u32>(draw_count >> 32u), stride,
+          test.indexed ? 0u : 2u};
+      if (test.then_direct) {
+        list.insert(list.end(), {KYTY_PM4(6, Pm4::IT_DRAW_INDEX_2, 0), 4, static_cast<u32>(indices),
+                                 static_cast<u32>(indices >> 32u), 4, 0});
+      }
+      list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_NUM_INSTANCES, 0), 1});
+      const auto list_address = lists + run_count++ * 0x80;
+      std::memcpy(reinterpret_cast<void *>(list_address), list.data(), list.size() * sizeof(u32));
+      const std::span commands{reinterpret_cast<const u32 *>(list_address), list.size()};
+
+      const auto reason = test.draw_index ? CpuRecords::DrawIndex : CpuRecords::Shaders;
+      const auto before = RenderExecutorTestAccess::IndirectPatchCounts(executor, reason);
+      PerfDiag::GetStats().indirect_noted = 0;
+      const auto submitted = ahead->Submit(0, commands);
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      const auto first = processor.Process(execution, commands);
+      auto result = first;
+      const auto start = std::chrono::steady_clock::now();
+      while (result == Pm4ProcessResult::Blocked &&
+             std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        result = processor.Process(execution, commands);
+      }
+      ahead->End(true);
+      Require(name, label, result == Pm4ProcessResult::Complete, "the list did not come to its end");
+      Require(name, label, (first == Pm4ProcessResult::Blocked) == (by_cpu || test.then_direct),
+              "the queue was not suspended for words the CPU needs, or it was for others");
+      const bool on_gpu = cache.HasGpuDirtyBytes(records, sizeof(u32));
+      Require(name, label,
+              on_gpu == (!(by_cpu || test.then_direct) || used == 0) &&
+                  (!test.count || cache.HasGpuDirtyBytes(draw_count, sizeof(u32)) == !by_cpu),
+              "arguments that the GPU can take were read back, or the others were not");
+      const auto after = RenderExecutorTestAccess::IndirectPatchCounts(executor, reason);
+      const u32 read = by_cpu && used != 0 ? 1 : 0;
+      Require(name, label,
+              after[0] - before[0] == (by_cpu ? 0u : 1u) && after[1] - before[1] == read &&
+                  after[2] - before[2] == read,
+              "the draw was counted as one of the other kind, or with another reason");
+      const bool offsets = test.vertex_register != Pm4::SH_NOP || test.instance_register != Pm4::SH_NOP;
+      Require(name, label,
+              PerfDiag::GetStats().indirect_noted.load() == (by_cpu || test.count || offsets ? 0u : 1u),
+              "a draw was noted that the CPU may have to do, or the other way round");
+
+      std::vector<u32> segments;
+      for (u32 i = 0; i < used; ++i) {
+        const auto &record = drawn[i];
+        if (record.count == 0) continue;
+        const u32 vertex = test.indexed ? index_data[record.first_index] : 0;
+        const u32 s8 = test.vertex_register == hs ? static_cast<u32>(record.vertex) : unpatched;
+        const u32 s9 = test.instance_register == hs + 1 ? record.instance : unpatched;
+        for (u32 instance = 0; instance < record.instances; ++instance) {
+          segments.push_back(1 + vertex + s8 + 4 * (instance + s9) + (test.reads_offset ? s8 : 0));
+        }
+      }
+      for (u32 instance = 0; test.then_direct && instance < drawn[1].instances; ++instance) {
+        segments.push_back(1 + index_data[0] + unpatched + 4 * (instance + unpatched));
+      }
+      const auto pixels = vulkan.ReadCachedTexel(name, context, resolved.image_id, {}, {side, side, 1});
+      for (u32 i = 0; i < side * side; ++i) {
+        const float u = (static_cast<float>(i % side) + 0.5f) / static_cast<float>(side);
+        float expected = 0;
+        for (const u32 count : segments) {
+          const auto parts = static_cast<float>(count);
+          const float left = std::floor(u * parts) / parts, right = left + 1.f / parts;
+          expected += left * left + (u - left) * (left + right);
+        }
+        const float value = std::bit_cast<float>(pixels[i * 4]);
+        Require(name, label, std::abs(value - expected) < 0.002f,
+                fmt::format("a record or its offsets were lost: {} instead of {} at {}", value, expected,
+                            i % side));
+      }
+    };
+    for (const bool indexed : {false, true}) {
+      for (const auto [vertex, instance] :
+           {std::pair{Pm4::SH_NOP, Pm4::SH_NOP}, std::pair{hs, hs + 1}, std::pair{hs, Pm4::SH_NOP},
+            std::pair{Pm4::SH_NOP, hs + 1}, std::pair{gs + 9, gs + 10}}) {
+        for (const auto count : {std::optional<u32>{}, std::optional<u32>{2}, std::optional<u32>{0}}) {
+          for (const bool draw_index : {false, true}) {
+            run({.indexed = indexed, .vertex_register = vertex, .instance_register = instance,
+                 .count = count, .draw_index = draw_index});
+          }
+        }
+      }
+      // The HS reads the register too, and only the CPU can write it for that stage.
+      run({.indexed = indexed, .vertex_register = hs, .instance_register = hs + 1, .reads_offset = true});
+      run({.indexed = indexed, .then_direct = true});
+    }
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
   const auto reads = g_worker_reads, dispatches = g_dispatch_runs, looks = g_look_ahead;

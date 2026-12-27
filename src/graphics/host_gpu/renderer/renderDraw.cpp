@@ -48,6 +48,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <optional>
 #include <span>
 #include <unordered_map>
@@ -201,7 +202,6 @@ void ShadowProbes::NoteDroppedPatches(const CommandBuffer& buffer, TessDropReaso
 
 void ShadowProbes::NoteTessIndirectAttempt(const CommandBuffer& buffer, uint64_t cpu_ns) {
 	NoteHosTessLevels(buffer.GetRegisters());
-	m_tess.indirect_cpu_fallbacks++;
 	m_tess.cpu_ns += cpu_ns;
 }
 
@@ -286,7 +286,9 @@ void ShadowProbes::Print() const {
 	for (const auto& bias: m_biases) {
 		text += fmt::format("SHADOW_PROBES: {} draws with depth bias {}\n", bias.draws, bias.Describe());
 	}
-	if (m_tess.draws != 0 || m_patches != 0 || m_tess.indirect_cpu_fallbacks != 0) {
+	const auto cpu_records =
+	    std::accumulate(m_tess.cpu_records.begin(), m_tess.cpu_records.end(), uint64_t {0});
+	if (m_tess.draws != 0 || m_patches != 0 || cpu_records != 0) {
 		const auto compiles = m_context != nullptr
 		                          ? m_context->GetPipelineCache().GetTessCompileCounts()
 		                          : PipelineCache::TessCompileCounts {};
@@ -298,16 +300,23 @@ void ShadowProbes::Print() const {
 			                              m_tess.drops[i]);
 		}
 		if (drop_breakdown.empty()) drop_breakdown = "none";
+		constexpr std::array<const char*, static_cast<size_t>(CpuRecords::Count)> cpu_reasons {
+		    "none", "first_index", "draw_index", "register", "no_index_buffer", "shaders"};
+		std::string cpu_breakdown;
+		for (size_t i = 1; i < cpu_reasons.size(); i++) {
+			if (m_tess.cpu_records[i] == 0) continue;
+			cpu_breakdown += fmt::format(" {}={}", cpu_reasons[i], m_tess.cpu_records[i]);
+		}
 		const auto hos = m_tess.hos_seen
 		                     ? fmt::format("min=[{:g},{:g}] max=[{:g},{:g}]", m_tess.hos_min_lo,
 		                                   m_tess.hos_min_hi, m_tess.hos_max_lo, m_tess.hos_max_hi)
 		                     : std::string {"none"};
 		text += fmt::format(
-		    "TESS_SUMMARY: draws={} (direct={} indirect_gpu={} indirect_cpu={} cpu_fallbacks={}) "
+		    "TESS_SUMMARY: draws={} (direct={} indirect_gpu={} indirect_cpu={} cpu_fallbacks={}{}) "
 		    "patches={} combos={} drops={} ({}) targets=(depth={} color={} color+depth={}) "
 		    "cpu_ms={:.2f} compiles=(ls={} hs={} tes={} pipelines={}) hos=({})\n",
 		    m_tess.draws, m_tess.direct_draws, m_tess.indirect_gpu_draws, m_tess.indirect_cpu_draws,
-		    m_tess.indirect_cpu_fallbacks, m_tess.patches, m_tess.seen_combos.size(), m_patches,
+		    cpu_records, cpu_breakdown, m_tess.patches, m_tess.seen_combos.size(), m_patches,
 		    drop_breakdown, m_tess.depth_only_draws, m_tess.color_draws, m_tess.color_depth_draws,
 		    static_cast<double>(m_tess.cpu_ns) / 1e6, compiles.local, compiles.control,
 		    compiles.evaluation, compiles.pipelines, hos);
@@ -2010,15 +2019,29 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 }
 
+// Whether a stage after the LS reads a register that the packet writes a record's offset to. Only the
+// LS gets the offsets from the GPU.
+static bool LaterPatchStageReadsOffsets(const DrawRenderState& state, const DrawIndirectArgs& indirect) {
+	const auto reads = [](const ShaderVertexInputInfo& stage, const ShaderIndirectOffsets& offsets) {
+		constexpr uint32_t base = 8; // Of the user data in both stages.
+		return std::ranges::any_of(stage.stage.module->info.info.user_data_registers, [&](uint32_t reg) {
+			return reg == base + offsets.vertex || reg == base + offsets.instance;
+		});
+	};
+	return state.VertexStages().size() == 3 && (reads(state.vertex_info[1], indirect.offsets) ||
+	                                            reads(state.vertex_info[2], indirect.evaluation_offsets));
+}
+
 // Vulkan offsets for a prepared draw, or nullopt when its indirect records need the CPU:
-// quad-list draws for counts, tessellation draws for the index/SGPR prolog and mesh draws without
-// room for the task payload. Indirect records carry their own offsets.
-static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        ucfg,
-                                                   const ShaderVertexInputInfo& vs,
-                                                   DrawOffsetSource             source,
-                                                   int32_t                      first_vertex,
-                                                   uint32_t                     first_instance,
-                                                   const DrawIndirectArgs&      indirect) {
+// quad-list draws for counts, tessellation draws whose later stages read the offsets and mesh draws
+// without room for the task payload. Indirect records carry their own offsets.
+static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&   ucfg,
+                                                   const DrawRenderState&  state,
+                                                   DrawOffsetSource        source,
+                                                   int32_t                 first_vertex,
+                                                   uint32_t                first_instance,
+                                                   const DrawIndirectArgs& indirect) {
+	const auto& vs = state.vertex_info[0];
 	if ((indirect.address != 0 || source == DrawOffsetSource::IndirectArgs) &&
 	    ucfg.GetIndexOffset() != 0) {
 		static std::once_flag warning_once;
@@ -2031,7 +2054,7 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&        
 	if (indirect.address != 0) {
 		if (!vs.indirect_draw ||
 		    ucfg.GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy ||
-		    vs.indirect_offsets != indirect.offsets ||
+		    vs.indirect_offsets != indirect.offsets || LaterPatchStageReadsOffsets(state, indirect) ||
 		    // Task shader launches take their draw count from the CPU.
 		    (indirect.count_address != 0 && vs.stage.module->info.stage == ShaderType::Mesh)) {
 			return std::nullopt;
@@ -2107,11 +2130,16 @@ static bool DrawNeedsHostInstanceCount(const CommandBuffer& buffer) {
 	       buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy;
 }
 
-// As ResolveDrawEmit decides once the shaders are known: tessellation, mesh shaders and quad lists.
+// As ResolveDrawEmit decides once the shaders are known: patches with offsets in registers, mesh shaders
+// and quad lists.
 bool IndirectDrawMayNeedCpu(const HW::Context& hw, const HW::UserConfig& ucfg,
-                            const HW::Shader& shaders) {
+                            const HW::Shader& shaders, const DrawIndirectArgs& records) {
 	const auto type = ucfg.GetPrimType();
-	return type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy ||
+	if (type == Prospero::PrimitiveType::kPatch) [[unlikely]] {
+		constexpr ShaderIndirectOffsets none {};
+		return records.offsets != none || records.evaluation_offsets != none;
+	}
+	return type == Prospero::PrimitiveType::kQuadListLegacy ||
 	       (hw.GetShaderStages() & 0x20u) != 0 || shaders.GetVs().gs_regs.rsrc2.lds_size != 0;
 }
 
@@ -2150,7 +2178,7 @@ bool RenderExecutor::DrawsNothing(const CommandBuffer& buffer, const DrawIndirec
 	// The pass clears depth and stencil even if nothing is drawn. The CPU also patches the user SGPRs.
 	if (DrawNeedsHostInstanceCount(buffer) || control.depth_clear_enable ||
 	    control.stencil_clear_enable || hw.HasObjectPrimitiveIdOutput() ||
-	    IndirectDrawMayNeedCpu(hw, buffer.GetUserConfig(), shaders)) {
+	    IndirectDrawMayNeedCpu(hw, buffer.GetUserConfig(), shaders, records)) {
 		return false;
 	}
 	// The first draw to a target finds or creates its image and applies its pending clears.
@@ -2303,8 +2331,8 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, m_targets, args.index_type_and_size, args.index_addr);
-	const auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
-	                                  args.base_vertex, args.first_instance, args.indirect);
+	const auto emit = ResolveDrawEmit(ucfg, state, args.offset_source, args.base_vertex,
+	                                  args.first_instance, args.indirect);
 	ListDraw(buffer, draw, state, m_targets, state.indirect_draw, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
@@ -2424,7 +2452,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	}
 
 	LogDrawStateIfNeeded(buffer, draw, state, m_targets, 0, nullptr);
-	auto emit = ResolveDrawEmit(ucfg, state.vertex_info[0], args.offset_source,
+	auto emit = ResolveDrawEmit(ucfg, state, args.offset_source,
 	                            static_cast<int32_t>(args.first_vertex), args.first_instance,
 	                            args.indirect);
 	if (args.instance_count_address != 0) {

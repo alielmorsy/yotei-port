@@ -645,8 +645,7 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 
 	auto payload_dw = KYTY_PM4_LEN(cmd_id) - 1u;
 
-	auto* compare_addr = reinterpret_cast<const volatile uint64_t*>(
-	    (buffer[1] & 0xfffffff8u) | (static_cast<uint64_t>(buffer[2]) << 32u));
+	const uint64_t compare_addr = (buffer[1] & 0xfffffff8u) | (static_cast<uint64_t>(buffer[2]) << 32u);
 	uint64_t mask        = buffer[3] | (static_cast<uint64_t>(buffer[4]) << 32u);
 	uint64_t reference   = buffer[5] | (static_cast<uint64_t>(buffer[6]) << 32u);
 	uint32_t mode        = buffer[0] & 0x3u;
@@ -658,12 +657,17 @@ KYTY_CP_OP_PARSER(CpOpBranch) {
 	    (buffer[10] & 0xfffffffcu) | (static_cast<uint64_t>(buffer[11]) << 32u));
 	uint32_t else_num_dw = buffer[12] & 0xfffffu;
 
-	EXIT_NOT_IMPLEMENTED(compare_addr == nullptr);
+	EXIT_NOT_IMPLEMENTED(compare_addr == 0);
 	EXIT_NOT_IMPLEMENTED(mode != 1 && mode != 2);
 	EXIT_NOT_IMPLEMENTED(function > 6);
 	EXIT_NOT_IMPLEMENTED(then_buffer == nullptr || then_num_dw == 0);
 
-	if (TestWaitRegMemValue(*compare_addr, reference, mask, function)) {
+	if (!cp.CanRead(compare_addr, sizeof(uint64_t))) {
+		return payload_dw;
+	}
+	uint64_t value = 0;
+	LibKernel::Memory::ReadGuestMemory(compare_addr, &value, sizeof(value));
+	if (TestWaitRegMemValue(value, reference, mask, function)) {
 		cp.ProcessIndirectBuffer({then_buffer, then_num_dw}, true);
 	} else if (mode == 2 && else_num_dw != 0) {
 		EXIT_NOT_IMPLEMENTED(else_buffer == nullptr);

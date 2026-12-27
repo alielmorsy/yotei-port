@@ -659,7 +659,7 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 	}
 	transfer.busy = false;
 	if (!m_retired_buffers.empty()) [[unlikely]] {
-		const CommandRecorder::FinishedWork finished; // Their ticks were when they were retired.
+		const CommandRecorder::FinishedWork finished; // Their last ticks were done when they were retired.
 		FreeRetiredBuffers();
 	}
 	RangeSet   rewritten;

@@ -268,6 +268,25 @@ struct BufferCacheTestAccess {
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
   }
+
+  // A copy of the page's GPU-written bytes, or null if it has none.
+  static BufferCache::GuestTransfer *StartTransfer(BufferCache &cache, BufferId id, uint64_t page,
+                                                   uint64_t write_tick) {
+    return cache.SubmitGuestTransfer(cache.m_slot_buffers[id], page, 0x1000, write_tick);
+  }
+
+  static bool HasLanded(const BufferCache &cache, const BufferCache::GuestTransfer &transfer) {
+    return cache.HasLanded(transfer);
+  }
+
+  static uint32_t FirstCopiedWord(const BufferCache::GuestTransfer &transfer) {
+    uint32_t value = 0;
+    transfer.staging->Invalidate(0, sizeof(value));
+    std::memcpy(&value, transfer.staging->Mapped().data(), sizeof(value));
+    return value;
+  }
+
+  static void DeleteBuffer(BufferCache &cache, BufferId id) { cache.DeleteBuffer(id); }
 };
 
 // Counts the vkCmdPipelineBarrier and vkCmdCopyBuffer calls recorded while it lives, and the
@@ -758,6 +777,13 @@ struct RenderExecutorTestAccess {
   static std::array<uint64_t, 4> ShadowCounts(const RenderExecutor &executor) {
     const auto &probes = executor.m_shadow_probes;
     return {probes.m_biases.size(), probes.m_patches, probes.m_depth_patches, probes.m_block_clears};
+  }
+
+  // Indirect patch draws by the GPU's records, and those the CPU had to read for this reason and for any.
+  static std::array<uint64_t, 3> IndirectPatchCounts(const RenderExecutor &executor, CpuRecords reason) {
+    const auto &tess = executor.m_shadow_probes.m_tess;
+    return {tess.indirect_gpu_draws, tess.cpu_records[static_cast<size_t>(reason)],
+            std::accumulate(tess.cpu_records.begin(), tess.cpu_records.end(), uint64_t{0})};
   }
 
   static bool TryConsumeComputeMetaClear(RenderExecutor &executor,
@@ -11975,6 +12001,47 @@ public:
       return value;
     };
 
+    // A buffer is replaced while a slow copy still reads it. The GPU thread does not wait for the copy, and
+    // the buffer and its slot stay until it has landed.
+    on_gpu([&] {
+      constexpr uint64_t at = 0xc0000, block = BufferCache::CACHING_PAGESIZE;
+      static u32 fence_waits = 0;
+      static PFN_vkWaitForFences wait_for_fences = nullptr;
+      const auto single = cache.FindBuffer(base + at, block);
+      write(at, 41);
+      cache.StampGpuWrites();
+      scheduler.Finish();
+      TransferSubmits::s_delay_us = 200000;
+      auto *transfer =
+          BufferCacheTestAccess::StartTransfer(cache, single, base + at, scheduler.CurrentTick() - 1);
+      Require(name, "slow copy", transfer != nullptr, "the copy did not start");
+      const auto merged = cache.FindBuffer(base + at, 2 * block);
+      cache.StampGpuWrites();
+      auto &dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
+      fence_waits = 0;
+      wait_for_fences = std::exchange(dispatcher.vkWaitForFences, [](auto... args) {
+        fence_waits += GuestGpu::IsGpuThread();
+        return wait_for_fences(args...);
+      });
+      scheduler.Finish();
+      dispatcher.vkWaitForFences = wait_for_fences;
+      Require(name, "deletion without a wait",
+              merged != single && fence_waits == 0 && !BufferCacheTestAccess::HasLanded(cache, *transfer),
+              "the GPU thread waited for a copy to delete a buffer");
+      Require(name, "deleted buffer kept",
+              BufferCacheTestAccess::IsBufferAllocated(cache, single) &&
+                  cache.FindBuffer(base + at + 4 * block, block) != single,
+              "a buffer was destroyed, or its slot reused, while a copy read it");
+      TransferSubmits::s_delay_us = 0;
+      BufferCacheTestAccess::FinishTransfer(cache, *transfer);
+      Require(name, "copy of a deleted buffer", BufferCacheTestAccess::FirstCopiedWord(*transfer) == 41,
+              "the copy lost its bytes");
+      Require(name, "deleted buffer freed", !BufferCacheTestAccess::IsBufferAllocated(cache, single),
+              "a deleted buffer stayed after its last copy");
+      cache.ReadMemory(base + at, 4);
+      Require(name, "read after a deletion", read(at) == 41, "the new buffer lost the bytes");
+    });
+
     // A guest read of finished bytes goes through while the GPU thread waits inside a packet.
     auto &inside = PerfDiag::GetStats().readbacks_inside;
     const auto inside_before = inside.load();
@@ -12517,6 +12584,25 @@ public:
               gpu_copy(0x40100 + thread * 0x100) == last_store[thread],
               "the cached buffer missed a guest's last store");
     }
+    // The end comes while a deleted buffer still waits for a copy: the cache's destructor waits for it.
+    BufferId last;
+    on_gpu([&] {
+      last = cache.FindBuffer(base, size);
+      write(0x20000, 1);
+      cache.StampGpuWrites();
+      scheduler.Finish();
+      TransferSubmits::s_delay_us = 200000;
+      Require(name, "last copy",
+              BufferCacheTestAccess::StartTransfer(cache, last, base + 0x20000,
+                                                   scheduler.CurrentTick() - 1) != nullptr,
+              "the copy did not start");
+      cache.ReadMemory(base, size); // Leaves nothing GPU-written, as the collector does.
+      BufferCacheTestAccess::DeleteBuffer(cache, last);
+      scheduler.Finish();
+      Require(name, "deleted before the end", BufferCacheTestAccess::IsBufferAllocated(cache, last),
+              "a buffer was destroyed while a copy read it");
+    });
+    TransferSubmits::s_delay_us = 0;
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.UnmapMemory(base, size);
     context.ShutdownGpu();
@@ -68959,6 +69045,7 @@ int main(int argc, char **argv) {
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
     CheckTessellationSafetyAndSharing(vulkan);
+    CheckIndirectPatches(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--cmpx-eq-u16-only") == 0) {
@@ -70274,6 +70361,7 @@ int main(int argc, char **argv) {
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckTessellationSafetyAndSharing(vulkan);
+  CheckIndirectPatches(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
   CheckGraphicsPushDataModules(vulkan);

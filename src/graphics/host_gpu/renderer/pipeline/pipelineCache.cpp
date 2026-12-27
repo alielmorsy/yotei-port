@@ -2252,7 +2252,7 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		vertex_params[0] = PrepareProgram(vertex_regs, context, user_config, vertex_info[0]);
 	}
 	const bool mesh_active = vertex_info[0].logical_stage == ShaderType::Mesh;
-	if (!tess_active && !mesh_active) {
+	if (!mesh_active) {
 		vertex_info[0].indirect_offsets = state.indirect_offsets;
 		vertex_info[0].indirect_draw    = state.indirect_draw;
 	}

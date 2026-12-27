@@ -1080,6 +1080,15 @@ bool CommandProcessor::AwaitReadback(uint64_t address, uint64_t size) {
 	return false;
 }
 
+bool CommandProcessor::CanRead(uint64_t address, uint64_t size) {
+	if (!LibKernel::Memory::NeedsGpuReadback(address, size)) [[likely]] {
+		return true;
+	}
+	// Outside a command buffer no packet can run again, so there reading waits.
+	PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::CommandProcessorRead);
+	return g_current_execution == nullptr || AwaitReadback(address, size);
+}
+
 void CommandProcessor::SuspendPm4() {
 	EXIT_IF(g_current_execution == nullptr);
 	g_current_execution->m_suspended = true;
@@ -1552,8 +1561,11 @@ uint32_t CommandProcessor::ReadDword(uint64_t address) {
 	return value;
 }
 
-uint32_t CommandProcessor::NumInstances() {
+std::optional<uint32_t> CommandProcessor::NumInstances() {
 	for (auto draws = m_counted_draws.rbegin(); draws != m_counted_draws.rend(); ++draws) {
+		if (!CanRead(draws->count_addr, sizeof(uint32_t))) {
+			return {};
+		}
 		const auto count = std::min(ReadDword(draws->count_addr), draws->max_count);
 		if (count != 0) {
 			m_num_instances_addr = draws->records + uint64_t {count - 1} * draws->stride +
@@ -1563,6 +1575,9 @@ uint32_t CommandProcessor::NumInstances() {
 	}
 	m_counted_draws.clear();
 	if (m_num_instances_addr != 0) {
+		if (!CanRead(m_num_instances_addr, sizeof(uint32_t))) {
+			return {};
+		}
 		m_num_instances      = ReadDword(m_num_instances_addr);
 		m_num_instances_addr = 0;
 	}
@@ -1602,7 +1617,10 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 		case 0x03:
 			// The wait selector applies only to Z-pass query readiness.
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			value = *reinterpret_cast<const volatile uint64_t*>(address);
+			if (!CanRead(reinterpret_cast<uint64_t>(address), sizeof(value))) {
+				return;
+			}
+			LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(address), &value, sizeof(value));
 			break;
 		default: EXIT("unknown predication op: 0x%08" PRIx32 "\n", op);
 	}
@@ -1615,6 +1633,9 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
 void CommandProcessor::CountDraw() {
+	if (g_current_execution != nullptr && g_current_execution->IsAwaitingReadback()) [[unlikely]] {
+		return; // Counted before its packet was suspended.
+	}
 	if (m_open_queries != 0) [[unlikely]] {
 		GuestQueryStats::NoteDrawInQuery();
 	}
@@ -1645,7 +1666,9 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	RecordNotedDraws();
 	CountDraw();
 	if (args.instance_count == 0) {
-		args.instance_count = NumInstances();
+		const auto instances = NumInstances();
+		if (!instances) return;
+		args.instance_count = *instances;
 	}
 	m_renderer.GetRenderExecutor().DrawIndex(CurrentBuffer(), args);
 }
@@ -1682,25 +1705,34 @@ static void PatchIndirectDrawOffsets(CommandProcessor& cp, IndirectDrawRegisters
 	write(registers.draw_index, draw_index);
 }
 
-// Writes the GS user-data slots the packet patches; false when the shaders cannot read the
-// offsets from GPU records: a first-index or subdraw-index destination, or another stage's
-// user data.
-static bool IndirectDrawOffsets(IndirectDrawRegisters registers, ShaderIndirectOffsets& offsets) {
-	if (registers.index_offset != Pm4::SH_NOP || registers.draw_index != Pm4::SH_NOP) {
-		return false;
+// Notes the user-data slots the packet patches, or returns why the shaders cannot read the offsets from
+// GPU records. For patches the vertex shader has the HS registers, the evaluation shader the GS ones.
+static CpuRecords IndirectDrawOffsets(IndirectDrawRegisters registers, bool patches,
+                                      DrawIndirectArgs& records) {
+	if (registers.index_offset != Pm4::SH_NOP) {
+		return CpuRecords::FirstIndex;
 	}
-	for (const auto [location, slot]: {std::pair {registers.vertex_offset, &offsets.vertex},
-	                                   std::pair {registers.instance_offset, &offsets.instance}}) {
+	if (registers.draw_index != Pm4::SH_NOP) {
+		return CpuRecords::DrawIndex;
+	}
+	auto& gs_offsets = patches ? records.evaluation_offsets : records.offsets;
+	for (const auto [location, offset]:
+	     {std::pair {registers.vertex_offset, &ShaderIndirectOffsets::vertex},
+	      std::pair {registers.instance_offset, &ShaderIndirectOffsets::instance}}) {
 		if (location == Pm4::SH_NOP) {
 			continue;
 		}
-		const uint32_t index = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
-		if (index >= HW::UserSgprInfo::SGPRS_MAX) {
-			return false;
+		const uint32_t gs_slot = location - Pm4::SPI_SHADER_USER_DATA_GS_0;
+		const uint32_t hs_slot = location - Pm4::SPI_SHADER_USER_DATA_HS_0;
+		if (gs_slot < HW::UserSgprInfo::SGPRS_MAX) {
+			gs_offsets.*offset = static_cast<uint8_t>(gs_slot);
+		} else if (patches && hs_slot < HW::UserSgprInfo::SGPRS_MAX) {
+			records.offsets.*offset = static_cast<uint8_t>(hs_slot);
+		} else {
+			return CpuRecords::Register;
 		}
-		*slot = static_cast<uint8_t>(index);
 	}
-	return true;
+	return CpuRecords::None;
 }
 
 void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_count_or_count,
@@ -1719,7 +1751,9 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// The GPU reads the records if the shaders allow; the VS prolog removes Vulkan's bases
 	// from the index VGPRs and copies them only to the user SGPRs the packet patches.
 	DrawIndirectArgs records {args_addr, max_count_or_count, stride_in_bytes};
-	const bool       gpu_records = IndirectDrawOffsets(registers, records.offsets);
+	const bool       patches     = m_ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	auto             by_cpu      = IndirectDrawOffsets(registers, patches, records);
+	const bool       gpu_records = by_cpu == CpuRecords::None;
 	const auto       by_index    = [&] {
 		return DrawIndexArgs {.index_count         = m_index_buffer_size,
 		                      .index_addr          = IndexAddress(0),
@@ -1745,7 +1779,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 	// Where the CPU reads the records it also writes registers, which draws after it take over. So those are
 	// not noted, nor those whose count is in memory.
 	if (gpu_records && count_addr == nullptr && max_count_or_count != 0 &&
-	    (!indexed || m_index_buffer_size != 0) && !IndirectDrawMayNeedCpu(m_ctx, m_ucfg, m_sh_ctx) &&
+	    (!indexed || m_index_buffer_size != 0) && !IndirectDrawMayNeedCpu(m_ctx, m_ucfg, m_sh_ctx, records) &&
 	    (indexed ? NoteDraw(by_index()) : NoteDraw(DrawAutoArgs {.indirect = records}))) [[likely]] {
 		PerfDiag::GetStats().indirect_noted.fetch_add(1, std::memory_order_relaxed);
 		keep_instances(max_count_or_count);
@@ -1774,23 +1808,39 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		records.count_address = 0;
 	}
 
+	if (count_addr != nullptr && !CanRead(count_address, sizeof(uint32_t))) {
+		return;
+	}
 	const auto draw_count = count_addr == nullptr
 	                            ? max_count_or_count
 	                            : std::min(ReadDword(count_address), max_count_or_count);
 	if (draw_count == 0) {
 		return;
 	}
-	keep_instances(draw_count);
-	records.count = draw_count;
-	if (draw()) {
+	records.count          = draw_count;
+	const bool drawn       = draw();
+	const auto record_size = indexed ? sizeof(vk::DrawIndexedIndirectCommand)
+	                                 : sizeof(vk::DrawIndirectCommand);
+	if (!drawn && !CanRead(args_addr, uint64_t {draw_count - 1u} * stride_in_bytes + record_size)) {
 		return;
+	}
+	keep_instances(draw_count);
+	if (drawn) {
+		return;
+	}
+	if (patches) {
+		if (gpu_records) {
+			by_cpu = indexed && m_index_buffer_size == 0 ? CpuRecords::NoIndexBuffer : CpuRecords::Shaders;
+		}
+		executor.GetShadowProbes().NoteTessCpuRecords(by_cpu);
 	}
 
 	const uint32_t max_indices = m_index_buffer_size != 0 ? m_index_buffer_size : UINT32_MAX;
 	for (uint32_t i = 0; i < draw_count; i++) {
 		const auto addr = args_addr + static_cast<uint64_t>(i) * stride_in_bytes;
 		if (!indexed) {
-			const auto& args = *reinterpret_cast<const vk::DrawIndirectCommand*>(addr);
+			vk::DrawIndirectCommand args;
+			LibKernel::Memory::ReadGuestMemory(addr, &args, sizeof(args));
 			PatchIndirectDrawOffsets(*this, registers, args.firstVertex, args.firstInstance, 0, i);
 			executor.DrawAuto(CurrentBuffer(), {.vertex_count   = args.vertexCount,
 			                                    .instance_count = args.instanceCount,
@@ -1800,7 +1850,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 			continue;
 		}
 
-		const auto& args = *reinterpret_cast<const vk::DrawIndexedIndirectCommand*>(addr);
+		vk::DrawIndexedIndirectCommand args;
+		LibKernel::Memory::ReadGuestMemory(addr, &args, sizeof(args));
 		PatchIndirectDrawOffsets(*this, registers, static_cast<uint32_t>(args.vertexOffset),
 		                         args.firstInstance, args.firstIndex, i);
 		executor.DrawIndex(CurrentBuffer(), {.index_count = std::min(args.indexCount, max_indices),
@@ -1894,6 +1945,9 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0 &&
 	    (!g_gpu_thread_counts || !LibKernel::Memory::NeedsGpuReadback(args_addr, args_size) ||
 	     executor.NeedsCpuThreadCounts(m_sh_ctx.GetCs().cs_regs.data_addr))) {
+		if (!CanRead(args_addr, args_size)) {
+			return;
+		}
 		vk::DispatchIndirectCommand args;
 		LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		DispatchDirect(args.x, args.y, args.z, mode);
@@ -1930,7 +1984,9 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 			}
 			args.instance_count_address = 0;
 		}
-		args.instance_count = NumInstances();
+		const auto instances = NumInstances();
+		if (!instances) return;
+		args.instance_count = *instances;
 	}
 	m_renderer.GetRenderExecutor().DrawAuto(CurrentBuffer(), args);
 }

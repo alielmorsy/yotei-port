@@ -163,8 +163,9 @@ struct ShaderTessellationInputInfo {
 	bool operator==(const ShaderTessellationInputInfo&) const = default;
 };
 
-// GS user-data slots an indirect draw packet writes its record's base vertex and first instance
-// to. A packet can leave both slots unused even when its record contains nonzero offsets.
+// User-data slots of the vertex shader (GS registers, HS ones for patches) an indirect draw packet
+// writes its record's base vertex and first instance to. A packet can leave both slots unused even
+// when its record contains nonzero offsets.
 struct ShaderIndirectOffsets {
 	static constexpr uint8_t None = UINT8_MAX;
 

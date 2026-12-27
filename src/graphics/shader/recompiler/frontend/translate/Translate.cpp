@@ -1182,6 +1182,19 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			}
 			return count;
 		};
+		// Vulkan adds an indirect record's bases to the indices; the hardware passes them only in the
+		// user SGPRs the packet patches. SH_NOP leaves those SGPRs unchanged; it does not make the
+		// record's bases zero.
+		const auto draw_index = [&](uint8_t slot, IR::StageInputKind kind, IR::StageInputKind base_kind) {
+			if (!options.input_info.vertex->indirect_draw) {
+				return builtin(kind);
+			}
+			const auto base = builtin(base_kind);
+			if (slot < options.user_data_count) {
+				entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot), base);
+			}
+			return entry_ir.ISub(builtin(kind), base);
+		};
 		if (options.stage == ShaderType::Compute) {
 			const auto* cs = options.input_info.compute;
 			const auto  thread_ids =
@@ -1337,12 +1350,15 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				                      builtin(IR::StageInputKind::WorkgroupId, 1));
 			}
 		} else if (options.stage == ShaderType::Local) {
+			const auto& offsets = options.input_info.vertex->indirect_offsets;
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3), active_lane_count());
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2),
-			                      builtin(IR::StageInputKind::VertexIndex));
+			                      draw_index(offsets.vertex, IR::StageInputKind::VertexIndex,
+			                                 IR::StageInputKind::BaseVertex));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(3), IR::U32(IR::Value(0u)));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      builtin(IR::StageInputKind::InstanceIndex));
+			                      draw_index(offsets.instance, IR::StageInputKind::InstanceIndex,
+			                                 IR::StageInputKind::BaseInstance));
 		} else if (options.stage == ShaderType::TessellationControl) {
 			const auto& tess = options.input_info.vertex->tess;
 			entry_ir.SetScalarReg(
@@ -1423,28 +1439,13 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 			                      IR::U32(IR::Value(options.wave_size << 12u)));
 			entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(3),
 			                      entry_ir.BitwiseOr(active_lane_count(), IR::U32(IR::Value(1u << 28u))));
-			// Vulkan adds an indirect record's bases to the indices; the hardware passes them
-			// only in the user SGPRs the packet patches. SH_NOP leaves those SGPRs unchanged;
-			// it does not make the record's bases zero.
 			const auto& offsets = options.input_info.vertex->indirect_offsets;
-			const auto  index   = [&](uint8_t slot, IR::StageInputKind kind,
-			                          IR::StageInputKind base_kind) {
-				if (!options.input_info.vertex->indirect_draw) {
-					return builtin(kind);
-				}
-				const auto base = builtin(base_kind);
-				if (slot < options.user_data_count) {
-					entry_ir.SetScalarReg(static_cast<IR::ScalarReg>(options.user_data_base + slot),
-					                      base);
-				}
-				return entry_ir.ISub(builtin(kind), base);
-			};
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(5),
-			                      index(offsets.vertex, IR::StageInputKind::VertexIndex,
-			                            IR::StageInputKind::BaseVertex));
+			                      draw_index(offsets.vertex, IR::StageInputKind::VertexIndex,
+			                                 IR::StageInputKind::BaseVertex));
 			entry_ir.SetVectorReg(static_cast<IR::VectorReg>(8),
-			                      index(offsets.instance, IR::StageInputKind::InstanceIndex,
-			                            IR::StageInputKind::BaseInstance));
+			                      draw_index(offsets.instance, IR::StageInputKind::InstanceIndex,
+			                                 IR::StageInputKind::BaseInstance));
 		}
 	}
 	for (const auto& cfg_block: cfg.blocks) {
