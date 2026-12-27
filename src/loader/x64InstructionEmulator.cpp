@@ -439,6 +439,20 @@ struct Context {
 		auto* ymm = static_cast<M128A*>(LocateXStateFeature(native, XSTATE_AVX, &size));
 		return ymm != nullptr && size >= (index + 1u) * sizeof(M128A) ? &ymm[index] : nullptr;
 	}
+
+	// Gives the upper halves a place in a context that was saved while all of them were zero.
+	void KeepUpperYmm() const {
+		DWORD64 features = 0;
+		DWORD   size     = 0;
+		if ((native->ContextFlags & CONTEXT_XSTATE) != CONTEXT_XSTATE ||
+		    !GetXStateFeaturesMask(native, &features) || (features & XSTATE_MASK_AVX) != 0) {
+			return;
+		}
+		if (auto* ymm = LocateXStateFeature(native, XSTATE_AVX, &size);
+		    ymm != nullptr && SetXStateFeaturesMask(native, features | XSTATE_MASK_AVX)) {
+			std::memset(ymm, 0, size);
+		}
+	}
 #elif defined(__APPLE__)
 	ucontext_t* native;
 
@@ -530,6 +544,16 @@ struct Context {
 		return (features & 4) != 0 ? state + 576 + index * 16 : nullptr;
 	}
 #endif
+
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+	void KeepUpperYmm() const {}
+#endif
+
+	// Whether all of the register can be set.
+	[[nodiscard]] bool HasYmm(uint8_t index) const {
+		KeepUpperYmm();
+		return Xmm(index) != nullptr && UpperYmm(index) != nullptr;
+	}
 
 	void ClearUpperYmm(uint8_t index) const {
 		if (auto* upper = UpperYmm(index); upper != nullptr) {
@@ -1229,24 +1253,40 @@ bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read)
 		case ZYDIS_MNEMONIC_VMOVSS:
 		case ZYDIS_MNEMONIC_VMOVSD:
 		case ZYDIS_MNEMONIC_VMOVUPS:
+		case ZYDIS_MNEMONIC_VMOVAPS:
+		case ZYDIS_MNEMONIC_VMOVDQA:
 		case ZYDIS_MNEMONIC_VMOVDQU: vector = true; break;
-		default: return false;
+		default: {
+			static std::atomic_bool logged[ZYDIS_MNEMONIC_MAX_VALUE + 1];
+			if (!logged[instruction.mnemonic].exchange(true, std::memory_order_relaxed)) {
+				std::fprintf(stderr, "[PERF_DIAG] load of GPU data waits: %s at 0x%llx\n",
+				             ZydisMnemonicGetString(instruction.mnemonic),
+				             static_cast<unsigned long long>(context.Rip()));
+			}
+			return false;
+		}
 	}
 	const auto     kind  = ZydisRegisterGetClass(op0.reg.value);
 	const uint32_t bytes = op1.size / 8u;
 	const auto     index = static_cast<uint8_t>(ZydisRegisterGetId(op0.reg.value));
-	uint64_t       value[2] {};
+	const bool     wide  = vector && kind == ZYDIS_REGCLASS_YMM;
+	uint64_t       value[4] {};
 	uint64_t       address = 0;
-	if ((vector ? kind != ZYDIS_REGCLASS_XMM
+	if ((vector ? kind != ZYDIS_REGCLASS_XMM && !wide
 	            : kind != ZYDIS_REGCLASS_GPR32 && kind != ZYDIS_REGCLASS_GPR64) ||
-	    index >= 16 || bytes == 0 || bytes > (vector ? 16u : 8u) ||
+	    index >= 16 || bytes == 0 || bytes > (wide ? 32u : vector ? 16u : 8u) ||
 	    !FindMemoryAccess(context, instruction, op1, fault_vaddr, address) ||
-	    (vector && context.Xmm(index) == nullptr) || !read(address, value, bytes)) {
+	    (vector && context.Xmm(index) == nullptr) || (wide && !context.HasYmm(index)) ||
+	    !read(address, value, bytes)) {
 		return false;
 	}
 	if (vector) {
-		std::memcpy(context.Xmm(index), value, sizeof(value));
-		context.ClearUpperYmm(index);
+		std::memcpy(context.Xmm(index), value, 16);
+		if (wide) {
+			std::memcpy(context.UpperYmm(index), value + 2, 16);
+		} else {
+			context.ClearUpperYmm(index);
+		}
 	} else {
 		if (sign) {
 			const auto shift = 64u - op1.size;
@@ -1447,6 +1487,26 @@ bool TryEmulate(void* native_context) {
 	       TryEmulateShaNi(context) ||
 #endif
 	       TryEmulateCpuExtensions(context);
+}
+
+bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter write) {
+	using Copy = EmitterCopy;
+	Context    context {static_cast<decltype(Context::native)>(native_context)};
+	const auto constants = static_cast<uint64_t>(context.Gpr(0)); // RAX.
+	std::array<uint8_t, Copy::Bytes> data {};
+	for (uint8_t i = 0; i < 4; ++i) {
+		if (!context.HasYmm(i)) return false;
+	}
+	if (!read(constants + Copy::From, data.data(), data.size()) ||
+	    write(constants + Copy::To, data.data(), data.size()) != data.size()) {
+		return false; // The game's own code then copies all of it again.
+	}
+	for (uint8_t i = 0; i < 4; ++i) {
+		std::memcpy(context.Xmm(i), data.data() + i * 32u, 16);
+		std::memcpy(context.UpperYmm(i), data.data() + i * 32u + 16u, 16);
+	}
+	context.Advance(Copy::Code.size());
+	return true;
 }
 
 void CompleteLoad(void* native_context, size_t length, uint32_t value, uint8_t gpr) {

@@ -632,6 +632,7 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 }
 
 static CpuOnlyLoads g_cpu_only_loads;
+static uint64_t     g_emitter_copy = 0; // See EmitterCopy. Set before the game runs.
 
 // Returns false if the fault has to be handled as any other.
 static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, size_t place) {
@@ -790,9 +791,19 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			    place != CpuOnlyLoads::Count && ServeCpuOnlyLoad(*info, place)) [[unlikely]] {
 				return true;
 			}
-			if (Libs::LibKernel::Memory::CanLoadInPlace(info->exception_address,
-			                                            info->access_violation_vaddr) &&
-			    Loader::X64InstructionEmulator::TryEmulateLoad(
+			const bool in_place = Libs::LibKernel::Memory::CanLoadInPlace(
+			    info->exception_address, info->access_violation_vaddr);
+			if (in_place && info->exception_address == g_emitter_copy &&
+			    Loader::X64InstructionEmulator::TryEmulateEmitterCopy(
+			        info->native_context, Libs::LibKernel::Memory::LoadInPlace,
+			        [](uint64_t vaddr, const void* data, uint64_t size) noexcept {
+				        return Libs::LibKernel::Memory::TryStoreGuest(
+				            vaddr, data, size, Libs::LibKernel::Memory::GuestWriteSource::Libc);
+			        })) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+				return true;
+			}
+			if (in_place && Loader::X64InstructionEmulator::TryEmulateLoad(
 			        info->native_context, info->access_violation_vaddr,
 			        Libs::LibKernel::Memory::LoadInPlace)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
@@ -1503,6 +1514,19 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			    : emitter_loads == CpuOnlyLoads::Mode::All
 			        ? "Game: reads its emitter table sizes and first slots without a wait.\n"
 			        : "Game: reads its emitter table sizes without a wait.\n");
+		}
+	}
+	if (std::string title_id, version;
+	    !m_programs.empty() && SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    title_id == "PPSA26344" && SystemContentParamSfoGetString("APP_VER", &version) &&
+	    version == "01.512.000") {
+		using Copy       = X64InstructionEmulator::EmitterCopy;
+		const auto* game = m_programs.front();
+		if (Copy::Offset + Copy::Code.size() <= game->mapped_size &&
+		    std::memcmp(reinterpret_cast<const void*>(game->base_vaddr + Copy::Offset),
+		                Copy::Code.data(), Copy::Code.size()) == 0) {
+			g_emitter_copy = game->base_vaddr + Copy::Offset;
+			Log::WriteToConsoleAndLog("Game: copies its emitter matrices without a wait.\n");
 		}
 	}
 	// After the loads above, which look for code that this replaces.

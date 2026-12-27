@@ -558,15 +558,18 @@ bool RenderContext::CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
 	return true;
 }
 
+// The longest is EmitterCopy.
+constexpr uint64_t MaxLoadInPlace = 256;
+
 bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexcept {
 	const int mode = LoadInPlaceMode();
-	if (mode == 0 || size == 0 || size > 16 || !m_buffer_cache.LoadInPlace(vaddr, data, size)) {
+	if (mode == 0 || size == 0 || size > MaxLoadInPlace || !m_buffer_cache.LoadInPlace(vaddr, data, size)) {
 		return false;
 	}
 	auto& stats = PerfDiag::GetStats();
 	if (mode == 2) [[unlikely]] {
-		std::array<uint8_t, 16> before {};
-		std::array<uint8_t, 16> after {};
+		std::array<uint8_t, MaxLoadInPlace> before {};
+		std::array<uint8_t, MaxLoadInPlace> after {};
 		std::memcpy(before.data(), data, size);
 		if (!HandleFault(PageFaultAccess::Read, vaddr) ||
 		    (Common::AlignDown(vaddr + size - 1, TRACKER_PAGE_SIZE) !=

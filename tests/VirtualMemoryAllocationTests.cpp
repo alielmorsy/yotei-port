@@ -6515,7 +6515,18 @@ void TestLoadEmulation() {
 	    {"cmp q, 0x10", [](Code& c) { c.cmp(c.qword[c.rdi], 0x10); }, any, true, true},
 	    {"mov r8 refused", [](Code& c) { c.mov(c.al, c.byte[c.rdi]); }, {0x100}, false},
 	    {"mov r16 refused", [](Code& c) { c.mov(c.ax, c.word[c.rdi]); }, {0x100}, false},
-	    {"vmovups ymm refused", [](Code& c) { c.vmovups(c.ymm0, c.ptr[c.rdi]); }, {0x100}, false},
+	    {"vmovups ymm", [](Code& c) { c.vmovups(c.ymm0, c.ptr[c.rdi]); }, any},
+	    {"vmovdqu ymm", [](Code& c) { c.vmovdqu(c.ymm0, c.ptr[c.rdi]); }, any},
+	    {"vmovaps ymm", [](Code& c) { c.vmovaps(c.ymm0, c.ptr[c.rdi]); }, {0x100}},
+	    // The context can lack the upper halves then. Those of the others stay zero.
+	    {"vmovups ymm, all zero before",
+	     [](Code& c) {
+		     c.vzeroall();
+		     c.vmovups(c.ymm0, c.ptr[c.rdi]);
+		     for (int i = 1; i < 16; ++i) c.vorps(c.ymm0, c.ymm0, Xbyak::Ymm(i));
+	     },
+	     any},
+	    {"vaddps ymm refused", [](Code& c) { c.vaddps(c.ymm0, c.ymm0, c.ptr[c.rdi]); }, {0x100}, false},
 	    {"add mem refused", [](Code& c) { c.add(c.dword[c.rdi], 1); }, {0x100}, false},
 	};
 	const auto protect = [&](DWORD mode) {
@@ -6610,6 +6621,78 @@ void TestLoadEmulation() {
 	for (auto* memory: {expected, g_load.target, g_load.memory}) {
 		VirtualFree(memory, 0, MEM_RELEASE);
 	}
+	std::printf("[host]    %-48s ok\n", test);
+}
+
+uint8_t* g_copy_memory = nullptr;
+uint8_t* g_copy_target = nullptr;
+bool     g_copy_refuse = false;
+uint32_t g_copy_done   = 0;
+
+LONG CALLBACK EmitterCopyHandler(EXCEPTION_POINTERS* exception) {
+	if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const auto read = [](uint64_t vaddr, void* data, uint64_t size) noexcept {
+		std::memcpy(data, g_copy_memory + (vaddr - reinterpret_cast<uint64_t>(g_copy_target)), size);
+		return true;
+	};
+	const auto write = [](uint64_t vaddr, const void* data, uint64_t size) noexcept -> size_t {
+		if (g_copy_refuse) return 0;
+		std::memcpy(g_copy_memory + (vaddr - reinterpret_cast<uint64_t>(g_copy_target)), data, size);
+		return size;
+	};
+	if (Loader::X64InstructionEmulator::TryEmulateEmitterCopy(exception->ContextRecord, read, write)) {
+		g_copy_done++;
+		return EXCEPTION_CONTINUE_EXECUTION;
+	}
+	DWORD old = 0;
+	return VirtualProtect(g_copy_target, 4096, PAGE_READWRITE, &old) != 0 ? EXCEPTION_CONTINUE_EXECUTION
+	                                                                      : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// The copy as a whole leaves memory and registers as the game's own code does, also if it is refused.
+void TestEmitterCopy() {
+	const char* test       = "EmitterCopy";
+	const auto  allocate   = [] {
+		return static_cast<uint8_t*>(
+		    VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	};
+	auto* expected = allocate();
+	g_copy_memory  = allocate();
+	g_copy_target  = allocate();
+	Xbyak::CodeGenerator code(4096);
+	code.mov(code.rax, code.rcx);
+	code.vzeroall();
+	for (const auto byte: Loader::X64InstructionEmulator::EmitterCopy::Code) code.db(byte);
+	code.vmovups(code.ptr[code.rdx], code.ymm0);
+	code.vmovups(code.ptr[code.rdx + 32], code.ymm1);
+	code.vmovups(code.ptr[code.rdx + 64], code.ymm2);
+	code.vmovups(code.ptr[code.rdx + 96], code.ymm3);
+	code.vzeroupper();
+	code.ret();
+	const auto run     = code.getCode<void (*)(uint8_t*, uint8_t*)>();
+	auto*      handler = AddVectoredExceptionHandler(1, EmitterCopyHandler);
+	Check(test, handler != nullptr, "failed to install the handler");
+	for (const bool refuse: {false, true}) {
+		for (uint32_t i = 0; i < 4096; ++i) {
+			expected[i] = g_copy_memory[i] = g_copy_target[i] = static_cast<uint8_t>(i * 29 + (i >> 7) + 1);
+		}
+		std::array<uint8_t, 128> want {}, got {};
+		run(expected, want.data());
+		DWORD old     = 0;
+		g_copy_refuse = refuse;
+		g_copy_done   = 0;
+		Check(test, VirtualProtect(g_copy_target, 4096, PAGE_NOACCESS, &old) != 0, "protect");
+		run(g_copy_target, got.data());
+		Check(test, VirtualProtect(g_copy_target, 4096, PAGE_READWRITE, &old) != 0, "open");
+		Check(test,
+		      want == got && g_copy_done == (refuse ? 0u : 1u) &&
+		          std::memcmp(expected, refuse ? g_copy_target : g_copy_memory, 4096) == 0,
+		      refuse ? "refused" : "copied");
+	}
+	RemoveVectoredExceptionHandler(handler);
+	for (auto* memory: {expected, g_copy_memory, g_copy_target}) VirtualFree(memory, 0, MEM_RELEASE);
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -7804,6 +7887,7 @@ int main(int argc, char** argv) {
 	if (argc == 2 && std::strcmp(argv[1], "--store-emulation-only") == 0) {
 		RunTest(TestStoreEmulation);
 		RunTest(TestLoadEmulation);
+		RunTest(TestEmitterCopy);
 		RunTest(TestLoopEmulation);
 		RunTest(TestCpuOnlyLoads);
 		RunTest(TestSkinMatrixWrites);
@@ -7833,6 +7917,7 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestStoreEmulation);
 	RunTest(TestLoadEmulation);
+	RunTest(TestEmitterCopy);
 	RunTest(TestLoopEmulation);
 	RunTest(TestCpuOnlyLoads);
 	RunTest(TestSkinMatrixWrites);
