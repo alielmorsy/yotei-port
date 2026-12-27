@@ -271,9 +271,11 @@ static const bool g_reuse_textures = [] {
 ImageId TextureCache::InsertImage(const ImageInfo& info) {
 	auto id = ReuseImage(info);
 	if (!id) {
-		// Only these take the driver long to create, see GraphicContext::CreateImageFromLevel.
+		// The driver takes long to create sparse ones, see GraphicContext::CreateImageFromLevel.
 		const bool partial = ImageOps::FirstLoadedLevel(m_graphics, info) != 0;
-		auto       native  = partial ? TakeIdleTexture(info) : VulkanImage {};
+		const bool sparse  = partial && !m_graphics.OverlaysLevels(info.pixel_format, info.extent,
+		                                                           info.resources.levels);
+		auto       native  = sparse ? TakeIdleTexture(info) : VulkanImage {};
 		const bool taken   = native.image != nullptr;
 		const auto start   = std::chrono::steady_clock::now();
 		id = m_slot_images.insert(m_graphics, m_scheduler, info, std::move(native));
@@ -344,13 +346,18 @@ VulkanImage TextureCache::TakeIdleTexture(const ImageInfo& info) {
 void TextureCache::PrintCreatedTextures() {
 	std::scoped_lock lock {m_lock};
 	const auto       ms = [](std::chrono::nanoseconds time) { return time.count() / 1e6; };
+	const auto       mb = [](uint64_t bytes) { return bytes >> 20u; };
+	const auto [used, blocks] = m_graphics.GetTextureBlocks();
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Large textures without their finest level: {} took the image of an idle one, {} got a new one "
-	    "({} as few were idle, the others found none of their kind), {:.1f} ms together, {:.1f} ms at most; "
-	    "other compressed textures: {} new, {:.1f} ms together, {:.1f} ms at most\n",
-	    m_taken_textures, m_created_partial.count, m_few_idle, ms(m_created_partial.time),
-	    ms(m_created_partial.longest), m_created_whole.count, ms(m_created_whole.time),
-	    ms(m_created_whole.longest)));
+	    "Large textures without their finest level: {} got a new image ({} of them plain with that level "
+	    "over other textures, {} sparse as few were idle), {:.1f} ms together, {:.1f} ms at most, {} took "
+	    "the image of an idle one; other compressed textures: {} new, {:.1f} ms together, {:.1f} ms at "
+	    "most; their blocks of memory: {} of {} MB in use; {} pieces of memory were allocated for "
+	    "everything together\n",
+	    m_created_partial.count, m_graphics.overlaid_images.load(), m_few_idle, ms(m_created_partial.time),
+	    ms(m_created_partial.longest), m_taken_textures, m_created_whole.count, ms(m_created_whole.time),
+	    ms(m_created_whole.longest), mb(used), mb(blocks),
+	    m_graphics.memories_made.load()));
 }
 
 ImageId TextureCache::ReuseImage(const ImageInfo& info) {

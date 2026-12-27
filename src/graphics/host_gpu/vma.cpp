@@ -25,7 +25,9 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstdlib>
+#include <cstring>
 #include <utility>
+#include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
 
@@ -84,6 +86,7 @@ bool GraphicContext::CreateAllocator() {
 	callbacks.pfnAllocate = [](VmaAllocator, uint32_t type, VkDeviceMemory, VkDeviceSize size, void* data) {
 		auto& context = *static_cast<GraphicContext*>(data);
 		context.m_device_memories++;
+		context.memories_made++;
 		if (!context.physical_device_memory_properties.memoryTypes[type].propertyFlags) {
 			context.m_hidden_host_blocks += size;
 		}
@@ -132,6 +135,12 @@ void GraphicContext::DestroyAllocator() {
 	device.destroySemaphore(texture_bind_semaphore, nullptr);
 	texture_bind_semaphore = nullptr;
 	texture_binds          = 0;
+	for (auto& pool: m_texture_pools) {
+		if (pool != nullptr) {
+			vmaDestroyPool(allocator, pool.exchange(nullptr));
+		}
+	}
+	m_levels.clear();
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -362,18 +371,36 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
 	const auto size  = device.getImageMemoryRequirements(query).memoryRequirements.size;
-	alloc_info.flags = DedicatedFlag(size);
+	static const bool in_blocks = !DisabledByEnvironment("KYTY_TEXTURE_BLOCKS");
+	const bool        share     = texture && in_blocks && texture_blocks && size <= MemoryBlockSize / 2;
+	alloc_info.flags = share ? 0 : DedicatedFlag(size);
 	if (!texture && alloc_info.flags != 0) {
 		WaitForRoom(size);
 	}
 
 	VmaAllocationInfo allocated {};
 	vk::Image::CType native_image = VK_NULL_HANDLE;
-	const auto        result       = Allocate([&] {
-		return vmaCreateImage(allocator,
-		                      static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
+	const auto       create       = [&] {
+		return vmaCreateImage(allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info),
 		                      &alloc_info, &native_image, &image.allocation, &allocated);
+	};
+	auto result = Allocate([&] {
+		if (share) {
+			uint32_t   type  = 0;
+			const auto found = vmaFindMemoryTypeIndexForImageInfo(
+			    allocator, static_cast<const vk::ImageCreateInfo::NativeType*>(image_info), &alloc_info, &type);
+			if (found != VK_SUCCESS || (alloc_info.pool = GetTexturePool(type)) == nullptr) {
+				return found != VK_SUCCESS ? found : VK_ERROR_OUT_OF_DEVICE_MEMORY;
+			}
+		}
+		return create();
 	});
+	if (share && result != vk::Result::eSuccess) [[unlikely]] {
+		// No room for a whole block, but maybe for the image, or in another type of memory.
+		alloc_info.pool  = nullptr;
+		alloc_info.flags = DedicatedFlag(size);
+		result           = static_cast<vk::Result>(create());
+	}
 	image.image = native_image;
 	if (result != vk::Result::eSuccess) {
 		LogMemoryBudget();
@@ -383,10 +410,265 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	return true;
 }
 
+bool GraphicContext::OverlaysLevels() const {
+	static const bool enabled = !DisabledByEnvironment("KYTY_OVERLAID_LEVELS");
+	// Only its drivers are known to leave a level alone that no command names, whatever happens to the
+	// rest of the image.
+	constexpr uint32_t Nvidia = 0x10de;
+	return enabled && overlaid_levels && physical_device_properties.vendorID == Nvidia &&
+	       ready_transfer_queue != nullptr;
+}
+
+bool GraphicContext::OverlaysLevels(vk::Format format, vk::Extent3D extent, uint32_t levels) const {
+	return OverlaysLevels() && std::ranges::none_of(m_levels, [&](const auto& kind) {
+		return kind.second == 0 && kind.first[0] == static_cast<uint32_t>(format) &&
+		       kind.first[1] == extent.width && kind.first[2] == extent.height && kind.first[3] == levels;
+	});
+}
+
+VmaPool GraphicContext::GetTexturePool(uint32_t type) {
+	auto& pool = m_texture_pools[type];
+	if (pool == nullptr) [[unlikely]] {
+		VmaPoolCreateInfo info {};
+		info.memoryTypeIndex = type;
+		info.blockSize       = MemoryBlockSize;
+		VmaPool created      = nullptr;
+		if (vmaCreatePool(allocator, &info, &created) == VK_SUCCESS) {
+			pool = created;
+		}
+	}
+	return pool;
+}
+
+std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
+	uint64_t used = 0, blocks = 0;
+	for (const auto& pool: m_texture_pools) {
+		if (pool != nullptr) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, pool.load(), &statistics);
+			used += statistics.allocationBytes;
+			blocks += statistics.blockBytes;
+		}
+	}
+	return {used, blocks};
+}
+
+std::optional<uint64_t> GraphicContext::MeasureLevels(const vk::ImageCreateInfo& info,
+                                                      uint32_t first_level) {
+	// The image has memory of its own here, with a buffer over it. Whatever is not zero there after the
+	// levels were filled is theirs.
+	vk::Image native = nullptr;
+	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
+		return 0;
+	}
+	auto       requirements = static_cast<VkMemoryRequirements>(device.getImageMemoryRequirements(native));
+	const auto size         = requirements.size;
+	if (size > MemoryBlockSize) {
+		device.destroyImage(native, nullptr);
+		return 0;
+	}
+
+	const vk::BufferCreateInfo buffer_info {.size  = size,
+	                                        .usage = vk::BufferUsageFlagBits::eTransferSrc |
+	                                                 vk::BufferUsageFlagBits::eTransferDst};
+	vk::Buffer over = nullptr;
+	RequireVulkanSuccess(device.createBuffer(&buffer_info, nullptr, &over), "create a buffer over an image");
+	const auto over_requirements = device.getBufferMemoryRequirements(over);
+	requirements.memoryTypeBits &= over_requirements.memoryTypeBits;
+	requirements.size = std::max<uint64_t>(requirements.size, over_requirements.size);
+	VmaAllocationCreateInfo memory_info {};
+	memory_info.flags          = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+	memory_info.preferredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	VmaAllocation           memory = nullptr;
+	VmaAllocationInfo       allocated {};
+	VmaAllocationCreateInfo host_info {};
+	host_info.usage = VMA_MEMORY_USAGE_AUTO;
+	host_info.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+	vk::Buffer::CType     host = VK_NULL_HANDLE;
+	VmaAllocation         host_memory = nullptr;
+	VmaAllocationInfo     mapped {};
+	std::optional<uint64_t> begin;
+	if (requirements.memoryTypeBits != 0 &&
+	    vmaAllocateMemory(allocator, &requirements, &memory_info, &memory, &allocated) == VK_SUCCESS &&
+	    vmaCreateBuffer(allocator, static_cast<const vk::BufferCreateInfo::NativeType*>(buffer_info),
+	                    &host_info, &host, &host_memory, &mapped) == VK_SUCCESS) {
+		RequireVulkanSuccess(device.bindImageMemory(native, allocated.deviceMemory, allocated.offset),
+		                     "bind an image to measure");
+		RequireVulkanSuccess(device.bindBufferMemory(over, allocated.deviceMemory, allocated.offset),
+		                     "bind a buffer over an image");
+		std::vector<vk::BufferImageCopy> levels;
+		uint64_t                         filled = 0;
+		const auto                       block  = vk::blockExtent(info.format);
+		for (uint32_t level = first_level; level < info.mipLevels; level++) {
+			const vk::Extent3D extent {std::max(info.extent.width >> level, 1u),
+			                           std::max(info.extent.height >> level, 1u), 1u};
+			levels.push_back({.bufferOffset     = filled,
+			                  .imageSubresource = {vk::ImageAspectFlagBits::eColor, level, 0, 1},
+			                  .imageExtent      = extent});
+			filled += static_cast<uint64_t>((extent.width + block[0] - 1u) / block[0]) *
+			          ((extent.height + block[1] - 1u) / block[1]) * vk::blockSize(info.format);
+		}
+		EXIT_IF(filled > size);
+		std::memset(mapped.pMappedData, 0xff, filled);
+		RequireVulkanSuccess(
+		    static_cast<vk::Result>(vmaFlushAllocation(allocator, host_memory, 0, VK_WHOLE_SIZE)),
+		    "flush an image to measure");
+
+		const vk::CommandPoolCreateInfo pool_info {.flags = vk::CommandPoolCreateFlagBits::eTransient,
+		                                           .queueFamilyIndex = transfer_queue_family};
+		vk::CommandPool                 pool = nullptr;
+		RequireVulkanSuccess(device.createCommandPool(&pool_info, nullptr, &pool), "create a command pool");
+		const vk::CommandBufferAllocateInfo command_info {.commandPool        = pool,
+		                                                  .level              = vk::CommandBufferLevel::ePrimary,
+		                                                  .commandBufferCount = 1};
+		vk::CommandBuffer                   command = nullptr;
+		RequireVulkanSuccess(device.allocateCommandBuffers(&command_info, &command), "allocate a command buffer");
+		const vk::CommandBufferBeginInfo begin_info {
+		    .flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
+		RequireVulkanSuccess(command.begin(&begin_info), "begin to measure an image");
+		constexpr auto          transfer = vk::PipelineStageFlagBits::eTransfer;
+		const vk::MemoryBarrier written {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+		                                 .dstAccessMask = vk::AccessFlagBits::eTransferRead |
+		                                                  vk::AccessFlagBits::eTransferWrite};
+		const vk::ImageMemoryBarrier to_fill {
+		    .srcAccessMask       = vk::AccessFlagBits::eTransferWrite,
+		    .dstAccessMask       = vk::AccessFlagBits::eTransferWrite,
+		    .oldLayout           = vk::ImageLayout::eUndefined,
+		    .newLayout           = vk::ImageLayout::eTransferDstOptimal,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .image               = native,
+		    .subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, info.mipLevels, 0, 1}};
+		command.fillBuffer(over, 0, VK_WHOLE_SIZE, 0);
+		command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 1, &to_fill);
+		command.copyBufferToImage(host, native, vk::ImageLayout::eTransferDstOptimal,
+		                          static_cast<uint32_t>(levels.size()), levels.data());
+		command.pipelineBarrier(transfer, transfer, {}, 1, &written, 0, nullptr, 0, nullptr);
+		const vk::BufferCopy whole {.size = size};
+		command.copyBuffer(over, host, 1, &whole);
+		const vk::MemoryBarrier to_host {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+		                                 .dstAccessMask = vk::AccessFlagBits::eHostRead};
+		command.pipelineBarrier(transfer, vk::PipelineStageFlagBits::eHost, {}, 1, &to_host, 0, nullptr, 0,
+		                        nullptr);
+		RequireVulkanSuccess(command.end(), "end measuring an image");
+		vk::Fence                   fence = nullptr;
+		const vk::FenceCreateInfo   fence_info {};
+		RequireVulkanSuccess(device.createFence(&fence_info, nullptr, &fence), "create a fence");
+		const vk::SubmitInfo submit {.commandBufferCount = 1, .pCommandBuffers = &command};
+		{
+			Common::LockGuard lock(ready_transfer_queue_mutex);
+			RequireVulkanSuccess(ready_transfer_queue.submit(1, &submit, fence), "measure an image");
+		}
+		RequireVulkanSuccess(device.waitForFences(1, &fence, VK_TRUE, UINT64_MAX), "wait for a measured image");
+		RequireVulkanSuccess(
+		    static_cast<vk::Result>(vmaInvalidateAllocation(allocator, host_memory, 0, VK_WHOLE_SIZE)),
+		    "read a measured image");
+		const std::span bytes {static_cast<const uint8_t*>(mapped.pMappedData), size};
+		const auto      first = static_cast<uint64_t>(
+            std::ranges::find_if(bytes, [](uint8_t byte) { return byte != 0; }) - bytes.begin());
+		// Taken places at the start of a block can end one byte before `first`, so there is room for two.
+		const bool fits = first % requirements.alignment == 0 && size - first >= filled &&
+		                  first + 2 * (size - first) <= MemoryBlockSize;
+		begin = fits ? first : 0;
+		device.destroyFence(fence, nullptr);
+		device.destroyCommandPool(pool, nullptr);
+	}
+	vmaDestroyBuffer(allocator, host, host_memory);
+	device.destroyBuffer(over, nullptr);
+	device.destroyImage(native, nullptr);
+	if (memory != nullptr) {
+		vmaFreeMemory(allocator, memory);
+	}
+	return begin;
+}
+
+uint64_t GraphicContext::FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level) {
+	const std::array<uint32_t, 7> kind {static_cast<uint32_t>(info.format),
+	                                    info.extent.width,
+	                                    info.extent.height,
+	                                    info.mipLevels,
+	                                    static_cast<uint32_t>(info.usage),
+	                                    static_cast<uint32_t>(info.flags),
+	                                    first_level};
+	auto known = m_levels.find(kind);
+	if (known == m_levels.end()) [[unlikely]] {
+		const Common::LongFrames::Scope measuring(Common::LongFrames::Part::VideoMemory);
+		const auto                      begin = MeasureLevels(info, first_level);
+		if (!begin) {
+			return 0;
+		}
+		known = m_levels.emplace(kind, *begin).first;
+	}
+	return known->second;
+}
+
+bool GraphicContext::CreateOverlaidImage(const vk::ImageCreateInfo& info, uint32_t first_level,
+                                         VulkanImage& image) {
+	if (info.arrayLayers != 1 || info.samples != vk::SampleCountFlagBits::e1 ||
+	    first_level >= info.mipLevels) {
+		return false;
+	}
+	const auto begin = FindLevels(info, first_level);
+	if (begin == 0) {
+		return false;
+	}
+	vk::Image native = nullptr;
+	if (device.createImage(&info, nullptr, &native) != vk::Result::eSuccess) {
+		return false;
+	}
+	auto requirements = static_cast<VkMemoryRequirements>(device.getImageMemoryRequirements(native));
+	requirements.size -= begin;
+	VmaAllocationCreateInfo alloc_info {};
+	alloc_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
+	                                ? 0
+	                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	uint32_t          type = 0;
+	VmaAllocationInfo allocated {};
+	const auto        allocate = [&] {
+		auto result = vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &alloc_info, &type);
+		if (result != VK_SUCCESS) {
+			return result;
+		}
+		auto pool_alloc = alloc_info;
+		pool_alloc.pool = GetTexturePool(type);
+		if (pool_alloc.pool == nullptr) {
+			return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+		}
+		// The other levels lie before the place, so what is too near the start of a block does not do. It
+		// stays taken until one that does is found.
+		std::vector<VmaAllocation> early;
+		while ((result = vmaAllocateMemory(allocator, &requirements, &pool_alloc, &image.allocation,
+		                                   &allocated)) == VK_SUCCESS &&
+		       allocated.offset < begin) {
+			early.push_back(image.allocation);
+		}
+		for (const auto allocation: early) {
+			vmaFreeMemory(allocator, allocation);
+		}
+		return result;
+	};
+	if (Allocate(allocate) != vk::Result::eSuccess) {
+		image.allocation = nullptr;
+		device.destroyImage(native, nullptr);
+		return false;
+	}
+	RequireVulkanSuccess(
+	    device.bindImageMemory(native, allocated.deviceMemory, allocated.offset - begin),
+	    "bind texture memory");
+	image.image = native;
+	DescribeImage(info, allocated, true, image);
+	image.first_level = first_level;
+	overlaid_images++;
+	return true;
+}
+
 bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
                                           VulkanImage& image) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(allocator == nullptr || image.image != nullptr || image.allocation != nullptr);
+	if (OverlaysLevels() && CreateOverlaidImage(info, first_level, image)) [[likely]] {
+		return true;
+	}
 	info.flags |=
 	    vk::ImageCreateFlagBits::eSparseBinding | vk::ImageCreateFlagBits::eSparseResidency;
 	if (info.arrayLayers != 1 || first_level >= info.mipLevels ||

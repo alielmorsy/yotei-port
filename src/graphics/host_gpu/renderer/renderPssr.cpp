@@ -159,6 +159,7 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 		resource.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
 		resource.read = !output;
 		resource.written = output;
+		resource.sample_access_only = false; // The view below has just one level.
 		ShaderRecompiler::IR::DescriptorValue value {};
 		std::copy_n(words, 8, value.dwords.begin());
 		value.dword_count = 8;
@@ -385,6 +386,7 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		resource.numeric_class  = Prospero::TextureNumericClass::Float;
 		resource.dimension      = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
 		resource.read           = true;
+		resource.sample_access_only = false; // The view below has just one level.
 		ShaderRecompiler::IR::DescriptorValue value {};
 		std::copy_n(words, 8, value.dwords.begin());
 		value.dword_count                  = 8;

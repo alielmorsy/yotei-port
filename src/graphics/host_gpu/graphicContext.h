@@ -7,14 +7,17 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 #include <vk_mem_alloc.h>
 
@@ -90,6 +93,15 @@ struct GraphicContext {
 	bool                               sparse_buffers_enabled = false;
 	// Finest levels of large compressed textures that get no memory. 0 without sparse images.
 	uint32_t                           skipped_texture_levels = 0;
+	// Whether block-compressed textures share blocks of memory. With memory of its own for each, Windows
+	// changes the card's address space all the time as they come and go, and the card's work and the
+	// driver wait for each other then. KYTY_TEXTURE_BLOCKS=0 turns it off, and this for tests.
+	bool                               texture_blocks = true;
+	// Whether those levels may lie over the memory of other textures, see CreateOverlaidImage.
+	// KYTY_OVERLAID_LEVELS=0 turns it off, and this for tests.
+	bool                               overlaid_levels = true;
+	std::atomic<uint64_t>              overlaid_images {0}; // Made so far.
+	std::atomic<uint64_t>              memories_made {0};   // VkDeviceMemory objects, for whatever.
 	// Counts the binds of memory to such textures, and the semaphore signaled with the number of each.
 	// The first submission of a scheduler after a bind waits for it, see CommandScheduler::Submit.
 	std::atomic<uint64_t>              texture_binds {0};
@@ -188,6 +200,11 @@ struct GraphicContext {
 	// dropped, so views must not read them. False if the device cannot do it.
 	[[nodiscard]] bool     CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t first_level,
 	                                            VulkanImage& image);
+	// Whether CreateImageFromLevel makes plain images, as fast as CreateImage, at all and for a kind.
+	[[nodiscard]] bool     OverlaysLevels() const;
+	[[nodiscard]] bool     OverlaysLevels(vk::Format format, vk::Extent3D extent, uint32_t levels) const;
+	// Bytes in use of the blocks that hold block-compressed textures, and of the blocks.
+	[[nodiscard]] std::pair<uint64_t, uint64_t> GetTextureBlocks() const;
 	void                   DeleteImage(VulkanImage& image);
 	// Likewise views the GPU is done with, before what is deleted after them. The driver lets nobody
 	// destroy one while it frees memory, for tens of milliseconds.
@@ -228,6 +245,17 @@ private:
 	void DescribeImage(const vk::ImageCreateInfo& info, const VmaAllocationInfo& allocated,
 	                   bool texture, VulkanImage& image);
 
+	// A plain image of the whole size whose levels before first_level have no memory of their own: they lie
+	// over that of other textures in the same block, so nothing may read or write them. False if the
+	// device or the kind of image does not allow it.
+	[[nodiscard]] bool CreateOverlaidImage(const vk::ImageCreateInfo& info, uint32_t first_level,
+	                                       VulkanImage& image);
+	[[nodiscard]] VmaPool GetTexturePool(uint32_t type);
+	// Where the levels from first_level on begin in the memory of such an image, or 0 if it cannot be one.
+	[[nodiscard]] uint64_t FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level);
+	// Nothing if there is no memory for it now.
+	[[nodiscard]] std::optional<uint64_t> MeasureLevels(const vk::ImageCreateInfo& info, uint32_t first_level);
+
 	struct Freed {
 		vk::Image     image      = nullptr; // Or a buffer.
 		vk::Buffer    buffer     = nullptr;
@@ -251,6 +279,10 @@ private:
 	                            vk::ImageCreateFlags>,
 	                 std::pair<vk::Result, vk::ImageFormatProperties>>
 	    m_image_format_properties;
+
+	// GPU thread, as it creates the textures. By format, width, height, levels, usage, flags and first level.
+	std::map<std::array<uint32_t, 7>, uint64_t>           m_levels; // See FindLevels.
+	std::array<std::atomic<VmaPool>, VK_MAX_MEMORY_TYPES> m_texture_pools {}; // By memory type.
 
 	std::mutex                  m_free_mutex;
 	std::condition_variable_any m_free_added;

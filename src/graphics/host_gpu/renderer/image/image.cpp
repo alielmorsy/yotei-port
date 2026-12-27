@@ -390,7 +390,11 @@ void Image::CopyImage(Image& source) {
 	}
 	m_scheduler.EndRendering();
 	const uint32_t levels     = std::min(source.backing.mip_levels, backing.mip_levels);
+	const uint32_t first      = backing.first_level; // The memory of those before may be another image's.
 	uint32_t       base_depth = source.backing.extent.depth;
+	if (first >= levels) {
+		return;
+	}
 	if (source.backing.image_type == backing.image_type) {
 		base_depth = std::min(base_depth, backing.extent.depth);
 	} else if (backing.image_type == vk::ImageType::e3D) {
@@ -399,7 +403,7 @@ void Image::CopyImage(Image& source) {
 	const auto source_aspect      = DataAspect(source.backing.format);
 	const auto destination_aspect = DataAspect(backing.format);
 	std::array<vk::ImageCopy, std::tuple_size_v<decltype(ImageInfo::mip_layout)>> copies {};
-	for (uint32_t level = 0; level < levels; level++) {
+	for (uint32_t level = first; level < levels; level++) {
 		// Overlapping cache images can differ in size; copying the source extent into a smaller
 		// destination writes out of bounds and loses the device.
 		const auto width  = std::min(std::max(source.backing.extent.width >> level, 1u),
@@ -434,14 +438,15 @@ void Image::CopyImage(Image& source) {
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
 	GpuTimer::Note(GpuTimer::ImageCopy);
 	command.copyImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
-	                  vk::ImageLayout::eTransferDstOptimal, levels, copies.data());
+	                  vk::ImageLayout::eTransferDstOptimal, levels - first, &copies[first]);
 }
 
 void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
                     const ImageSubresourceRange& destination_range) {
 	// A backing-less placeholder (stencil plane of a combined depth/stencil image) has no native
 	// VkImage; neither side can be resolved/copied through VK_NULL_HANDLE and it holds no pixels.
-	if (backing.image == nullptr || source.backing.image == nullptr) {
+	if (backing.image == nullptr || source.backing.image == nullptr ||
+	    destination_range.base_level < backing.first_level) {
 		return;
 	}
 	EXIT_IF(backing.samples != 1 || source.backing.image_type != vk::ImageType::e2D ||
@@ -549,7 +554,7 @@ void Image::CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tile
 	source.Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
 	               command);
 	Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, command);
-	for (uint32_t level = 0; level < levels; level++) {
+	for (uint32_t level = backing.first_level; level < levels; level++) {
 		const auto width             = std::min(std::max(source.backing.extent.width >> level, 1u),
 		                                        std::max(backing.extent.width >> level, 1u));
 		const auto height            = std::min(std::max(source.backing.extent.height >> level, 1u),
@@ -621,7 +626,7 @@ void Image::CopyMip(Image& source, uint32_t mip, uint32_t layer) {
 	        layer >= backing.layers);
 	// A backing-less placeholder (stencil plane of a combined depth/stencil image) has no native
 	// VkImage; neither side can be copied through VK_NULL_HANDLE and it holds no pixels of its own.
-	if (backing.image == nullptr || source.backing.image == nullptr) {
+	if (backing.image == nullptr || source.backing.image == nullptr || mip < backing.first_level) {
 		return;
 	}
 	m_scheduler.EndRendering();

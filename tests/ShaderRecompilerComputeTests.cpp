@@ -2908,6 +2908,8 @@ public:
       return bytes;
     };
     graphics.WaitForFrees();
+    // Those with memory of their own. The others follow below.
+    graphics.texture_blocks = false;
     std::array<VulkanImage, 5> images;
     const auto memory = [&](const VulkanImage &allocated) {
       VmaAllocationInfo info{};
@@ -2969,6 +2971,23 @@ public:
     graphics.DeleteImage(images[3]);
     graphics.DeleteImage(images[0]);
     graphics.DeleteImage(images[1]);
+    // Textures in blocks: one that leaves gives its place to the next, and the driver hears of neither.
+    graphics.texture_blocks = true;
+    created = graphics.CreateImage(create, images[0], true) &&
+              graphics.CreateImage(create, images[1], true) && graphics.CreateImage(create, images[2], true);
+    const auto shared = memory(images[1]);
+    Require(name, "texture block", created && memory(images[0]) == shared && memory(images[2]) == shared,
+            "large textures do not share a block of memory");
+    const auto [used, held] = graphics.GetTextureBlocks();
+    graphics.DeleteImage(images[1]);
+    graphics.WaitForFrees();
+    const auto left = graphics.GetTextureBlocks();
+    created = graphics.CreateImage(create, images[1], true);
+    Require(name, "place in a texture block",
+            created && memory(images[1]) == shared && left.first < used && left.second == held &&
+                graphics.GetTextureBlocks() == std::pair{used, held},
+            "a texture did not get the place of one that left");
+    for (size_t i = 0; i < 3; ++i) graphics.DeleteImage(images[i]);
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -17883,8 +17902,9 @@ public:
 
   // The finest level of a large compressed texture gets no memory, and samples read the next one.
   // Whatever needs single texels gets a texture with every level.
-  void CheckSkippedTextureLevels() {
-    constexpr const char *name = "SkippedTextureLevels";
+  // overlaid: with a plain image whose finest level lies over other textures, or else with a sparse one.
+  void CheckSkippedTextureLevels(bool overlaid) {
+    const char *name = overlaid ? "OverlaidTextureLevels" : "SkippedTextureLevels";
     constexpr uintptr_t base = 0x0000000206000000ull;
     constexpr uint64_t allocation_size = 0x1800000;
     EnsureRuntimeContext();
@@ -17905,6 +17925,12 @@ public:
                 mapped == reinterpret_cast<void *>(base),
             "fixed mapping failed");
     const auto previous = std::exchange(m_runtime_context.skipped_texture_levels, 1u);
+    m_runtime_context.overlaid_levels = overlaid;
+    if (overlaid && !m_runtime_context.OverlaysLevels()) {
+      std::printf("[host]    %-32s sparse images: not this device, or turned off\n", name);
+      overlaid = false;
+    }
+    const auto overlaid_before = m_runtime_context.overlaid_images.load();
     {
       RenderContext context(m_runtime_context);
       auto &scheduler = context.GetCommandScheduler();
@@ -18040,71 +18066,108 @@ public:
         return value;
       };
       const auto idle_value = plain(0xc00000, 4);
-      const auto idle = check("texture that gets idle", sampled_only, idle_value, 1, 4);
-      const auto native = cache.GetImage(idle).backing.image;
-      const auto idle_info = cache.GetImage(idle).info;
-      TextureCacheTestAccess::SetMaxKeptBytes(cache, 512ull << 20u);
-      TextureCacheTestAccess::ConfigureGarbageCollection(cache, std::array{idle}, 1000, 0);
-      cache.RunGarbageCollector();
-      Require(name, "idle texture", TextureCacheTestAccess::KeptBytes(cache) != 0 &&
-                  TextureCacheTestAccess::Contains(cache, idle),
-              "an idle texture was not kept");
-      const auto other = check("while few are idle", sampled_only, plain(0x1000000, 6), 1, 6);
-      Require(name, "while few are idle", cache.GetImage(other).backing.image != native &&
-                  TextureCacheTestAccess::Contains(cache, idle),
-              "a texture lost its image though few were idle");
-      TextureCacheTestAccess::SetMaxKeptBytes(cache, 1);
-      const auto other_info = cache.GetImage(other).info;
-      const auto takes = [&](const ImageInfo &info) {
-        return TextureCacheTestAccess::TakeIdleTexture(cache, info).image != nullptr;
-      };
-      TextureCacheTestAccess::HeapRefs(cache, idle)++;
-      Require(name, "image of a table", !takes(other_info), "a table lost the image it selects");
-      TextureCacheTestAccess::HeapRefs(cache, idle)--;
-      TextureCacheTestAccess::SetLastAccess(cache, idle, TextureCacheTestAccess::GcTick(cache));
-      Require(name, "image found in this frame", !takes(other_info),
-              "a texture lost its image after a lookup of this frame");
-      TextureCacheTestAccess::SetLastAccess(cache, idle, 0);
-      Require(name, "image over the same memory", !takes(idle_info),
-              "a texture got the image of one that it overlaps");
-      const auto taker_value = plain(0x1400000, 8);
-      const auto taker = check("takes an idle image", sampled_only, taker_value, 1, 8);
-      Require(name, "takes an idle image", cache.GetImage(taker).backing.image == native &&
-                  !TextureCacheTestAccess::Contains(cache, idle) &&
-                  TextureCacheTestAccess::KeptBytes(cache) == 0,
-              "a new texture did not take over the idle one of its kind");
-      (void)check("back without its image", sampled_only, idle_value, 1, 4);
-      (void)check("taken image again", sampled_only, taker_value, 1, 8);
+      if (overlaid) {
+        // The finest level of each lies over the memory of those before it, whose texels stay all the same.
+        const std::array values{idle_value, plain(0x1000000, 6), plain(0x1400000, 8)};
+        constexpr std::array reds{4u, 6u, 8u};
+        std::array<ImageId, 3> ids{};
+        for (size_t i = 0; i < values.size(); ++i) {
+          ids[i] = check("over other textures", sampled_only, values[i], 1, reds[i]);
+        }
+        const auto expect = [&](const char *what, size_t count) {
+          for (size_t i = 0; i < count; ++i) {
+            for (uint32_t level = 1; level < 10; ++level) {
+              const auto side = 2048u >> level;
+              const auto texels = ReadCachedTexel(name, context, ids[i], {}, {side, side, 1}, 0, level);
+              bool same = true;
+              for (size_t block = 0; block < size_t{side / 4} * (side / 4); ++block) {
+                same = same && texels[block * 2] == red(reds[i]) << 11u && texels[block * 2 + 1] == 0;
+              }
+              Require(name, what, same, "level " + std::to_string(level) + " of texture " +
+                                            std::to_string(i) + " holds the blocks of another");
+            }
+          }
+        };
+        expect("own memory", 3);
+        // Copies into the last one leave out the level that lies over the others.
+        auto &last = cache.GetImage(ids[2]);
+        last.CopyImage(cache.GetImage(full));
+        last.CopyMip(cache.GetImage(full), 0, 0);
+        expect("copies over other textures", 2);
+        for (size_t i = 0; i < 2; ++i) {
+          (void)check("sampled after the copies", sampled_only, values[i], 1, reds[i]);
+        }
+        Require(name, "plain images", m_runtime_context.overlaid_images.load() - overlaid_before >= 4 &&
+                    cache.GetImage(ids[0]).backing.bind == 0,
+                "the textures got sparse images");
+      }
+      if (!overlaid) {
+        const auto idle = check("texture that gets idle", sampled_only, idle_value, 1, 4);
+        const auto native = cache.GetImage(idle).backing.image;
+        const auto idle_info = cache.GetImage(idle).info;
+        TextureCacheTestAccess::SetMaxKeptBytes(cache, 512ull << 20u);
+        TextureCacheTestAccess::ConfigureGarbageCollection(cache, std::array{idle}, 1000, 0);
+        cache.RunGarbageCollector();
+        Require(name, "idle texture", TextureCacheTestAccess::KeptBytes(cache) != 0 &&
+                    TextureCacheTestAccess::Contains(cache, idle),
+                "an idle texture was not kept");
+        const auto other = check("while few are idle", sampled_only, plain(0x1000000, 6), 1, 6);
+        Require(name, "while few are idle", cache.GetImage(other).backing.image != native &&
+                    TextureCacheTestAccess::Contains(cache, idle),
+                "a texture lost its image though few were idle");
+        TextureCacheTestAccess::SetMaxKeptBytes(cache, 1);
+        const auto other_info = cache.GetImage(other).info;
+        const auto takes = [&](const ImageInfo &info) {
+          return TextureCacheTestAccess::TakeIdleTexture(cache, info).image != nullptr;
+        };
+        TextureCacheTestAccess::HeapRefs(cache, idle)++;
+        Require(name, "image of a table", !takes(other_info), "a table lost the image it selects");
+        TextureCacheTestAccess::HeapRefs(cache, idle)--;
+        TextureCacheTestAccess::SetLastAccess(cache, idle, TextureCacheTestAccess::GcTick(cache));
+        Require(name, "image found in this frame", !takes(other_info),
+                "a texture lost its image after a lookup of this frame");
+        TextureCacheTestAccess::SetLastAccess(cache, idle, 0);
+        Require(name, "image over the same memory", !takes(idle_info),
+                "a texture got the image of one that it overlaps");
+        const auto taker_value = plain(0x1400000, 8);
+        const auto taker = check("takes an idle image", sampled_only, taker_value, 1, 8);
+        Require(name, "takes an idle image", cache.GetImage(taker).backing.image == native &&
+                    !TextureCacheTestAccess::Contains(cache, idle) &&
+                    TextureCacheTestAccess::KeptBytes(cache) == 0,
+                "a new texture did not take over the idle one of its kind");
+        (void)check("back without its image", sampled_only, idle_value, 1, 4);
+        (void)check("taken image again", sampled_only, taker_value, 1, 8);
 
-      // A bind that is not done yet holds back what is submitted after it.
-      const auto &bound = m_runtime_context.texture_bind_semaphore;
-      Require(name, "bind semaphore", bound != nullptr && m_runtime_context.texture_binds != 0,
-              "partial textures got their memory without a bind");
-      const vk::SemaphoreSignalInfo bind_done{.semaphore = bound,
-                                              .value = ++m_runtime_context.texture_binds};
-      // An image of that bind is deleted without a wait, and freed only once the bind is done.
-      vk::ImageCreateInfo create{};
-      create.imageType = vk::ImageType::e2D;
-      create.format = vk::Format::eBc7UnormBlock;
-      create.extent = {1024, 1024, 1};
-      create.mipLevels = create.arrayLayers = 1;
-      create.usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
-      VulkanImage deleted;
-      Require(name, "deleted image", m_runtime_context.CreateImage(create, deleted, true),
-              "could not create an image");
-      deleted.bind = bind_done.value;
-      m_runtime_context.DeleteImage(deleted);
-      auto freed = std::async(std::launch::async, [&] { m_runtime_context.WaitForFrees(); });
-      const auto held_tick = scheduler.CurrentTick();
-      scheduler.Flush();
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      Require(name, "pending bind", !scheduler.IsFree(held_tick),
-              "a submission did not wait for the bind before it");
-      Require(name, "pending free", freed.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
-              "an image was freed before its bind was done");
-      RequireVk(name, "pending bind", m_device.signalSemaphore(&bind_done), "vkSignalSemaphore");
-      scheduler.Wait(held_tick);
-      freed.get();
+        // A bind that is not done yet holds back what is submitted after it.
+        const auto &bound = m_runtime_context.texture_bind_semaphore;
+        Require(name, "bind semaphore", bound != nullptr && m_runtime_context.texture_binds != 0,
+                "partial textures got their memory without a bind");
+        const vk::SemaphoreSignalInfo bind_done{.semaphore = bound,
+                                                .value = ++m_runtime_context.texture_binds};
+        // An image of that bind is deleted without a wait, and freed only once the bind is done.
+        vk::ImageCreateInfo create{};
+        create.imageType = vk::ImageType::e2D;
+        create.format = vk::Format::eBc7UnormBlock;
+        create.extent = {1024, 1024, 1};
+        create.mipLevels = create.arrayLayers = 1;
+        create.usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled;
+        VulkanImage deleted;
+        Require(name, "deleted image", m_runtime_context.CreateImage(create, deleted, true),
+                "could not create an image");
+        deleted.bind = bind_done.value;
+        m_runtime_context.DeleteImage(deleted);
+        auto freed = std::async(std::launch::async, [&] { m_runtime_context.WaitForFrees(); });
+        const auto held_tick = scheduler.CurrentTick();
+        scheduler.Flush();
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        Require(name, "pending bind", !scheduler.IsFree(held_tick),
+                "a submission did not wait for the bind before it");
+        Require(name, "pending free", freed.wait_for(std::chrono::seconds(0)) != std::future_status::ready,
+                "an image was freed before its bind was done");
+        RequireVk(name, "pending bind", m_device.signalSemaphore(&bind_done), "vkSignalSemaphore");
+        scheduler.Wait(held_tick);
+        freed.get();
+      }
       DestroyBuffer(&output);
       RenderExecutorTestAccess::ResetBindings(executor);
       context.UnmapMemory(base, allocation_size);
@@ -18113,6 +18176,7 @@ public:
       context.ShutdownGpu();
     }
     m_runtime_context.skipped_texture_levels = previous;
+    m_runtime_context.overlaid_levels = true;
     Require(name, "unmap", Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
             "could not unmap the textures");
     Require(name, "release direct backing",
@@ -69956,7 +70020,7 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckUnifiedTextureCacheFlow();
     vulkan.CheckImageFlips();
-    vulkan.CheckSkippedTextureLevels();
+    for (const bool overlaid : {false, true}) vulkan.CheckSkippedTextureLevels(overlaid);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
     vulkan.CheckDepthWriter();
