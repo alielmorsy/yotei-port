@@ -209,6 +209,7 @@ private:
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
+	uint32_t       m_open_queries                = 0; // For GuestQueryStats.
 	bool           m_predicate_skip              = false;
 	bool           m_needs_flush                 = false;
 	bool           m_stops_for_compute           = false; // After a CS_PARTIAL_FLUSH, see ProcessPm4.

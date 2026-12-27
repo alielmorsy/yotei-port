@@ -420,6 +420,10 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
+	// Without CommandRecorder::BuildAndBindSet: the writes of all stages into `set`, in m_descriptor_writes.
+	// They point into the bindings, m_descriptor_images and address_buffers.
+	void DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
+	                    std::array<vk::DescriptorBufferInfo, 2>& address_buffers);
 	// Why a descriptor was bound as null.
 	struct Refusal {
 		Common::CheckFailed check;

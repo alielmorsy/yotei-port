@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/emitterCount.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -721,20 +722,23 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		     vaddr, size);
 	}
 	const auto unmap = [this, vaddr, size] {
-		// Check cache ownership on the GPU thread. Guest-memory callbacks can still
-		// access a range with no cached data, so they must finish before it is unmapped.
-		// KYTY_UNMAP_FAST=1 waits only for the image downloads into the range. Buffers wait for their
-		// own readbacks below, freed objects live until the GPU is done with them, and interrupts and
-		// flips touch no guest range; query results do. A game that streams unmaps in bursts, and
-		// the full wait stops this thread for 2 to 66 ms each time. Off until it is reviewed: tests
-		// demand the full wait.
+		const Common::LongFrames::RunningScope unmapping(Common::LongFrames::Part::Unmap);
+		// The card reads and writes its own copies, never guest memory, and freed ones live until it is
+		// done with them. So only what lands in the range later has to come first: query results and image
+		// downloads here, buffers with their readback below. Interrupts and flips touch no guest range.
+		// A game that streams unmaps in bursts, and waiting for all work stopped this thread for up to 66
+		// ms each time. KYTY_UNMAP_FAST=0 still does.
 		static const bool fast = [] {
 			const char* value = std::getenv("KYTY_UNMAP_FAST");
-			return value != nullptr && value[0] == '1';
+			return value == nullptr || value[0] != '0';
 		}();
 		if (m_command_scheduler.Active()) {
-			if (fast && !m_occlusion_queries.Enabled()) {
+			m_occlusion_queries.Publish(vaddr, size);
+			if (fast) [[likely]] {
 				m_texture_cache.WaitImageDownloads(vaddr, size);
+				// What the guest stores once it maps the range anew must not be uploaded ahead of the work
+				// recorded so far, which used the old bytes.
+				m_command_scheduler.NoteGuestSignal();
 			} else if (m_buffer_cache.IsRegionRegistered(vaddr, size) ||
 			           m_texture_cache.IsRegionRegistered(vaddr, size) ||
 			           m_command_scheduler.HasPendingPriorityOperations()) {
@@ -784,10 +788,13 @@ void RenderContext::RunGarbageCollector() {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	}
-	m_image_heap.RunGarbageCollector();
-	m_texture_cache.ProcessDownloadImages();
-	m_texture_cache.RunGarbageCollector();
-	m_buffer_cache.RunGarbageCollector();
+	{
+		const Common::LongFrames::RunningScope evicting(Common::LongFrames::Part::Eviction);
+		m_image_heap.RunGarbageCollector();
+		m_texture_cache.ProcessDownloadImages();
+		m_texture_cache.RunGarbageCollector();
+		m_buffer_cache.RunGarbageCollector();
+	}
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}

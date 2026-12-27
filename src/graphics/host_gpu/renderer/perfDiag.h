@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PERFDIAG_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_PERFDIAG_H_
 
+#include "common/longFrames.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -304,6 +306,11 @@ struct Stats {
 	Counter                           run_wait_peak {0};
 	Counter                           draws_noted {0}; // See KYTY_WORKER_READS.
 	Counter                           draws_prepared {0};
+	Counter                           indirect_noted {0}; // Of the noted ones.
+	Counter                           indirect_at_once {0};
+	Counter                           lookups_used {0}; // See BufferCache::m_lookups_used.
+	Counter                           lookups_done {0};
+	Counter                           lookups_taken {0};
 	std::atomic<uint64_t>                           draws_wrong {0};
 	// Draws whose own buffers replaced some of those bound already, and those whose targets did, which goes
 	// unmended, see ExecutePreparedDraw.
@@ -538,6 +545,21 @@ inline void RecordWait(WaitReason r, uint64_t ns) noexcept {
 		auto& s = GetStats();
 		s.wait_count[idx].fetch_add(1, std::memory_order_relaxed);
 		s.wait_ns[idx].fetch_add(ns, std::memory_order_relaxed);
+	}
+}
+
+// What a wait for the card counts as in the line of a long frame.
+inline Common::LongFrames::Part CardPart() noexcept {
+	using enum Common::LongFrames::Part;
+	switch (g_current_reason) {
+		case WaitReason::Unknown:
+		case WaitReason::PriorityThread:
+		case WaitReason::Finish:
+		case WaitReason::FaultManager:
+		case WaitReason::Count: return Card;
+		case WaitReason::BufferGc: return Eviction;
+		case WaitReason::StreamWrap: return Ring;
+		default: return Readback;
 	}
 }
 
@@ -1125,14 +1147,23 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             static_cast<unsigned long long>(s.image_fills_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out,
 	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu | with "
-	             "dispatches: fetched ahead %.1f, waited for a thread %.1f times, %.3f ms, longest %.3f ms\n",
+	             "dispatches: fetched ahead %.1f, waited for a thread %.1f times, %.3f ms, longest %.3f ms | "
+	             "indirect draws noted %.1f, done at once %.1f\n",
 	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.draws_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)),
 	             s.fetched_ahead.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_waits.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_wait_ns.exchange(0, std::memory_order_relaxed) / 1e6 / frames,
-	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6);
+	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6,
+	             s.indirect_noted.exchange(0, std::memory_order_relaxed) / frames,
+	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames);
+	std::fprintf(out,
+	             "  BUFFER_LOOKUPS of reads per frame: by a noted one %.1f, without %.1f, of them with the place "
+	             "taken by another page %.1f\n",
+	             s.lookups_used.exchange(0, std::memory_order_relaxed) / frames,
+	             s.lookups_done.exchange(0, std::memory_order_relaxed) / frames,
+	             s.lookups_taken.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out, "  DRAW_BUFFERS: draws bound again after a new buffer %llu, with one made for a target %llu\n",
 	             static_cast<unsigned long long>(s.draws_rebound.exchange(0, std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(s.draws_outdated.exchange(0, std::memory_order_relaxed)));

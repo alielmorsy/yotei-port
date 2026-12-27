@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -675,8 +676,10 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		auto&      image      = cache.GetImage(target.image_id);
 		EXIT_IF(image.backing.samples != target.desc.info.samples || image_view == nullptr);
 		const auto& view   = target.desc.view_info;
-		const auto  layout = image.binding.is_bound ? vk::ImageLayout::eGeneral
-		                                            : vk::ImageLayout::eColorAttachmentOptimal;
+		// Another layout for the other view of a packed target gives a barrier between the two.
+		const auto  layout = image.binding.is_bound || view.format != target.desc.info.pixel_format
+		                         ? vk::ImageLayout::eGeneral
+		                         : vk::ImageLayout::eColorAttachmentOptimal;
 		image.binding.attachment_layout = layout;
 		image.binding.attachment_access =
 		    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
@@ -1220,6 +1223,24 @@ bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
 	return true;
 }
 
+// Gives each packed UNorm target the view that this draw writes it through, and whether one changed. That
+// depends on the blending and the shader's mask too, which KeepTargets does not compare.
+static bool SelectPackedUnormViews(const HW::Context& hw, std::span<RenderColorInfo> colors) {
+	bool changed = false;
+	for (auto& color: colors) {
+		if (color.desc.info.guest_format != Prospero::BufferFormat::k11_11_10UNorm) [[likely]] {
+			continue;
+		}
+		const auto write = ClassifyPackedUnormWrite(hw, color.target_slot, color.export_mapping);
+		const auto format =
+		    write == PackedUnormWrite::Channels || write == PackedUnormWrite::Nearest
+		        ? vk::Format::eB10G11R11UfloatPack32
+		        : color.desc.info.pixel_format;
+		changed |= std::exchange(color.desc.view_info.format, format) != format;
+	}
+	return changed;
+}
+
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state, NotedDraw* noted) {
 	m_context.GetImageHeap().BeginDraw();
@@ -1232,7 +1253,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		PerfDiag::GetStats().draws_prepared.fetch_add(1, std::memory_order_relaxed);
 	} else {
 		state = {.topology                 = state.topology,
-		         .primitive_restart_enable = state.primitive_restart_enable};
+		         .primitive_restart_enable = state.primitive_restart_enable,
+		         .indirect_offsets         = state.indirect_offsets,
+		         .indirect_draw            = state.indirect_draw};
 		pipelines.GetGraphicsPrograms(buffer, state, tables);
 	}
 	// Vertex programs the host cannot run are not compiled.
@@ -1252,6 +1275,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	auto&       targets = m_targets;
 	const auto& hw      = buffer.GetRegisters();
 	if (KeepTargets(hw, state.mrt_mask)) {
+		if (SelectPackedUnormViews(hw, {targets.colors, targets.color_count})) [[unlikely]] {
+			m_pass.number = 0; // The open pass has the other view.
+		}
 		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active;
 		if (!has_target) state.tess_drop = TessDropReason::NoTarget;
 		return has_target;
@@ -1266,6 +1292,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			}
 		}
 	}
+	(void)SelectPackedUnormViews(hw, {targets.colors, targets.color_count});
 	ResolveRenderDepthTarget(buffer, targets.depth);
 	// TODO(PPSA09243): Vulkan passes take one sample count. Where PS5 attachments mix counts,
 	// keep those matching the raster count instead of resolving multisampled shadows.
@@ -2080,6 +2107,14 @@ static bool DrawNeedsHostInstanceCount(const CommandBuffer& buffer) {
 	       buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kQuadListLegacy;
 }
 
+// As ResolveDrawEmit decides once the shaders are known: tessellation, mesh shaders and quad lists.
+bool IndirectDrawMayNeedCpu(const HW::Context& hw, const HW::UserConfig& ucfg,
+                            const HW::Shader& shaders) {
+	const auto type = ucfg.GetPrimType();
+	return type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy ||
+	       (hw.GetShaderStages() & 0x20u) != 0 || shaders.GetVs().gs_regs.rsrc2.lds_size != 0;
+}
+
 static bool HasOnlyEmptyRecords(BufferCache& cache, const DrawIndirectArgs& records, bool indexed) {
 	const auto size = uint64_t {records.count - 1u} * records.stride +
 	                  (indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand));
@@ -2112,12 +2147,10 @@ bool RenderExecutor::DrawsNothing(const CommandBuffer& buffer, const DrawIndirec
 	const auto& hw      = buffer.GetRegisters();
 	const auto& shaders = buffer.GetShaders();
 	const auto& control = hw.GetRenderControl();
-	// The pass clears depth and stencil even if nothing is drawn. Tessellation and mesh draws can
-	// need the CPU, which then also patches the user SGPRs.
+	// The pass clears depth and stencil even if nothing is drawn. The CPU also patches the user SGPRs.
 	if (DrawNeedsHostInstanceCount(buffer) || control.depth_clear_enable ||
 	    control.stencil_clear_enable || hw.HasObjectPrimitiveIdOutput() ||
-	    buffer.GetUserConfig().GetPrimType() == Prospero::PrimitiveType::kPatch ||
-	    (hw.GetShaderStages() & 0x20u) != 0 || shaders.GetVs().gs_regs.rsrc2.lds_size != 0) {
+	    IndirectDrawMayNeedCpu(hw, buffer.GetUserConfig(), shaders)) {
 		return false;
 	}
 	// The first draw to a target finds or creates its image and applies its pending clears.
@@ -2157,7 +2190,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().PopBeforeWork();
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -2294,7 +2327,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
-	m_context.GetCommandScheduler().PopPendingOperations();
+	m_context.GetCommandScheduler().PopBeforeWork();
 	auto& ucfg   = buffer.GetUserConfig();
 	auto& sh_ctx = buffer.GetShaders();
 

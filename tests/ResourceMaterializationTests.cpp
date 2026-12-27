@@ -2472,6 +2472,161 @@ void TestHeapBesideMixedTable() {
   }
 }
 
+// The first module of a cloth solver has the buffers its variant lacks and takes the strides that vary at
+// runtime, so the other variants need none. Those are 10 of 0x600b87890d8df145 in the shader lists.
+void TestKnownBuffersShareModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Shape = ResourceSpecialization::Buffer;
+  using Format = Prospero::BufferFormat;
+  constexpr uint64_t solver = 0x600b87890d8df145ull;
+  constexpr uint32_t runtime = BufferResource::RuntimeStride;
+  Check(KnowsBuffers(solver) && !KnowsBuffers(0x8ad8ff5709db5098ull), "another shader has known buffers");
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.shader_hash = solver;
+  plan.descriptor_sources.resize(1u);
+  plan.info.buffers.resize(24u, {.read = true});
+  for (const uint32_t i : {0u, 1u, 2u, 6u, 11u, 13u, 14u, 15u, 16u, 19u}) plan.info.buffers[i].formatted = true;
+  for (const uint32_t i : {3u, 5u, 7u, 8u, 10u, 22u, 23u}) plan.info.buffers[i].written = true;
+  for (const uint32_t i : {17u, 20u}) plan.info.buffers[i].scalar = true;
+  const Shape empty{.descriptor_swizzle = 0u, .zero_stride_oob = true}, raw_empty{.zero_stride_oob = true},
+      constants{.zero_stride_oob = true, .scalar_empty = true};
+  const Shape eight{8u, Format::k16_16_16_16SInt}, blend{4u, Format::k8_8_8_8UNorm},
+      weight{1u, Format::k8UNorm, DstSel(4, 0, 0, 1)}, weights{2u, Format::k8_8UNorm, DstSel(4, 5, 0, 1)};
+  const auto variant = [&](Shape b1, Shape b2, uint32_t b7, Shape b14, Shape b15, Shape b16, uint32_t b18, Shape b20,
+                           Shape b21) {
+    ResourceSpecialization result;
+    for (const uint32_t stride : {12u, 0u, 0u, 48u, 12u, 12u, 0u, b7, 12u, 12u, 12u, 0u, 10u, 2u, 0u, 0u, 0u, 16u, b18,
+                                  1u, 0u, 0u, 0u, 48u})
+      result.buffers.push_back({.packed_stride = stride});
+    result.buffers[1] = b1, result.buffers[2] = b2, result.buffers[6] = result.buffers[11] = empty;
+    result.buffers[14] = b14, result.buffers[15] = b15, result.buffers[16] = b16;
+    result.buffers[20] = b20, result.buffers[21] = b21, result.buffers[22] = raw_empty;
+    return result;
+  };
+  const Shape twelve{12u}, links{18u};
+  const std::array variants{variant(eight, blend, 4u, empty, empty, empty, 8u, twelve, links),
+                            variant(eight, blend, 4u, empty, weights, empty, 8u, constants, raw_empty),
+                            variant(eight, blend, 4u, empty, empty, weight, 8u, constants, raw_empty),
+                            variant(empty, empty, 8u, empty, empty, empty, 8u, constants, raw_empty),
+                            variant(eight, blend, 4u, weight, weights, weight, 8u, twelve, links)};
+  for (const auto &first : variants) {
+    auto merged = first;
+    MergeSpecializations(plan, {}, nullptr, merged);
+    Check(merged.buffers[7].packed_stride == runtime && merged.buffers[18].packed_stride == runtime &&
+              merged.buffers[6] == weight && merged.buffers[11] == weight && merged.buffers[14] == weight,
+          "a buffer that a variant lacks stayed empty");
+    Check(merged.buffers[22] == raw_empty, "a buffer that is written changed its shape");
+    for (const auto &other : variants)
+      Check(ServesSpecialization(plan, merged, other, nullptr), "a variant of a cloth solver needed its own module");
+    auto again = merged;
+    MergeSpecializations(plan, {}, nullptr, again);
+    Check(again == merged, "merging again made another module");
+  }
+  // What a variant lacks is bound as null, whatever its descriptor says.
+  auto merged = variants[1];
+  MergeSpecializations(plan, {}, nullptr, merged);
+  ResourceSnapshot snapshot;
+  snapshot.buffers.assign(24u, BufferDescriptor(4u, 64u));
+  FitSnapshot(plan, merged, variants[1], snapshot);
+  for (const uint32_t i : {6u, 11u, 14u, 16u, 20u, 21u})
+    Check(std::ranges::all_of(snapshot.buffers[i].dwords, [](uint32_t word) { return word == 0u; }),
+          "a buffer that the variant lacks was bound");
+  Check(snapshot.buffers[15].dwords[0] == BufferDescriptor(4u, 64u).dwords[0] &&
+            snapshot.buffers[22].dwords == BufferDescriptor(4u, 64u).dwords,
+        "a buffer that the variant has was not bound");
+  // One that is written takes the known shape only while its descriptor is null: a store through a zero
+  // stride is not dropped otherwise.
+  for (const bool null : {true, false}) {
+    auto written = variants[0];
+    ResourceSnapshot bound;
+    bound.buffers.assign(24u, BufferDescriptor(4u, 64u));
+    bound.buffers[22] = null ? DescriptorValue{.dword_count = 4u}
+                             : DescriptorValue{.dwords = {0x1000u, 0u, 64u, 0u}, .dword_count = 4u};
+    MergeSpecializations(plan, {}, &bound, written);
+    Check((written.buffers[22] == Shape{4u}) == null, "a written buffer took a shape it may not have");
+    Check(ServesSpecialization(plan, written, variants[0], &bound), "a merged module does not serve its variant");
+    if (null) Check(!ServesSpecialization(plan, written, variants[0], nullptr), "a written buffer passed for empty");
+  }
+  // Another shape than the known one still gets a module of its own.
+  auto unknown = variants[0];
+  unknown.buffers[14] = {4u, Format::k32Float, DstSel(4, 0, 0, 1)};
+  Check(!ServesSpecialization(plan, merged, unknown, nullptr), "a module served another format");
+  plan.shader_hash = 1u;
+  auto other = variants[1];
+  MergeSpecializations(plan, {}, nullptr, other);
+  Check(other == variants[1], "the buffers of another shader changed");
+}
+
+// A module that tells more kinds of images in a heap apart serves a heap with the first of them, but only
+// where that is asked for, and a shader that selects by material gets the kinds of all known variants.
+void TestHeapWithMoreKinds() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Class = Prospero::TextureNumericClass;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.info.images.resize(2u);
+  const auto variant = [](std::initializer_list<Class> kinds, ResourceSnapshot &snapshot) {
+    ResourceSpecialization result;
+    // The heap's slot count and slot address, then a table of one key.
+    snapshot = {.flattened_srt = {40000u, 0x20000000u, 0x7fu, 1u, 5u, 1u}};
+    result.images.resize(2u, {.numeric_class = Class::Float});
+    result.images[0].indirect_root = 0u;
+    result.images[0].heap = true;
+    result.images[1].indirect_root = 1u;
+    result.images[1].indirect_mapping_offset = 3u;
+    result.images[1].indirect_search_iterations = 1u;
+    for (const auto kind : kinds) {
+      auto child = result.images[0];
+      child.numeric_class = kind;
+      result.images.push_back(child);
+    }
+    result.images.push_back({.numeric_class = Class::Float, .indirect_root = 1u});
+    for (uint32_t i = 0; i < result.images.size(); ++i) snapshot.images.push_back({.dwords = {i + 1u}, .dword_count = 8u});
+    return result;
+  };
+  std::array<ResourceSnapshot, 4> snapshots;
+  const auto one = variant({Class::Float}, snapshots[0]), two = variant({Class::Float, Class::Uint}, snapshots[1]),
+             other = variant({Class::Uint}, snapshots[2]),
+             swapped = variant({Class::Uint, Class::Float}, snapshots[3]);
+  Check(!ServesSpecialization(plan, two, one, &snapshots[0]), "a heap with more kinds served without being asked");
+  Check(ServesSpecialization(plan, two, one, &snapshots[0], true), "a heap with more kinds did not serve");
+  Check(!ServesSpecialization(plan, one, two, &snapshots[1], true), "a heap with fewer kinds served");
+  Check(!ServesSpecialization(plan, two, other, &snapshots[2], true) &&
+            !ServesSpecialization(plan, two, swapped, &snapshots[3], true),
+        "a heap served kinds with other numbers");
+
+  const auto kinds_of = [](const ResourceSpecialization &specialization) {
+    std::vector<Class> kinds;
+    for (uint32_t i = 2; i < specialization.images.size(); ++i)
+      if (specialization.images[i].indirect_root == 0u) kinds.push_back(specialization.images[i].numeric_class);
+    return kinds;
+  };
+  const std::array known{&two};
+  auto merged = one;
+  MergeSpecializations(plan, known, &snapshots[0], merged, true);
+  Check(kinds_of(merged) == std::vector{Class::Float, Class::Uint}, "a merged heap lacks a known kind");
+  Check(ServesSpecialization(plan, merged, one, &snapshots[0], true) &&
+            ServesSpecialization(plan, merged, two, &snapshots[1], true),
+        "a merged heap does not serve what it was merged from");
+  auto apart = one;
+  MergeSpecializations(plan, known, &snapshots[0], apart);
+  Check(kinds_of(apart) == std::vector{Class::Float}, "a heap got more kinds without a need");
+
+  FitSnapshot(plan, merged, one, snapshots[0]);
+  const auto &fitted = snapshots[0];
+  Check(fitted.images.size() == merged.images.size() && fitted.table_offsets.at(0) == 0u,
+        "the snapshot does not fit the merged module");
+  Check(fitted.flattened_srt[0] == 40000u && fitted.flattened_srt[1] == 0x20000000u && fitted.flattened_srt[2] == 0x7fu,
+        "a heap's slot words changed");
+  std::vector<uint32_t> selected;
+  for (uint32_t i = 2; i < merged.images.size(); ++i)
+    if (merged.images[i].indirect_root == 1u) selected.push_back(fitted.images[i].dwords[0]);
+  Check(selected.at(fitted.flattened_srt[fitted.table_offsets.at(1) + 2u] - 1u) == 4u, "a key beside the heap found another image");
+}
+
 // A table of thousands of descriptors, most of them there several times: each entry selects the first
 // one equal to it, and only different ones become resources.
 void TestLargeTableSharesEqualDescriptors() {
@@ -2651,6 +2806,8 @@ int main() {
   TestMixedTablesShareModule();
   TestMaterialTablesShareModule();
   TestHeapBesideMixedTable();
+  TestHeapWithMoreKinds();
+  TestKnownBuffersShareModule();
   TestEitherDimensionSharesModule();
   TestLargeTableSharesEqualDescriptors();
   TestShaderCacheRecords();

@@ -7,6 +7,7 @@
 #include "common/file.h"
 #include "common/guestPause.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/mappedOutput.h"
 #include "common/parallelFor.h"
 #include "common/profiler.h"
@@ -680,10 +681,11 @@ const ShaderModule* PipelineCache::Program::FindModule(
 		return known;
 	}
 	if (HasCalls || !SharesModules()) return nullptr;
-	const auto serves = [&](const ShaderModule& candidate) {
+	bool       more_kinds = false;
+	const auto serves     = [&](const ShaderModule& candidate) {
 		return FitsPushData(candidate, push_data) &&
 		       ShaderRecompiler::IR::ServesSpecialization(resource_plan, candidate.specialization,
-		                                                  specialization, &resources);
+		                                                  specialization, &resources, more_kinds);
 	};
 	auto best = modules.end();
 	if (resource_plan.stage != ShaderType::Compute) {
@@ -699,6 +701,11 @@ const ShaderModule* PipelineCache::Program::FindModule(
 				best = candidate;
 			}
 		}
+	}
+	if (best == modules.end()) {
+		// Rather a little more work for the card than a compile that the game waits for.
+		more_kinds = true;
+		best       = std::ranges::find_if(modules, serves);
 	}
 	if (best == modules.end()) return nullptr;
 	ShaderRecompiler::IR::ServingInputs(resource_plan, resources, serving_inputs);
@@ -722,7 +729,6 @@ const char* TessDropReasonName(TessDropReason reason) {
 		case TessDropReason::Layout: return "layout";
 		case TessDropReason::UnsupportedMode: return "unsupported_mode";
 		case TessDropReason::Compile: return "compile";
-		case TessDropReason::PackedUnorm: return "packed_unorm";
 		case TessDropReason::NoTarget: return "no_target";
 		case TessDropReason::Other:
 		case TessDropReason::Count: break;
@@ -822,6 +828,7 @@ ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
 	                                         Common::DebugCounters::Peak::ShaderCompileNs);
+	const Common::LongFrames::Scope compiling(Common::LongFrames::Part::Compile);
 	auto run_compile = [&] {
 		if (failed == nullptr) {
 			return CompileInputs(key, options, std::move(translated), program.specialization,
@@ -1480,6 +1487,8 @@ void PipelineCache::CheckpointDriverCache(bool baked) {
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
 		m_store.Post([this, baked] {
+			Common::LongFrames::Watch(Common::LongFrames::Who::Store);
+			const Common::LongFrames::Scope saving(Common::LongFrames::Part::Save);
 			// Ahead of the file, the mark would outlive a crash that the pipelines do not.
 			if (WriteDriverCache() && baked) NoteBaked();
 		});
@@ -1684,12 +1693,47 @@ bool PipelineCache::WriteDriverCache() {
 	return true;
 }
 
+// Names each shader and state that writes a packed UNorm target in another way than a whole texel from
+// 32-bit floats. Any thread.
+static void LogPackedUnormOnce(const HW::Context& context, uint64_t ps_hash, uint32_t slot,
+                               uint32_t export_index, const ShaderPixelInputInfo& pixel,
+                               PackedUnormWrite write) {
+	constexpr size_t                    MaxLines = 128;
+	static std::mutex                   mutex;
+	static std::unordered_set<uint64_t> logged;
+
+	const auto&    blend       = context.GetBlendControl(slot);
+	const auto     mode        = pixel.target_output_mode[export_index];
+	const auto     mapping     = pixel.target_export_mapping[export_index].packed;
+	const auto     target_mask = render_target_mask_slot(context.GetRenderTargetMask(), slot);
+	const auto     shader_mask = render_target_mask_slot(pixel.target_shader_mask, slot);
+	const bool     blends      = blend.enable && !context.GetRenderTarget(slot).info.blend_bypass;
+	const uint64_t key_words[] = {
+	    ps_hash, slot | export_index << 4u | uint32_t {mode} << 8u | target_mask << 16u | shader_mask << 20u,
+	    mapping | (blends ? 1u << 8u | uint32_t {blend.color_srcblend} << 9u |
+	                            uint32_t {blend.color_destblend} << 17u | uint32_t {blend.color_comb_fcn} << 25u
+	                      : 0u)};
+	{
+		const std::scoped_lock lock {mutex};
+		if (logged.size() >= MaxLines || !logged.insert(XXH3_64bits(key_words, sizeof(key_words))).second) {
+			return;
+		}
+	}
+	constexpr std::array<const char*, 4> WriteNames {"word", "channels", "nearest", "none"};
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "PACKED_UNORM: ps=0x{:016x} slot={} export={} mode={} target_mask=0x{:x} shader_mask=0x{:x} "
+	    "mapping=0x{:02x} blend={} src={} dst={} op={} write={}\n",
+	    ps_hash, slot, export_index, mode, target_mask, shader_mask, mapping, blends ? 1 : 0,
+	    blend.color_srcblend, blend.color_destblend, blend.color_comb_fcn,
+	    WriteNames[static_cast<size_t>(write)]));
+}
+
 // Fills the input info of the pixel stage from the registers. color_output_mask follows from the
 // shader registers and the target mask. LastPixel::Matches compares all of what is read here.
-static ShaderParams PreparePixelStage(const GraphicContext& graphics, const HW::Context& context,
-                                      const HW::PixelShaderInfo& pixel_regs, uint32_t color_output_mask,
-                                      ShaderPixelParameterMode parameter_mode,
-                                      ShaderPixelInputInfo&    pixel_info) {
+static void PreparePixelStage(const GraphicContext& graphics, const HW::Context& context,
+                              const HW::PixelShaderInfo& pixel_regs, uint32_t color_output_mask,
+                              ShaderPixelParameterMode parameter_mode, ShaderPixelInputInfo& pixel_info,
+                              ShaderParams& params) {
 	std::array<Prospero::ColorComponentMapping, RENDER_COLOR_ATTACHMENTS_MAX>
 	    target_export_mapping {};
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
@@ -1701,8 +1745,7 @@ static ShaderParams PreparePixelStage(const GraphicContext& graphics, const HW::
 			        .export_mapping;
 		}
 	}
-	const auto params = PrepareProgram(pixel_regs, context.GetShaderRegisters(),
-	                                   target_export_mapping, pixel_info);
+	params = PrepareProgram(pixel_regs, context.GetShaderRegisters(), target_export_mapping, pixel_info);
 	pixel_info.object_primitive_id = context.HasObjectPrimitiveIdOutput();
 	for (uint32_t export_index = 0; export_index < 8u; export_index++) {
 		const auto slot = ShaderPixelExportTarget(pixel_info.target_shader_mask, export_index);
@@ -1717,24 +1760,29 @@ static ShaderParams PreparePixelStage(const GraphicContext& graphics, const HW::
 		}
 		const auto format = Prospero::ResolveRenderTargetFormat(rt.info.format, rt.info.channel_type);
 		if (format.buffer_format != Prospero::BufferFormat::k11_11_10UNorm) continue;
-		const auto mapping = pixel_info.target_export_mapping[export_index];
-		const auto shader_mask = render_target_mask_slot(pixel_info.target_shader_mask, slot);
-		const bool blend = context.GetBlendControl(slot).enable && !rt.info.blend_bypass;
-		if (blend || (mapping.ApplyMask(target_mask) & 7u) != 7u ||
-		    (mapping.ApplyMask(shader_mask) & 7u) != 7u ||
-		    pixel_info.target_output_mode[export_index] != 9u) {
-			EXIT("unsupported packed UNorm render-target export: slot=%u export=%u mode=%u "
-			     "target_mask=0x%x shader_mask=0x%x mapping=0x%02x blend=%u\n",
-			     slot, export_index, pixel_info.target_output_mode[export_index], target_mask,
-			     shader_mask, mapping.packed, static_cast<uint32_t>(blend));
-		}
+		const auto write =
+		    ClassifyPackedUnormWrite(context, slot, pixel_info.target_export_mapping[export_index]);
 		pixel_info.target_packed_unorm_mask |= 1u << export_index;
+		// See ShaderPixelPacksChannels and ShaderPixelPacksNearest.
+		if (write == PackedUnormWrite::Channels || write == PackedUnormWrite::Nearest) {
+			pixel_info.target_sint_mask |= 1u << export_index;
+		}
+		if (write == PackedUnormWrite::Nearest) {
+			pixel_info.target_uint_mask |= 1u << export_index;
+		}
+		if (write != PackedUnormWrite::Word || pixel_info.target_output_mode[export_index] != 9u)
+		    [[unlikely]] {
+			LogPackedUnormOnce(context, params.hash, slot, export_index, pixel_info, write);
+		}
 		pixel_info.target_round_mode |= static_cast<uint8_t>(rt.info.round_mode) << export_index;
 	}
 	pixel_info.parameter_mode = parameter_mode;
 	const auto& blend = context.GetBlendControl(0);
+	// A packed target blends without a second source.
+	const bool blends = blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+	                    (pixel_info.target_packed_unorm_mask & 1u) == 0;
 	pixel_info.dual_source_blending =
-	    blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
+	    blends &&
 	    (BlendFactorIsDualSource(blend.color_srcblend) ||
 	     BlendFactorIsDualSource(blend.color_destblend) ||
 	     (blend.separate_alpha_blend && (BlendFactorIsDualSource(blend.alpha_srcblend) ||
@@ -1745,8 +1793,7 @@ static ShaderParams PreparePixelStage(const GraphicContext& graphics, const HW::
 		pixel_info.target_export_mapping[1] = pixel_info.target_export_mapping[0];
 		pixel_info.target_uint_mask &= ~2u;
 		pixel_info.target_sint_mask &= ~2u;
-	} else if (blend.enable && !context.GetRenderTarget(0).info.blend_bypass &&
-	           pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
+	} else if (blends && pixel_info.target_output_mode[0] != 0 && pixel_info.target_output_mode[0] != 7 &&
 	           std::all_of(std::begin(pixel_info.target_output_mode) + 1,
 	                       std::end(pixel_info.target_output_mode),
 	                       [](uint8_t mode) { return mode == 0; })) {
@@ -1768,7 +1815,6 @@ static ShaderParams PreparePixelStage(const GraphicContext& graphics, const HW::
 			pixel_info.target_export_mapping[1] = {};
 		}
 	}
-	return params;
 }
 
 // Padding can only make equal registers differ.
@@ -1978,7 +2024,9 @@ bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTab
 	}
 	if (g_worker_reads == 2) [[unlikely]] {
 		DrawRenderState again {.topology                 = state.topology,
-		                       .primitive_restart_enable = state.primitive_restart_enable};
+		                       .primitive_restart_enable = state.primitive_restart_enable,
+		                       .indirect_offsets         = state.indirect_offsets,
+		                       .indirect_draw            = state.indirect_draw};
 		GetGraphicsPrograms(command, again);
 		const bool same =
 		    again.ps_active == state.ps_active && again.mrt_mask == state.mrt_mask &&
@@ -2267,18 +2315,15 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 			const auto prepare_pixel = [&] {
 				last_pixel.shader_map = 0; // Matches nothing if a check fails below.
 				last_pixel.info       = {};
-				last_pixel.params = PreparePixelStage(m_graphics, context, pixel_regs,
-				                                      color_output_mask, parameter_mode,
-				                                      last_pixel.info);
+				last_pixel.params     = {};
+				PreparePixelStage(m_graphics, context, pixel_regs, color_output_mask, parameter_mode,
+				                  last_pixel.info, last_pixel.params);
 				last_pixel.program = nullptr;
 				last_pixel.Remember(version, context, pixel_regs, parameter_mode);
 			};
 			if (tess_active) [[unlikely]] {
 				if (const auto failed = Common::FailedCheck(prepare_pixel)) {
-					// The one check of this file there.
-					const bool packed = std::string_view(failed->file).ends_with("pipelineCache.cpp");
-					drop_tess(packed ? TessDropReason::PackedUnorm : TessDropReason::Other,
-					          "PreparePixelStage", failed);
+					drop_tess(TessDropReason::Other, "PreparePixelStage", failed, last_pixel.params.hash);
 					return false;
 				}
 			} else {
@@ -2422,8 +2467,22 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		EXIT_IF(!colors[i].image_id || colors[i].desc.view_info.format == vk::Format::eUndefined);
 		static_params.color_mask[slot] = colors[i].export_mapping.ApplyMask(
 		    render_target_mask_slot(ctx.GetRenderTargetMask(), colors[i].target_slot));
-		if (colors[i].desc.info.guest_format == Prospero::BufferFormat::k11_11_10UNorm) {
-			static_params.color_mask[slot] = 1u;
+		const bool packed =
+		    colors[i].desc.info.guest_format == Prospero::BufferFormat::k11_11_10UNorm;
+		const auto packed_write =
+		    packed ? ClassifyPackedUnormWrite(ctx, slot, colors[i].export_mapping) : PackedUnormWrite::Word;
+		if (packed) {
+			switch (packed_write) {
+				case PackedUnormWrite::Word: static_params.color_mask[slot] = 1u; break;
+				case PackedUnormWrite::None: static_params.color_mask[slot] = 0u; break;
+				default:
+					// A channel that the shader leaves out would lose its bits.
+					static_params.color_mask[slot] &=
+					    colors[i].export_mapping.ApplyMask(
+					        render_target_mask_slot(ctx.GetShaderRegisters().m_cbShaderMask, slot)) &
+					    7u;
+					break;
+			}
 		}
 		rendering.color_formats[slot] = colors[i].desc.view_info.format;
 		if (attachment_samples == 0) {
@@ -2438,8 +2497,9 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		if (slot == 0 && ps_active) {
 			alpha_source = ps_input_info.alpha_blend_source;
 		}
-		static_params.blend_enable[slot] = bc.enable && !rt.info.blend_bypass;
-		if (static_params.blend_enable[slot] && alpha_source == ShaderAlphaBlendSource::None &&
+		static_params.blend_enable[slot] = bc.enable && !rt.info.blend_bypass &&
+		                                   (!packed || packed_write == PackedUnormWrite::Nearest);
+		if (static_params.blend_enable[slot] && !packed && alpha_source == ShaderAlphaBlendSource::None &&
 		    ClassifyBlendMapping(bc, colors[i].export_mapping) != BlendMappingSupport::Direct) {
 			static_params.blend_enable[slot] = false;
 			static std::atomic_bool warned = false;

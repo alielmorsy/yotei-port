@@ -129,6 +129,7 @@ void MasterSemaphore::WaitFor(uint64_t tick, uint64_t compute) {
 
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
 	                                         Common::DebugCounters::Counter::GpuWaitNs);
+	const Common::LongFrames::Scope waiting(PerfDiag::CardPart());
 	const auto t0     = std::chrono::steady_clock::now();
 	const auto result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	const auto dt_ns  = static_cast<uint64_t>(

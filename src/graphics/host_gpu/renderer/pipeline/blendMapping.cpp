@@ -67,4 +67,24 @@ BlendMappingSupport ClassifyBlendMapping(const HW::BlendControl&                
 	return support;
 }
 
+PackedUnormWrite ClassifyPackedUnormWrite(const HW::Context& context, uint32_t slot,
+                                          const Prospero::ColorComponentMapping& mapping) {
+	const auto& blend = context.GetBlendControl(slot);
+	const auto  adds  = [&](Prospero::BlendFactor source, Prospero::BlendFactor target) {
+		return blend.color_comb_fcn == static_cast<uint8_t>(Prospero::BlendOp::kAdd) &&
+		       blend.color_srcblend == static_cast<uint8_t>(source) &&
+		       blend.color_destblend == static_cast<uint8_t>(target);
+	};
+	if (blend.enable && !context.GetRenderTarget(slot).info.blend_bypass &&
+	    !adds(Prospero::BlendFactor::kOne, Prospero::BlendFactor::kZero)) {
+		return adds(Prospero::BlendFactor::kSrcAlpha, Prospero::BlendFactor::kOneMinusSrcAlpha)
+		           ? PackedUnormWrite::Nearest
+		           : PackedUnormWrite::None;
+	}
+	const auto written = (context.GetRenderTargetMask() & context.GetShaderRegisters().m_cbShaderMask) >>
+	                     (slot * 4u);
+	return (mapping.ApplyMask(written & 0xfu) & 7u) == 7u ? PackedUnormWrite::Word
+	                                                      : PackedUnormWrite::Channels;
+}
+
 } // namespace Libs::Graphics

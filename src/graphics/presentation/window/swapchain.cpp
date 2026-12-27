@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
@@ -1280,6 +1281,7 @@ void Presenter::Impl::Present() {
 		}
 		auto status = [&] {
 			ScopedTimer acquire_time(Counter::PresentAcquireNs);
+			const Common::LongFrames::Scope acquiring(Common::LongFrames::Part::Acquire);
 			return swapchain.AcquireNextImage(present_scheduler);
 		}();
 		if (status == Swapchain::Status::ImageUnavailable) {
@@ -1302,6 +1304,7 @@ void Presenter::Impl::Present() {
 		}();
 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
+		const Common::LongFrames::Scope presenting(Common::LongFrames::Part::Present);
 		const auto tick = swapchain.Submit(
 		    present_scheduler, std::ranges::any_of(layers, [](const Layer& layer) {
 			    return layer.frame != nullptr && !layer.frame->presented;

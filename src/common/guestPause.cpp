@@ -3,6 +3,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/parallelFor.h"
 #include "common/timer.h"
 
@@ -283,6 +284,7 @@ void MarkGuestThread() {
 void WaitWhilePaused() {
 	auto since = g_paused_since.load(std::memory_order_acquire);
 	while (since != 0 && g_guest_thread) {
+		const LongFrames::Scope waiting(LongFrames::Part::Paused);
 		g_paused_since.wait(since, std::memory_order_acquire);
 		since = g_paused_since.load(std::memory_order_acquire);
 	}

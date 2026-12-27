@@ -55,6 +55,8 @@ private:
 	void Look(uint32_t now, bool print, bool trim, const std::stop_token& stop);
 	void Print(uint32_t now, Clock::time_point start, Clock::time_point listed);
 	void Trim(uint32_t now, const std::stop_token& stop);
+	// Whether the GPU thread is late with the end of a frame, maybe for a lock of the process.
+	[[nodiscard]] bool IsFrameLate() const;
 	[[nodiscard]] bool MayTrim(uint64_t page, uint32_t now);
 	void ListUses();
 	// Which pages of the block are in the working set through the addresses from `address` on.
@@ -72,6 +74,8 @@ private:
 	Clock::time_point m_next_print;
 	Clock::time_point m_next_trim;
 
+	std::atomic<Clock::time_point> m_last_frame {}; // The epoch before the first one.
+
 	std::mutex                  m_mutex;
 	std::condition_variable_any m_wake;
 	bool                        m_due   = false; // While it is set, the rest is the own thread's.
@@ -87,6 +91,7 @@ private:
 	std::vector<Sample>                        m_samples;
 	// For each page: Trimmed, or the second until which it stays in RAM, as something needed it back.
 	std::vector<uint32_t> m_trims;
+	uint32_t              m_queries = 0; // Of the working set.
 
 	std::atomic<uint64_t> m_trimmed_pages  = 0;
 	std::atomic<uint64_t> m_returned_pages = 0;

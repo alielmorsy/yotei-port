@@ -2,15 +2,17 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_MULTILEVELPAGETABLE_H_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <vector>
 
 namespace Libs::Graphics {
 
 // Sparse two-level lookup for texture-cache page ownership.
 // Entries are selected by guest page number below kPageCount; queries never allocate L1 buckets.
+// One thread at a time allocates them, by operator[]. Others may call Find meanwhile: a bucket stays until
+// the table goes. How they share an entry is up to them.
 template <typename EntryT, size_t PageBits = 20, size_t AddressSpaceBits = 40,
           size_t FirstLevelBits = 10>
 class MultiLevelPageTable final {
@@ -36,21 +38,28 @@ public:
 	};
 
 	MultiLevelPageTable(): m_first_level(kFirstLevelEntries) {}
+	~MultiLevelPageTable() {
+		for (auto& bucket: m_first_level) delete bucket.load(std::memory_order_relaxed);
+	}
+	MultiLevelPageTable(const MultiLevelPageTable&)            = delete;
+	MultiLevelPageTable& operator=(const MultiLevelPageTable&) = delete;
 
 	[[nodiscard]] Entry* Find(size_t page) {
-		auto& bucket = m_first_level[FirstLevelIndex(page)];
+		auto* bucket = m_first_level[FirstLevelIndex(page)].load(std::memory_order_acquire);
 		return bucket == nullptr ? nullptr : &(*bucket)[SecondLevelIndex(page)];
 	}
 
 	[[nodiscard]] const Entry* Find(size_t page) const {
-		const auto& bucket = m_first_level[FirstLevelIndex(page)];
+		const auto* bucket = m_first_level[FirstLevelIndex(page)].load(std::memory_order_acquire);
 		return bucket == nullptr ? nullptr : &(*bucket)[SecondLevelIndex(page)];
 	}
 
 	[[nodiscard]] Entry& operator[](size_t page) {
-		auto& bucket = m_first_level[FirstLevelIndex(page)];
-		if (bucket == nullptr) {
-			bucket = std::make_unique<Bucket>();
+		auto& slot   = m_first_level[FirstLevelIndex(page)];
+		auto* bucket = slot.load(std::memory_order_relaxed);
+		if (bucket == nullptr) [[unlikely]] {
+			bucket = new Bucket();
+			slot.store(bucket, std::memory_order_release);
 		}
 		return (*bucket)[SecondLevelIndex(page)];
 	}
@@ -78,7 +87,7 @@ private:
 		return page & (kBucketEntries - 1);
 	}
 
-	std::vector<std::unique_ptr<Bucket>> m_first_level;
+	std::vector<std::atomic<Bucket*>> m_first_level;
 };
 
 } // namespace Libs::Graphics

@@ -455,6 +455,7 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 	                              .imageBindCount       = level_binds.bindCount != 0 ? 1u : 0u,
 	                              .pImageBinds          = &level_binds};
 	const bool ready = ready_transfer_queue != nullptr; // Its copies never wait for the GPU.
+	const Common::LongFrames::Scope binding(Common::LongFrames::Part::SparseBind);
 	if (!ready) {
 		CommandRecorder::SyncQueue();
 	}
@@ -537,6 +538,7 @@ void GraphicContext::Free(Freed freed) {
 		    info.dedicatedMemory && IsDeviceLocal(info.allocationInfo.memoryType) ? freed.size : 0;
 	}
 	{
+		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::VideoMemory);
 		std::unique_lock lock(m_free_mutex);
 		if (!m_free_thread.joinable()) [[unlikely]] {
 			m_free_thread = std::jthread([this](const std::stop_token& stop) { FreeThread(stop); });
@@ -564,6 +566,7 @@ void GraphicContext::WaitForRoom(uint64_t size) {
 	if (m_freeing_device_bytes == 0 || !IsOverBudget(static_cast<int64_t>(size))) [[likely]] {
 		return;
 	}
+	const Common::LongFrames::Scope waiting(Common::LongFrames::Part::VideoMemory);
 	std::unique_lock lock(m_free_mutex);
 	m_free_done.wait(lock, [this] { return m_freeing_device_bytes == 0; });
 }
@@ -574,22 +577,26 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 	// The GPU thread can wait for it, for a lock of the allocator or for room.
 	(void)Common::Thread::SetCurrentPriorityHighest();
 #endif
+	Common::LongFrames::Watch(Common::LongFrames::Who::Free);
 	std::unique_lock lock(m_free_mutex);
 	// Once stopped, what is left is still freed.
 	while (m_free_added.wait(lock, stop, [this] { return !m_to_free.empty(); })) {
 		const auto freed = m_to_free.front();
 		lock.unlock();
-		if (freed.bind != 0) {
-			// No submission may have waited for it yet.
-			const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1,
-			                                  .pSemaphores    = &texture_bind_semaphore,
-			                                  .pValues        = &freed.bind};
-			RequireVulkanSuccess(device.waitSemaphores(&wait, UINT64_MAX), "wait for texture memory");
-		}
-		if (freed.image != nullptr) {
-			vmaDestroyImage(allocator, freed.image, freed.allocation);
-		} else {
-			vmaDestroyBuffer(allocator, freed.buffer, freed.allocation);
+		{
+			const Common::LongFrames::Scope freeing(Common::LongFrames::Part::Free);
+			if (freed.bind != 0) {
+				// No submission may have waited for it yet.
+				const vk::SemaphoreWaitInfo wait {.semaphoreCount = 1,
+				                                  .pSemaphores    = &texture_bind_semaphore,
+				                                  .pValues        = &freed.bind};
+				RequireVulkanSuccess(device.waitSemaphores(&wait, UINT64_MAX), "wait for texture memory");
+			}
+			if (freed.image != nullptr) {
+				vmaDestroyImage(allocator, freed.image, freed.allocation);
+			} else {
+				vmaDestroyBuffer(allocator, freed.buffer, freed.allocation);
+			}
 		}
 		lock.lock();
 		m_to_free.pop();

@@ -1186,7 +1186,8 @@ static auto EmptyBuffers(const ShaderRecompiler::IR::ResourceSpecialization& var
 std::vector<PipelineCache::ModuleInputs> PipelineCache::MergeVariants(const Program&      program,
                                                                       const ModuleInputs& inputs) const {
 	using Specialization = ShaderRecompiler::IR::ResourceSpecialization;
-	if (program.modules.size() < 2u || program.call_source != nullptr) {
+	const bool knows_buffers = ShaderRecompiler::IR::KnowsBuffers(inputs.hash);
+	if (program.modules.size() < (knows_buffers ? 1u : 2u) || program.call_source != nullptr) {
 		return {};
 	}
 	std::vector<const Specialization*> variants;
@@ -1225,7 +1226,7 @@ std::vector<PipelineCache::ModuleInputs> PipelineCache::MergeVariants(const Prog
 		    });
 	    });
 	// Two variants are both compiled already; from three on, more combinations are likely.
-	if (variants.size() >= 3u) {
+	if (variants.size() >= 3u || knows_buffers) {
 		auto merged = *variants.front();
 		ShaderRecompiler::IR::MergeSpecializations(program.resource_plan, std::span(variants).subspan(1),
 		                                           nullptr, merged, materials);

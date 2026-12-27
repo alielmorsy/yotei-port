@@ -5,6 +5,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
@@ -1312,6 +1313,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+		Common::LongFrames::AddUpload(linear.size);
 		PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
 		return;
 	}
@@ -1360,6 +1362,7 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 	}
 	destination.Upload(copies, linear.buffer, linear.offset, linear.size);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	Common::LongFrames::AddUpload(linear.size);
 	PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
 }
 
@@ -1395,6 +1398,7 @@ bool TextureCache::UploadStaleLayers(Image& image) {
 	}
 	image.Upload(copies, linear.buffer, linear.offset, linear.size);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureUploadBytes, linear.size);
+	Common::LongFrames::AddUpload(linear.size);
 	PerfDiag::GetStats().texture_upload_bytes.fetch_add(linear.size, std::memory_order_relaxed);
 	return true;
 }
@@ -3377,6 +3381,7 @@ void TextureCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
 		m_card_full         = m_graphics.IsCardFull();
+		Common::LongFrames::NoteCard(m_card_full);
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now - m_3s_start >= std::chrono::seconds(3)) {
 		m_frames_of_3s = std::clamp<uint64_t>(tick - m_3s_tick, 20, 80);

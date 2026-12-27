@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #include "common/guestPause.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -805,6 +806,7 @@ void VideoOutDriver::Impl::VblankEnd() {
 }
 
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
+	Common::LongFrames::Watch(Common::LongFrames::Who::Present);
 	using Clock       = std::chrono::steady_clock;
 	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 
@@ -1088,6 +1090,7 @@ void FlipQueue::WaitForSubmitSlot(VideoOutConfig& cfg) {
 		if (m_requests.empty()) {
 			EXIT("video-out queue is saturated by CPU flips queued behind the current EOP\n");
 		}
+		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::FlipSlot);
 		m_submit_slot_cond_var.Wait(&m_mutex);
 	}
 }
@@ -1169,6 +1172,7 @@ bool FlipQueue::Flip() {
 		}
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);
+			Common::LongFrames::OnFlip();
 		}
 	}
 

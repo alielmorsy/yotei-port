@@ -11235,16 +11235,74 @@ void TestRenderTargetReverseExportMapping() {
             SpirvContainsVectorShuffle(packed_reversed.spirv, {2u, 1u, 0u, 3u}),
         "packed MRT conversion bypassed logical component ordering");
   CheckSpirvBinaryValidates(packed_reversed.spirv);
-#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
-  const uint32_t partial_packed[] = {
-      EncodeExp0(0, 0x3), EncodeExp1(0, 1, 2, 3), 0xbf810000u};
-  ExpectFatal([&] { (void)RecompileForTest(partial_packed, options); },
-              "partial packed MRT export was accepted without preserving untouched fields");
+  packed_info.target_export_mapping[0] = {};
   const uint32_t compressed_packed[] = {
       EncodeExp0(0, 0xf, true, true), EncodeExp1(0, 1, 0, 0), 0xbf810000u};
-  ExpectFatal([&] { (void)RecompileForTest(compressed_packed, options); },
-              "packed MRT accepted an unsupported compressed export");
-#endif
+  packed_info.target_output_mode[0] = 4;
+  const auto half_packed = RecompileForTest(compressed_packed, options);
+  Check(DisassembleSpirvBinary(half_packed.spirv).find("UnpackHalf2x16") != std::string::npos,
+        "packed MRT export of FP16 pairs did not unpack them");
+  CheckSpirvBinaryValidates(half_packed.spirv);
+  packed_info.target_output_mode[0] = 5;
+  const auto unorm_packed = RecompileForTest(compressed_packed, options);
+  Check(DisassembleSpirvBinary(unorm_packed.spirv).find("UnpackUnorm2x16") != std::string::npos,
+        "packed MRT export of UNORM16 pairs did not unpack them");
+  CheckSpirvBinaryValidates(unorm_packed.spirv);
+
+  // One float for each channel, then those with a rounded alpha.
+  packed_info.target_output_mode[0] = 9;
+  packed_info.target_sint_mask = 1;
+  const auto channels_key = MakeStageStaticKey(packed_info);
+  const auto channels = RecompileForTest(shader, options);
+  Check(channels_key != half_up_key &&
+            DisassembleSpirvBinary(channels.spirv).find("OpVariable %_ptr_Output_v4float Output") !=
+                std::string::npos,
+        "a partial write of a packed target did not export floats under a key of its own");
+  CheckSpirvBinaryValidates(channels.spirv);
+  packed_info.target_uint_mask = 1;
+  const auto nearest = RecompileForTest(shader, options);
+  Check(MakeStageStaticKey(packed_info) != channels_key && nearest.spirv != channels.spirv,
+        "a blended packed export shares the shader of an unblended one");
+  CheckSpirvBinaryValidates(nearest.spirv);
+  const uint32_t partial_packed[] = {
+      EncodeExp0(0, 0x3), EncodeExp1(0, 1, 2, 3), 0xbf810000u};
+  CheckSpirvBinaryValidates(RecompileForTest(partial_packed, options).spirv);
+}
+
+void TestPackedUnormWrites() {
+  using Factor = Prospero::BlendFactor;
+  using Write = PackedUnormWrite;
+  constexpr uint32_t slot = 2;
+  const auto classify = [&](uint32_t target_mask, uint32_t shader_mask, bool enable = false,
+                            Factor source = Factor::kOne, Factor target = Factor::kZero,
+                            bool bypass = false, Prospero::BlendOp op = Prospero::BlendOp::kAdd,
+                            Prospero::ColorComponentMapping mapping = {}) {
+    HW::Context context{};
+    context.SetRenderTargetMask(target_mask << (4u * slot));
+    context.SetShaderMask(shader_mask << (4u * slot));
+    context.SetColorInfo(slot, {.blend_bypass = bypass});
+    HW::BlendControl blend{};
+    blend.enable = enable;
+    blend.color_srcblend = static_cast<uint8_t>(source);
+    blend.color_destblend = static_cast<uint8_t>(target);
+    blend.color_comb_fcn = static_cast<uint8_t>(op);
+    context.SetBlendControl(slot, blend);
+    return ClassifyPackedUnormWrite(context, slot, mapping);
+  };
+  Check(classify(7, 0xf) == Write::Word && classify(0xf, 7) == Write::Word,
+        "a write of all three channels was split");
+  Check(classify(3, 0xf) == Write::Channels && classify(0xf, 3) == Write::Channels &&
+            classify(0xe, 0xf, false, Factor::kOne, Factor::kZero, false, Prospero::BlendOp::kAdd,
+                     Prospero::ColorMappingAbgr) == Write::Word,
+        "a partial write of a packed target ignored a mask or the channel order");
+  Check(classify(7, 0xf, true, Factor::kSrcAlpha, Factor::kOneMinusSrcAlpha) == Write::Nearest &&
+            classify(7, 0xf, true, Factor::kSrcAlpha, Factor::kOneMinusSrcAlpha, true) == Write::Word &&
+            classify(7, 0xf, true) == Write::Word,
+        "alpha blending, bypassed blending and a copy were mixed up");
+  Check(classify(7, 0xf, true, Factor::kOne, Factor::kOne) == Write::None &&
+            classify(7, 0xf, true, Factor::kSrcAlpha, Factor::kOneMinusSrcAlpha, false,
+                     Prospero::BlendOp::kMax) == Write::None,
+        "blending that the codes cannot do was accepted");
 }
 
 void TestBlendMappingClassification() {
@@ -14307,6 +14365,7 @@ int main() {
   TestAutomaticObjectPrimitiveId();
   TestRenderTargetReverseExportMapping();
   TestBlendMappingClassification();
+  TestPackedUnormWrites();
   TestLogicalAlphaBlendExport();
   TestNewShaderRecompilerPixelDepthOrder();
   TestTypedDescriptorRealWideMoveTranslation();

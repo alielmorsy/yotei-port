@@ -275,6 +275,17 @@ struct ShaderPixelInputInfo {
 	bool operator==(const ShaderPixelInputInfo&) const = default;
 };
 
+// Whether a packed UNorm export has a float for each channel, whose 11 or 10 bits are the code, and not
+// one word. As integer targets are never packed, their masks say it: fields for it would give the stored
+// shaders another layout.
+inline bool ShaderPixelPacksChannels(const ShaderPixelInputInfo& info, uint32_t index) {
+	return ((info.target_packed_unorm_mask & info.target_sint_mask) >> index & 1u) != 0;
+}
+// Whether its alpha is rounded to 0 or 1 as well, see PackedUnormWrite::Nearest.
+inline bool ShaderPixelPacksNearest(const ShaderPixelInputInfo& info, uint32_t index) {
+	return ((info.target_packed_unorm_mask & info.target_uint_mask) >> index & 1u) != 0;
+}
+
 union ShaderStageInputInfo {
 	const ShaderVertexInputInfo*  vertex;
 	const ShaderPixelInputInfo*   pixel;

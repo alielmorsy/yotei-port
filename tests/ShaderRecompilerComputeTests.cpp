@@ -242,6 +242,9 @@ struct BufferCacheTestAccess {
 
   static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync_mutex; }
 
+  // Two pages this far apart share a slot of the noted lookups.
+  static constexpr uint64_t LookupSpan = BufferCache::PAGE_LOOKUPS * BufferCache::CACHING_PAGESIZE;
+
   static BufferId PageOwner(const BufferCache &cache, uint64_t address) {
     const auto *owner = cache.m_page_table.Find(
         address >> BufferCache::PageTable::kPageBits);
@@ -795,7 +798,8 @@ struct RenderExecutorTestAccess {
 
   static PipelineCache::Pipeline
   CreateDescriptorPipeline(RenderExecutor &executor,
-                           std::span<PreparedBindings *const> stages) {
+                           std::span<PreparedBindings *const> stages,
+                           bool push = true) {
     std::vector<vk::DescriptorSetLayoutBinding> layout_bindings;
     bool compute = false;
     for (const auto *prepared : stages) {
@@ -816,12 +820,18 @@ struct RenderExecutorTestAccess {
     }
     vk::DescriptorSetLayoutCreateInfo descriptor_info{};
     descriptor_info.sType = vk::StructureType::eDescriptorSetLayoutCreateInfo;
-    descriptor_info.flags =
-        vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+    if (push) {
+      descriptor_info.flags =
+          vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR;
+    }
     descriptor_info.bindingCount =
         static_cast<uint32_t>(layout_bindings.size());
     descriptor_info.pBindings = layout_bindings.data();
     PipelineCache::Pipeline pipeline{};
+    for (const auto &binding : layout_bindings) {
+      pipeline.set_writes.push_back(
+          {binding.binding, binding.descriptorCount, binding.descriptorType});
+    }
     auto &device = executor.m_context.GetGraphics().device;
     EXIT_IF(device.createDescriptorSetLayout(&descriptor_info, nullptr,
                                              &pipeline.descriptor_set_layout) !=
@@ -842,7 +852,7 @@ struct RenderExecutorTestAccess {
     EXIT_IF(device.createPipelineLayout(&pipeline_info, nullptr,
                                         &pipeline.pipeline_layout) !=
             vk::Result::eSuccess);
-    pipeline.uses_push_descriptors = true;
+    pipeline.uses_push_descriptors = push;
     return pipeline;
   }
 
@@ -3264,6 +3274,136 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // The recorder's thread makes the descriptor writes of two stages. Mode 2 compares them with those
+  // of the old path.
+  void CheckBuiltDescriptorWrites() {
+    constexpr const char *name = "BuiltDescriptorWrites";
+    using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+    EnsureRuntimeContext();
+    std::array<Image, 4> images;
+    for (auto &image : images) {
+      image = CreateImageMips(name, 4, 4, vk::Format::eR32Sfloat,
+                              vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eStorage, {}, 1,
+                              vk::ImageLayout::eGeneral, vk::ImageType::e2D, vk::ImageViewType::e2D, 1);
+    }
+    const std::array samplers{CreateSampler(name), CreateSampler(name, 1, vk::Filter::eLinear)};
+    const auto saved = CommandRecorder::g_record_build_writes;
+    {
+      RenderContext context(m_runtime_context);
+      auto &executor = context.GetRenderExecutor();
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      Libs::Graphics::Buffer buffer(
+          m_runtime_context, scheduler, MemoryUsage::Download, 0,
+          vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eUniformBuffer, 65536);
+      // Each view differs, so a swapped one shows.
+      const auto view = [&](uint32_t index) {
+        return vk::DescriptorBufferInfo{buffer.Handle(), index * 256u, 256u};
+      };
+      const auto bind = [](auto &program, Kind kind, uint32_t count) {
+        program.bindings.descriptor_counts[static_cast<size_t>(kind)] = count;
+        program.bindings.descriptor_mask |= uint64_t{1} << static_cast<uint32_t>(kind);
+      };
+
+      ShaderModule vertex_module;
+      vertex_module.info.stage = ShaderType::Vertex;
+      bind(vertex_module.info, Kind::Buffers, 3);
+      bind(vertex_module.info, Kind::ShaderData, 1);
+      ShaderModule pixel_module;
+      auto &pixel_program = pixel_module.info;
+      pixel_program.stage = ShaderType::Pixel;
+      for (uint32_t i = 0; i < 3; i++) {
+        pixel_program.info.images.push_back(
+            {.descriptor_index = i,
+             .resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled,
+             .numeric_class = Prospero::TextureNumericClass::Float,
+             .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D});
+      }
+      pixel_program.info.images.push_back(
+          {.descriptor_index = 0,
+           .resource_class = ShaderRecompiler::IR::ImageResourceClass::Storage,
+           .numeric_class = Prospero::TextureNumericClass::Float,
+           .dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D,
+           .mip_mode = ShaderRecompiler::IR::ImageMipMode::Dynamic,
+           .mip_count = 3});
+      bind(pixel_program, *ShaderRecompiler::IR::DescriptorBindingForImage(pixel_program.info.images[0]), 3);
+      bind(pixel_program, *ShaderRecompiler::IR::DescriptorBindingForImage(pixel_program.info.images[3]), 3);
+      bind(pixel_program, Kind::Samplers, 2);
+      for (const auto kind : {Kind::Buffers, Kind::Gds, Kind::BdaPagetable, Kind::FaultBuffer,
+                              Kind::FlattenedSrt, Kind::SharedMemory, Kind::FlattenedSrtUniform}) {
+        bind(pixel_program, kind, 1);
+      }
+
+      ShaderRecompiler::IR::ResourceSnapshot snapshot;
+      ShaderStageRuntime vertex_runtime{&vertex_module, &snapshot};
+      ShaderStageRuntime pixel_runtime{&pixel_module, &snapshot};
+      PreparedBindings vertex, pixel;
+      vertex.runtime = &vertex_runtime;
+      vertex.buffers = {view(0), {nullptr, 0, VK_WHOLE_SIZE}, view(1)};
+      vertex.shader_data_buffer = view(2);
+      pixel.runtime = &pixel_runtime;
+      pixel.buffers = {view(3)};
+      pixel.gds = view(4);
+      pixel.gds_ordered = false;
+      pixel.flattened_srt = view(5);
+      pixel.shared_memory = view(6);
+      pixel.flattened_srt_uniform = view(7);
+      pixel.samplers.assign(samplers.begin(), samplers.end());
+      pixel.images.resize(images.size());
+      for (size_t i = 0; i < images.size(); i++) {
+        pixel.images[i].image_view = images[i].view;
+      }
+
+      std::array<PreparedBindings *, 2> stages{&vertex, &pixel};
+      const std::array pipelines{
+          RenderExecutorTestAccess::CreateDescriptorPipeline(executor, stages, true),
+          RenderExecutorTestAccess::CreateDescriptorPipeline(executor, stages, false)};
+      for (const auto &pipeline : pipelines) {
+        for (const int mode : {2, 1, 0}) {
+          CommandRecorder::g_record_build_writes = mode;
+          const auto before = CommandRecorder::GetBuiltSets();
+          RenderExecutorTestAccess::CommitBindings(executor, scheduler.Current(), pipeline, vertex, pixel);
+          const auto after = CommandRecorder::GetBuiltSets();
+          Require(name, pipeline.uses_push_descriptors ? "pushed" : "set",
+                  after.sets - before.sets == (mode != 0 ? 1u : 0u),
+                  "mode " + std::to_string(mode) + " took the wrong path");
+          Require(name, "same writes", after.wrong == before.wrong,
+                  "the recorder's writes differ from those of the old path");
+        }
+      }
+
+      // The comparison sees a descriptor that names something else.
+      CommandRecorder::g_record_build_writes = 2;
+      const auto before = CommandRecorder::GetBuiltSets();
+      const CommandRecorder::SetWrite write{0, 1, vk::DescriptorType::eStorageBuffer};
+      const auto bound = view(0), other = view(1);
+      vk::WriteDescriptorSet expected{};
+      expected.dstBinding = 0;
+      expected.descriptorCount = 1;
+      expected.descriptorType = vk::DescriptorType::eStorageBuffer;
+      expected.pBufferInfo = &other;
+      const bool built = CommandRecorder::BuildAndBindSet(
+          m_device, scheduler.Current().Handle(), vk::PipelineBindPoint::eGraphics,
+          pipelines[0].pipeline_layout, nullptr, std::span{&write, 1u},
+          [](const void *source, CommandRecorder::DescriptorInfo *infos) {
+            infos->buffer = *static_cast<const vk::DescriptorBufferInfo *>(source);
+            return infos + 1;
+          },
+          &bound, std::span{&expected, 1u});
+      Require(name, "difference", built && CommandRecorder::GetBuiltSets().wrong == before.wrong + 1,
+              "a wrong descriptor was not counted");
+      CommandRecorder::g_record_build_writes = saved;
+      scheduler.Finish();
+      RenderExecutorTestAccess::DestroyDescriptorPipelines(executor, pipelines);
+    }
+    for (const auto sampler : samplers) m_device.destroySampler(sampler, nullptr);
+    for (auto &image : images) DestroyImage(&image);
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   // The recorder's thread stalls at a submission while another thread holds the queue mutex.
   void CheckCommandRecorder() {
     constexpr const char *name = "CommandRecorder";
@@ -3704,6 +3844,59 @@ public:
         std::ranges::find(blocked_handles, scheduler.Current().Handle()) !=
             blocked_handles.end(),
         "completed command buffers were not reused after timeline progress");
+
+    // Before a draw the driver is asked only now and then, and never about a tick not submitted yet.
+    {
+      static uint32_t counter_queries = 0;
+      static PFN_vkGetSemaphoreCounterValue get_counter = nullptr;
+      auto &dispatcher = VULKAN_HPP_DEFAULT_DISPATCHER;
+      get_counter = std::exchange(dispatcher.vkGetSemaphoreCounterValue, [](auto... args) {
+        ++counter_queries;
+        return get_counter(args...);
+      });
+      vk::Semaphore gate;
+      vk::SemaphoreTypeCreateInfo gate_type{.semaphoreType = vk::SemaphoreType::eTimeline};
+      const vk::SemaphoreCreateInfo gate_info{.pNext = &gate_type};
+      RequireVk("SchedulerTimeline", "gate",
+                m_runtime_context.device.createSemaphore(&gate_info, nullptr, &gate), "createSemaphore");
+      const auto queries_of_32_draws = [&] {
+        counter_queries = 0;
+        for (uint32_t draw = 0; draw < 32; ++draw) scheduler.PopBeforeWork();
+        return counter_queries;
+      };
+      scheduler.DeferOperation([&completed] { completed = 5; });
+      const auto unsubmitted_queries = queries_of_32_draws();
+      SubmitInfo held;
+      held.AddWait(gate, 1);
+      scheduler.Flush(held);
+      const auto running_queries = queries_of_32_draws();
+      const bool kept = completed == 4;
+      const vk::SemaphoreSignalInfo open{.semaphore = gate, .value = 1};
+      RequireVk("SchedulerTimeline", "open gate", m_runtime_context.device.signalSemaphore(&open),
+                "signalSemaphore");
+      scheduler.Wait(scheduler.CurrentTick() - 1);
+      scheduler.PopBeforeWork();
+      dispatcher.vkGetSemaphoreCounterValue = get_counter;
+      m_runtime_context.device.destroySemaphore(gate, nullptr);
+      Require("SchedulerTimeline", "operations before a draw",
+              unsubmitted_queries == 0 && running_queries == 2 && kept && completed == 5,
+              "wrong queries before draws, or an operation ran at the wrong time");
+
+      // It leaves an operation behind an unfinished priority one, and does not wait for that.
+      std::binary_semaphore priority_held{0};
+      const auto held_tick = scheduler.CurrentTick();
+      scheduler.DeferPriorityOperation([&priority_held] { priority_held.acquire(); });
+      scheduler.DeferOperation([&completed] { completed = 6; });
+      scheduler.Flush();
+      scheduler.Wait(held_tick);
+      scheduler.PopBeforeWork();
+      const bool left = completed == 5;
+      priority_held.release();
+      scheduler.WaitPriorityOperations(held_tick);
+      scheduler.PopBeforeWork();
+      Require("SchedulerTimeline", "operation behind a priority one", left && completed == 6,
+              "an operation ran before the priority one of its tick, or not after it");
+    }
     scheduler.Shutdown();
 
     CommandScheduler draining(Renderer(), m_runtime_context);
@@ -5559,10 +5752,11 @@ public:
     });
     resources.MapMemory(empty_unmap_base, empty_unmap_size);
     resources.UnmapMemory(empty_unmap_base, empty_unmap_size);
-    Require("GpuCommandLane", "unmap native completion",
-            completion_published.load() &&
+    // Only what writes into the range is waited for: see UnifiedTextureCacheFlow.
+    Require("GpuCommandLane", "unmap beside a completion",
+            !completion_published.load() &&
                 !resources.IsMapped(empty_unmap_base, empty_unmap_size),
-            "unmap returned before an earlier native guest-memory callback");
+            "unmap submitted recorded work for a callback that is not about its range");
 
     std::binary_semaphore priority_entered{0};
     std::binary_semaphore release_priority{0};
@@ -5593,10 +5787,10 @@ public:
       priority_unmap_complete.acquire();
     }
     priority_unmap_thread.join();
-    Require("GpuCommandLane", "unmap priority ordering",
-            !unmap_overtook_priority &&
+    Require("GpuCommandLane", "unmap beside a signal",
+            unmap_overtook_priority &&
                 !resources.IsMapped(empty_unmap_base, empty_unmap_size),
-            "unmap returned before an earlier guest-memory callback");
+            "unmap waited for a callback that is not about its range");
 
     constexpr uintptr_t fault_base = 0x0000000200500000ull;
     constexpr uint64_t fault_size = 0x40000;
@@ -6785,10 +6979,10 @@ public:
           "overlap");
       const auto clean_unmap_tick = scheduler.CurrentTick();
       resources.UnmapMemory(index_begin, index_page);
-      Require(name, "clean cached buffer unmap drain",
-              scheduler.CurrentTick() == clean_unmap_tick + 1 &&
+      Require(name, "clean cached buffer unmap",
+              scheduler.CurrentTick() == clean_unmap_tick &&
                   !resources.IsMapped(index_begin, index_page),
-              "unmapping a clean cached buffer did not drain native work");
+              "unmapping a clean cached buffer waited for native work");
       resources.MapMemory(index_begin, index_page);
       const auto index_bridge =
           cache.FindBuffer(index_begin + index_page - 1, index_page + 2);
@@ -9212,7 +9406,7 @@ public:
     context.InitializeGpu(nullptr);
     context.MapMemory(base, mapped_pages * page);
     // Faults the first `count` pages, a multiple of 32, then scans and processes the records.
-    const auto scan = [&](u32 count) {
+    const auto scan = [&](u32 count, bool finish = true) {
       const auto command = scheduler.Current().Handle();
       if (count != 0) {
         command.fillBuffer(cache.GetFaultBuffer()->Handle(), BufferCache::PageIndex(base) / 8,
@@ -9226,7 +9420,7 @@ public:
                                 nullptr, 0, nullptr);
       }
       cache.ProcessFaultBuffer();
-      scheduler.Finish();
+      if (finish) scheduler.Finish();
     };
     // Area 1 keeps 32 records, more than the overflowing scan of area 0 counts past its own; read
     // as a record, area 1's count is address 32, which no buffer can cover.
@@ -9279,9 +9473,11 @@ public:
     }
     Require(name, "limit beside used memory", owned(0, 32) == 32,
             "memory in use pushed out what shaders read by address");
-    // What the guest gave back ages like any other memory.
+    // What the guest gave back ages like any other memory, also if a report comes after that.
     BufferCacheTestAccess::SetAddressReadLimit(cache, mapped_pages * page);
+    scan(32, false);
     context.UnmapMemory(base, mapped_pages * page);
+    scheduler.Finish();
     for (u32 tick = 0; tick < 400; tick++) cache.RunGarbageCollector();
     Require(name, "unmapped memory", owned(0, pages) == 0, "unmapped memory was kept for good");
     scheduler.Finish();
@@ -15189,10 +15385,10 @@ public:
       resources.UnmapMemory(image_address + 0x1000, 0x1000);
       Require(name, "partial image unmap tracking",
               partial_unmap_image_id &&
-                  scheduler.CurrentTick() == image_unmap_tick + 1 &&
+                  scheduler.CurrentTick() == image_unmap_tick &&
                   !texture_cache.IsRegionRegistered(image_address, 0x2000) &&
                   !texture_cache.FindImageFromRange(image_address, 0x2000, false),
-              "partial image unmap skipped its drain or retained the image");
+              "partial image unmap waited for native work or retained the image");
 
       constexpr uint64_t unformatted_alias_offset = 0x2500000;
       auto unformatted_alias =
@@ -16213,6 +16409,63 @@ public:
                   texture_cache.GetImage(submit_readback_image).IsGpuModified(),
               "submit-time readback did not publish or retained no reusable "
               "GPU-current image");
+
+      // An unmap waits for the image downloads into its range. One that lands later would hit what is
+      // mapped there next.
+      constexpr uint64_t unmapped_address = base + 0x338000;
+      constexpr uint32_t unmapped_value = 0x0badcafeu;
+      constexpr uint32_t mapped_anew_value = 0x600dcafeu;
+      const auto unmapped_desc = [&] {
+        auto desc = MakeLinearDesc(unmapped_address, sizeof(uint32_t),
+                                   vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {1, 1, 1}, 1, 4, 1);
+        desc.type = BindingType::Storage;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        return desc;
+      };
+      const auto unmapped_backing = [&] {
+        uint32_t value = 0;
+        Libs::LibKernel::Memory::TryReadBacking(unmapped_address, &value, sizeof(value));
+        return value;
+      };
+      auto old_desc = unmapped_desc();
+      const auto old_image = texture_cache.FindImage(old_desc);
+      (void)texture_cache.FindTexture(old_image, old_desc);
+      Require(name, "unmapped image clear",
+              texture_cache.ClearImageFromBuffer(command, unmapped_address,
+                                                 sizeof(uint32_t), unmapped_value),
+              "failed to create the GPU contents of the unmapped image");
+      TextureCacheTestAccess::SetLinearReadback(texture_cache, true);
+      TextureCacheTestAccess::TrackDownload(texture_cache, old_image);
+      CommandScheduler::s_priority_delay_us = 20000;
+      texture_cache.ProcessDownloadImages();
+      TextureCacheTestAccess::SetLinearReadback(texture_cache, false);
+      const auto unmap_tick = scheduler.CurrentTick();
+      resources.UnmapMemory(unmapped_address + 0x1000, 0x1000);
+      Require(name, "unmap beside an image download",
+              scheduler.CurrentTick() == unmap_tick &&
+                  unmapped_backing() != unmapped_value,
+              "an unmap waited for a download into other memory");
+      resources.UnmapMemory(unmapped_address, 0x1000);
+      const auto landed = unmapped_backing();
+      CommandScheduler::s_priority_delay_us = 0;
+      Require(name, "unmap under an image download",
+              landed == unmapped_value &&
+                  !texture_cache.IsRegionRegistered(unmapped_address, 0x1000),
+              "an unmap returned before the download into its range landed");
+      resources.MapMemory(unmapped_address, 0x2000);
+      Libs::LibKernel::Memory::WriteBacking(unmapped_address, &mapped_anew_value,
+                                            sizeof(mapped_anew_value));
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      auto new_desc = unmapped_desc();
+      const auto new_image = texture_cache.FindImage(new_desc);
+      (void)texture_cache.FindTexture(new_image, new_desc);
+      Require(name, "memory mapped anew",
+              unmapped_backing() == mapped_anew_value &&
+                  ReadCachedTexel(name, context, new_image) ==
+                      std::vector<u32>{mapped_anew_value},
+              "memory mapped anew got a late download or showed the old picture");
 
       constexpr uint64_t linear_depth_offset = 0x33a000;
       constexpr uint64_t linear_stencil_offset = 0x33b000;
@@ -30343,6 +30596,272 @@ public:
       }
       Require(name, "packed rounding program distinction", half_up_program != truncate_program,
               "half-up and truncate exports shared one shader specialization");
+      // Each export mode, write mask and blend state of a packed target, against the words.
+      using Factor = Prospero::BlendFactor;
+      const auto word = [](u32 r, u32 g, u32 b) { return r | (g << 11u) | (b << 22u); };
+      struct PackedWrite {
+        const char *label = "";
+        u32 initial = 0, expected = 0;
+        std::array<float, 4> color{0.25f, 0.5f, 0.75f, 1.0f};
+        u32 mode = 9, target_mask = 7, shader_mask = 0xf;
+        bool truncate = false;
+        std::optional<std::pair<Factor, Factor>> blend{};
+      };
+      static std::vector<std::vector<u32>> write_pixels; // Mapped shaders stay readable.
+      const auto set_packed_write = [&](const PackedWrite &test) {
+        auto &code = write_pixels.emplace_back();
+        if (test.mode == 4 || test.mode == 5) {
+          const auto encode = [&](float value) {
+            const auto bits = std::bit_cast<u32>(value);
+            return test.mode == 5 ? static_cast<u32>(std::lround(value * 65535.0f))
+                                  : (((bits >> 23u) - 112u) << 10u) | ((bits >> 13u) & 0x3ffu);
+          };
+          for (u32 pair = 0; pair < 2; ++pair)
+            AppendVMovLiteral(&code, pair, encode(test.color[pair * 2]) |
+                                               (encode(test.color[pair * 2 + 1]) << 16u));
+          code.push_back(EncodeExp0(0, 0xf, true, true));
+          code.push_back(EncodeExp1(0, 1, 0, 0));
+        } else {
+          for (u32 component = 0; component < 4; ++component)
+            AppendVMovLiteral(&code, component, std::bit_cast<u32>(test.color[component]));
+          code.push_back(EncodeExp0(0, test.shader_mask));
+          code.push_back(EncodeExp1(0, 1, 2, 3));
+        }
+        AppendEnd(&code);
+        const auto ps_address = reinterpret_cast<uint64_t>(code.data());
+        ShaderMapUserData(ps_address, {.type = Prospero::ShaderBinaryType::kPs,
+            .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+        registers.Reset();
+        registers.SetViewportTransformControl(0x300);
+        registers.SetViewportScaleOffset(0, extent / 2, extent / 2,
+                                         extent / 2, extent / 2, 1, 0);
+        registers.SetViewportZMax(0, 1);
+        registers.SetScreenScissor(0, 0, extent, extent);
+        registers.SetWindowScissor(0, 0, extent, extent, false);
+        registers.SetGenericScissor(0, 0, extent, extent, false);
+        registers.SetRenderTargetMask(test.target_mask);
+        registers.SetShaderMask(test.shader_mask);
+        registers.SetTargetOutputMode(0, test.mode);
+        registers.SetColorBase(0, {.addr = packed_address});
+        registers.SetColorInfo(0, {.blend_clamp = true, .round_mode = test.truncate,
+                                   .format = Prospero::ChannelLayout::k11_11_10,
+                                   .channel_type = Prospero::ChannelType::kUNorm,
+                                   .channel_order = Prospero::ChannelOrder::kStandard});
+        registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+        registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+        if (test.blend) {
+          HW::BlendControl blend{};
+          blend.enable = true;
+          blend.color_srcblend = blend.alpha_srcblend = static_cast<uint8_t>(test.blend->first);
+          blend.color_destblend = blend.alpha_destblend = static_cast<uint8_t>(test.blend->second);
+          registers.SetBlendControl(0, blend);
+        }
+        shaders.SetPsShaderBase(ps_address);
+      };
+      const auto draw_packed_write = [&](const PackedWrite &test) {
+        set_packed_write(test);
+        Require(test.label, "packed draw", RenderExecutorTestAccess::DrawAuto(
+                    executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1}),
+                "the draw was dropped");
+      };
+      const auto clear_packed = [&](const PackedWrite &test) {
+        set_packed_write(test);
+        RenderColorInfo target{};
+        RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+        vk::ClearValue clear{};
+        clear.color.uint32[0] = test.initial;
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+        return target.image_id;
+      };
+      const auto read_packed = [&](const char *label, ImageId id) {
+        const auto words = ReadCachedTexel(name, context, id, {}, {extent, extent, 1});
+        Require(label, "coverage", std::ranges::all_of(words, [&](u32 value) { return value == words[0]; }),
+                "a full-screen draw wrote different words");
+        return words[0];
+      };
+      shaders.SetEsShaderBase(vertex_address);
+      shaders.SetGsShaderResource2({});
+      user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      const u32 old_word = word(682, 341, 307), new_word = word(512, 1024, 767);
+      const std::pair packed_alpha{Factor::kSrcAlpha, Factor::kOneMinusSrcAlpha};
+      for (const PackedWrite &test : std::initializer_list<PackedWrite>{
+               {.label = "PackedUnormFp16", .initial = old_word, .expected = new_word, .mode = 4},
+               {.label = "PackedUnormUnorm16", .initial = old_word, .expected = new_word, .mode = 5},
+               {.label = "PackedUnormFp16Truncate", .initial = old_word,
+                .expected = word(511, 1023, 767), .mode = 4, .truncate = true},
+               {.label = "PackedUnormMaskRb", .initial = old_word, .expected = word(512, 341, 767),
+                .target_mask = 5},
+               // The channels that stay hold codes that would be NaNs as floats.
+               {.label = "PackedUnormMaskG", .initial = word(2000, 341, 1010),
+                .expected = word(2000, 1024, 1010), .mode = 4, .target_mask = 2},
+               {.label = "PackedUnormGr32", .initial = old_word, .expected = word(512, 1024, 307),
+                .mode = 2, .target_mask = 0xf, .shader_mask = 3},
+               {.label = "PackedUnormMaskSmall", .initial = old_word, .expected = word(3, 341, 1),
+                .color = {3.0f / 2047.0f, 0.5f, 1.0f / 1023.0f, 1.0f}, .target_mask = 5},
+               {.label = "PackedUnormMaskGreatestFinite", .initial = old_word,
+                .expected = word(1983, 341, 991),
+                .color = {1983.0f / 2047.0f, 0.5f, 991.0f / 1023.0f, 1.0f}, .target_mask = 5},
+               {.label = "PackedUnormBlendSource", .initial = old_word, .expected = new_word,
+                .color = {0.25f, 0.5f, 0.75f, 0.75f}, .mode = 4, .blend = packed_alpha},
+               {.label = "PackedUnormBlendTarget", .initial = old_word, .expected = old_word,
+                .color = {0.25f, 0.5f, 0.75f, 0.25f}, .blend = packed_alpha},
+               // A greatest source may not reach a pixel whose target has the larger part.
+               {.label = "PackedUnormBlendWhite", .initial = old_word, .expected = old_word,
+                .color = {1.0f, 1.0f, 1.0f, 0.25f}, .blend = packed_alpha},
+               {.label = "PackedUnormBlendMask", .initial = old_word, .expected = word(682, 1024, 307),
+                .color = {0.25f, 0.5f, 0.75f, 0.75f}, .target_mask = 2, .blend = packed_alpha},
+               {.label = "PackedUnormBlendCopy", .initial = old_word, .expected = new_word,
+                .blend = std::pair{Factor::kOne, Factor::kZero}},
+               {.label = "PackedUnormBlendAdd", .initial = old_word, .expected = old_word,
+                .blend = std::pair{Factor::kOne, Factor::kOne}}}) {
+        const auto id = clear_packed(test);
+        draw_packed_write(test);
+        const auto value = read_packed(test.label, id);
+        Require(test.label, "packed word", value == test.expected,
+                "wrote " + std::to_string(value & 0x7ffu) + "," + std::to_string((value >> 11u) & 0x7ffu) +
+                    "," + std::to_string(value >> 22u));
+        std::printf("[gpu]     %-32s ok\n", test.label);
+      }
+      // Nothing between the draws: they go from one view to the other with the same registers of the
+      // target, which the executor keeps then.
+      {
+        const PackedWrite first{.label = "PackedUnormSequence", .initial = old_word};
+        const auto id = clear_packed(first);
+        draw_packed_write(first);
+        draw_packed_write({.label = first.label, .color = {0.75f, 0.25f, 0.5f, 0.25f}, .blend = packed_alpha});
+        const auto kept = read_packed(first.label, id);
+        draw_packed_write(first);
+        draw_packed_write({.label = first.label, .color = {0.75f, 0.25f, 0.5f, 0.75f}, .blend = packed_alpha});
+        draw_packed_write({.label = first.label, .color = {0.5f, 0.5f, 0.5f, 1.0f}, .target_mask = 1});
+        const auto last = read_packed(first.label, id);
+        Require(first.label, "order of the draws",
+                kept == new_word && last == word(1024, 512, 512),
+                "a draw through one view did not see the one before it through the other");
+        std::printf("[gpu]     %-32s ok\n", first.label);
+      }
+      // These codes are floating-point NaNs in the view, so the host decides which of them it stores.
+      {
+        const PackedWrite white{.label = "PackedUnormMaskWhite", .initial = old_word,
+                                .color = {1.0f, 1.0f, 1.0f, 1.0f}, .target_mask = 5};
+        const auto id = clear_packed(white);
+        draw_packed_write(white);
+        const auto value = read_packed(white.label, id);
+        Require(white.label, "largest codes",
+                (value & 0x7ffu) >= 1984u && ((value >> 11u) & 0x7ffu) == 341u && value >> 22u >= 992u,
+                "a masked white fell below the codes of the infinity");
+        std::printf("[gpu]     %-32s ok, 2047,1023 stored as %u,%u\n", white.label, value & 0x7ffu,
+                    value >> 22u);
+      }
+      // One quad patch with every factor the same, between the limits, outside of them and culled. U^2 is
+      // interpolated between the vertices, so each pixel tells the number of segments.
+      {
+        constexpr const char *label = "TessellationFactorLimits";
+        Config::Load({.printf_direction = Config::LogDirection::Silent, .tessellation_enabled = true});
+        static const std::vector<u32> local{
+            EncodeVop2(0x0b, 16, 255u, 3), 16u, // v16 = control point * 16
+            EncodeDs0(0x0e, (1u << 8u) | 0u), EncodeDs1Ex(0, 5, 2, 16),
+            EncodeSop1(0x20, 0, 6), 0xffffffffu};
+        static const auto evaluation = [] {
+          std::vector<u32> code{EncodeVop2(0x03, 0, Vgpr(5), 5), EncodeVop2(0x03, 0, 243u, 0),
+                                EncodeVop2(0x03, 1, Vgpr(6), 6), EncodeVop2(0x03, 1, 243u, 1),
+                                EncodeVop2(0x08, 2, Vgpr(5), 5)};
+          AppendVMovU32(&code, 3, 0);
+          AppendVMovLiteral(&code, 4, 0x3f800000u);
+          code.insert(code.end(), {EncodeExp0(0x0c, 0xf), EncodeExp1(0, 1, 3, 4),
+                                   EncodeExp0(0x20, 0xf), EncodeExp1(2, 3, 3, 4)});
+          AppendEnd(&code);
+          return code;
+        }();
+        static std::vector<std::vector<u32>> controls;
+        const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type) {
+          ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                            {.type = type, .user_data = &native_user_data,
+                             .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+        };
+        map(local, Prospero::ShaderBinaryType::kHsFront);
+        map(evaluation, Prospero::ShaderBinaryType::kGs);
+        struct Factors { float factor, least, greatest; u32 segments; };
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        for (const auto &test : {Factors{0.5f, 3, 9, 3}, {5, 3, 9, 5}, {20, 3, 9, 9}, {20, 1, 64, 20},
+                                 {0, 3, 9, 0}, {-1, 3, 9, 0}, {nan, 3, 9, 0}}) {
+          auto &control = controls.emplace_back();
+          AppendVop3(&control, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5)); // Control point.
+          AppendVop3(&control, 0x148, 18, Vgpr(1), InlineU32(0), InlineU32(8)); // Patch.
+          control.push_back(EncodeVop2(0x1a, 17, InlineU32(4), 16));
+          control.push_back(EncodeMubuf0(0x1c, 0));
+          control.push_back(EncodeMubuf1(16, 2, 17, 2));
+          control.push_back(EncodeVopc(0xd4, InlineU32(1), 16)); // The first one writes the factors.
+          control.push_back(EncodeVop2(0x0b, 4, InlineU32(24), 18));
+          for (const u32 reg : {0u, 1u, 2u, 3u, 6u, 7u})
+            AppendVMovLiteral(&control, reg, std::bit_cast<u32>(test.factor));
+          control.push_back(EncodeMubuf0(0x1e));
+          control.push_back(EncodeMubuf1(0, 2, 4, 4));
+          control.push_back(EncodeMubuf0(0x1d, 16));
+          control.push_back(EncodeMubuf1(6, 2, 4, 4));
+          AppendEnd(&control);
+          map(control, Prospero::ShaderBinaryType::kHsBack);
+          registers.Reset();
+          registers.SetShaderStages(0x0060210du); // LS+HS+TES, wave32
+          registers.SetLsHsConfig(0x00010401u);   // Four control points in and out.
+          registers.SetTfParam(0x42u);            // Quads, whole factors, clockwise.
+          registers.SetHosMinTessLevel(test.least);
+          registers.SetHosMaxTessLevel(test.greatest);
+          registers.SetViewportTransformControl(0x300);
+          registers.SetViewportScaleOffset(0, extent / 2, extent / 2,
+                                           extent / 2, extent / 2, 1, 0);
+          registers.SetViewportZMax(0, 1);
+          registers.SetScreenScissor(0, 0, extent, extent);
+          registers.SetWindowScissor(0, 0, extent, extent, false);
+          registers.SetGenericScissor(0, 0, extent, extent, false);
+          registers.SetRenderTargetMask(0xf);
+          registers.SetShaderMask(0xf);
+          registers.SetTargetOutputMode(0, 9);
+          registers.SetPsInControl(0x8001);
+          registers.SetPsInputEna(2);
+          registers.SetPsInputAddr(2);
+          registers.SetPsInputSettings(0, 0);
+          registers.SetColorBase(0, {.addr = depth_address + 0x10000});
+          registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                                     .channel_type = Prospero::ChannelType::kFloat,
+                                     .channel_order = Prospero::ChannelOrder::kStandard});
+          registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+          registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+          user_config.SetPrimitiveType(Prospero::PrimitiveType::kPatch);
+          shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(local.data()));
+          shaders.SetHsShaderBase(reinterpret_cast<uint64_t>(control.data()));
+          shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(evaluation.data()));
+          shaders.SetPsShaderBase(rect_ps); // Gives the first parameter's channels.
+          RenderColorInfo target{};
+          RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
+          vk::ClearValue clear{};
+          clear.color.float32 = std::array<float, 4>{-2.f, -2.f, -2.f, -2.f};
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+              {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+          Require(label, "patch draw", RenderExecutorTestAccess::DrawAuto(
+                      executor, scheduler.Current(), {.vertex_count = 4, .instance_count = 1}),
+                  "the patch was dropped");
+          const auto pixels = ReadCachedTexel(name, context, target.image_id, {}, {extent, extent, 1});
+          for (u32 i = 0; i < extent * extent; ++i) {
+            const float u = (static_cast<float>(i % extent) + 0.5f) / static_cast<float>(extent);
+            float expected = -2.f;
+            if (test.segments != 0) {
+              const auto count = static_cast<float>(test.segments);
+              const float left = std::floor(u * count) / count, right = left + 1.f / count;
+              expected = left * left + (u - left) * (left + right);
+            }
+            const float value = std::bit_cast<float>(pixels[i * 4]);
+            Require(label, "segments", std::abs(value - expected) < 0.001f,
+                    "factor " + std::to_string(test.factor) + " did not give " +
+                        std::to_string(test.segments) + " segments: " + std::to_string(value) +
+                        " instead of " + std::to_string(expected) + " at " + std::to_string(i % extent));
+          }
+        }
+        Config::Load({.printf_direction = Config::LogDirection::Silent});
+        user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+        shaders.SetEsShaderBase(vertex_address);
+        std::printf("[gpu]     %-32s ok\n", label);
+      }
       // UINT and SINT targets give their exports integer outputs.
       registers.Reset();
       registers.SetViewportTransformControl(0x300);
@@ -61440,6 +61959,11 @@ void CheckTessellationProgram(const char *name, u32 ls_stride, u32 hs_stride, u3
               factor_access("TessLevelInner", 0) &&
               factor_access("TessLevelInner", 1) == quad,
           "edge factors must precede the domain's interior factors");
+  Require(name, "factor limits",
+          hs.assembly.find(" FMax ") != std::string::npos &&
+              hs.assembly.find(" FMin ") != std::string::npos &&
+              hs.assembly.find("OpFOrdGreaterThan ") != std::string::npos,
+          "positive factors must be clamped to the VGT limits, and the others kept");
   Require(name, "predicated patch addresses",
           hs.addresses[Attribute::PatchOutput] == std::set<u32>{0x7fc0, 0x7fd0, 0x7fe0, 0x7ff0},
           "CP0 patch stores must use the address assigned on their active predicate");
@@ -68868,6 +69392,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--push-constant-bank-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckGraphicsPushConstantBank();
+    vulkan.CheckBuiltDescriptorWrites();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--shader-data-storage-only") == 0) {
@@ -69727,6 +70252,7 @@ int main(int argc, char **argv) {
   vulkan.CheckCubeFaceStorage();
   if (rasterization) {
     vulkan.CheckGraphicsPushConstantBank();
+    vulkan.CheckBuiltDescriptorWrites();
     vulkan.CheckRenderExecutorColorDiscovery();
     vulkan.CheckRenderExecutorColor1DArrayDiscovery();
     vulkan.CheckColorResolvePlacedTarget();

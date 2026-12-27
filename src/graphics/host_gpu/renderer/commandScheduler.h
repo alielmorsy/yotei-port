@@ -214,6 +214,9 @@ public:
 	// Waits for the tick itself. Earlier ones may still run on the compute queue.
 	void                      WaitFinished(uint64_t tick);
 	void                      PopPendingOperations();
+	// The same before each draw or dispatch, on the GPU thread: it asks the driver only every few calls
+	// how far the card is, and leaves what priority operations still have to go before.
+	void                      PopBeforeWork();
 	void                      DrainPriorityOperations();
 	void                      WaitPriorityOperations(uint64_t tick);
 	// For tests: holds up the thread of the priority operations before it looks whether one is due.
@@ -404,6 +407,9 @@ private:
 	void     PriorityOperationsThread(std::stop_token stop);
 	void     QueueOperation(Common::UniqueFunction<void>&& operation, bool priority);
 	void     RunOperation(Common::UniqueFunction<void>&& operation);
+	// With m_retire_mutex: takes the normal operations up to the tick, and runs those taken.
+	void     TakeOperations(uint64_t tick);
+	void     RunTakenOperations();
 
 	MasterSemaphore                      m_master;
 	RenderContext&                       m_context;
@@ -437,6 +443,8 @@ private:
 	std::vector<vk::CommandBuffer>       m_pending_buffers;
 	SubmitScratch                        m_submit_scratch;
 	std::queue<PendingOperation>         m_pending_operations;
+	std::atomic<uint64_t>                m_first_pending {0}; // The tick of the first of them, or 0.
+	uint32_t                             m_pop_calls = 0;     // PopBeforeWork's with an unfinished one.
 	std::queue<PendingOperation>         m_priority_operations;
 	std::vector<PendingOperation>        m_retire_scratch;
 	std::mutex                           m_retire_mutex;

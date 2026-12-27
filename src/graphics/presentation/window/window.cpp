@@ -6,12 +6,14 @@
 #include "common/file.h"
 #include "common/guestPause.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
 #include "common/timer.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
+#include "graphics/guest_gpu/command_processor/guestQueryStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -900,7 +902,9 @@ void WindowRun() {
 		generator->Print();
 	}
 	g_window->render_context->PrintTrims();
+	Common::LongFrames::PrintSummary();
 	GuestMarkers::Print();
+	GuestQueryStats::Print();
 	g_window->render_context->GetPipelineCache().Save();
 }
 

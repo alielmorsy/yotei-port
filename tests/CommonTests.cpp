@@ -6,6 +6,7 @@
 #include "common/file.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/mappedOutput.h"
 #include "common/platform/sysDbg.h"
 #include "common/stringUtils.h"
@@ -25,6 +26,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 
 #ifdef __linux__
 #include <sched.h>
@@ -452,6 +454,133 @@ TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 		game.Finish(Large);
 	}
 	EXPECT_FALSE(game.TryStart(Large));
+}
+
+using Common::LongFrames::Part;
+using Common::LongFrames::Who;
+
+TEST(LongFrames, OnlyLongOnesCount) {
+	using Common::LongFrames::IsLong;
+	EXPECT_FALSE(IsLong(150.0, 60.0));
+	EXPECT_TRUE(IsLong(150.1, 140.0));
+	EXPECT_FALSE(IsLong(100.0, 20.0));
+	EXPECT_TRUE(IsLong(101.0, 33.0));
+	EXPECT_FALSE(IsLong(101.0, 34.0));
+	EXPECT_FALSE(IsLong(101.0, 0.0)); // The first.
+}
+
+TEST(LongFrames, NamesTheLargestPartAndWhatIsLeft) {
+	Common::LongFrames::Frame frame;
+	frame.ms                            = 300;
+	frame.Of(Who::Gpu, Part::Readback)  = 180;
+	frame.Of(Who::Gpu, Part::Unmap)     = 20;
+	frame.ran[static_cast<size_t>(Who::Gpu)] = 70;
+	Attribute(frame);
+	EXPECT_EQ(frame.cause.who, Who::Gpu);
+	EXPECT_EQ(frame.cause.part, Part::Readback);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Ran), 70.0f);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Unknown), 30.0f);
+	// Nothing is known of the game's thread, and the line says so.
+	EXPECT_FLOAT_EQ(frame.Of(Who::Game, Part::Unknown), 300.0f);
+	const auto line = Describe(frame);
+	EXPECT_NE(line.find("300 ms, GPU thread: readbacks"), std::string::npos) << line;
+	EXPECT_NE(line.find("GPU thread: readbacks 180, running 70, unknown 30, unmaps 20"), std::string::npos) << line;
+	EXPECT_NE(line.find("game's frame thread: unknown 300"), std::string::npos) << line;
+
+	// Without the time on a core, all that is left is unknown. More than the frame's length leaves nothing.
+	frame.ran = {};
+	Attribute(frame);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Unknown), 100.0f);
+	frame.ran[static_cast<size_t>(Who::Gpu)] = 5000;
+	Attribute(frame);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Ran), 100.0f);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Unknown), 0.0f);
+	frame.Of(Who::Gpu, Part::Readback) = 400;
+	Attribute(frame);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Ran), 0.0f);
+	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Unknown), 0.0f);
+}
+
+TEST(LongFrames, FollowsAWaitToTheOtherThread) {
+	const auto cause = [](auto&& fill) {
+		Common::LongFrames::Frame frame;
+		frame.ms = 400;
+		fill(frame);
+		Attribute(frame);
+		return std::pair {frame.cause.who, frame.cause.part};
+	};
+	EXPECT_EQ(cause([](auto& frame) {
+		          frame.Of(Who::Gpu, Part::Recorder)   = 350;
+		          frame.Of(Who::Recorder, Part::Load)  = 300;
+	          }),
+	          std::pair(Who::Recorder, Part::Load));
+	EXPECT_EQ(cause([](auto& frame) {
+		          frame.Of(Who::Gpu, Part::Recorder)     = 350;
+		          frame.Of(Who::Recorder, Part::Submit)  = 30;
+	          }),
+	          std::pair(Who::Gpu, Part::Recorder));
+	EXPECT_EQ(cause([](auto& frame) {
+		          frame.Of(Who::Gpu, Part::NoList) = 350;
+		          frame.Of(Who::Game, Part::Files) = 300;
+	          }),
+	          std::pair(Who::Game, Part::Files));
+	EXPECT_EQ(cause([](auto& frame) { frame.Of(Who::Gpu, Part::NoList) = 350; }),
+	          std::pair(Who::Game, Part::Unknown));
+	EXPECT_EQ(cause([](auto& frame) {
+		          frame.Of(Who::Gpu, Part::Labels) = 350;
+		          frame.submission_ms              = 250;
+	          }),
+	          std::pair(Who::Completion, Part::Card));
+	EXPECT_EQ(cause([](auto& frame) {
+		          frame.Of(Who::Gpu, Part::Recorder)  = 390;
+		          frame.Of(Who::Present, Part::Acquire) = 250;
+	          }),
+	          std::pair(Who::Present, Part::Acquire));
+	EXPECT_EQ(cause([](auto& frame) {
+		          frame.Of(Who::Gpu, Part::Compile) = 390;
+		          frame.paused_ms                   = 360;
+	          }),
+	          std::pair(Who::Gpu, Part::Paused));
+}
+
+TEST(LongFrames, SummaryCountsPastTheLastLine) {
+	Common::LongFrames::Summary summary;
+	EXPECT_EQ(summary.Text(), "Long frames: none\n");
+	Common::LongFrames::Frame frame;
+	for (uint32_t i = 1; i <= 250; ++i) {
+		frame.at_s  = i;
+		frame.ms    = 150.0 + i;
+		frame.cause = i <= 50 ? Common::LongFrames::Cause {Who::Files, Part::Files}
+		                      : Common::LongFrames::Cause {Who::Gpu, Part::Unmap};
+		EXPECT_EQ(summary.Add(frame), i <= Common::LongFrames::Summary::MaxLines);
+	}
+	const auto text = summary.Text();
+	EXPECT_NE(text.find("Long frames: 250, 68.9 s together, the first 200 have a line\n"), std::string::npos) << text;
+	EXPECT_LT(text.find("200 of 60.1 s mainly by GPU thread: unmaps"), text.find("50 of 8.8 s mainly by file reads"))
+	    << text;
+	EXPECT_NE(text.find("400 ms at 250.0 s"), std::string::npos) << text;
+	EXPECT_NE(text.find("391 ms at 241.0 s"), std::string::npos) << text;
+	EXPECT_EQ(text.find("390 ms at"), std::string::npos) << text;
+}
+
+TEST(LongFrames, OnlyTheOutermostPartOfAWatchedThreadCounts) {
+	using namespace Common::LongFrames;
+	const auto& track = Detail::g_tracks[static_cast<size_t>(Who::Store)];
+	const auto  of    = [&](Part part) { return track.done[static_cast<size_t>(part)].load(); };
+	std::thread([&] {
+		{ const Scope unwatched(Part::Save); }
+		EXPECT_EQ(of(Part::Save), 0u);
+		Watch(Who::Store);
+		Watch(Who::Free); // It stays what it was.
+		{
+			const RunningScope outer(Part::Save);
+			const Scope        inner(Part::Files);
+			EXPECT_NE(track.current.load(), 0u);
+		}
+	}).join();
+	EXPECT_EQ(track.current.load(), 0u);
+	EXPECT_NE(of(Part::Save), 0u);
+	EXPECT_EQ(of(Part::Files), 0u);
 }
 
 } // namespace

@@ -34,6 +34,7 @@ bool PixelParameterIsCustom(const EmitterState& state, uint32_t attr) {
 
 uint32_t MrtOutputType(EmitterState& state, uint32_t index) {
 	const auto& pixel = *state.input_info.pixel;
+	if ((pixel.target_packed_unorm_mask & (1u << index)) != 0u) return TypeF32Vector(state, 4);
 	if ((pixel.target_sint_mask & (1u << index)) != 0u) return TypeI32Vector(state, 4);
 	if ((pixel.target_uint_mask & (1u << index)) != 0u) return TypeU32Vector(state, 4);
 	return TypeF32Vector(state, 4);

@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/file.h"
+#include "common/longFrames.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -213,7 +214,6 @@ enum class TessDropReason : uint8_t {
 	Layout,
 	UnsupportedMode,
 	Compile,
-	PackedUnorm,
 	NoTarget,
 	Other,
 	Count,
@@ -322,6 +322,8 @@ public:
 		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
 		// The push constant range's stages, which every update names.
 		vk::ShaderStageFlags    push_stages;
+		// The bindings of the descriptor set, by stage and then by binding kind.
+		std::vector<CommandRecorder::SetWrite> set_writes;
 		bool                    uses_push_descriptors = false;
 		bool                    uses_image_heap       = false;
 		// Of a live build, for PipelineCache::Await and to decide whether its draws may be left out.
@@ -338,6 +340,8 @@ public:
 			return vk::Pipeline {Handle().load(std::memory_order_acquire)};
 		}
 		vk::Pipeline Wait() const noexcept {
+			const Common::LongFrames::Scope waiting(loading ? Common::LongFrames::Part::Load
+			                                                : Common::LongFrames::Part::Compile);
 			const auto start = std::chrono::steady_clock::now();
 			Handle().wait(nullptr, std::memory_order_acquire);
 			// With words it was compiled, as the driver cache lacked it.

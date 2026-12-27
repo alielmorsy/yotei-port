@@ -1,0 +1,237 @@
+#ifndef KYTY_COMMON_LONG_FRAMES_H_
+#define KYTY_COMMON_LONG_FRAMES_H_
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#if defined(_M_X64) || defined(__x86_64__)
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
+#else
+#include <chrono>
+#endif
+
+// One line for every long frame about where its time went, always on. A few threads note what they wait
+// for; the present thread compares the sums at every flip. Nobody takes a lock for it.
+namespace Common::LongFrames {
+
+enum class Who : uint8_t {
+	Gpu,
+	Recorder,
+	Game, // The thread that ends the game's frames, see GuestGpu::SuspendPoint.
+	Present,
+	Completion,
+	MemoryMap,
+	Files,
+	Store,
+	Profile,
+	Free,
+	Count
+};
+
+// What a thread waits for, or a job of its own. Of nested ones the outermost counts.
+enum class Part : uint8_t {
+	NoList,
+	Labels, // Every list is stopped at one.
+	Card,
+	Readback,
+	Ring, // Memory for uploads that the card still reads.
+	GpuThread,
+	Recorder,
+	DrawThreads,
+	Compile,
+	Load,
+	Submit,
+	Protect,
+	PageLock,
+	VideoMemory,
+	VideoMemoryFull, // The second try, after everything that was to be freed.
+	SparseBind,
+	Eviction,
+	Unmap,
+	Prefetch,
+	Files,
+	FlipSlot,
+	Paused,
+	Acquire,
+	Present,
+	Look,
+	Trim,
+	Save,
+	Profile,
+	Free,
+	// The rest of the frame, of threads whose time on a core is known.
+	Ran,
+	Unknown,
+	Count
+};
+
+constexpr size_t WhoCount  = static_cast<size_t>(Who::Count);
+constexpr size_t PartCount = static_cast<size_t>(Part::Count);
+constexpr size_t WaitCount = static_cast<size_t>(Part::Ran);
+
+struct Cause {
+	Who  who  = Who::Gpu;
+	Part part = Part::NoList;
+};
+
+struct Frame {
+	double at_s = 0; // Since the start.
+	double ms   = 0;
+	// Milliseconds. Attribute() fills in Ran and Unknown of the GPU thread and the game's.
+	std::array<std::array<float, PartCount>, WhoCount> parts {};
+	// On a core outside of the parts; 0 if the host does not tell.
+	std::array<float, WhoCount> ran {};
+	float    paused_ms       = 0; // The game, for compiles.
+	float    submission_ms   = 0; // The longest wait for one of the card's submissions.
+	uint64_t upload_bytes    = 0;
+	uint64_t file_bytes      = 0;
+	uint64_t page_faults     = 0;
+	bool     card_over_budget = false;
+	Cause    cause;
+
+	[[nodiscard]] float Of(Who who, Part part) const {
+		return parts[static_cast<size_t>(who)][static_cast<size_t>(part)];
+	}
+	[[nodiscard]] float& Of(Who who, Part part) {
+		return parts[static_cast<size_t>(who)][static_cast<size_t>(part)];
+	}
+};
+
+[[nodiscard]] bool        IsLong(double ms, double average_ms);
+void                      Attribute(Frame& frame);
+[[nodiscard]] std::string Describe(const Frame& frame);
+
+class Summary {
+public:
+	static constexpr uint32_t MaxLines = 200;
+
+	// Whether the frame gets a line of its own.
+	bool                      Add(const Frame& frame);
+	[[nodiscard]] std::string Text() const;
+
+private:
+	struct Sum {
+		uint32_t frames = 0;
+		double   ms     = 0;
+	};
+	struct Longest {
+		double at_s = 0;
+		double ms   = 0;
+		Cause  cause;
+	};
+	std::array<std::array<Sum, PartCount>, WhoCount> m_causes {};
+	std::array<Longest, 10>                          m_longest {};
+	Sum                                              m_all;
+};
+
+namespace Detail {
+
+constexpr uint32_t PartBits = 5;
+static_assert(WaitCount <= 1u << PartBits);
+
+// Written by its thread, read by the present thread. In ticks.
+struct alignas(64) Track {
+	std::atomic<uint64_t>                        current {0}; // The start << PartBits | part, or 0.
+	std::array<std::atomic<uint64_t>, WaitCount> done {};
+	std::atomic<uint64_t>                        ran_inside {0}; // On a core in RunningScopes.
+	std::atomic<uint64_t>                        longest {0};    // Since the last flip.
+	std::atomic<void*>                           thread {nullptr};
+};
+
+inline std::array<Track, WhoCount> g_tracks;
+inline thread_local Track*         t_track = nullptr;
+inline std::atomic<uint64_t>       g_upload_bytes {0};
+inline std::atomic<uint64_t>       g_file_bytes {0};
+inline std::atomic<bool>           g_card_over_budget {false};
+
+inline uint64_t Ticks() noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+	return __rdtsc();
+#else
+	return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+// Ticks the calling thread was on a core.
+[[nodiscard]] uint64_t OwnCycles() noexcept;
+
+} // namespace Detail
+
+// The calling thread is this one from now on. Does nothing if it already is another.
+void Watch(Who who) noexcept;
+
+// Its lifetime counts for `part` if the thread is watched. Runs: a part in which the thread mostly runs
+// or spins, so that this time on a core is not taken for the rest of the frame's. Costs two system calls.
+template <bool Runs>
+class BasicScope final {
+public:
+	explicit BasicScope(Part part) noexcept {
+		auto* track = Detail::t_track;
+		if (track == nullptr || track->current.load(std::memory_order_relaxed) != 0) {
+			return;
+		}
+		m_track = track;
+		m_part  = part;
+		if constexpr (Runs) {
+			m_cycles = Detail::OwnCycles();
+		}
+		m_start = Detail::Ticks();
+		track->current.store(m_start << Detail::PartBits | static_cast<uint64_t>(part),
+		                     std::memory_order_relaxed);
+	}
+	~BasicScope() {
+		if (m_track == nullptr) {
+			return;
+		}
+		const auto ticks = Detail::Ticks() - m_start;
+		// First, so that a flip in between misses the part rather than counting it twice.
+		m_track->current.store(0, std::memory_order_relaxed);
+		Add(m_track->done[static_cast<size_t>(m_part)], ticks);
+		if (m_track->longest.load(std::memory_order_relaxed) < ticks) {
+			m_track->longest.store(ticks, std::memory_order_relaxed);
+		}
+		if constexpr (Runs) {
+			Add(m_track->ran_inside, Detail::OwnCycles() - m_cycles);
+		}
+	}
+	BasicScope(const BasicScope&)            = delete;
+	BasicScope& operator=(const BasicScope&) = delete;
+
+private:
+	// Only this thread writes it.
+	static void Add(std::atomic<uint64_t>& sum, uint64_t ticks) noexcept {
+		sum.store(sum.load(std::memory_order_relaxed) + ticks, std::memory_order_release);
+	}
+
+	Detail::Track* m_track = nullptr;
+	Part           m_part {};
+	uint64_t       m_start  = 0;
+	uint64_t       m_cycles = 0;
+};
+using Scope        = BasicScope<false>;
+using RunningScope = BasicScope<true>;
+
+inline void AddUpload(uint64_t bytes) noexcept {
+	Detail::g_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+inline void AddFileRead(uint64_t bytes) noexcept {
+	Detail::g_file_bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
+inline void NoteCard(bool over_budget) noexcept {
+	Detail::g_card_over_budget.store(over_budget, std::memory_order_relaxed);
+}
+
+// Present thread, after each frame of the game.
+void OnFlip();
+// At shutdown.
+void PrintSummary();
+
+} // namespace Common::LongFrames
+
+#endif /* KYTY_COMMON_LONG_FRAMES_H_ */

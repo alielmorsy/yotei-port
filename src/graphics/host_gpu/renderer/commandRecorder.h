@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <span>
 
 // The driver cost of the render scheduler's Vulkan commands and submissions, moved off the GPU
@@ -113,6 +114,45 @@ struct LoadWaits {
 void WriteAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBindPoint point,
                      vk::PipelineLayout layout, vk::DescriptorSet set,
                      std::span<const vk::WriteDescriptorSet> writes);
+
+// One write of a pipeline's descriptor set, without what it names.
+struct SetWrite {
+	uint32_t           binding = 0;
+	uint32_t           count   = 0;
+	vk::DescriptorType type    = vk::DescriptorType::eSampler;
+};
+
+// What one descriptor of such a write names; the type of the write tells which.
+union DescriptorInfo {
+	vk::DescriptorImageInfo  image;
+	vk::DescriptorBufferInfo buffer;
+};
+
+// KYTY_RECORD_BUILD_WRITES=0 leaves BuildAndBindSet out, so the calling thread makes the Vulkan writes of
+// each draw and dispatch. 2 makes them there as well and counts the ones that differ. Not constant for the
+// tests.
+inline int g_record_build_writes = [] {
+	const char* value = std::getenv("KYTY_RECORD_BUILD_WRITES");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// Binds set 0 with a packet that holds `writes` and the infos of their descriptors, one write after the
+// other. `fill(source, infos)` stores those and returns the end; it must record nothing. The worker makes
+// the Vulkan writes, then pushes them, or with a set does what WriteAndBindSet does. `expected` is empty,
+// or the same writes to compare with. False: nothing was done, the caller binds the set another way.
+[[nodiscard]] bool BuildAndBindSet(vk::Device device, vk::CommandBuffer buffer,
+                                   vk::PipelineBindPoint point, vk::PipelineLayout layout,
+                                   vk::DescriptorSet set, std::span<const SetWrite> writes,
+                                   DescriptorInfo* (*fill)(const void* source, DescriptorInfo* infos),
+                                   const void*                             source,
+                                   std::span<const vk::WriteDescriptorSet> expected);
+
+struct BuiltSets {
+	uint64_t sets  = 0; // Bound by BuildAndBindSet.
+	uint64_t wrong = 0; // Writes that were not as expected.
+};
+// Since the start. On the recording thread.
+[[nodiscard]] BuiltSets GetBuiltSets() noexcept;
 
 // The counters since the last call. On the recording thread.
 void Print(FILE* out, double seconds, uint64_t frames);

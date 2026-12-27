@@ -2,9 +2,11 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -149,6 +151,47 @@ void TestOneMiBBoundaries() {
 	      "final guest byte uses the final one-MiB page");
 }
 
+// As the draw threads read the buffer cache's table while the GPU thread registers buffers.
+void TestReadersBesideTheWriter() {
+	using SharedTable = Libs::Graphics::MultiLevelPageTable<uint32_t, 14, 44, 20>;
+	constexpr size_t   Buckets = 4096, PagesInBucket = 4;
+	constexpr uint32_t Rounds = 4;
+	const auto page_of = [](size_t i) {
+		return i / PagesInBucket * SharedTable::kBucketEntries + i % PagesInBucket * 341;
+	};
+	for (uint32_t round = 0; round < Rounds; ++round) {
+		SharedTable              table;
+		std::atomic<bool>        done {false};
+		std::atomic<uint32_t>    wrong {0}, ready {0};
+		std::vector<std::thread> readers;
+		for (uint32_t reader = 0; reader < 3; ++reader) {
+			readers.emplace_back([&] {
+				ready++;
+				while (!done.load(std::memory_order_acquire)) {
+					for (size_t i = 0; i < Buckets * PagesInBucket; ++i) {
+						auto* entry = table.Find(page_of(i));
+						if (entry == nullptr) continue;
+						const auto value = std::atomic_ref(*entry).load(std::memory_order_relaxed);
+						wrong += value != 0 && value != i + 1 ? 1u : 0u;
+					}
+				}
+			});
+		}
+		while (ready != 3) std::this_thread::yield();
+		for (size_t i = 0; i < Buckets * PagesInBucket; ++i) {
+			std::atomic_ref(table[page_of(i)]).store(static_cast<uint32_t>(i + 1), std::memory_order_relaxed);
+			if (i % 3 == 0) std::atomic_ref(table[page_of(i)]).store(0, std::memory_order_relaxed);
+		}
+		done.store(true, std::memory_order_release);
+		for (auto& reader: readers) reader.join();
+		Check(wrong == 0, "a reader saw an entry nobody stored");
+		for (size_t i = 0; i < Buckets * PagesInBucket; ++i) {
+			const auto* entry = table.Find(page_of(i));
+			Check(entry != nullptr && *entry == (i % 3 == 0 ? 0 : i + 1), "the writer's entries are all there");
+		}
+	}
+}
+
 } // namespace
 
 int main() {
@@ -160,6 +203,7 @@ int main() {
 	TestOneMiBRegistrationGranularity();
 	TestSharedCoarsePageLifecycle();
 	TestOneMiBBoundaries();
+	TestReadersBesideTheWriter();
 	std::printf("ImagePageTableTests: all cases passed\n");
 	return 0;
 }

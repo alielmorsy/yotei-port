@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -15,6 +16,7 @@
 #include <atomic>
 #include <cstdio>
 #include <fmt/format.h>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -44,11 +46,14 @@ constexpr uint32_t QuietSeconds = 30;
 constexpr uint64_t LowRam     = 8ull << 30u;
 constexpr auto     TrimPeriod = std::chrono::seconds(20);
 // The game reads its files from the same SSD, and Windows holds locks of the process during a call: little
-// at a time, and at most 128 MB a second. What was listed gets old, so each time ends after 8 s.
+// at a time, at most 128 MB a second, and nothing while a frame is late. What was listed gets old, so each
+// time ends after 10 s.
 constexpr uint64_t TrimPerCall  = 256ull << 10u;
-constexpr uint64_t TrimPerPause = 16ull << 20u;
+constexpr uint64_t TrimPerPause = 1ull << 20u;
 constexpr uint64_t TrimPerLook  = 1024ull << 20u;
-constexpr auto     TrimPause    = std::chrono::milliseconds(125);
+constexpr auto     TrimPause    = std::chrono::milliseconds(8);
+constexpr auto     TrimTime     = std::chrono::seconds(10);
+constexpr auto     LateFrame    = std::chrono::milliseconds(100);
 constexpr uint32_t Trimmed      = UINT32_MAX;
 constexpr uint32_t RestSeconds  = 300; // For what came back.
 
@@ -105,6 +110,7 @@ MemoryMap::MemoryMap(GraphicContext& graphics, TextureCache& textures, const Pag
 
 void MemoryMap::OnFrame(const BufferCache& buffers) {
 	const auto now   = Clock::now();
+	m_last_frame.store(now, std::memory_order_relaxed);
 	const bool print = now >= m_next_print;
 	bool       trim  = now >= m_next_trim;
 	if (!print && !trim) [[likely]] {
@@ -139,6 +145,7 @@ void MemoryMap::OnFrame(const BufferCache& buffers) {
 
 void MemoryMap::Run(const std::stop_token& stop) {
 	KYTY_PROFILER_THREAD("Thread_MemoryMap");
+	Common::LongFrames::Watch(Common::LongFrames::Who::MemoryMap);
 	Common::Thread::SetCurrentPriorityBelowNormal();
 	std::unique_lock lock(m_mutex);
 	while (m_wake.wait(lock, stop, [this] { return m_due; }) && !stop.stop_requested()) {
@@ -168,6 +175,9 @@ void MemoryMap::FindInRam([[maybe_unused]] uint64_t address, [[maybe_unused]] ui
 	// This asks for the working set, and brings nothing into it.
 	std::array<PSAPI_WORKING_SET_EX_INFORMATION, 512> query;
 	for (uint64_t done = 0; done < size;) {
+		if (++m_queries % 64u == 0) {
+			Common::Thread::SleepMicro(500); // Whoever waits for the lock of the working set gets it.
+		}
 		const auto count =
 		    static_cast<size_t>(std::min<uint64_t>((size - done) / Pages::PageSize, query.size()));
 		for (size_t i = 0; i < count; ++i) {
@@ -221,6 +231,7 @@ void MemoryMap::Mark(const GuestRange& range, uint16_t flags) {
 void MemoryMap::Look(uint32_t now, bool print, bool trim, const std::stop_token& stop) {
 	const auto start   = Clock::now();
 	const auto backing = Memory::GuestBacking();
+	std::optional<Common::LongFrames::Scope> looking(std::in_place, Common::LongFrames::Part::Look);
 	if (m_pages.empty()) { // Not before: a PC with RAM to spare needs none of it.
 		const auto pages = backing.size() / SampleSize * (SampleSize / Pages::PageSize);
 		m_pages.resize(pages);
@@ -265,9 +276,15 @@ void MemoryMap::Look(uint32_t now, bool print, bool trim, const std::stop_token&
 	if (print) {
 		Print(now, start, listed);
 	}
+	looking.reset();
 	if (trim) {
 		Trim(now, stop);
 	}
+}
+
+bool MemoryMap::IsFrameLate() const {
+	const auto last = m_last_frame.load(std::memory_order_relaxed);
+	return last != Clock::time_point {} && Clock::now() - last > LateFrame;
 }
 
 bool MemoryMap::MayTrim(uint64_t page, uint32_t now) {
@@ -290,11 +307,27 @@ void MemoryMap::Trim(uint32_t now, const std::stop_token& stop) {
 	uint64_t           paused   = 0; // How many were done at the last pause.
 	Clock::duration    pauses {};
 
+	bool       ended = false;
+	const auto rest  = [&] {
+		const auto       before = Clock::now();
+		std::unique_lock lock(m_mutex);
+		do {
+			m_wake.wait_for(lock, stop, TrimPause, [] { return false; });
+			ended = stop.stop_requested() || Clock::now() - start >= TrimTime;
+		} while (IsFrameLate() && !ended);
+		pauses += Clock::now() - before;
+	};
 	const auto trim = [&](uint64_t vaddr, uint64_t offset, uint64_t size) {
-		FindInRam(base + offset, offset, size, Pages::InRam);
-		FindInRam(vaddr, offset, size, Pages::InRamGuest);
+		if (IsFrameLate()) {
+			rest();
+		}
+		{
+			const Common::LongFrames::Scope looking(Common::LongFrames::Part::Look);
+			FindInRam(base + offset, offset, size, Pages::InRam);
+			FindInRam(vaddr, offset, size, Pages::InRamGuest);
+		}
 		const auto end = (offset + size) / Pages::PageSize;
-		for (auto page = offset / Pages::PageSize; page < end && done < MaxPages && !stop.stop_requested();) {
+		for (auto page = offset / Pages::PageSize; page < end && done < MaxPages && !ended;) {
 			const auto first = page;
 			while (page < end && page - first < TrimPerCall / Pages::PageSize && MayTrim(page, now)) {
 				m_trims[page] = Trimmed;
@@ -305,22 +338,22 @@ void MemoryMap::Trim(uint32_t now, const std::stop_token& stop) {
 				++page;
 				continue;
 			}
-			Memory::TrimBacking(vaddr + first * Pages::PageSize - offset, first * Pages::PageSize,
-			                    (page - first) * Pages::PageSize);
+			{
+				const Common::LongFrames::Scope trimming(Common::LongFrames::Part::Trim);
+				Memory::TrimBacking(vaddr + first * Pages::PageSize - offset, first * Pages::PageSize,
+				                    (page - first) * Pages::PageSize);
+			}
 			done += page - first;
-			if (done - paused >= TrimPerPause / Pages::PageSize) {
-				paused            = done;
-				const auto before = Clock::now();
-				std::unique_lock lock(m_mutex);
-				m_wake.wait_for(lock, stop, TrimPause, [] { return false; });
-				pauses += Clock::now() - before;
+			if (done - paused >= TrimPerPause / Pages::PageSize || IsFrameLate()) {
+				paused = done;
+				rest();
 			}
 		}
 	};
 	// What the images have no room for goes first: nothing reads that again as long as it stays so.
 	for (const bool left_out: {true, false}) {
 		for (const auto& image: m_images) {
-			if (done >= MaxPages || stop.stop_requested()) {
+			if (done >= MaxPages || ended || stop.stop_requested()) {
 				break;
 			}
 			const auto& range = left_out ? image.left_out : image.data;

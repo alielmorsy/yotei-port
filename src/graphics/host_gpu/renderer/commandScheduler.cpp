@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/guestPause.h"
+#include "common/longFrames.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -55,6 +56,7 @@ static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 // Also called by the CommandRecorder's thread.
 void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* buffers,
                                     uint32_t count) {
+	const Common::LongFrames::Scope submitting(Common::LongFrames::Part::Submit);
 	const auto& work = *static_cast<const QueuedSubmit*>(data);
 	auto&       scratch = *static_cast<SubmitScratch*>(work.scratch);
 	// Once the GPU is done, completion labels tell the guest of what it wrote.
@@ -1096,30 +1098,60 @@ void CommandScheduler::PopPendingOperations() {
 	const CommandRecorder::FinishedWork finished(m_recorded);
 	std::lock_guard                     retire_lock(m_retire_mutex);
 
-	uint64_t max_tick = 0;
-	m_retire_scratch.clear();
-	// Returns whether operations are left.
-	const auto take_finished = [&] {
-		const auto      gpu_tick = m_master.KnownGpuTick();
-		std::lock_guard lock(m_operation_mutex);
-		while (!m_pending_operations.empty() && gpu_tick >= m_pending_operations.front().tick) {
-			max_tick = std::max(max_tick, m_pending_operations.front().tick);
-			m_retire_scratch.push_back(std::move(m_pending_operations.front()));
-			m_pending_operations.pop();
-		}
-		return !m_pending_operations.empty();
-	};
+	TakeOperations(m_master.KnownGpuTick());
 	// The known tick can be old, so what is left may be finished too. Refresh outside
 	// m_operation_mutex, so that QueueOperation and PriorityOperationsThread never wait for the driver.
-	if (take_finished()) {
+	if (m_first_pending.load(std::memory_order_relaxed) != 0) {
 		m_master.Refresh();
-		(void)take_finished();
+		TakeOperations(m_master.KnownGpuTick());
 	}
+	RunTakenOperations();
+}
+
+void CommandScheduler::PopBeforeWork() {
+	constexpr uint32_t CallsPerRefresh = 16;
+	const auto         first           = m_first_pending.load(std::memory_order_relaxed);
+	if (first == 0 || first == CurrentTick()) {
+		return;
+	}
+	if (!m_master.IsFree(first)) [[likely]] {
+		if (++m_pop_calls % CallsPerRefresh != 0) [[likely]] {
+			return;
+		}
+		m_master.Refresh();
+	}
+	auto tick = m_master.KnownGpuTick();
+	{
+		std::lock_guard lock(m_operation_mutex);
+		const auto      priority = m_priority_active_tick != 0       ? m_priority_active_tick
+		                           : !m_priority_operations.empty() ? m_priority_operations.front().tick
+		                                                             : UINT64_MAX;
+		tick                     = std::min(tick, priority - 1u);
+	}
+	if (tick < first || g_deferred_callback_scheduler == this) {
+		return;
+	}
+	const CommandRecorder::FinishedWork finished(m_recorded);
+	std::lock_guard                     retire_lock(m_retire_mutex);
+	TakeOperations(tick);
+	RunTakenOperations();
+}
+
+void CommandScheduler::TakeOperations(uint64_t tick) {
+	std::lock_guard lock(m_operation_mutex);
+	while (!m_pending_operations.empty() && m_pending_operations.front().tick <= tick) {
+		m_retire_scratch.push_back(std::move(m_pending_operations.front()));
+		m_pending_operations.pop();
+	}
+	m_first_pending.store(m_pending_operations.empty() ? 0 : m_pending_operations.front().tick,
+	                      std::memory_order_relaxed);
+}
+
+void CommandScheduler::RunTakenOperations() {
 	if (m_retire_scratch.empty()) {
 		return;
 	}
-
-	WaitPriorityOperations(max_tick);
+	WaitPriorityOperations(m_retire_scratch.back().tick); // Queued in the order of their ticks.
 	for (auto& op: m_retire_scratch) {
 		RunOperation(std::move(op.callback));
 	}
@@ -1141,6 +1173,9 @@ void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, 
 	if (m_operation_state == OperationState::Open) {
 		auto& queue = priority ? m_priority_operations : m_pending_operations;
 		queue.push({std::move(operation), CurrentTick()});
+		if (!priority && queue.size() == 1) {
+			m_first_pending.store(queue.front().tick, std::memory_order_relaxed);
+		}
 		lock.unlock();
 		if (priority) {
 			m_operation_available.notify_one();
@@ -1161,6 +1196,9 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
+	if (this == &m_context.GetCommandScheduler()) {
+		Common::LongFrames::Watch(Common::LongFrames::Who::Completion);
+	}
 	const CommandRecorder::FinishedWork finished(m_recorded);
 	while (!stop.stop_requested()) {
 		PendingOperation operation;
@@ -1214,6 +1252,7 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	};
 	if (!done()) {
 		const PerfDiag::GpuThreadScope scope(PerfDiag::GpuThreadTime::Wait);
+		const Common::LongFrames::Scope waiting(PerfDiag::CardPart());
 		m_operation_available.wait(lock, done);
 	}
 }

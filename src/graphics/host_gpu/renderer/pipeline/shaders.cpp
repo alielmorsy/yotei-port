@@ -122,6 +122,11 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 		                               pipeline.uses_push_descriptors);
 	}
 
+	pipeline.set_writes.clear();
+	for (const auto& binding: bindings) {
+		pipeline.set_writes.push_back({binding.binding, binding.descriptorCount, binding.descriptorType});
+	}
+
 	vk::DescriptorSetLayoutCreateInfo create {};
 	create.flags        = pipeline.uses_push_descriptors
 	                          ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR

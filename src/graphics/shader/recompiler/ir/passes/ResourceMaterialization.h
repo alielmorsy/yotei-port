@@ -135,8 +135,11 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 // the shape of a buffer whose descriptor is empty, since any shape reads and writes such a buffer
 // alike, in strides it takes at runtime, in where the keys of indirect tables start, and may have room
 // for more entries in those tables, whose entries of different kinds may come in another order. Without a snapshot, only shapes that are always empty count as such.
+// With more_kinds, a module also serves that tells more kinds of images in a heap apart than there are.
+// It gives the same, but does more work at every access.
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
-                          const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot);
+                          const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot,
+                          bool more_kinds = false);
 
 // What ServesSpecialization reads of a snapshot. The same words, with the same specializations, give
 // the same answer.
@@ -155,11 +158,16 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 // that the program samples as 3D are bound as both before a second variant asks, and the stride of a
 // stand-in buffer is taken at runtime. Its materials index tables of the textures that are near, so
 // tables that are read alike get the same kinds of images, and more room to grow. What it selects by
-// material but finds the same for all materials in view becomes a table, too.
+// material but finds the same for all materials in view becomes a table, too, and its image heaps get
+// all kinds of images that the known ones have.
 void MergeSpecializations(const ResourcePlan& program,
                           std::span<const ResourceSpecialization* const> known,
                           const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,
                           bool stand_ins = false);
+
+// Whether MergeSpecializations knows what buffers of the shader look like where a variant lacks them, so
+// that it makes more even of a single variant.
+bool KnowsBuffers(uint64_t shader_hash);
 
 // Takes the strides that differ between two variants at runtime, if plain strides are all that
 // differs. False, and nothing changes, if there is more. The module does the same work as before.

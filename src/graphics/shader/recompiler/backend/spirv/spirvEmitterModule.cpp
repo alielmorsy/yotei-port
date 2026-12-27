@@ -362,6 +362,11 @@ void DefineDescriptors(EmitterState& state) {
 		bindings.clip_space_dword = bindings.memory_offset_dword;
 		bindings.memory_offset_dword += 4u;
 	}
+	if (state.program.stage == ShaderType::TessellationControl &&
+	    state.tess_variables.at(static_cast<uint32_t>(IR::TessellationAttribute::Factor)) != 0) {
+		bindings.clip_space_dword = bindings.memory_offset_dword;
+		bindings.memory_offset_dword += 2u;
+	}
 	uint32_t tables = 0;
 	IR::ForEachTable(info, [&](const auto&) { tables++; });
 	if (tables != 0) {
@@ -845,9 +850,10 @@ void DefineOutputs(EmitterState& state) {
 				auto type = TypeF32Vector(state, 4);
 				if (binding.kind == IR::StageOutputKind::Mrt &&
 				    state.program.stage == ShaderType::Pixel && binding.index < 8u) {
-					// Packed UNorm stores its encoded bits.
-					const auto bit = 1u << binding.index;
-					type = (state.input_info.pixel->target_packed_unorm_mask & bit) != 0u
+					// A packed UNorm word stores its encoded bits.
+					const auto& pixel = *state.input_info.pixel;
+					type = (pixel.target_packed_unorm_mask & (1u << binding.index)) != 0u &&
+					               !ShaderPixelPacksChannels(pixel, binding.index)
 					           ? TypeU32Vector(state, 4)
 					           : MrtOutputType(state, binding.index);
 				}

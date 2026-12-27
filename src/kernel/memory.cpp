@@ -4,6 +4,7 @@
 #include "common/emitterCount.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
@@ -4023,6 +4024,7 @@ void PrefetchBacking([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_t 
 	if (size < MinSize || !g_backing_trimmed.load(std::memory_order_relaxed)) [[likely]] {
 		return;
 	}
+	const Common::LongFrames::Scope fetching(Common::LongFrames::Part::Prefetch);
 	const auto start = std::chrono::steady_clock::now();
 	VisitBacking(vaddr, size, [](uint64_t, uint64_t offset, uint64_t bytes) {
 		WIN32_MEMORY_RANGE_ENTRY range {

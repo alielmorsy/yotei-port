@@ -2411,6 +2411,62 @@ template <typename T> bool ServesShape(T compiled, const T& wanted) {
 	return compiled == wanted;
 }
 
+struct KnownBuffer {
+	uint32_t                       index;
+	ResourceSpecialization::Buffer shape;
+};
+
+// The cloth solvers of Ghost of Yotei take the driver one to two minutes. Which of these buffers a piece
+// of cloth lacks, and two of their strides, change from place to place, and each new mix made the game
+// stand still for another module. This is what the shader lists have for each of them where it is there,
+// in any of the six solvers, which bind them in the same order. The first module gets all of it then, but
+// of what the shader writes (Points, Counters and one AnyStride) only while the descriptor is null.
+// Only empty buffers and strides follow it, so a wrong entry costs a compile and changes no result.
+std::span<const KnownBuffer> KnownBuffersOf(uint64_t shader) {
+	using Format = Prospero::BufferFormat;
+	using Shape  = ResourceSpecialization::Buffer;
+	constexpr uint32_t Any = BufferResource::RuntimeStride;
+	constexpr Shape    Weight {1u, Format::k8UNorm, DstSel(4, 0, 0, 1)};
+	constexpr Shape    Weights {2u, Format::k8_8UNorm, DstSel(4, 5, 0, 1)};
+	constexpr Shape    Indices {Any, Format::k16_16_16_16SInt};
+	constexpr Shape    Blend {4u, Format::k8_8_8_8UNorm};
+	constexpr Shape    AnyStride {Any};
+	constexpr Shape    Constants {12u};
+	constexpr Shape    Settings {16u};
+	constexpr Shape    Links {18u};
+	constexpr Shape    Counters {4u};
+	constexpr Shape    Points {48u};
+
+	static constexpr std::array Longer {
+	    KnownBuffer {1u, Indices},  KnownBuffer {7u, Weight},      KnownBuffer {8u, AnyStride},
+	    KnownBuffer {12u, Weight},  KnownBuffer {15u, Weight},     KnownBuffer {16u, Weights},
+	    KnownBuffer {17u, Indices}, KnownBuffer {18u, Blend},      KnownBuffer {19u, Weight},
+	    KnownBuffer {20u, Settings}, KnownBuffer {21u, AnyStride}, KnownBuffer {23u, Constants},
+	    KnownBuffer {24u, Links},   KnownBuffer {25u, Counters},   KnownBuffer {26u, Points}};
+	static constexpr std::array Usual {
+	    KnownBuffer {1u, Indices},  KnownBuffer {3u, Blend},       KnownBuffer {6u, Weight},
+	    KnownBuffer {7u, AnyStride}, KnownBuffer {11u, Weight},    KnownBuffer {14u, Weight},
+	    KnownBuffer {15u, Weights}, KnownBuffer {16u, Indices},    KnownBuffer {17u, Blend},
+	    KnownBuffer {18u, Weight},  KnownBuffer {19u, Settings},   KnownBuffer {20u, AnyStride},
+	    KnownBuffer {22u, Constants}, KnownBuffer {23u, Links},    KnownBuffer {24u, Counters},
+	    KnownBuffer {25u, Points}};
+	static constexpr std::array Shorter {
+	    KnownBuffer {1u, Indices},  KnownBuffer {2u, Blend},       KnownBuffer {6u, Weight},
+	    KnownBuffer {7u, AnyStride}, KnownBuffer {11u, Weight},    KnownBuffer {14u, Weight},
+	    KnownBuffer {15u, Weights}, KnownBuffer {16u, Weight},     KnownBuffer {17u, Settings},
+	    KnownBuffer {18u, AnyStride}, KnownBuffer {20u, Constants}, KnownBuffer {21u, Links},
+	    KnownBuffer {22u, Counters}, KnownBuffer {23u, Points}};
+	switch (shader) {
+		case 0x1e2d63c83d26e17cull:
+		case 0x7368de33312c8441ull: return Longer;
+		case 0x45901a54018384eaull:
+		case 0x41e54626019036bdull:
+		case 0x666c48a90778606cull: return Usual;
+		case 0x600b87890d8df145ull: return Shorter;
+		default: return {};
+	}
+}
+
 // The stride of the buffer that Ghost of Yotei binds in place of a missing one.
 constexpr uint32_t StandInStride = 8u;
 
@@ -2501,12 +2557,31 @@ template <typename T> ChildKind<T>& KindOf(std::vector<ChildKind<T>>& kinds, con
 	return found != kinds.end() ? *found : kinds.emplace_back(&shape, 0u);
 }
 
+template <typename T> bool IsHeap(const T& root) {
+	if constexpr (requires { root.heap; }) {
+		return root.heap;
+	} else {
+		return false;
+	}
+}
+
+// Whether longer has all kinds of a heap and more. Its slots hold their numbers, in the order in which
+// the heap first has them, so that others can only follow.
+template <typename T>
+bool AddsHeapKinds(const std::vector<ChildKind<T>>& longer, const std::vector<ChildKind<T>>& shorter) {
+	return longer.size() > shorter.size() &&
+	       std::equal(shorter.begin(), shorter.end(), longer.begin(), [](const auto& lhs, const auto& rhs) {
+		       return ServesShape(*rhs.shape, *lhs.shape);
+	       });
+}
+
 // Finds an entry of the compiled tables for each wanted one. Which textures a table holds changes
 // all the time, and with it the order of their kinds, so a module needs enough entries of each kind
-// in any order. For each root, places gets the ordinals that take the place of 1, 2 and so on.
+// in any order. For each root, places gets the ordinals that take the place of 1, 2 and so on. With
+// more_kinds, a heap may have more kinds than it needs, see AddsHeapKinds.
 template <typename T>
 bool PlaceChildren(const std::vector<T>& compiled, const std::vector<T>& wanted, size_t roots,
-                   std::vector<std::vector<uint32_t>>* places = nullptr) {
+                   bool more_kinds, std::vector<std::vector<uint32_t>>* places = nullptr) {
 	if (places != nullptr) places->assign(roots, {});
 	if (compiled.size() == roots && wanted.size() == roots) return true;
 	const auto ours = TableChildren(compiled, roots), needed = TableChildren(wanted, roots);
@@ -2514,7 +2589,8 @@ bool PlaceChildren(const std::vector<T>& compiled, const std::vector<T>& wanted,
 	for (uint32_t root = 0; root < roots; ++root) {
 		const bool any_order = CanPad(wanted[root]);
 		if (ours[root].size() < needed[root].size() ||
-		    (ours[root].size() != needed[root].size() && !any_order)) return false;
+		    (ours[root].size() != needed[root].size() && !any_order &&
+		     !(more_kinds && IsHeap(wanted[root])))) return false;
 		kinds.clear();
 		size_t next = 0;
 		for (const auto child: needed[root]) {
@@ -2774,7 +2850,8 @@ uint64_t HashSpecialization(const ResourceSpecialization& specialization) {
 }
 
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
-                          const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot) {
+                          const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot,
+                          bool more_kinds) {
 	const auto& info = program.info;
 	if (compiled.buffers.size() < wanted.buffers.size() || compiled.images.size() < wanted.images.size() ||
 	    wanted.buffers.size() < info.buffers.size() || wanted.images.size() < info.images.size() ||
@@ -2796,9 +2873,9 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 		if (!ServesShape(compiled.images[i], wanted.images[i]) &&
 		    !ServesDirectImage(compiled.images[i], wanted.images[i], i, snapshot)) return false;
 	}
-	if (!PlaceChildren(compiled.buffers, wanted.buffers, info.buffers.size()) ||
-	    !PlaceChildren(compiled.images, wanted.images, info.images.size()) ||
-	    !PlaceChildren(compiled.samplers, wanted.samplers, info.samplers.size())) return false;
+	if (!PlaceChildren(compiled.buffers, wanted.buffers, info.buffers.size(), more_kinds) ||
+	    !PlaceChildren(compiled.images, wanted.images, info.images.size(), more_kinds) ||
+	    !PlaceChildren(compiled.samplers, wanted.samplers, info.samplers.size(), more_kinds)) return false;
 	// FMASK images leave the snapshot, whose entries then no longer match the specialization's.
 	if (std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask) &&
 	    !std::ranges::equal(compiled.images, wanted.images, ServesShape<ResourceSpecialization::Image>)) return false;
@@ -2829,7 +2906,7 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 	const auto place = [](const auto& ours, const auto& needed, size_t roots, uint32_t dwords,
 	                      std::vector<DescriptorValue>& descriptors) {
 		std::vector<std::vector<uint32_t>> places;
-		EXIT_IF(!PlaceChildren(ours, needed, roots, &places));
+		EXIT_IF(!PlaceChildren(ours, needed, roots, true, &places));
 		bool moved = false;
 		for (const auto& ordinals: places) {
 			for (size_t i = 0; i < ordinals.size(); ++i) moved |= ordinals[i] != i + 1u;
@@ -2908,6 +2985,10 @@ void MergeSpecializations(const ResourcePlan& program,
 	};
 	auto buffer_kinds = count_kinds(specialization.buffers, info.buffers.size());
 	auto image_kinds  = count_kinds(specialization.images, info.images.size());
+	// Of shaders that select textures by material, each new mix of kinds in their heaps would be a variant.
+	const bool more_kinds = stand_ins && std::ranges::any_of(merged.images, [](const auto& image) {
+		return image.indirect_search_iterations != 0u && !EitherDimension(image);
+	});
 	// A table takes as many entries of each kind as any of the known ones has. Every access selects
 	// among the kinds, so buffers, whose tables rarely mix them, take no new ones.
 	const auto grow = [&]<typename T>(std::vector<T>& ours, std::vector<std::vector<ChildKind<T>>>& kinds,
@@ -2918,6 +2999,8 @@ void MergeSpecializations(const ResourcePlan& program,
 			auto& table = ours[root];
 			if constexpr (images) {
 				if (kinds[root].empty() && ServesDirectImage(theirs[root], table, root, snapshot)) table = theirs[root];
+				if (more_kinds && table.heap && ServesShape(theirs[root], table) &&
+				    AddsHeapKinds(more[root], kinds[root])) kinds[root] = more[root];
 			}
 			const auto steps = std::max(table.indirect_search_iterations, theirs[root].indirect_search_iterations);
 			auto       other = theirs[root];
@@ -2933,18 +3016,21 @@ void MergeSpecializations(const ResourcePlan& program,
 			}
 		}
 	};
-	for (const auto* other: known) {
-		for (uint32_t i = 0; i < info.buffers.size(); ++i) {
-			auto&       shape = merged.buffers[i];
-			const auto& theirs = other->buffers[i];
-			if (EmptyBuffer(program, i, shape, snapshot)) {
-				if (!EmptyShape(info.buffers[i], theirs) && !theirs.zero_stride_oob &&
-				    SameWhenEmpty(program, i, theirs, shape)) shape = theirs;
-			} else if (shape.packed_stride != theirs.packed_stride && EqualExceptStride(shape, theirs) &&
-			           PlainStride(program, i, shape) && PlainStride(program, i, theirs)) {
-				shape.packed_stride = BufferResource::RuntimeStride;
-			}
+	const auto merge_buffer = [&](uint32_t i, const ResourceSpecialization::Buffer& theirs) {
+		auto& shape = merged.buffers[i];
+		if (EmptyBuffer(program, i, shape, snapshot)) {
+			if (!EmptyShape(info.buffers[i], theirs) && !theirs.zero_stride_oob &&
+			    SameWhenEmpty(program, i, theirs, shape)) shape = theirs;
+		} else if (shape.packed_stride != theirs.packed_stride && EqualExceptStride(shape, theirs) &&
+		           PlainStride(program, i, shape) && PlainStride(program, i, theirs)) {
+			shape.packed_stride = BufferResource::RuntimeStride;
 		}
+	};
+	for (const auto& [i, buffer]: KnownBuffersOf(program.shader_hash)) {
+		if (i < info.buffers.size()) merge_buffer(i, buffer);
+	}
+	for (const auto* other: known) {
+		for (uint32_t i = 0; i < info.buffers.size(); ++i) merge_buffer(i, other->buffers[i]);
 		grow(merged.buffers, buffer_kinds, other->buffers);
 		grow(merged.images, image_kinds, other->images);
 		for (const auto& table: Tables(program, *other, NoRoot)) {
@@ -3025,7 +3111,11 @@ void MergeSpecializations(const ResourcePlan& program,
 		if (image.heap && image.indirect_root != NoRoot)
 			image.indirect_mapping_offset = merged.images[image.indirect_root].indirect_mapping_offset;
 	}
-	if (ServesSpecialization(program, merged, specialization, snapshot)) specialization = std::move(merged);
+	if (ServesSpecialization(program, merged, specialization, snapshot, true)) specialization = std::move(merged);
+}
+
+bool KnowsBuffers(uint64_t shader_hash) {
+	return !KnownBuffersOf(shader_hash).empty();
 }
 
 bool MergeStrides(const ResourcePlan& program, const ResourceSpecialization& other,

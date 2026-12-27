@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <vector>
 
@@ -55,6 +56,15 @@ public:
 	// Waits for the GPU to run the dumps and writes their counters.
 	void Publish() {
 		if (!m_dumps.empty()) {
+			PublishDumps();
+		}
+	}
+	// The same if a dump goes to the range.
+	void Publish(uint64_t address, uint64_t size) {
+		if (std::ranges::any_of(m_dumps, [&](const PendingDump& dump) {
+			    return dump.address < address + size &&
+			           address < dump.address + OCCLUSION_QUERY_DBS * 16;
+		    })) {
 			PublishDumps();
 		}
 	}

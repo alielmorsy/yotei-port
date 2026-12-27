@@ -3,6 +3,7 @@
 
 #include "common/abi.h"
 #include "common/common.h"
+#include "common/longFrames.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h" // IWYU pragma: export
 
@@ -200,8 +201,12 @@ struct GraphicContext {
 	// The result of `allocate`, which runs again after the frees if it fails.
 	template <typename Function>
 	[[nodiscard]] vk::Result Allocate(Function&& allocate) {
-		auto result = allocate();
+		auto result = [&] {
+			const Common::LongFrames::Scope allocating(Common::LongFrames::Part::VideoMemory);
+			return allocate();
+		}();
 		if (result != VK_SUCCESS) [[unlikely]] {
+			const Common::LongFrames::Scope full(Common::LongFrames::Part::VideoMemoryFull);
 			WaitForFrees();
 			result = allocate();
 		}

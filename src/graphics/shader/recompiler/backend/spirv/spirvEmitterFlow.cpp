@@ -364,6 +364,41 @@ uint32_t ExportVector(ValueEmitContext& ctx, uint32_t data, const IR::ExportInfo
 	return Unary(state, spv::OpBitcast, vector_type, data);
 }
 
+// The floats that a B10G11R11 view stores as the UNorm codes. Codes from 1985 of 2047 and 993 of 1023 are
+// those of NaNs, of which the host may store another. The export with the alpha is given for
+// PackedUnormWrite::Nearest, else 0.
+uint32_t PackedUnormChannels(ValueEmitContext& ctx, const Format::BufferFormatInfo& info, uint32_t raw,
+                             uint32_t blended, UnormRounding rounding) {
+	auto&      state  = ctx.state;
+	const auto type   = TypeF32(state);
+	const auto one    = ConstantF32Value(state, 1.0f);
+	const auto floats = Format::GetFormatInfo(Prospero::BufferFormat::k11_11_10Float);
+	uint32_t   values[4] {0, 0, 0, one};
+	for (uint32_t component = 0; component < info.component_count; component++) {
+		auto code = EncodeFormattedStoreComponent(state, info, component,
+		                                          ExportRawComponent(ctx, raw, component), 32u, rounding);
+		if (blended != 0) {
+			// The greatest finite one: a blend factor of zero cancels no infinity.
+			code = EmitUMin32(state, code,
+			                  ConstantU32(state, info.component_bits[component] == 11u ? 0x7bfu : 0x3dfu));
+		}
+		values[component] =
+		    Unary(state, spv::OpBitcast, type, NormalizeFormatComponent(state, floats, component, code));
+	}
+	if (blended != 0) {
+		const auto alpha = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpCompositeExtract, type, alpha, blended, 3u);
+		values[3] = Select(state, type,
+		                   Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), alpha,
+		                          ConstantF32Value(state, 0.5f)),
+		                   one, ConstantF32Value(state, 0.0f));
+	}
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeConstruct, TypeF32Vector(state, 4), result, values[0],
+	                          values[1], values[2], values[3]);
+	return result;
+}
+
 uint32_t DistancePointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index) {
 	if (state.program.stage == ShaderType::Mesh) {
 		return MeshOutputPointer(state, kind, index);
@@ -593,6 +628,7 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 		if (state.program.stage == ShaderType::Pixel && exp.kind == IR::ExportTargetKind::Mrt &&
 		    exp.index < state.input_info.pixel->target_export_mapping.size()) {
 			const auto mapping = state.input_info.pixel->target_export_mapping[exp.index];
+			const auto logical = value;
 			if (!mapping.IsIdentity()) {
 				const auto mapped = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpVectorShuffle, vector_type, mapped, value, value,
@@ -601,26 +637,27 @@ void EmitSetAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 				value = mapped;
 			}
 			if ((state.input_info.pixel->target_packed_unorm_mask & (1u << exp.index)) != 0u) {
-				if (exp.compr || MrtOutputMode(state, exp) != 9u ||
-				    (mapping.ApplyMask(exp.en) & 7u) != 7u) {
-					EXIT("unsupported packed UNorm EXP: export=%u mode=%u en=0x%x compr=%u\n",
-					     exp.index, MrtOutputMode(state, exp), exp.en, static_cast<uint32_t>(exp.compr));
-				}
 				const auto info = Format::GetFormatInfo(Prospero::BufferFormat::k11_11_10UNorm);
 				const auto rounding = (state.input_info.pixel->target_round_mode & (1u << exp.index)) != 0
 				                          ? UnormRounding::Truncate : UnormRounding::HalfUp;
 				const auto raw = Unary(state, spv::OpBitcast, TypeU32Vector(state, 4), value);
-				auto packed = ConstantU32(state, 0);
-				for (uint32_t component = 0; component < info.component_count; component++) {
-					const auto encoded = EncodePackedColorComponent(
-					    state, info, component, ExportRawComponent(ctx, raw, component), 32u, rounding);
-					packed = component == 0u ? encoded
-					    : Binary(state, spv::OpBitwiseOr, TypeU32(state), packed, encoded);
+				if (ShaderPixelPacksChannels(*state.input_info.pixel, exp.index)) {
+					value = PackedUnormChannels(
+					    ctx, info, raw,
+					    ShaderPixelPacksNearest(*state.input_info.pixel, exp.index) ? logical : 0u, rounding);
+				} else {
+					auto packed = ConstantU32(state, 0);
+					for (uint32_t component = 0; component < info.component_count; component++) {
+						const auto encoded = EncodePackedColorComponent(
+						    state, info, component, ExportRawComponent(ctx, raw, component), 32u, rounding);
+						packed = component == 0u ? encoded
+						    : Binary(state, spv::OpBitwiseOr, TypeU32(state), packed, encoded);
+					}
+					value = state.builder.AllocateId();
+					state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), value,
+					                          packed, ConstantU32(state, 0), ConstantU32(state, 0),
+					                          ConstantU32(state, 0));
 				}
-				value = state.builder.AllocateId();
-				state.builder.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), value,
-				                          packed, ConstantU32(state, 0), ConstantU32(state, 0),
-				                          ConstantU32(state, 0));
 			}
 		}
 		if (exp.kind == IR::ExportTargetKind::Position &&

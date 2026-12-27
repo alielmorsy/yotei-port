@@ -88,6 +88,11 @@ struct DrawRunsTestAccess {
   static void Close(DrawRuns &runs, uint64_t window) { runs.CloseForReaders(window); }
   // Only while the runs are empty.
   static void PlantDifference(DrawRuns &runs, bool plant) { runs.m_plants_difference = plant; }
+  // Whether the last draw was in the run of the one before it, without a context register between them.
+  static bool LastContinued(const DrawRuns &runs) {
+    const auto &last = runs.At(runs.m_added - 1u).draw;
+    return last.context != &last.own_context;
+  }
 };
 
 namespace {
@@ -114,7 +119,8 @@ void CheckLookedAhead(const char *name, bool prepared) {
 
 // Draws that other threads prepare. The packets change the scissor of some draws and the color
 // table of all, a write in the middle changes tables that draws on both sides of it use, and there
-// are more draws than one run holds. Every pixel must show the last draw over it.
+// are more draws than one run holds. Some take their arguments from memory: most are noted like the others,
+// some have to be drawn at once, behind those noted before. Every pixel must show the last draw over it.
 void CheckDrawRuns(VulkanHarness &vulkan) {
   constexpr const char *name = "DrawRuns";
   constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
@@ -179,6 +185,9 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   };
   const auto table_of = [](u32 draw) { return draw % colors; };
   static_assert(rewritten < write_at && rewritten + colors < count);
+  constexpr uint64_t records = base + 0x70000;
+  *reinterpret_cast<vk::DrawIndirectCommand *>(records) = vk::DrawIndirectCommand{3, 1, 0, 0};
+  u32 indirect = 0, at_once = 0;
   std::vector<u32> list;
   std::vector<size_t> draw_at;
   const auto shader = [&](u32 lo, u32 rsrc2, uint64_t address, u32 user_sgprs) {
@@ -207,7 +216,21 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
     list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_USER_DATA_PS_0,
                              static_cast<u32>(table), static_cast<u32>(table >> 32u)});
     draw_at.push_back(list.size());
-    list.insert(list.end(), {KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2});
+    if (i >= 16 && i % 4 == 1) {
+      // Offsets for registers of another stage than the vertex shader's are for the CPU to write.
+      const bool cpu = i % 32 == 17;
+      list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_BASE, 0), 1, static_cast<u32>(records),
+                               static_cast<u32>(records >> 32u), KYTY_PM4(5, Pm4::IT_DRAW_INDIRECT, 0), 0,
+                               cpu ? Pm4::SPI_SHADER_USER_DATA_HS_0 + 9 : Pm4::SH_NOP, Pm4::SH_NOP, 2,
+                               KYTY_PM4(2, Pm4::IT_NUM_INSTANCES, 0), 1});
+      ++(cpu ? at_once : indirect);
+    } else {
+      list.insert(list.end(), {KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2});
+    }
+    if (i % 4 == 2) {
+      list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_PUSH_MARKER), 'M',
+                               KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER), 0});
+    }
     // Draws up to the write use the old words of the table, draws behind it the new ones.
     const auto drawn = color(table_of(i), table_of(i) == rewritten && i >= write_at);
     for (u32 y = top; y < side; ++y) {
@@ -221,6 +244,7 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares draws");
   uint64_t by_threads = 0;
   StartLookedAhead();
+  PerfDiag::GetStats().indirect_noted = PerfDiag::GetStats().indirect_at_once = 0;
   constexpr u32 rounds = 40;
   for (u32 round = 0; round < rounds; ++round) {
     for (u32 table = 0; table < colors; ++table) {
@@ -268,6 +292,13 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
               "the command processor did not finish the packets");
       ahead->End(true);
       Require(name, "run end", runs->Empty(), "a list ended with draws that were not recorded");
+      static_assert(count % 4 == 0); // A marker lies before the last draw.
+      Require(name, "marker", DrawRunsTestAccess::LastContinued(*runs) != g_guest_markers,
+              "a marker that nobody follows ended a run, or one that is followed did not");
+      Require(name, "indirect draws",
+              PerfDiag::GetStats().indirect_noted.exchange(0) == indirect &&
+                  PerfDiag::GetStats().indirect_at_once.exchange(0) == at_once,
+              "draws with arguments in memory were noted that must not be, or the other way round");
       (void)ahead->TakeCounts();
       runs->CollectCounts();
       const auto taken = ahead->TakeCounts();

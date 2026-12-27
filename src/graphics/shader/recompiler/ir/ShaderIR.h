@@ -542,7 +542,8 @@ struct Bindings {
 	uint32_t dispatch_thread_dword = PushData::NoStart;
 	uint32_t ray_query_dword       = PushData::NoStart; // Device address of the context.
 	// Of a stage that converts window coordinates to clip space (CLIP_DISABLE): scale and bias of x,
-	// then of y.
+	// then of y. Of a tessellation control stage, which has no position: the least and the greatest
+	// factor. A field of their own would give the stored shaders another layout.
 	uint32_t clip_space_dword      = PushData::NoStart;
 	uint32_t table_offset_dword    = PushData::NoStart; // ResourceSnapshot::table_offsets.
 	uint32_t memory_offset_dword = 0;

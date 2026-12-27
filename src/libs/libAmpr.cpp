@@ -3,6 +3,7 @@
 #include "common/debugCounters.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "kernel/eventQueue.h"
@@ -604,6 +605,7 @@ static int KYTY_SYSV_ABI SubmitCommandBufferAndGetId(void* command_buffer, uint3
 
 static int KYTY_SYSV_ABI WaitCommandBuffer(uint32_t submission_id) {
 	PRINT_NAME();
+	const Common::LongFrames::Scope waiting(Common::LongFrames::Part::Files);
 	const auto start = AprShared::Clock::now();
 	const bool found = AprShared::CompleteSubmission(submission_id);
 	AprShared::g_wait_ns.AddSince(start);
@@ -1361,6 +1363,8 @@ static bool AdvanceCommandBuffer(uint64_t command_buffer, uint64_t record_size) 
 
 static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t destination,
                                uint64_t size) {
+	Common::LongFrames::Watch(Common::LongFrames::Who::Files);
+	const Common::LongFrames::Scope reading(Common::LongFrames::Part::Files);
 	auto start = AprShared::Clock::now();
 	auto file  = AprShared::TakeFile(file_id);
 	AprShared::g_open_ns.AddSince(start);
@@ -1419,6 +1423,7 @@ static int ReadHostFileToGuest(uint32_t file_id, uint64_t file_offset, uint64_t 
 		AprShared::g_reads_for_gpu.fetch_add(1, std::memory_order_relaxed);
 	}
 	AprShared::g_read_bytes.Add(bytes_read);
+	Common::LongFrames::AddFileRead(bytes_read);
 	Common::DebugCounters::Add(AprShared::Counter::GuestFileReadBytes, bytes_read);
 	start = AprShared::Clock::now();
 	AprShared::PutFile(std::move(file));

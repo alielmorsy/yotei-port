@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
@@ -205,6 +206,7 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 		if (backing != nullptr) {
 			continue;
 		}
+		const Common::LongFrames::Scope binding(Common::LongFrames::Part::SparseBind);
 		// New memory holds garbage until the fill below, so no submitted shader may read it.
 		if (m_scheduler.Active()) {
 			m_scheduler.Wait(m_scheduler.CurrentTick());
@@ -437,6 +439,7 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 	                                   &barrier, 0, nullptr);
 	RequireVulkanSuccess(m_transfer_command.end(), "end readback commands");
 
+	const Common::LongFrames::Scope waiting(PerfDiag::CardPart());
 	const bool finished =
 	    SubmitTransferCommand(m_transfer_command, m_transfer_fence, write_tick, compute_tick);
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::GpuWaits,
@@ -1130,6 +1133,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
+	const Common::LongFrames::Scope reading(Common::LongFrames::Part::Readback);
 	const auto reason = PerfDiag::CurrentWaitReason();
 	// Another thread waits for writes and copies itself, so the GPU thread keeps recording. The
 	// last attempt blocks the GPU thread, which ends a race with writes that never stop.
@@ -1475,8 +1479,11 @@ void BufferCache::KeepForAddressReads(uint64_t vaddr, uint64_t size) {
 	if (id == NULL_BUFFER_ID) {
 		return; // A null pointer. The null buffer has no place in the LRU list.
 	}
-	auto& buffer           = m_slot_buffers[id];
-	buffer.read_by_address = true;
+	auto& buffer = m_slot_buffers[id];
+	// A fault can be reported after the guest gave the memory back.
+	for (uint64_t offset = 0; !buffer.read_by_address && offset < size; offset += CACHING_PAGESIZE) {
+		buffer.read_by_address = m_scheduler.Context().IsMapped(vaddr + offset, 1);
+	}
 	TouchBuffer(buffer);
 }
 
@@ -1696,6 +1703,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		return;
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
+	Common::LongFrames::AddUpload(total_size);
 
 	const auto source = UploadMemory(
 	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
@@ -1782,6 +1790,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 			                                        [&](ImageId, Image&) { has_image = true; });
 		}
 		if (!has_image) [[likely]] {
+			m_lookups_used++;
 			if (g_front_copies == 2) [[unlikely]] NoteBoundBytes(vaddr, size);
 			auto& buffer = m_slot_buffers[lookup->id];
 			return {&buffer, buffer.Offset(vaddr)};
@@ -1820,6 +1829,11 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	auto& buffer = m_slot_buffers[id];
 	TouchBuffer(buffer);
 	const auto page = vaddr >> CACHING_PAGEBITS;
+	if (!is_written) {
+		const auto& slot = m_page_lookups[page % PAGE_LOOKUPS];
+		m_lookups_done++;
+		m_lookups_taken += slot.page != page && slot.page != UINT64_MAX && slot.tick == m_gc_tick ? 1u : 0u;
+	}
 	NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written && written_parts.empty(), is_texel_buffer);
 	const auto note = [&](uint64_t address, uint64_t bytes) {
@@ -2264,7 +2278,11 @@ void BufferCache::RunGarbageCollector() {
 		m_awaited_pages = {};
 	}
 	m_hot_pages.Forget(tick);
-	PerfDiag::GetStats().hot_pages.store(m_hot_pages.Size(), std::memory_order_relaxed);
+	auto& stats = PerfDiag::GetStats();
+	stats.hot_pages.store(m_hot_pages.Size(), std::memory_order_relaxed);
+	stats.lookups_used.fetch_add(std::exchange(m_lookups_used, 0), std::memory_order_relaxed);
+	stats.lookups_done.fetch_add(std::exchange(m_lookups_done, 0), std::memory_order_relaxed);
+	stats.lookups_taken.fetch_add(std::exchange(m_lookups_taken, 0), std::memory_order_relaxed);
 	const auto uploaded = m_staging_buffer.Position() - std::exchange(m_upload_position,
 	                                                                  m_staging_buffer.Position());
 	PerfDiag::RecordPeak(PerfDiag::GetStats().upload_frame_peak, uploaded);

@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/drawRuns.h"
 
 #include "common/assert.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -18,6 +19,8 @@
 #include <optional>
 #include <shared_mutex>
 #include <span>
+#include <type_traits>
+#include <variant>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
@@ -91,6 +94,17 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.ready       = false;
 	draw.tables.pixel.module = nullptr;
 	draw.args        = args;
+	const auto records = std::visit(
+	    [](const auto& value) {
+		    if constexpr (std::is_same_v<std::remove_cvref_t<decltype(value)>, DispatchArgs>) {
+			    return DrawIndirectArgs {};
+		    } else {
+			    return value.indirect;
+		    }
+	    },
+	    args);
+	draw.state.indirect_offsets = records.offsets;
+	draw.state.indirect_draw    = records.address != 0;
 	draw.place       = place;
 	draw.opcode      = opcode;
 	draw.window      = m_context.GetBufferCache().DrawWindow();
@@ -123,6 +137,7 @@ NotedDraw& DrawRuns::Next() {
 		return slot.draw;
 	}
 	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
+		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::DrawThreads);
 		const auto start = std::chrono::steady_clock::now();
 		while (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) Pause();
 		const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(

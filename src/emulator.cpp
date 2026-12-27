@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/guestPause.h"
+#include "common/longFrames.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
@@ -150,6 +151,8 @@ static void WriteProfile() {
 	static int        number = 0;
 	std::lock_guard   lock(mutex);
 	std::error_code   error;
+	Common::LongFrames::Watch(Common::LongFrames::Who::Profile);
+	const Common::LongFrames::Scope writing(Common::LongFrames::Part::Profile);
 	std::filesystem::create_directories("_Profile", error);
 	__llvm_profile_set_filename(fmt::format("_Profile/%p-{:03}.profraw", number++).c_str());
 	if (__llvm_profile_write_file() != 0) {

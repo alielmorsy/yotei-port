@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 
 #include "common/assert.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -188,6 +189,12 @@ public:
 	// On the recording side: a descriptor set is written by the worker.
 	void NoteSetWritten() noexcept { m_sets_written++; }
 
+	// The same for BuildAndBindSet.
+	void NoteSetBuilt() noexcept { m_built.sets++; }
+	// Returns how many were wrong before.
+	uint64_t NoteWrongWrites(uint64_t wrong) noexcept { return std::exchange(m_built.wrong, m_built.wrong + wrong); }
+	[[nodiscard]] BuiltSets Built() const noexcept { return m_built; }
+
 	void ClearFallbacks() { m_fallbacks.clear(); }
 	void NoteFallback(const char* name, std::atomic<uint64_t>* hits) {
 		m_fallbacks.emplace_back(name, hits);
@@ -216,6 +223,7 @@ public:
 private:
 	void ConsumerMain() {
 		KYTY_PROFILER_THREAD("Thread_VkRecord");
+		Common::LongFrames::Watch(Common::LongFrames::Who::Recorder);
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 		// As the GPU thread: guest job threads that spin must not take its core.
 		if (!Common::Thread::SetCurrentPriorityHighest()) {
@@ -327,6 +335,7 @@ private:
 	template <typename Done>
 	void WaitUntil(Done&& done, Reason reason) {
 		KYTY_PROFILER_BLOCK("RecordThread::Wait");
+		const Common::LongFrames::RunningScope waiting(Common::LongFrames::Part::Recorder);
 		m_drains[static_cast<size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
 		const auto start        = Clock::now();
 		const auto loading      = g_load_wait_ns.load(std::memory_order_relaxed);
@@ -382,6 +391,8 @@ private:
 	uint64_t                 m_bytes       = 0;
 	uint64_t                 m_sets_written = 0;
 	uint64_t                 m_max_ring    = 0; // The most the worker was behind, where it was looked at.
+	BuiltSets                m_built;           // Since the start.
+	uint64_t                 m_built_printed = 0; // The sets in it at the last Print.
 	uint8_t                  m_pad0[64] {};
 
 	// 2. what the recording side changes once a batch and the worker polls while it waits,
@@ -435,9 +446,15 @@ void Recorder::Print(FILE* out, double seconds, uint64_t frames) {
 	for (size_t i = 0; i < m_drains.size(); ++i) {
 		std::fprintf(out, " %s=%.2f", ReasonNames[i], take(m_drains[i]));
 	}
-	std::fprintf(out, " | wakes=%.1f max_ring=%.1f KB | sets written there=%.1f\n", take(m_wakes),
-	             static_cast<double>(m_max_ring) / 1024.0,
-	             static_cast<double>(m_sets_written) * per_frame);
+	std::fprintf(out, " | wakes=%.1f max_ring=%.1f KB | sets written there=%.1f | writes built there=%.1f",
+	             take(m_wakes), static_cast<double>(m_max_ring) / 1024.0,
+	             static_cast<double>(m_sets_written) * per_frame,
+	             static_cast<double>(m_built.sets - m_built_printed) * per_frame);
+	m_built_printed = m_built.sets;
+	if (g_record_build_writes == 2) {
+		std::fprintf(out, " wrong %" PRIu64, m_built.wrong);
+	}
+	std::fprintf(out, "\n");
 	m_commands = m_bytes = m_max_ring = m_sets_written = 0;
 	// The unserialized commands: candidates for a hook.
 	for (const auto& [name, hits]: m_fallbacks) {
@@ -466,6 +483,15 @@ public:
 		auto* target = reinterpret_cast<T*>(m_next);
 		std::memcpy(static_cast<void*>(target), static_cast<const void*>(source),
 		            sizeof(T) * static_cast<size_t>(count));
+		m_next += ArrayBytes<T>(count);
+		EXIT_IF(m_next > m_end);
+		return target;
+	}
+
+	// Room for `count` items that the caller stores itself.
+	template <typename T>
+	[[nodiscard]] T* Take(uint32_t count) {
+		auto* target = reinterpret_cast<T*>(m_next);
 		m_next += ArrayBytes<T>(count);
 		EXIT_IF(m_next > m_end);
 		return target;
@@ -1473,6 +1499,130 @@ void WriteAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBi
 	}
 	device.updateDescriptorSets(count, writes.data(), 0, nullptr);
 	buffer.bindDescriptorSets(point, layout, 0, 1, &set, 0, nullptr);
+}
+
+// More than all binding kinds of four stages.
+constexpr uint32_t MaxSetWrites = 256;
+
+// `infos` holds those of the first write, then those of the next, and so on.
+static void ExpandWrites(VkDescriptorSet set, const SetWrite* writes, uint32_t count,
+                         const DescriptorInfo* infos, VkWriteDescriptorSet* out) {
+	// So an array of either kind can be read in place.
+	static_assert(sizeof(DescriptorInfo) == sizeof(VkDescriptorImageInfo) &&
+	              sizeof(DescriptorInfo) == sizeof(VkDescriptorBufferInfo));
+	for (uint32_t i = 0; i < count; ++i) {
+		// The driver reads the one pointer that belongs to the type.
+		out[i] = {.sType            = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+		          .pNext            = nullptr,
+		          .dstSet           = set,
+		          .dstBinding       = writes[i].binding,
+		          .dstArrayElement  = 0,
+		          .descriptorCount  = writes[i].count,
+		          .descriptorType   = static_cast<VkDescriptorType>(writes[i].type),
+		          .pImageInfo       = reinterpret_cast<const VkDescriptorImageInfo*>(infos),
+		          .pBufferInfo      = reinterpret_cast<const VkDescriptorBufferInfo*>(infos),
+		          .pTexelBufferView = nullptr};
+		infos += writes[i].count;
+	}
+}
+
+[[nodiscard]] static bool SameWrite(const VkWriteDescriptorSet& a, const VkWriteDescriptorSet& b) {
+	if (a.dstSet != b.dstSet || a.dstBinding != b.dstBinding || a.dstArrayElement != b.dstArrayElement ||
+	    a.descriptorCount != b.descriptorCount || a.descriptorType != b.descriptorType) {
+		return false;
+	}
+	const bool buffers = a.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+	                     a.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+	for (uint32_t i = 0; i < a.descriptorCount; ++i) {
+		if (buffers) {
+			const auto& x = a.pBufferInfo[i];
+			const auto& y = b.pBufferInfo[i];
+			if (x.buffer != y.buffer || x.offset != y.offset || x.range != y.range) return false;
+		} else {
+			const auto& x = a.pImageInfo[i];
+			const auto& y = b.pImageInfo[i];
+			if (x.sampler != y.sampler || x.imageView != y.imageView || x.imageLayout != y.imageLayout)
+				return false;
+		}
+	}
+	return true;
+}
+
+static void CheckBuiltWrites(const VkWriteDescriptorSet* built, uint32_t count,
+                             std::span<const vk::WriteDescriptorSet> expected) {
+	const auto* native = reinterpret_cast<const VkWriteDescriptorSet*>(expected.data());
+	uint64_t    wrong  = std::max<size_t>(count, expected.size()) - std::min<size_t>(count, expected.size());
+	for (uint32_t i = 0; i < std::min<size_t>(count, expected.size()); ++i) {
+		if (SameWrite(built[i], native[i])) {
+			continue;
+		}
+		wrong++;
+		if (g_recorder->Built().wrong < 16) {
+			std::fprintf(stderr,
+			             "KYTY_RECORD_BUILD_WRITES: write %u of %u wrong: binding %u type %d count %u, "
+			             "expected binding %u type %d count %u\n",
+			             i, count, built[i].dstBinding, static_cast<int>(built[i].descriptorType),
+			             built[i].descriptorCount, native[i].dstBinding,
+			             static_cast<int>(native[i].descriptorType), native[i].descriptorCount);
+		}
+	}
+	if (wrong != 0 && g_recorder->NoteWrongWrites(wrong) < 16 && count != expected.size()) {
+		std::fprintf(stderr, "KYTY_RECORD_BUILD_WRITES: %u writes, expected %zu\n", count, expected.size());
+	}
+}
+
+bool BuildAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBindPoint point,
+                     vk::PipelineLayout layout, vk::DescriptorSet set, std::span<const SetWrite> writes,
+                     DescriptorInfo* (*fill)(const void* source, DescriptorInfo* infos),
+                     const void* source, std::span<const vk::WriteDescriptorSet> expected) {
+	const auto count = static_cast<uint32_t>(writes.size());
+	if (count > MaxSetWrites || !IsRouted(buffer) || (set && !g_record_set_writes)) [[unlikely]] {
+		return false;
+	}
+	uint32_t info_count = 0;
+	for (const auto& write: writes) {
+		info_count += write.count;
+	}
+	const size_t bytes = ArrayBytes<SetWrite>(count) + ArrayBytes<DescriptorInfo>(info_count);
+	if (!Fits(bytes)) [[unlikely]] {
+		return false;
+	}
+	Packet      packet(bytes);
+	const auto* copies = packet.Copy(writes.data(), count);
+	auto*       infos  = packet.Take<DescriptorInfo>(info_count);
+	[[maybe_unused]] const auto* end = fill(source, infos); // EXIT_IF may not evaluate its condition.
+	EXIT_IF(end != infos + info_count);
+	if (!expected.empty()) [[unlikely]] {
+		std::array<VkWriteDescriptorSet, MaxSetWrites> built;
+		ExpandWrites(static_cast<VkDescriptorSet>(set), copies, count, infos, built.data());
+		CheckBuiltWrites(built.data(), count, expected);
+	}
+	packet.Commit([native_device = static_cast<VkDevice>(device),
+	               native_buffer = static_cast<VkCommandBuffer>(buffer),
+	               native_layout = static_cast<VkPipelineLayout>(layout),
+	               native_set    = static_cast<VkDescriptorSet>(set),
+	               native_point  = static_cast<VkPipelineBindPoint>(point), count, copies,
+	               infos         = static_cast<const DescriptorInfo*>(infos)] {
+		std::array<VkWriteDescriptorSet, MaxSetWrites> built; // Only the first `count` are used.
+		ExpandWrites(native_set, copies, count, infos, built.data());
+		if (native_set == VK_NULL_HANDLE) {
+			g_real.vkCmdPushDescriptorSetKHR(native_buffer, native_point, native_layout, 0, count,
+			                                 built.data());
+			return;
+		}
+		VULKAN_HPP_DEFAULT_DISPATCHER.vkUpdateDescriptorSets(native_device, count, built.data(), 0, nullptr);
+		g_real.vkCmdBindDescriptorSets(native_buffer, native_point, native_layout, 0, 1, &native_set, 0,
+		                               nullptr);
+	});
+	g_recorder->NoteSetBuilt();
+	if (set) {
+		g_recorder->NoteSetWritten();
+	}
+	return true;
+}
+
+BuiltSets GetBuiltSets() noexcept {
+	return g_recorder != nullptr ? g_recorder->Built() : BuiltSets {};
 }
 
 void SyncQueue() {

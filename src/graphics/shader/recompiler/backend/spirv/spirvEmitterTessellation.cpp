@@ -361,6 +361,17 @@ void EmitSetTessellationAttribute(ValueEmitContext& ctx, const IR::Inst& inst) {
 			const auto floating = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpBitcast, TypeF32(state), floating, value);
 			value = floating;
+			// VGT_HOS_MIN/MAX_TESS_LEVEL. Zero, negative and NaN factors stay: they cull the patch.
+			const auto limit = [&](uint32_t index) {
+				return Unary(state, spv::OpBitcast, TypeF32(state),
+				             EmitShaderDataDwordLoad(state, state.program.bindings.clip_space_dword + index));
+			};
+			const auto raised  = EmitGlsl<GLSLstd450FMax, IR::Type::F32>(state, value, limit(0u));
+			const auto clamped = EmitGlsl<GLSLstd450FMin, IR::Type::F32>(state, raised, limit(1u));
+			value = Select(state, TypeF32(state),
+			               Binary(state, spv::OpFOrdGreaterThan, TypeBool(state), value,
+			                      ConstantF32Value(state, 0.0f)),
+			               clamped, value);
 			if (!inst.Arg(1).IsImmediate()) {
 				const auto& tess        = state.input_info.vertex->tess;
 				const bool  quad        = tess.domain == 2u;

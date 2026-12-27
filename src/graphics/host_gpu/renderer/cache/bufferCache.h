@@ -284,7 +284,9 @@ private:
 		BufferId id;
 		uint32_t version = 0; // For PeekBuffer: odd while NoteLookup writes.
 	};
-	static constexpr size_t PAGE_LOOKUPS = 4096;
+	// A frame of 5,000 draws reads 3,100 pages: 2 % of its lookups found another page in one of 4096 slots,
+	// 0.6 % do in these.
+	static constexpr size_t PAGE_LOOKUPS = 16384;
 
 	// Bytes GPU work of one scheduler tick writes, or a later tick than the write's own.
 	struct WriteBatch {
@@ -480,6 +482,11 @@ private:
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);
+	// ObtainBuffer's reads of this frame, for diagnostics: by a noted lookup, without one, and those of them
+	// whose slot another page used in this frame.
+	uint64_t                                          m_lookups_used  = 0;
+	uint64_t                                          m_lookups_done  = 0;
+	uint64_t                                          m_lookups_taken = 0;
 	uint64_t                                          m_draw_window = 0;
 	std::atomic<uint64_t>                             m_page_table_changes {1};
 	RangeSet                                          m_gpu_closes; // Of the tick, for diagnostics.

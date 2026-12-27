@@ -14,12 +14,24 @@
     Require(name, "map", LibKernel::Memory::KernelMapDirectMemory(
         &mapped, size, 0x33, 0x10, physical, 0x10000) == 0 && mapped == reinterpret_cast<void *>(base),
         "buffer lookup mapping failed");
+    // Its pages share their slots with those of the range before.
+    constexpr uint64_t colliding = base + 0x200000, twin = colliding + BufferCacheTestAccess::LookupSpan;
+    constexpr uint64_t twin_size = 0x10000;
+    int64_t twin_physical = -1;
+    void *twin_mapped = reinterpret_cast<void *>(twin);
+    Require(name, "map the twin",
+            LibKernel::Memory::KernelAllocateDirectMemory(0, LibKernel::Memory::KernelGetDirectMemorySize(), twin_size,
+                                                          0x10000, 0, &twin_physical) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&twin_mapped, twin_size, 0x33, 0x10, twin_physical, 0x10000) == 0 &&
+                twin_mapped == reinterpret_cast<void *>(twin),
+            "mapping the range that shares the slots failed");
     RenderContext context(m_runtime_context);
     context.InitializeGpu(nullptr);
     context.GetGpu().SendCommandSync([&] {
       CommandProcessor processor(context, 0);
       processor.BufferInit();
       context.MapMemory(base, size);
+      context.MapMemory(twin, twin_size);
       auto &cache = context.GetBufferCache();
       auto &textures = context.GetTextureCache();
       auto &scheduler = context.GetCommandScheduler();
@@ -90,6 +102,32 @@
                   read(joined, 0x8000).first == &cache.GetBuffer(large),
               "a read used a buffer that was joined into another");
 
+      // Two ranges in turn whose pages share a slot. A draw thread finds the one the slot lost as well, but
+      // neither once its buffer was joined into another.
+      {
+        const auto *first = read_twice(colliding, 0x8000).first;
+        const auto *second = read_twice(twin, 0x8000).first;
+        const auto first_id = cache.FindBuffer(colliding, 0x100), second_id = cache.FindBuffer(twin, 0x100);
+        const auto peeks = [&](BufferId one, BufferId other) {
+          return cache.PeekBuffer(colliding, 0x100) == one && cache.PeekBuffer(colliding + 0x4000, 0x4000) == one &&
+                 cache.PeekBuffer(twin, 0x100) == other;
+        };
+        Require(name, "shared slot", first != second && &cache.GetBuffer(first_id) == first &&
+                    &cache.GetBuffer(second_id) == second && read(colliding, 0x8000).first == first &&
+                    peeks(first_id, second_id) && read(twin, 0x8000).first == second && peeks(first_id, second_id),
+                "ranges that share a lookup's place got each other's buffer, or none");
+        write(colliding, ++value);
+        (void)read(twin, 0x8000);
+        const auto [buffer, start] = read(colliding, 0x8000);
+        Require(name, "shared slot written", word(*buffer, start) == value,
+                "a read that lost its lookup's place missed a guest write");
+        (void)read(twin, 0x8000);
+        const auto grown = cache.FindBuffer(colliding, 0x10000);
+        Require(name, "shared slot joined", grown != first_id && peeks(grown, second_id) &&
+                    !cache.PeekBuffer(colliding + 0x10000, 0x100),
+                "a buffer that is gone was found, or the other range lost its own");
+      }
+
       // Reads keep a buffer from the collector; without them it goes, and is found no more.
       constexpr uint64_t used = base + 0x40000;
       constexpr uint64_t unused = base + 0x60000;
@@ -135,10 +173,12 @@
       }
 
       context.UnmapMemory(base, size);
+      context.UnmapMemory(twin, twin_size);
       scheduler.Finish();
     });
     context.ShutdownGpu();
-    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0,
+    Require(name, "release", LibKernel::Memory::KernelCheckedReleaseDirectMemory(physical, size) == 0 &&
+                LibKernel::Memory::KernelCheckedReleaseDirectMemory(twin_physical, twin_size) == 0,
             "buffer lookup release failed");
     std::printf("[gpu]     %-32s ok\n", name);
     CheckFrontCopyStores();
@@ -245,6 +285,19 @@
       Require(name, "color clear", gained(stats.uploads_over_writes, [&] { read(3, 5); }) == 1,
               "the new keys were uploaded ahead of the commands before the clear");
 
+      // Memory mapped anew: what was recorded before keeps the old bytes, without a wait.
+      scheduler.Finish();
+      write(5, 7);
+      read(5, 6);
+      const auto unmap_tick = scheduler.CurrentTick();
+      context.UnmapMemory(slot(5), block);
+      Require(name, "unmap under a read", scheduler.CurrentTick() == unmap_tick,
+              "an unmap waited for a command that only reads its copy of the range");
+      context.MapMemory(slot(5), block);
+      write(5, 8);
+      Require(name, "mapped anew", gained(stats.uploads_after_signal, [&] { read(5, 7); }) == 1,
+              "bytes of a new mapping overtook a command that read the old one");
+
       // The full barrier before a fill or copy also serves the next writer.
       (void)scheduler.Current().Handle();
       cache.FillBuffer(0, sizeof(u32), 0, true);
@@ -252,8 +305,8 @@
               "a fill left the command buffer in the wrong state");
 
       scheduler.Finish();
-      const auto words = ReadBuffer(name, results, 6);
-      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu};
+      const auto words = ReadBuffer(name, results, 8);
+      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8};
       for (u32 i = 0; i < expected.size(); ++i) {
         Require(name, "contents", words[i] == expected[i],
                 "read " + std::to_string(i) + " gave " + std::to_string(words[i]) + " instead of " +
