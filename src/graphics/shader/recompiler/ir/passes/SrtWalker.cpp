@@ -1718,6 +1718,29 @@ uint32_t SrtWalkerLoadLength(uint64_t rip) {
 	return code[0] == 0x41u && code[1] == 0x8bu && code[2] == 0x02u ? 3 : 0;
 }
 
+uint32_t FindTableWord(const ResourcePlan& plan, uint32_t user_data, uint32_t offset) {
+	const auto is_user_data = [&](Value value, uint32_t index) {
+		const auto* inst = value.Resolve().TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::GetUserData &&
+		       RegIndex(inst->Arg(0).ScalarRegister()) == plan.user_data_base + index;
+	};
+	for (const auto& read: plan.srt_reads) {
+		const auto* inst = read.value.Resolve().TryInstruction();
+		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::LoadAddressU32 ||
+		    !IsRawRead(plan, *inst)) {
+			continue;
+		}
+		const auto* handle = inst->Arg(0).Resolve().TryInstruction();
+		const auto  index  = inst->Arg(1).Resolve();
+		if (handle != nullptr && index.IsImmediate() && index.GetType() == Type::U32 &&
+		    index.U32() + plan.memory_info[inst->Flags<MemoryFlags>().index].offset == offset &&
+		    is_user_data(handle->Arg(0), user_data) && is_user_data(handle->Arg(1), user_data + 1)) {
+			return read.flat_offset;
+		}
+	}
+	return UINT32_MAX;
+}
+
 uint64_t LastWalkedShader() {
 	return t_last_shader;
 }

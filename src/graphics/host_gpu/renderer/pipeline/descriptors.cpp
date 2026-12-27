@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
+#include "common/particleCounts.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -30,6 +31,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
@@ -1750,6 +1752,44 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	}
 }
 
+// Replaces the particle count that the game has, see ParticleCounts, by the GPU's own among the
+// flattened words at stream_offset. All shaders of the game that step or spawn particles read it
+// through their first two user data dwords.
+static void CopyParticleCount(BufferCache& cache, const ShaderStageRuntime& runtime,
+                              uint64_t stream_offset) {
+	const auto& snapshot = *runtime.resources;
+	if (runtime.module->info.stage != ShaderType::Compute || runtime.plan == nullptr ||
+	    snapshot.user_data.size() < 2) {
+		return;
+	}
+	auto* table = ParticleCounts::g_table.load(std::memory_order_relaxed);
+	auto* slot  = table->Find(uint64_t {snapshot.user_data[1]} << 32u | snapshot.user_data[0]);
+	ParticleCounts::Handover handed;
+	if (slot == nullptr || !slot->Read(handed)) [[likely]] {
+		return;
+	}
+	auto&      stats = ParticleCounts::g_stats;
+	const auto index = ShaderRecompiler::IR::FindTableWord(*runtime.plan, 0, ParticleCounts::CountOffset);
+	if (index >= snapshot.flattened_srt.size()) {
+		ParticleCounts::Add(stats.no_word);
+		return;
+	}
+	const auto alive = handed.record + ParticleCounts::AliveOffset;
+	// Without a buffer there, making one could replace those bound already.
+	if (snapshot.flattened_srt[index] != handed.count || !cache.OwnerOf(alive)) [[unlikely]] {
+		ParticleCounts::Add(stats.other_value);
+		return;
+	}
+	ParticleCounts::Add(stats.copied);
+	if (ParticleCounts::g_mode == ParticleCounts::Mode::On) [[likely]] {
+		const std::pair<uint32_t, uint64_t> word {index, alive};
+		cache.CopyWordsToStream({&word, 1}, stream_offset);
+	}
+	if (std::exchange(slot->copied, handed.version) != handed.version) {
+		cache.ReadParticleCount(alive, *slot, handed);
+	}
+}
+
 void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
 	const auto& program  = prepared.runtime->module->info;
@@ -1824,6 +1864,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.flattened_srt = NativeUpload(m_context, snapshot.flattened_srt);
 		m_context.GetBufferCache().CopyWordsToStream(snapshot.gpu_srt_words,
 		                                             prepared.flattened_srt.offset);
+		if (ParticleCounts::Enabled()) [[unlikely]] {
+			CopyParticleCount(m_context.GetBufferCache(), *prepared.runtime,
+			                  prepared.flattened_srt.offset);
+		}
 		// The shader declares whole vec4s; the upload is aligned to 256 bytes, so they are in it.
 		prepared.flattened_srt_uniform       = prepared.flattened_srt;
 		prepared.flattened_srt_uniform.range = std::min<vk::DeviceSize>(

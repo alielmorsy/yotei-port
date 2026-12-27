@@ -6,6 +6,7 @@
 #include "common/emitterCount.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
+#include "common/particleCounts.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -808,11 +809,18 @@ void RenderContext::RunGarbageCollector() {
 	if (EmitterCount::Enabled()) [[unlikely]] {
 		EmitterCount::EndFrame();
 	}
+	if (ParticleCounts::Enabled()) [[unlikely]] {
+		m_buffer_cache.PublishParticleCounts();
+		ParticleCounts::EndFrame();
+	}
 	if (PerfDiag::g_enabled && PerfDiag::TakePrintInterval(diag_sec)) {
 		FILE* const out = stderr;
 		m_page_manager.PrintLateCloses(out, PerfDiag::GetStats().gc_calls.load());
 		if (EmitterCount::Enabled()) [[unlikely]] {
 			EmitterCount::Print(out);
+		}
+		if (ParticleCounts::Enabled()) [[unlikely]] {
+			ParticleCounts::Print(out);
 		}
 		if (m_draw_runs) m_draw_runs->CollectCounts();
 		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);

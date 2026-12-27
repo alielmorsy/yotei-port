@@ -116,6 +116,9 @@ bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);
+// The flattened word of the dword at offset in the table that the user data dwords user_data and
+// user_data + 1 point to, or UINT32_MAX if the shader does not read it.
+[[nodiscard]] uint32_t FindTableWord(const ResourcePlan& plan, uint32_t user_data, uint32_t offset);
 // Leaves the running walker's load of address at rip to the GPU, and returns true, if nothing on
 // the host uses its value or conditions only test it for zero against values the host cannot know.
 // The load must then complete with a nonzero value, for which the walk follows both successors.

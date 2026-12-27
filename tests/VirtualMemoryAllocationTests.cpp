@@ -10,6 +10,7 @@
 #include "loader/cpuOnlyLoads.h"
 #include "loader/elf.h"
 #include "loader/guestInstructionPatcher.h"
+#include "loader/particleCountHook.h"
 #include "loader/runtimeLinker.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
@@ -6958,6 +6959,112 @@ void TestSkinMatrixWrites() {
 	VirtualFree(closed, 0, MEM_RELEASE);
 	std::printf("[host]    %-48s ok\n", test);
 }
+
+bool     g_count_closed  = true;
+uint32_t g_record_stores = 0;
+
+// Only the known code of the known version is replaced. Then the game gets the bound for a closed page
+// and the count for an open one, and the record is what its own stores made of it, stored at once.
+void TestParticleCountHook() {
+	const char* test = "ParticleCountHook";
+	using Hook       = Loader::ParticleCountHook;
+	using ParticleCounts::At;
+	constexpr uint64_t size   = 0x6fc9000;
+	auto*              memory = static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE, PAGE_NOACCESS));
+	const auto         commit = [&](uint64_t offset, uint64_t bytes) {
+        return VirtualAlloc(memory + offset, bytes, MEM_COMMIT, PAGE_EXECUTE_READWRITE) != nullptr;
+	};
+	Check(test,
+	      memory != nullptr && commit(0x11da000, 0x7000) && commit(0x6aac000, 0x1000) &&
+	          commit(0x6fc8000, 0x1000),
+	      "failed to allocate the fixture");
+	std::ranges::copy(Hook::Read, memory + Hook::ReadOffset);
+	std::ranges::copy(Hook::SetUp, memory + Hook::SetUpOffset);
+
+	const auto finds = [&](const char* title, const char* version, uint64_t bytes) {
+		return Hook::Matches(title, version, memory, bytes);
+	};
+	Check(test, finds("PPSA26344", "01.512.000", size), "the known version");
+	Check(test, !finds("PPSA26344", "01.511.000", size), "another version");
+	Check(test, !finds("PPSA00001", "01.512.000", size), "another game");
+	Check(test, !finds("PPSA26344", "01.512.000", Hook::HighOffset), "a program that ends too early");
+	for (const uint64_t changed: {Hook::ReadOffset, Hook::ReadOffset + Hook::Read.size() - 1,
+	                              Hook::SetUpOffset, Hook::SetUpOffset + Hook::SetUp.size() - 1}) {
+		memory[changed] ^= 1;
+		Check(test, !finds("PPSA26344", "01.512.000", size), "changed code");
+		memory[changed] ^= 1;
+	}
+
+	// uint32_t(emitter) around the load, uint32_t(emitter, table) around the stores.
+	// push rbx; push r15; sub rsp, 8; mov rbx, rdi
+	const std::array<uint8_t, 10> read_begin {0x53, 0x41, 0x57, 0x48, 0x83, 0xec, 0x08, 0x48, 0x89, 0xfb};
+	// mov eax, r15d; add rsp, 8; pop r15; pop rbx; ret
+	const std::array<uint8_t, 11> read_end {0x44, 0x89, 0xf8, 0x48, 0x83, 0xc4, 0x08, 0x41, 0x5f, 0x5b, 0xc3};
+	// push rbx; push r14; sub rsp, 8; mov rbx, rdi; mov r14d, esi
+	const std::array<uint8_t, 13> set_up_begin {0x53, 0x41, 0x56, 0x48, 0x83, 0xec, 0x08,
+	                                            0x48, 0x89, 0xfb, 0x41, 0x89, 0xf6};
+	// add rsp, 8; pop r14; pop rbx; ret
+	const std::array<uint8_t, 8> set_up_end {0x48, 0x83, 0xc4, 0x08, 0x41, 0x5e, 0x5b, 0xc3};
+	auto* read_code   = memory + Hook::ReadOffset - read_begin.size();
+	auto* set_up_code = memory + Hook::SetUpOffset - set_up_begin.size();
+	std::ranges::copy(read_begin, read_code);
+	std::ranges::copy(read_end, memory + Hook::ReadOffset + Hook::Read.size());
+	std::ranges::copy(set_up_begin, set_up_code);
+	std::ranges::copy(set_up_end, memory + Hook::SetUpEnd);
+	const auto read   = reinterpret_cast<uint32_t(KYTY_SYSV_ABI*)(uint64_t)>(read_code);
+	const auto set_up = reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, uint32_t)>(set_up_code);
+
+	std::array<uint64_t, 0x1b0 / 8> emitter {};
+	std::array<uint64_t, 0x228 / 8> definition {};
+	std::array<uint64_t, 0xe8 / 8>  constants {};
+	std::array<uint64_t, 8>         expected {}, record {};
+	const auto set = [](auto& target, size_t offset, auto value) {
+		std::memcpy(reinterpret_cast<uint8_t*>(target.data()) + offset, &value, sizeof(value));
+	};
+	const auto address = [](const auto& target) { return reinterpret_cast<uint64_t>(target.data()); };
+	set(emitter, 0x30, address(definition));
+	set(emitter, 0x118, address(constants));
+	set(definition, 0xb8, uint32_t {1});
+	set(definition, 0x220, uint32_t {1});
+	auto* first = reinterpret_cast<uint32_t*>(memory + Hook::FirstOffset);
+	for (uint32_t i = 0; i < 3; ++i) {
+		reinterpret_cast<uint32_t*>(memory + Hook::LowOffset)[i]  = 100 + i;
+		reinterpret_cast<uint32_t*>(memory + Hook::HighOffset)[i] = 200 + i;
+	}
+
+	// The game's own stores.
+	*first = 1000;
+	expected.fill(UINT64_MAX);
+	set(emitter, 0x120, address(expected));
+	set_up(address(emitter), 30);
+	Check(test, *first == 1030 && At<uint32_t>(address(expected) + 0x30) == 30, "the game's own code");
+
+	ParticleCounts::Start(ParticleCounts::Mode::On);
+	Hook::Install(memory, {[](uint64_t) { return g_count_closed; },
+	                       [](uint64_t vaddr, const void* data, size_t bytes) {
+		                       g_record_stores++;
+		                       std::memcpy(reinterpret_cast<void*>(vaddr), data, bytes);
+	                       }});
+	(void)FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
+
+	*first = 1000;
+	record.fill(UINT64_MAX);
+	set(emitter, 0x120, address(record));
+	set_up(address(emitter), 30);
+	Check(test, record == expected && *first == 1030 && g_record_stores == 1, "one store of the record");
+
+	set(constants, 0x2c, uint32_t {40});
+	set(record, 4, uint32_t {25});
+	Check(test, read(address(emitter)) == 40 && At<uint32_t>(address(constants) + 0x30) == 40,
+	      "the bound of a closed page");
+	g_count_closed = false;
+	Check(test, read(address(emitter)) == 25 && At<uint32_t>(address(constants) + 0x30) == 25,
+	      "the count of an open page");
+	g_count_closed = true;
+	ParticleCounts::Start(ParticleCounts::Mode::Off);
+	VirtualFree(memory, 0, MEM_RELEASE);
+	std::printf("[host]    %-48s ok\n", test);
+}
 #endif
 
 void TestCpuExtensionPatches() {
@@ -7700,6 +7807,7 @@ int main(int argc, char** argv) {
 		RunTest(TestLoopEmulation);
 		RunTest(TestCpuOnlyLoads);
 		RunTest(TestSkinMatrixWrites);
+		RunTest(TestParticleCountHook);
 		return g_failed_tests == 0 ? 0 : 1;
 	}
 #endif
@@ -7728,6 +7836,7 @@ int main(int argc, char** argv) {
 	RunTest(TestLoopEmulation);
 	RunTest(TestCpuOnlyLoads);
 	RunTest(TestSkinMatrixWrites);
+	RunTest(TestParticleCountHook);
 #endif
 	RunTest(TestPackedReciprocalSquareRoot);
 	RunTest(TestPackedBitFieldExtract);

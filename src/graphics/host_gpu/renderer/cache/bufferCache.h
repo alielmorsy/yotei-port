@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/common.h"
 #include "common/lruCache.h"
+#include "common/particleCounts.h"
 #include "common/slotVector.h"
 #include "graphics/host_gpu/gpuRanges.h"
 #include "graphics/host_gpu/hostStores.h"
@@ -180,8 +181,14 @@ public:
 	// recorded already must not see these bytes, so their uploads stay in place in this submission.
 	void NoteUploadInPlace(uint64_t vaddr, uint64_t size);
 	// Copies guest dwords, as {destination index, guest address}, into the stream ring at offset
-	// for the draw being prepared.
-	void CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words, uint64_t offset);
+	// for the draw being prepared, or into another buffer.
+	void CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words, uint64_t offset,
+	                       vk::Buffer destination = nullptr);
+	// Copies the count of a particle emitter that was handed over, for its slot.
+	void ReadParticleCount(uint64_t vaddr, ParticleCounts::Slot& slot,
+	                       const ParticleCounts::Handover& handed);
+	// At the end of a frame: gives the slots those counts once the GPU has copied them.
+	void PublishParticleCounts();
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
 	                bool src_gds);
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
@@ -504,6 +511,15 @@ private:
 	uint64_t m_max_address_read_bytes = 256ull * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
 	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
+	struct ParticleCount {
+		ParticleCounts::Slot*    slot = nullptr;
+		ParticleCounts::Handover handed;
+		uint32_t                 place = 0; // In m_particle_counts.
+	};
+	static constexpr uint32_t  PARTICLE_COUNTS = 65536; // Those of a hundred frames.
+	std::unique_ptr<Buffer>    m_particle_counts;       // Made for the first of them.
+	uint32_t                   m_next_particle_count = 0;
+	std::vector<ParticleCount> m_new_particle_counts; // Not yet published.
 };
 
 } // namespace Libs::Graphics

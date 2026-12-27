@@ -33096,6 +33096,7 @@ public:
 #include "GuestInputGpuTests.inc"
 #include "OptHeapTests.inc"
 #include "HugeTextureGpuTests.inc"
+#include "ParticleCountGpuTests.inc"
 #include "OptBufferTests.inc"
 
 private:
@@ -69937,6 +69938,11 @@ int main(int argc, char **argv) {
     vulkan.CheckHugeTextureLayer();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--particle-counts-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckParticleCounts();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--descriptor-heap-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDescriptorHeapLargeSet();
@@ -70764,6 +70770,7 @@ int main(int argc, char **argv) {
   vulkan.CheckResidentImageHeap();
   vulkan.CheckImageHeapChanges();
   vulkan.CheckHugeTextureLayer();
+  vulkan.CheckParticleCounts();
   CheckDynamicSampleOffsets(vulkan, 32u);
   CheckDynamicSampleOffsets(vulkan, 64u);
   CheckFiniteFirstLaneImageChoice(vulkan);

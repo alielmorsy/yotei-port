@@ -2015,7 +2015,7 @@ bool BufferCache::CopiesWordsFirst(std::span<const std::pair<uint32_t, uint64_t>
 }
 
 void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words,
-                                    uint64_t offset) {
+                                    uint64_t offset, vk::Buffer destination) {
 	if (words.empty()) [[unlikely]] {
 		return;
 	}
@@ -2066,7 +2066,7 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 			                       nullptr);
 		}
 	}
-	const auto dst  = m_stream_buffer.Handle();
+	const auto dst  = destination != nullptr ? destination : m_stream_buffer.Handle();
 	const auto copy = [&](vk::Buffer source, std::span<const vk::BufferCopy> parts) {
 		if (first) [[likely]] {
 			m_scheduler.CopyFirst(source, dst, parts, std::exchange(ordered, false));
@@ -2130,6 +2130,44 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
 	                       vk::PipelineStageFlagBits::eAllCommands, {}, 1, &after, 0, nullptr, 0,
 	                       nullptr);
+}
+
+void BufferCache::ReadParticleCount(uint64_t vaddr, ParticleCounts::Slot& slot,
+                                    const ParticleCounts::Handover& handed) {
+	if (m_particle_counts == nullptr) [[unlikely]] {
+		m_particle_counts = std::make_unique<Buffer>(m_graphics, m_scheduler, MemoryUsage::Download, 0,
+		                                             vk::BufferUsageFlagBits::eTransferDst,
+		                                             PARTICLE_COUNTS * sizeof(uint32_t));
+	}
+	const auto                          place = m_next_particle_count++ % PARTICLE_COUNTS;
+	const std::pair<uint32_t, uint64_t> word {place, vaddr};
+	CopyWordsToStream({&word, 1}, 0, m_particle_counts->Handle());
+	m_new_particle_counts.push_back({&slot, handed, place});
+}
+
+void BufferCache::PublishParticleCounts() {
+	if (m_new_particle_counts.empty()) {
+		return;
+	}
+	if (m_graphics.async_compute) [[unlikely]] {
+		m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Copy);
+	}
+	auto& command = m_scheduler.Current();
+	command.EndRendering();
+	const vk::MemoryBarrier copied {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+	                                .dstAccessMask = vk::AccessFlagBits::eHostRead};
+	command.Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+	                                 vk::PipelineStageFlagBits::eHost, {}, 1, &copied, 0, nullptr, 0,
+	                                 nullptr);
+	m_scheduler.DeferPriorityOperation(
+	    [buffer = m_particle_counts.get(), counts = std::exchange(m_new_particle_counts, {})] {
+		    buffer->Invalidate(0, buffer->Size());
+		    for (const auto& count: counts) {
+			    uint32_t alive = 0;
+			    std::memcpy(&alive, buffer->Mapped().data() + count.place * sizeof(alive), sizeof(alive));
+			    ParticleCounts::NoteCopy(*count.slot, count.handed, alive);
+		    }
+	    });
 }
 
 void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,

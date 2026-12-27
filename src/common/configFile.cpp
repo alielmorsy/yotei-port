@@ -54,6 +54,7 @@ constexpr Key KEYS[] = {
     {"graphics.tessellation", Kind::Flag, "--tessellation"},
     {"graphics.occlusionQueries", Kind::Flag, "--occlusion-queries"},
     {"graphics.relaxedShaderFloat", Kind::Flag, "--relaxed-shader-float"},
+    {"graphics.lastParticleCount", Kind::Flag, "KYTY_LAST_PARTICLE_COUNT"},
     {"shaders.cache", Kind::Flag, "--shader-cache"},
     {"shaders.list", Kind::Flag, "--shader-list"},
     {"shaders.background", Kind::Flag, "KYTY_BACKGROUND_SHADERS"},

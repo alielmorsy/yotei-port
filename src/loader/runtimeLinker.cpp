@@ -26,6 +26,7 @@
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
+#include "loader/particleCountHook.h"
 #include "loader/skinMatrixWrites.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
@@ -705,6 +706,18 @@ static void WriteSkinMatrices(void* out, const void* data, size_t size) {
 			             size);
 		}
 	}
+}
+
+static bool IsClosedToReads(uint64_t vaddr) {
+	return Libs::LibKernel::Memory::PageWatchState(vaddr, sizeof(uint32_t)) ==
+	       Libs::LibKernel::Memory::WatchKind::Access;
+}
+
+static void StoreParticleRecord(uint64_t vaddr, const void* data, size_t size) {
+	const auto done = Libs::LibKernel::Memory::TryStoreGuest(
+	    vaddr, data, size, Libs::LibKernel::Memory::GuestWriteSource::Libc);
+	std::memcpy(reinterpret_cast<uint8_t*>(vaddr) + done, static_cast<const uint8_t*>(data) + done,
+	            size - done);
 }
 
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
@@ -1490,6 +1503,28 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			    : emitter_loads == CpuOnlyLoads::Mode::All
 			        ? "Game: reads its emitter table sizes and first slots without a wait.\n"
 			        : "Game: reads its emitter table sizes without a wait.\n");
+		}
+	}
+	// After the loads above, which look for code that this replaces.
+	if (const auto mode = ParticleCounts::ParseMode(std::getenv("KYTY_LAST_PARTICLE_COUNT"));
+	    mode != ParticleCounts::Mode::Off && !m_programs.empty()) {
+		const auto* game   = m_programs.front();
+		auto*       memory = reinterpret_cast<uint8_t*>(game->base_vaddr);
+		std::string title_id, version;
+		if (SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+		    SystemContentParamSfoGetString("APP_VER", &version) &&
+		    ParticleCountHook::Matches(title_id, version, memory, game->mapped_size)) {
+			ParticleCounts::Start(mode);
+			ParticleCountHook::Install(memory, {IsClosedToReads, StoreParticleRecord});
+			(void)Common::VirtualMemory::FlushInstructionCache(
+			    game->base_vaddr + ParticleCountHook::ReadOffset, ParticleCountHook::Read.size());
+			(void)Common::VirtualMemory::FlushInstructionCache(
+			    game->base_vaddr + ParticleCountHook::SetUpOffset, ParticleCountHook::SetUp.size());
+			Log::WriteToConsoleAndLog(mode == ParticleCounts::Mode::Check
+			                              ? "Game: compares its particle counts with earlier ones.\n"
+			                              : "Game: gets earlier particle counts without a wait.\n");
+		} else {
+			Log::WriteToConsoleAndLog("KYTY_LAST_PARTICLE_COUNT: no effect, not the known game.\n");
 		}
 	}
 	if (std::string title_id, version;

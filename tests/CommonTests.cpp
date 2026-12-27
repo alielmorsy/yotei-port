@@ -8,20 +8,26 @@
 #include "common/logging/log.h"
 #include "common/longFrames.h"
 #include "common/mappedOutput.h"
+#include "common/particleCounts.h"
 #include "common/platform/sysDbg.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iterator>
+#include <random>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -590,6 +596,238 @@ TEST(LongFrames, OnlyTheOutermostPartOfAWatchedThreadCounts) {
 	EXPECT_EQ(track.current.load(), 0u);
 	EXPECT_NE(of(Part::Save), 0u);
 	EXPECT_EQ(of(Part::Files), 0u);
+}
+
+// An emitter as the game lays it out, with its GPU. Read is the game's load of the count, Step what it
+// does next. The counts the GPU copies arrive `lag` steps later.
+class Emitter {
+public:
+	explicit Emitter(uint32_t lag): m_lag(lag) {
+		Set<uint64_t>(memory, 0x30, Address(definition));
+		Set<uint64_t>(memory, 0x38, Address(m_effect));
+		Set<uint8_t>(memory, 0x90, 1);
+		Set<uint64_t>(memory, 0xb8, UINT64_MAX);
+		Set<uint64_t>(memory, 0x118, Address(m_constants));
+		Set<uint64_t>(m_effect, 0x60, Address(memory));
+		Set<uint64_t>(definition, 0x18, 77);
+		Set<uint32_t>(definition, 0xb8, 1);
+		Set<uint32_t>(definition, 0x220, 1);
+	}
+	template <typename T, size_t N>
+	static void Set(std::array<uint64_t, N>& target, size_t offset, T value) {
+		std::memcpy(reinterpret_cast<uint8_t*>(target.data()) + offset, &value, sizeof(value));
+	}
+	template <size_t N>
+	static uint64_t Address(const std::array<uint64_t, N>& target) {
+		return reinterpret_cast<uint64_t>(target.data());
+	}
+
+	// Without a record the game takes 0 itself.
+	uint32_t Read(bool closed = true) {
+		given = 0;
+		if (m_record != 0) {
+			Set<uint32_t>(m_records[m_area], 4, alive);
+			given = ParticleCounts::Take(Address(memory), [&](uint64_t vaddr) {
+				EXPECT_EQ(vaddr, m_record + 4);
+				return closed;
+			});
+		}
+		Set<uint32_t>(m_constants, 0x30, given);
+		return given;
+	}
+	// `dead` of the old and new particles end in it.
+	void Step(uint32_t spawned, uint32_t dead, bool dispatched = true) {
+		EXPECT_LE(alive, given);
+		const auto capacity = given + spawned;
+		Set<uint32_t>(m_constants, 0x2c, capacity);
+		auto* slot = ParticleCounts::g_table.load()->Find(Address(m_constants));
+		Copy  copy;
+		if (dispatched && slot != nullptr && slot->Read(copy.handed) && copy.handed.count == given) {
+			EXPECT_EQ(copy.handed.record, m_record);
+			copy.count = alive;
+		} else {
+			copy = {};
+		}
+		m_copies.push_back(copy);
+		if (m_copies.size() > m_lag) {
+			const auto landed = m_copies.front();
+			m_copies.pop_front();
+			if (landed.handed.record != 0) {
+				ParticleCounts::NoteCopy(*slot, landed.handed, landed.count);
+			}
+		}
+		alive += spawned;
+		alive -= std::min(dead, alive);
+		m_area ^= 1u;
+		SetRecord(capacity != 0 ? Address(m_records[m_area]) : 0);
+	}
+	// The game ends it and makes another one in the same memory. Copies stay on their way.
+	void Replace() {
+		m_constants.fill(0);
+		alive = given = 0;
+		SetRecord(0);
+	}
+
+	std::array<uint64_t, 0x1b0 / 8> memory {};
+	std::array<uint64_t, 0x228 / 8> definition {};
+	uint32_t                        alive = 0, given = 0;
+
+private:
+	struct Copy {
+		ParticleCounts::Handover handed;
+		uint32_t                 count = 0;
+	};
+
+	void SetRecord(uint64_t record) {
+		m_record = record;
+		Set<uint64_t>(memory, 0x120, record);
+	}
+
+	std::array<uint64_t, 0x68 / 8>         m_effect {};
+	std::array<uint64_t, 0xe8 / 8>         m_constants {};
+	std::array<std::array<uint64_t, 8>, 2> m_records {};
+	std::deque<Copy>                       m_copies;
+	uint32_t                               m_lag;
+	uint32_t                               m_area   = 0;
+	uint64_t                               m_record = 0;
+};
+
+class ParticleCountsTest: public testing::Test {
+protected:
+	void SetUp() override {
+		ParticleCounts::Start(ParticleCounts::Mode::On);
+		(void)AllWaits();
+	}
+	void TearDown() override { ParticleCounts::Start(ParticleCounts::Mode::Off); }
+
+	// How often an emitter waited since the last call.
+	static uint64_t Waits(ParticleCounts::Reason reason) {
+		return ParticleCounts::g_stats.waits[reason].exchange(0);
+	}
+	static uint64_t AllWaits() {
+		uint64_t all = 0;
+		for (auto& waits: ParticleCounts::g_stats.waits) {
+			all += waits.exchange(0);
+		}
+		return all;
+	}
+};
+
+TEST_F(ParticleCountsTest, BoundsHoldAndFollowTheEmitter) {
+	const auto too_low = ParticleCounts::g_stats.too_low.load();
+	for (const uint32_t lag: {0u, 1u, 3u}) {
+		std::mt19937 random(lag);
+		Emitter      emitter(lag);
+		for (uint32_t frame = 0; frame < 2000; ++frame) {
+			(void)emitter.Read();
+			// Too high only by those that ended since the count it is based on.
+			ASSERT_GE(emitter.given, emitter.alive) << frame;
+			ASSERT_LE(emitter.given, emitter.alive + (lag + 1) * 50) << frame;
+			if (frame % 200 == 199) {
+				ASSERT_EQ(emitter.given, 0u) << "an emitter without particles goes on";
+			}
+			const bool     spawns  = frame % 200 < 100;
+			const uint32_t spawned = spawns ? random() % 20 : 0;
+			const uint32_t dead    = spawns ? random() % 20 : 50;
+			emitter.Step(spawned, dead);
+		}
+	}
+	EXPECT_EQ(AllWaits(), 0u);
+	EXPECT_EQ(ParticleCounts::g_stats.too_low.load(), too_low);
+}
+
+TEST_F(ParticleCountsTest, FirstStepsAreBoundByWhatWasSpawned) {
+	Emitter emitter(3);
+	EXPECT_EQ(emitter.Read(), 0u);
+	emitter.Step(10, 4);
+	EXPECT_EQ(emitter.Read(), 10u); // 6 are alive.
+	emitter.Step(5, 0);
+	EXPECT_EQ(emitter.Read(), 15u); // 11 are alive.
+	EXPECT_EQ(emitter.Read(false), 11u) << "an open page has the real count";
+	emitter.Step(1, 0);
+	EXPECT_EQ(emitter.Read(), 12u);
+	EXPECT_EQ(AllWaits(), 0u);
+}
+
+TEST_F(ParticleCountsTest, AnotherEmitterAtTheSameAddressStartsAnew) {
+	Emitter emitter(2);
+	for (uint32_t i = 0; i < 20; ++i) {
+		(void)emitter.Read();
+		emitter.Step(50, 0);
+	}
+	emitter.Replace();
+	(void)emitter.Read();
+	emitter.Step(3, 1);
+	for (uint32_t i = 0; i < 6; ++i) {
+		EXPECT_EQ(emitter.Read(), i < 3 ? 3u : 2u) << i;
+		emitter.Step(0, 0);
+	}
+}
+
+TEST_F(ParticleCountsTest, WaitsWhereABoundWillNotDo) {
+	using namespace ParticleCounts;
+	const auto expect = [](Reason reason, auto&& change) {
+		Emitter emitter(0);
+		(void)emitter.Read();
+		emitter.Step(10, 4);
+		change(emitter);
+		EXPECT_EQ(emitter.Read(), reason == ReasonCount ? 10u : 6u) << reason;
+		if (reason != ReasonCount) {
+			EXPECT_EQ(Waits(reason), 1u) << ReasonNames[reason];
+		}
+		EXPECT_EQ(AllWaits(), 0u) << reason;
+	};
+	expect(ReasonCount, [](Emitter&) {});
+	expect(ReasonCount, [](Emitter& e) { Emitter::Set<uint32_t>(e.definition, 0xbc, 11); });
+	expect(Maximum, [](Emitter& e) { Emitter::Set<uint32_t>(e.definition, 0xbc, 10); });
+	expect(ReasonCount, [](Emitter& e) { Emitter::Set<uint32_t>(e.definition, 0x168, 4); });
+	expect(KeepAlive, [](Emitter& e) {
+		Emitter::Set<uint32_t>(e.definition, 0x168, 4);
+		Emitter::Set<uint8_t>(e.memory, 0x90, 0);
+	});
+	expect(List1c, [](Emitter& e) { Emitter::Set<uint32_t>(e.definition, 0xb8, 0); });
+	expect(List20, [](Emitter& e) { Emitter::Set<uint32_t>(e.definition, 0x220, 0); });
+	expect(ReasonCount, [](Emitter& e) { Emitter::Set<uint32_t>(e.definition, 0x80, 1); });
+	expect(BoxCentre, [](Emitter& e) {
+		Emitter::Set<uint32_t>(e.definition, 0x80, 1);
+		Emitter::Set<uint64_t>(e.memory, 0xb8, 5);
+	});
+	Emitter child(0);
+	Emitter::Set<uint32_t>(child.definition, 0x168, 1);
+	const auto beside = [&](Emitter& e) {
+		Emitter::Set<uint64_t>(e.memory, 0xf8, Emitter::Address(child.memory));
+	};
+	expect(ReasonCount, beside);
+	Emitter::Set<uint64_t>(child.definition, 0x170, 77);
+	expect(Children, beside);
+}
+
+TEST_F(ParticleCountsTest, WithoutCountsFromTheGpuItWaitsNowAndThen) {
+	Emitter emitter(0);
+	(void)emitter.Read();
+	for (uint32_t i = 0; i < 90; ++i) {
+		emitter.Step(1, 1, false);
+		EXPECT_LE(emitter.Read(), ParticleCounts::Ledger::MaxAge + 0u);
+	}
+	EXPECT_EQ(Waits(ParticleCounts::Overdue), 10u);
+}
+
+TEST_F(ParticleCountsTest, CheckModeGivesTheRealCount) {
+	auto& stats = ParticleCounts::g_stats;
+	ParticleCounts::Start(ParticleCounts::Mode::Check);
+	const auto too_low = stats.too_low.load(), wrong = stats.card_wrong.load();
+	stats.compared = 0;
+	stats.higher   = 0;
+	Emitter emitter(2);
+	for (uint32_t i = 0; i < 100; ++i) {
+		(void)emitter.Read();
+		EXPECT_EQ(emitter.given, emitter.alive);
+		emitter.Step(4, i % 5);
+	}
+	EXPECT_EQ(stats.compared.load(), 99u);
+	EXPECT_GT(stats.higher.load(), 0u);
+	EXPECT_EQ(stats.too_low.load(), too_low);
+	EXPECT_EQ(stats.card_wrong.load(), wrong);
 }
 
 } // namespace
