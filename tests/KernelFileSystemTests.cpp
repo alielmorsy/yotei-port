@@ -219,9 +219,6 @@ void QueueMutexWaiter(const SignalExports &signals, MutexWaiter &waiter) {
 
 void TestMutexHandoff() {
   using namespace Libs::LibKernel;
-  Common::Singleton<Loader::RuntimeLinker>::Instance();
-  Initialize();
-  PthreadInitSelfForMainThread();
   const auto signals = ResolveSignalExports();
   Check(signals.install(30, reinterpret_cast<void *>(ParkMutexWaiter)) == OK,
         "install mutex test signal");
@@ -3303,11 +3300,17 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  Common::Singleton<Loader::RuntimeLinker>::Instance();
+  Libs::LibKernel::Initialize();
+  Libs::LibKernel::PthreadInitSelfForMainThread();
+#if defined(__linux__)
+  // They find sleeping threads through /proc.
   TestMutexHandoff();
-  TestStaticRwlockDestroy();
   TestSignalWaitsForRunningHandler();
   TestSelfRaiseHoldsOtherRaises();
   TestThreadCreatedInHandlerTakesSignals();
+#endif
+  TestStaticRwlockDestroy();
   TestExitedThreadLifetime();
   if (argc == 2 && std::string_view(argv[1]) == "--mutex-only") {
     subsystems.Destroy();
