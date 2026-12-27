@@ -191,6 +191,8 @@ public:
 	// Before a draw or dispatch: submits the recorded work once enough of it waits on an idle GPU,
 	// so that a later readback does not find all of it still ahead.
 	void           CountWork();
+	// How often it was called: the same count again tells that no draw or dispatch was begun in between.
+	[[nodiscard]] uint64_t WorkCount() const noexcept { return m_work_count; }
 	// The current tick, or for a render pass that CountWork cut the one it began in. Nothing but the cut
 	// lies between, so what holds within a tick holds on in the next.
 	[[nodiscard]] uint64_t DrawTick() const noexcept {
@@ -443,6 +445,7 @@ private:
 	uint64_t                             m_work_tick       = 0; // Tick m_work counts for.
 	uint32_t                             m_work            = 0; // Draws and dispatches.
 	uint32_t                             m_work_check      = 0; // Of them before the next check.
+	uint64_t                             m_work_count      = 0; // Of them since the start.
 	uint64_t                             m_cut_from = 0, m_cut_tick = 0; // See DrawTick.
 	uint64_t                             m_idle_from = 0, m_idle_tick = 0; // See BdaTick.
 	SubmitTrial                          m_trial;

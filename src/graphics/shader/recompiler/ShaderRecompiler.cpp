@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ShaderCalls.h"
 #include "graphics/shader/recompiler/Tessellation.h"
+#include "graphics/shader/recompiler/WholeHull.h"
 
 #include "common/assert.h"
 #include "common/logging/log.h"
@@ -489,6 +490,8 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 	ShaderSource source;
 	if (!options.back_code.empty()) {
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);
+	} else if (IsWholeHullProgram(code, options.stage)) {
+		source.decoded = DecodeHullPart(code, options.stage, options.wave_size);
 	} else if (options.stage == ShaderType::Local) {
 		source.decoded = Decoder::DecodeFrontProgram(code);
 		auto& handoff = source.decoded.instructions.back();

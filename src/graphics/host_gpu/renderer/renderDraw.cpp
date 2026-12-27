@@ -34,6 +34,7 @@
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <array>
@@ -45,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/printf.h>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -262,11 +264,12 @@ void ShadowProbes::NoteTessDraw(const CommandBuffer& buffer, uint32_t vertex_cou
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "TESS_SHADER: ls=0x{:016x} hs=0x{:016x} tes=0x{:016x} ps=0x{:016x} "
 		    "cp={}->{} domain={} part={} topo={} ls_stride={} hs_stride={} patch_size={} "
-		    "hos=[{:g},{:g}] target={}\n",
+		    "hos=[{:g},{:g}] target={}{}\n",
 		    ls_hash, hs_hash, tes_hash, ps_hash, tess.input_control_points,
 		    tess.output_control_points, tess.domain, tess.partitioning, tess.output_topology,
 		    tess.ls_stride, tess.hs_stride, tess.patch_size, hw.GetHosMinTessLevel(),
-		    hw.GetHosMaxTessLevel(), target_kind));
+		    hw.GetHosMaxTessLevel(), target_kind,
+		    g_guest_markers ? fmt::format(" marker=\"{}\"", GuestMarkers::Current()) : std::string {}));
 	}
 }
 
@@ -2073,6 +2076,14 @@ static std::optional<DrawEmitInfo> ResolveDrawEmit(const HW::UserConfig&   ucfg,
 	return DrawEmitInfo {vertex_offset + first_vertex, instance_offset};
 }
 
+// Three frames of version 02.002.000 of the game are listed without being asked, in one piece each, as
+// its log is all there is to see which draws are missing in it.
+static bool ListsByItself() {
+	std::string title, version;
+	return Loader::SystemContentParamSfoGetString("TITLE_ID", &title) && title == "PPSA26344" &&
+	       Loader::SystemContentParamSfoGetString("APP_VER", &version) && version == "02.002.000";
+}
+
 // KYTY_DRAW_LIST=<n> logs one line for every draw of each n-th guest frame.
 static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
                      const DrawRenderState& state, const DrawTargets& targets, bool indirect,
@@ -2081,11 +2092,20 @@ static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
 		const char* value = std::getenv("KYTY_DRAW_LIST");
 		return value != nullptr ? std::atoi(value) : 0;
 	}();
-	if (period <= 0) {
+	static const bool by_itself = ListsByItself();
+	if (period <= 0 && !by_itself) [[likely]] {
 		return;
 	}
-	const auto frame = buffer.GetContext().GetGpu().GetFrameNum();
-	if (frame % period != 0) {
+	static std::string collected; // Of a frame that is listed by itself, at most 3000 draws or 0.8 MB.
+	static int         left = 0;
+	const auto         frame  = buffer.GetContext().GetGpu().GetFrameNum();
+	const bool         itself = by_itself && (frame == 5000 || frame == 10000 || frame == 20000);
+	if (!itself && !collected.empty()) [[unlikely]] {
+		Log::WriteToConsoleAndLog(collected);
+		collected = {};
+		left      = 0;
+	}
+	if (!itself && (period <= 0 || frame % period != 0)) {
 		return;
 	}
 	const auto hash = [](const ShaderStageRuntime& stage) {
@@ -2097,7 +2117,8 @@ static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	const auto& mode  = hw.GetModeControl();
 	const auto  marker =
 	    g_guest_markers ? fmt::format(" marker=\"{}\"", GuestMarkers::Current()) : std::string {};
-	LOGF("DRAW frame=%d %s vs=%016" PRIx64 " ps=%016" PRIx64 " es=%010" PRIx64 " hs=%010" PRIx64
+	auto line = fmt::sprintf(
+	     "DRAW frame=%d %s vs=%016" PRIx64 " ps=%016" PRIx64 " es=%010" PRIx64 " hs=%010" PRIx64
 	     " prim=%u count=%u inst=%u%s%s rt=%02x/%u depth=%010" PRIx64
 	     " z=%d/%d/%u stencil=%d/%u cull=%d%d face=%d%s\n",
 	     frame, result, hash(state.vertex_info[0].stage),
@@ -2108,6 +2129,12 @@ static void ListDraw(const CommandBuffer& buffer, const DrawCallInfo& draw,
 	     targets.depth.image_id ? targets.depth.desc.info.data.address : 0, depth.z_enable,
 	     depth.z_write_enable, depth.zfunc, depth.stencil_enable, depth.stencilfunc,
 	     mode.cull_front, mode.cull_back, mode.face, marker.c_str());
+	if (!itself) {
+		LOGF("%s", line.c_str());
+	} else if (collected.empty() ? (left = 3000) != 0 : left > 0) {
+		left--;
+		collected += line;
+	}
 }
 
 // The state of the noted draw, or a new one for a draw nobody prepared.

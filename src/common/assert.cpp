@@ -23,7 +23,7 @@ std::string CheckNote::All() {
 [[noreturn]] static void DbgReport(const char* title, std::string_view text, const char* file,
                                    int line) {
 	if (t_checks_throw) {
-		throw CheckFailed {file, line};
+		throw CheckFailed {file, line, std::string {text}};
 	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL,
 	                                      title, text, CheckNote::All(), file, line));

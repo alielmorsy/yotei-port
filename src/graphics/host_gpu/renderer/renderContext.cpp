@@ -9,6 +9,7 @@
 #include "common/particleCounts.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -802,6 +803,9 @@ void RenderContext::RunGarbageCollector() {
 	if (DrawStats::Enabled()) [[unlikely]] {
 		DrawStats::OnFrameEnd(m_command_scheduler);
 	}
+	if (DispatchRepeats::g_enabled) [[unlikely]] {
+		DispatchRepeats::EndFrame();
+	}
 	if (m_memory_map) {
 		m_memory_map->OnFrame(m_buffer_cache);
 	}
@@ -836,6 +840,9 @@ void RenderContext::RunGarbageCollector() {
 		ShaderRecompiler::IR::PrintFullSelectors(out, diag_frames);
 		if (DrawStats::Enabled()) [[unlikely]] {
 			DrawStats::Print(out, diag_sec, diag_frames);
+		}
+		if (DispatchRepeats::g_enabled) [[unlikely]] {
+			DispatchRepeats::Print(out);
 		}
 		std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
 		const uint32_t heap_count = m_graphics.GetHeapUsage(heaps);

@@ -121,11 +121,14 @@ void CheckLookedAhead(const char *name, bool prepared) {
 // table of all, a write in the middle changes tables that draws on both sides of it use, and there
 // are more draws than one run holds. Some take their arguments from memory: most are noted like the others,
 // some have to be drawn at once, behind those noted before. Every pixel must show the last draw over it.
+// Pairs of dispatches lie between some draws, half of them behind the scissor of the draw that follows:
+// a run of them must not take the changed context from that draw, and has its own user registers.
 void CheckDrawRuns(VulkanHarness &vulkan) {
   constexpr const char *name = "DrawRuns";
   constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
   constexpr uint64_t lists = base + 0x10000, tables = base + 0x80000, target = base + 0x100000;
   constexpr u32 side = 16, count = 300, colors = 170, write_at = 160, rewritten = 40;
+  constexpr uint64_t outputs = base + 0x180000;
 #if defined(_WIN32)
   _putenv_s("KYTY_READ_AHEAD", "1");
 #else
@@ -166,12 +169,22 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       EncodeVop1(0x01, 1, 5),   EncodeVop1(0x01, 2, 6),   EncodeVop1(0x01, 3, 7),
       EncodeExp0(0x00, 0xf),    EncodeExp1(0, 1, 2, 3),   EncodeSopp(0x01)};
   static ShaderUserData vertex_user_data{};
+  // Stores s2 through s[4:7].
+  static const auto compute = [] {
+    std::vector<u32> code{EncodeVop1(0x01, 0, InlineU32(0)), EncodeVop1(0x01, 1, 2),
+                          EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+    AppendEnd(&code);
+    return code;
+  }();
   // The packets hold bits 8 and up of an address.
   const auto store = [&](const std::vector<u32> &code, uint64_t offset) {
     std::memcpy(reinterpret_cast<void *>(base + offset), code.data(), code.size() * sizeof(u32));
     return base + offset;
   };
   const auto vertex_address = store(vertex, 0), pixel_address = store(pixel, 0x1000);
+  const auto compute_address = store(compute, 0x3000);
+  ShaderMapUserData(compute_address, {.type = Prospero::ShaderBinaryType::kCs,
+                                      .code_size_bytes = static_cast<u32>(compute.size() * sizeof(u32))});
   ShaderMapUserData(vertex_address, {.type = Prospero::ShaderBinaryType::kGs,
                                      .user_data = &vertex_user_data,
                                      .code_size_bytes = static_cast<u32>(vertex.size() * sizeof(u32))});
@@ -187,7 +200,7 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   static_assert(rewritten < write_at && rewritten + colors < count);
   constexpr uint64_t records = base + 0x70000;
   *reinterpret_cast<vk::DrawIndirectCommand *>(records) = vk::DrawIndirectCommand{3, 1, 0, 0};
-  u32 indirect = 0, at_once = 0;
+  u32 indirect = 0, at_once = 0, dispatched = 0;
   std::vector<u32> list;
   std::vector<size_t> draw_at;
   const auto shader = [&](u32 lo, u32 rsrc2, uint64_t address, u32 user_sgprs) {
@@ -197,6 +210,8 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   };
   shader(Pm4::SPI_SHADER_PGM_LO_ES, Pm4::SPI_SHADER_PGM_RSRC2_GS, vertex_address, 0);
   shader(Pm4::SPI_SHADER_PGM_LO_PS, Pm4::SPI_SHADER_PGM_RSRC2_PS, pixel_address, 2);
+  shader(Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2, compute_address, 8);
+  const auto stored_word = [](u32 dispatch) { return 7000u + dispatch; };
   std::array<std::array<u32, 4>, side * side> expected{};
   u32 left = 0, top = 0;
   for (u32 i = 0; i < count; ++i) {
@@ -211,6 +226,14 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       left = i % side, top = i / side % side;
       list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_CONTEXT_REG, 0), Pm4::PA_SC_GENERIC_SCISSOR_TL,
                                left | top << 16u | 0x80000000u, side | side << 16u});
+    }
+    for (u32 pair = 0; pair < (i >= 32 && (i % 32 == 8 || i % 32 == 10) ? 2u : 0u); ++pair, ++dispatched) {
+      const auto address = outputs + dispatched * step;
+      list.insert(list.end(), {KYTY_PM4(10, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0, 0, 0,
+                               stored_word(dispatched), 0, static_cast<u32>(address),
+                               static_cast<u32>(address >> 32u), 4,
+                               DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u),
+                               KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
     }
     const auto table = tables + table_of(i) * step;
     list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_USER_DATA_PS_0,
@@ -245,6 +268,10 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   uint64_t by_threads = 0;
   StartLookedAhead();
   PerfDiag::GetStats().indirect_noted = PerfDiag::GetStats().indirect_at_once = 0;
+  PerfDiag::GetStats().dispatches_noted = 0;
+  const bool counted = std::exchange(DispatchRepeats::g_enabled, true);
+  DispatchRepeats::EndFrame();
+  (void)DispatchRepeats::Take();
   constexpr u32 rounds = 40;
   for (u32 round = 0; round < rounds; ++round) {
     for (u32 table = 0; table < colors; ++table) {
@@ -257,6 +284,10 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       CommandProcessor processor(context, 0);
       processor.BufferInit();
       if (round == 0) context.MapMemory(base, size);
+      DispatchRepeats::EndFrame();
+      context.GetBufferCache().FillBuffer(outputs, dispatched * step, 0, false);
+      processor.GetShCtx().SetCsShader({.data_addr = compute_address, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 8});
       auto &registers = processor.GetCtx();
       registers.SetViewportTransformControl(0x300);
       registers.SetViewportScaleOffset(0, side / 2, side / 2, side / 2, side / 2, 1, 0);
@@ -310,6 +341,15 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
       const auto pixels = vulkan.ReadCachedTexel(name, context, resolved.image_id, {}, {side, side, 1});
       Require(name, "pixels", std::memcmp(pixels.data(), expected.data(), sizeof(expected)) == 0,
               "a draw was lost, out of order, or used other registers or tables than its own");
+      std::vector<u32> words(dispatched * step / sizeof(u32));
+      context.GetBufferCache().ReadMemory(outputs, words.size() * sizeof(u32));
+      Require(name, "readback", LibKernel::Memory::TryReadBacking(outputs, words.data(), words.size() * sizeof(u32)),
+              "what the dispatches stored could not be read back");
+      for (u32 i = 0; i < dispatched; ++i) {
+        const auto got = words[i * step / sizeof(u32)];
+        Require(name, "dispatches between draws", got == stored_word(i),
+                "round " + std::to_string(round) + " dispatch " + std::to_string(i) + " stored " + Hex(got));
+      }
       if (round + 1 != rounds) return;
 
       // A page the guest writes after a draw was prepared from it outdates the draw. Stores to it
@@ -488,6 +528,15 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
               "the pages of the indices did not wait, so nothing was tested");
     });
   }
+  const auto repeats = DispatchRepeats::Take();
+  DispatchRepeats::g_enabled = counted;
+  const auto &before = repeats.repeats[1];
+  Require(name, "repeated dispatches",
+          repeats.dispatches == rounds * dispatched && repeats.repeats[0].same == 0 &&
+              before.same == (rounds - 1) * dispatched && before.unchanged == before.same && before.wrong == 0,
+          "dispatches that repeat those of the frame before were not counted as such");
+  Require(name, "noted dispatches", (PerfDiag::GetStats().dispatches_noted != 0) == (g_dispatch_runs != 0),
+          "no dispatch between draws was noted, or one was with the runs off");
   std::printf("%s: other threads prepared %llu of %u stages\n", name,
               static_cast<unsigned long long>(by_threads), rounds * count * 2);
   Require(name, "use", by_threads > rounds * count / 2, "other threads prepared hardly any draw");
@@ -761,6 +810,10 @@ void CheckRunsWithHostWords(VulkanHarness &vulkan) {
   auto &wrong = PerfDiag::GetStats().dispatches_wrong;
   const auto wrong_before = wrong.load();
   u32 late = 0, planted = 0, counted = 0; // In the last rounds, when the words are known.
+  const auto prepared_before = prepared.load();
+  const bool counts_repeats = std::exchange(DispatchRepeats::g_enabled, true);
+  DispatchRepeats::EndFrame();
+  (void)DispatchRepeats::Take();
   for (u32 round = 0; round < rounds; ++round) {
     context.GetGpu().SendCommandSync([&] {
       CommandProcessor processor(context, 0);
@@ -768,6 +821,7 @@ void CheckRunsWithHostWords(VulkanHarness &vulkan) {
       if (round == 0) context.MapMemory(base, size);
       processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
                                         .num_thread_z = 1, .wave_size = 64, .user_sgpr = 8});
+      DispatchRepeats::EndFrame();
       auto &cache = context.GetBufferCache();
       const std::span commands{reinterpret_cast<const u32 *>(lists), list.size()};
       const auto submitted = ahead->Submit(0, commands);
@@ -816,6 +870,16 @@ void CheckRunsWithHostWords(VulkanHarness &vulkan) {
       }
     });
   }
+  const auto repeats = DispatchRepeats::Take();
+  DispatchRepeats::g_enabled = counts_repeats;
+  Require(name, "repeated dispatches",
+          repeats.dispatches == rounds * count && repeats.repeats[1].same > rounds * count / 2 &&
+              repeats.prepared == prepared - prepared_before,
+          "dispatches, repeated ones or those that other threads prepared were not counted right");
+  std::printf("%s: repeats of the round before: %u, unchanged %u, held by stamps %u, with words %u, wrong %u, reads "
+              "unknown %u\n",
+              name, repeats.repeats[1].same, repeats.repeats[1].unchanged, repeats.repeats[1].stamped,
+              repeats.repeats[1].held, repeats.repeats[1].wrong, repeats.repeats[1].unread);
   std::printf("%s: other threads prepared %u of %u late dispatches, %u of %u planted differences counted\n", name,
               late, 2 * count, counted, planted);
   const char *assumes = std::getenv("KYTY_ASSUME_GPU_WORDS");
@@ -824,6 +888,242 @@ void CheckRunsWithHostWords(VulkanHarness &vulkan) {
   Require(name, "check mode", wrong == wrong_before, "a prepared dispatch differs from one prepared in order");
   Require(name, "planted difference", counted == (g_dispatch_runs == 2 ? planted : 0u),
           "the check mode did not count a planted difference");
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// Dispatches whose descriptors the GPU wrote just before them, so that the host has to wait for these. The
+// GPU thread does the first of each draw window itself and the others are noted, unless something else in the
+// window may have written descriptors. One that a noted dispatch writes for a later one of the same run is
+// waited for in place, and then none is noted for a while. Every word must be where its descriptor says.
+void CheckReadbackRuns(VulkanHarness &vulkan) {
+  constexpr const char *name = "ReadbackRuns";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
+  constexpr uint64_t other = base + 0x1000, lists = base + 0x10000, list_step = 0x700;
+  // Half of the tables lie behind a border of the windows in which memory is read back, and on other pages.
+  constexpr uint64_t border = base + 0x100000, plain = base + 0x90000, output = base + 0x180000;
+  constexpr u32 windows = 64; // As in PipelineCache::DispatchWaited.
+  // The writer is right before the one it writes for, and both so early that nothing is submitted in between.
+  constexpr u32 count = 40, writer = 10, moved = writer + 1;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+  // s_load_dword s3, s[0:1], 0x10; s_load_dwordx4 s[4:7], s[0:1]; stores s2 plus s3, which is zero and could be
+  // left to the GPU. The other one is another program that does the same.
+  for (const auto address : {base, other}) {
+    std::vector<u32> code{EncodeSmem0(0x00, 3, 0), EncodeSmem1(0x10, 125), EncodeSmem0(0x02, 4, 0),
+                          EncodeSmem1(0, 125), EncodeVop1(0x01, 0, InlineU32(0)), EncodeVop1(0x01, 1, 2),
+                          EncodeVop2(0x25, 1, 3, 1), EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+    if (address == other) code.insert(code.begin(), EncodeVop1(0x01, 2, InlineU32(1)));
+    AppendEnd(&code);
+    std::memcpy(reinterpret_cast<void *>(address), code.data(), code.size() * sizeof(u32));
+    ShaderMapUserData(address, {.type = Prospero::ShaderBinaryType::kCs,
+                                .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  }
+  const auto table_of = [](u32 i) { return border - count / 2 * step + i * step; };
+  // Each has two places to store to, in turn, so that an old descriptor shows.
+  const auto target = [](u32 i, u32 turn) { return output + i * step + (turn & 1u) * 0x20u; };
+  const auto describe = [](uint64_t table, uint64_t at) {
+    const std::array<u32, 4> words{static_cast<u32>(at), static_cast<u32>(at >> 32u), 4u,
+                                   DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)};
+    std::memcpy(reinterpret_cast<void *>(table), words.data(), sizeof(words));
+  };
+  for (u32 i = 0; i < count; ++i) describe(table_of(i), target(i, 0));
+  describe(plain, table_of(moved));
+
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
+  auto &stats = PerfDiag::GetStats();
+  const auto wrong_before = stats.dispatches_wrong.load();
+  stats.dispatches_prepared = 0;
+  // Between: another program writes a descriptor there. Own: a dispatch of the run itself does.
+  enum class Writes { None, Before, Between, Own };
+  const auto saved = std::exchange(g_note_readbacks, 2);
+  u32 round = 0, turn = 0;
+  auto &misses = stats.run_misses[1];
+  auto &in_place = stats.wait_count[static_cast<size_t>(PerfDiag::WaitReason::SrtWalkerFault)];
+  u32 noted = 0, no_tables = 0, changed = 0, waits_in_place = 0, left_words = 0; // Of the last list.
+  // Runs a list in a window of its own, and returns how many of its dispatches were noted and how many of
+  // those waited for unfinished work.
+  const auto run = [&](const char *check, u32 dispatches, Writes writes) {
+    std::pair<uint64_t, uint64_t> counts;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      round++;
+      processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 3});
+      auto &cache = context.GetBufferCache();
+      const auto old_turn = turn;
+      turn += writes != Writes::None ? 1u : 0u;
+      const bool late = writes == Writes::Between || writes == Writes::Own;
+      const auto value = [&](u32 i) {
+        return writes == Writes::Own && i == writer ? static_cast<u32>(target(moved, turn)) : round * 1000u + i + 1u;
+      };
+      std::vector<u32> list;
+      const auto program = [&](uint64_t address) {
+        list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO,
+                                 static_cast<u32>(address >> 8u), static_cast<u32>(address >> 40u),
+                                 KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 3u << 1u});
+      };
+      const auto dispatch = [&](uint64_t table, u32 word) {
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0,
+                                 static_cast<u32>(table), static_cast<u32>(table >> 32u), word,
+                                 KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+      };
+      program(base);
+      for (u32 i = 0; i < dispatches; ++i) {
+        if (writes == Writes::Between && i == writer) {
+          program(other);
+          dispatch(plain, static_cast<u32>(target(moved, turn)));
+          program(base);
+        }
+        dispatch(table_of(i), value(i));
+      }
+      const auto address = lists + (round - 1u) * list_step;
+      Require(name, check, list.size() * sizeof(u32) <= list_step && address + list_step <= plain,
+              "the lists do not fit");
+      std::memcpy(reinterpret_cast<void *>(address), list.data(), list.size() * sizeof(u32));
+
+      cache.EndDrawWindow(); // As before every list.
+      cache.ApplyHostStores();
+      if (writes != Writes::None) {
+        for (u32 i = 0; i < count; ++i) {
+          const auto at = late && i == moved                    ? target(i, old_turn)
+                          : writes == Writes::Own && i == writer ? table_of(moved)
+                                                                 : target(i, turn);
+          (void)cache.ObtainBuffer(table_of(i), 4, true);
+          cache.FillBuffer(table_of(i), 4, static_cast<u32>(at), false);
+        }
+      }
+      if (writes == Writes::Before) {
+        // One write of all tables, as a dispatch makes it.
+        for (u32 i = 0; i < count; ++i) (void)cache.ObtainBuffer(table_of(i), step, true);
+      }
+      stats.readbacks_noted = stats.readbacks_waited = stats.dispatches_noted = 0;
+      for (auto &miss : misses) miss = 0;
+      const auto faults = in_place.load();
+      stats.gpu_srt_words = 0;
+      const std::span commands{reinterpret_cast<const u32 *>(address), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      auto result = processor.Process(execution, commands);
+      const auto start = std::chrono::steady_clock::now();
+      while (result == Pm4ProcessResult::Blocked &&
+             std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+        result = processor.Process(execution, commands);
+      }
+      ahead->End(true);
+      Require(name, check, result == Pm4ProcessResult::Complete && runs->Empty(),
+              "the list did not come to its end");
+      runs->CollectCounts();
+      counts = {stats.readbacks_noted.exchange(0), stats.readbacks_waited.exchange(0)};
+      noted = static_cast<u32>(stats.dispatches_noted.load());
+      no_tables = static_cast<u32>(misses[static_cast<size_t>(PerfDiag::RunMiss::NoTables)].load());
+      changed = static_cast<u32>(misses[static_cast<size_t>(PerfDiag::RunMiss::Words)].load());
+      waits_in_place = static_cast<u32>(in_place.load() - faults);
+      left_words = static_cast<u32>(stats.gpu_srt_words.load());
+      cache.ReadMemory(output, count * step);
+      for (u32 i = 0; i < dispatches; ++i) {
+        if (writes == Writes::Own && i == writer) continue; // It stored the descriptor.
+        u32 got = 0;
+        LibKernel::Memory::TryReadBacking(target(i, turn), &got, sizeof(got));
+        Require(name, check, got == value(i),
+                "dispatch " + std::to_string(i) + " expected " + Hex(value(i)) + ", got " + Hex(got));
+      }
+      // The next list finds the descriptor of the writer as the others.
+      if (writes == Writes::Own) {
+        (void)cache.ObtainBuffer(table_of(writer), 4, true);
+        cache.FillBuffer(table_of(writer), 4, static_cast<u32>(target(writer, turn)), false);
+      }
+    });
+    return counts;
+  };
+  using Counts = std::pair<uint64_t, uint64_t>;
+  const auto expect = [&](const char *check, Counts got, uint64_t noted, uint64_t waited) {
+    const Counts wanted = g_dispatch_runs == 0 ? Counts{} : Counts{noted, waited};
+    Require(name, check, got == wanted,
+            fmt::format("{} dispatches were noted and {} waited, instead of {} and {}", got.first, got.second,
+                        wanted.first, wanted.second));
+  };
+  // Of the last list the threads could read all tables that they were to, nobody waited in place, and no word
+  // was left to the GPU, which costs a copy.
+  const auto expect_readable = [&](const char *check) {
+    Require(name, check, no_tables == 0 && changed == 0 && waits_in_place == 0 && left_words == 0,
+            fmt::format("other threads could not read the tables of {} dispatches and read {} too early, {} reads "
+                        "waited in place, and {} words were left to the GPU",
+                        no_tables, changed, waits_in_place, left_words));
+  };
+  const auto sit_out = [&] {
+    for (u32 i = 1; i < windows && g_dispatch_runs != 0; ++i) {
+      expect("sits out", run("sits out", i == 1 ? count : 2, Writes::None), 0, 0);
+    }
+  };
+  // Nothing tells before that the program waits. So in the first list with GPU-written descriptors all are noted,
+  // as those of any program, and the first waits in place. Only from then on it is known.
+  expect("first list", run("first list", count, Writes::None), 0, 0);
+  expect("found to wait", run("found to wait", count, Writes::Before), 0, 1);
+  Require(name, "found to wait", g_dispatch_runs == 0 || noted == count, "the program was known to wait before");
+  sit_out();
+  // The threads failed at the tables of that list and read few of the next one, until some were right again.
+  expect("after sitting out", run("after sitting out", count, Writes::Before), count - 1, 0);
+  for (u32 i = 0; i < 6; ++i) {
+    expect("written before the window", run("written before the window", count, Writes::Before), count - 1, 0);
+    expect_readable("written before the window");
+    expect("next window", run("next window", count, Writes::None), count - 1, 0);
+    expect_readable("next window");
+  }
+  Require(name, "use", g_dispatch_runs == 0 || stats.dispatches_prepared != 0,
+          "other threads prepared none of the dispatches");
+  // The nine after the first; the one that follows the writer and all later ones do not stay in the list.
+  expect("written in between", run("written in between", count, Writes::Between), writer - 1, 0);
+  expect("after that window", run("after that window", count, Writes::None), count - 1, 0);
+  expect("written by the run", run("written by the run", count, Writes::Own), count - 1, 1);
+  sit_out();
+  expect("noted again", run("noted again", count, Writes::Before), count - 1, 0);
+  g_note_readbacks = 0;
+  expect("turned off", run("turned off", count, Writes::Before), 0, 0);
+  g_note_readbacks = 1;
+  const auto all = run("all noted", count, Writes::Before);
+  Require(name, "all noted", all.first == (g_dispatch_runs == 0 ? 0u : count), "a dispatch was not noted");
+  std::printf("%s: with all noted, other threads could not read the tables of %u of %u dispatches and read %u too "
+              "early, %u reads waited in place, %u words were left to the GPU\n",
+              name, no_tables, count, changed, waits_in_place, left_words);
+  g_note_readbacks = saved;
+  Require(name, "check mode", stats.dispatches_wrong == wrong_before,
+          "a prepared dispatch differs from one prepared in order");
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);
     processor.BufferInit();
@@ -1221,14 +1521,57 @@ void CheckBdaTouchingBuffers(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// What counts as a repeat of an earlier dispatch, in the same frame and in the one before.
+void CheckDispatchRepeats() {
+  constexpr const char *name = "DispatchRepeats";
+  ShaderModule module;
+  ShaderRecompiler::IR::ResourceSnapshot resources;
+  resources.flattened_srt = {1, 2};
+  const ShaderStageRuntime stage{.module = &module, .resources = &resources};
+  HW::ComputeShaderInfo regs;
+  regs.cs_regs.user_sgpr = 2;
+  const auto note = [&](u32 groups) { DispatchRepeats::Note(nullptr, regs, stage, {groups, 1, 1}, 0x41u, nullptr); };
+  const auto next_frame = [] { DispatchRepeats::EndFrame(); };
+  next_frame();
+  next_frame();
+  (void)DispatchRepeats::Take();
+  note(1);
+  note(1); // Repeats the first.
+  note(2);
+  resources.flattened_srt[1] = 3;
+  note(1); // Repeats it with other table words.
+  resources.gpu_srt_words = {{0, 0x1000}};
+  note(3);
+  resources.flattened_srt[0] = 9; // A word that is left to the GPU.
+  note(3);
+  next_frame();
+  note(3); // Repeats the one of the frame before.
+  regs.cs_user_sgpr.value[1] = 5;
+  note(3);
+  regs.cs_user_sgpr.value[2] = 9; // Not one of its user registers.
+  note(3);
+  next_frame();
+  next_frame();
+  note(3); // Two frames later.
+  const auto counts = DispatchRepeats::Take();
+  const auto &same = counts.repeats[0], &before = counts.repeats[1];
+  Require(name, "counts",
+          counts.dispatches == 10 && counts.prepared == 0 && same.same == 4 && same.unchanged == 3 &&
+              same.special == 2 && same.unread == 4 && same.held == 0 && before.same == 1 &&
+              before.unchanged == 1 && before.special == 1 && before.unread == 1,
+          "repeated dispatches were counted wrong");
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
+  CheckDispatchRepeats();
   CheckBdaTouchingBuffers(vulkan);
   const auto reads = g_worker_reads, dispatches = g_dispatch_runs, looks = g_look_ahead;
   CheckDrawRuns(vulkan);
   CheckDispatchRuns(vulkan);
   CheckDispatchRuns(vulkan, true);
   CheckRunsWithHostWords(vulkan);
+  CheckReadbackRuns(vulkan);
   if (reads == 1 && dispatches == 1) {
     g_worker_reads = g_dispatch_runs = 2;
     if (looks == 1) g_look_ahead = 2;
@@ -1236,6 +1579,7 @@ void CheckRuns(VulkanHarness &vulkan) {
     CheckDispatchRuns(vulkan);
     CheckDispatchRuns(vulkan, true);
     CheckRunsWithHostWords(vulkan);
+    CheckReadbackRuns(vulkan);
     g_worker_reads = g_dispatch_runs = 1;
     g_look_ahead = looks;
   }

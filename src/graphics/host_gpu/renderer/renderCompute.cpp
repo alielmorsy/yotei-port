@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -37,11 +38,16 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fmt/format.h>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -535,6 +541,55 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 	return &access;
 }
 
+// KYTY_DISPATCH_TRACE=<file>: writes each dispatch of some frames, to count which ones could be joined.
+// One line each: number, shader, module, draw window, draws and tick so far, groups, threads, kind and
+// flags, then the ranges it reads and writes. Only text, nothing recorded for the card changes.
+static void TraceDispatch(RenderContext& context, const ShaderComputeInputInfo& input,
+                          const ComputeAccess* access, bool joins, char kind) {
+	static std::FILE* const file = [] {
+		const char* name = std::getenv("KYTY_DISPATCH_TRACE");
+		return name != nullptr ? std::fopen(name, "wb") : nullptr;
+	}();
+	if (file == nullptr) [[likely]] {
+		return;
+	}
+	static std::string text; // GPU thread.
+	static uint64_t    frame = 0;
+	static uint32_t    count = 0, seen = 0, written = 0;
+	if (const auto now = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed); now != frame) {
+		// Every heavy frame up to a limit, and some of the others to compare with.
+		if (written < 500 && (count >= 3000 || (count >= 1000 && ++seen % 16 == 0))) {
+			std::fprintf(file, "F %llu %u\n", static_cast<unsigned long long>(frame), count);
+			std::fwrite(text.data(), 1, text.size(), file);
+			std::fflush(file);
+			written++;
+		}
+		text.clear();
+		frame = now;
+		count = 0;
+	}
+	const auto& program = input.stage.module->info;
+	const auto& info    = program.info;
+	fmt::format_to(std::back_inserter(text), "{} {:016x} {:x} {} {} {} {}x{}x{} {} {}{}{}{}{}{}{}", count++,
+	               program.shader_hash, reinterpret_cast<uintptr_t>(input.stage.module),
+	               context.GetBufferCache().DrawWindow(),
+	               Common::DebugCounters::Get(Common::DebugCounters::Counter::Draws),
+	               context.GetCommandScheduler().CurrentTick(), input.workgroup_counts[0],
+	               input.workgroup_counts[1], input.workgroup_counts[2],
+	               input.threads_num[0] * input.threads_num[1] * input.threads_num[2], kind,
+	               joins ? "j" : "", access == nullptr ? "a" : "", info.images.empty() ? "" : "i",
+	               info.uses_image_heap ? "h" : "", info.uses_dma ? "d" : "", info.uses_gds ? "g" : "");
+	if (access != nullptr) {
+		access->reads.ForEach([](uint64_t begin, uint64_t end) {
+			fmt::format_to(std::back_inserter(text), " r{:x}+{:x}", begin, end - begin);
+		});
+		access->writes.ForEach([](uint64_t begin, uint64_t end) {
+			fmt::format_to(std::back_inserter(text), " w{:x}+{:x}", begin, end - begin);
+		});
+	}
+	text += '\n';
+}
+
 // Whether the dispatch goes to the card's compute queue, where work of the graphics queue runs beside it.
 // What orders the two (see CommandScheduler) covers only shaders that work on buffers, as those listed do.
 // Others in the guest's async compute queues stay on the graphics queue.
@@ -573,6 +628,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
                                     bool async_compute,
                                     std::vector<std::pair<uint64_t, uint64_t>>* missing,
                                     NotedDraw* noted) {
+	using DispatchRepeats::Enter;
+	using DispatchRepeats::Part;
+	const DispatchRepeats::TimedDispatch timed(noted == nullptr); // Noted ones are from Next on.
+	Enter(Part::Rest);
 	m_context.GetCommandScheduler().PopBeforeWork();
 	auto& sh_ctx = buffer.GetShaders();
 
@@ -619,12 +678,15 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const bool use_thread_dimensions =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	SetDispatchCounts(input_info, cs_regs, {thread_group_x, thread_group_y, thread_group_z}, mode);
+	Enter(Part::Tables);
+	const TableReadAhead::Origin* read = nullptr;
 	m_context.GetImageHeap().BeginDraw();
 	if (noted != nullptr && noted->ready &&
 	    m_context.GetPipelineCache().FinishComputeProgram(cs_regs, noted->tables, noted->compute))
 	    [[likely]] {
 		PerfDiag::GetStats().dispatches_prepared.fetch_add(1, std::memory_order_relaxed);
 		input_info = noted->compute;
+		read       = &noted->tables.vertex.read;
 	} else if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) {
 		return;
 	}
@@ -675,6 +737,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		}
 	}
 
+	if (DispatchRepeats::g_enabled) [[unlikely]] {
+		Enter(Part::Own);
+		DispatchRepeats::Note(m_context.GetPipelineCache().GetReadAhead(), cs_regs, input_info.stage,
+		                      {thread_group_x, thread_group_y, thread_group_z}, mode, read);
+	}
+	Enter(Part::Rest);
+
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
 	ShaderBufferResource fill {};
@@ -723,25 +792,30 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = BindingsOf(input_info.stage, m_compute_bindings);
 	m_draw_kind    = noted != nullptr ? "dispatch of a run" : "dispatch";
+	Enter(Part::Images);
 	PrepareBindings(input_info.stage, bindings);
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
 	}
 	PreparedBindings* descriptor_stage = &bindings;
+	Enter(Part::Buffers);
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
 		(async ? scheduler.ComputeState() : buffer).PrepareComputeBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
+	Enter(Part::Images);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	FindOverwrittenImages(m_context.GetTextureCache(), input_info, bindings);
 	RebindImages(bindings);
+	Enter(Part::Buffers);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
+	Enter(Part::Barriers);
 
 	// The preparation can submit, for a new buffer for example.
 	auto&       target    = async ? scheduler.OpenCompute() : buffer;
@@ -751,10 +825,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const bool storage_writes =
 	    HasStorageWrites(input_info, bindings) || (access && access->gds);
 	const bool joins     = target.JoinsCompute(access, storage_writes);
+	TraceDispatch(m_context, input_info, access, joins, async ? 'A' : 'D');
+	Enter(Part::Commands);
 	bindings.gds_ordered = !joins;
 	CommitBindings(target, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	Enter(Part::Barriers);
 	target.BeginCompute(access, storage_writes, joins);
+	Enter(Part::Commands);
 	const auto span = async ? 0u : scheduler.GetGpuTimer().BeginSpan(
 	    program.shader_hash, true, uint64_t {thread_group_x} * thread_group_y * thread_group_z, joins);
 	if (Config::GraphicsDebugDumpEnabled()) {
@@ -842,6 +920,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+	Enter(Part::Rest);
 
 	// The removed host fence also ordered read-only dispatches before later writers. A read-only
 	// dispatch needs the ordering only, so skip the memory-visibility operation then.
@@ -856,7 +935,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	} else {
 		PerfDiag::GetStats().async_dispatches.fetch_add(1, std::memory_order_relaxed);
 	}
+	Enter(Part::Barriers);
 	target.EndCompute(access, writes_memory, false);
+	Enter(Part::Rest);
 	FinishDepthWrites();
 	ShaderBufferResource htile {};
 	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
@@ -1039,6 +1120,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		if (buffer.JoinsCompute(access, storage_writes)) rows->barriers.fetch_add(1, std::memory_order_relaxed);
 		access->writes = std::move(writes);
 	}
+	TraceDispatch(m_context, input_info, access, joins, 'I');
 	bindings.gds_ordered = !joins;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});

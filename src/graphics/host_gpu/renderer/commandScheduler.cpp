@@ -933,6 +933,7 @@ void CommandScheduler::CountWork() {
 	const bool in_passes = g_submit_in_pass == 1 || (g_submit_in_pass == 3 && m_trial_cuts);
 	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
 	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
+	m_work_count++;
 	if (!m_early_submit) {
 		return;
 	}

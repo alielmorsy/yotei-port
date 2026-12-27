@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/WholeHull.h"
 #include "graphics/shader/recompiler/frontend/cfg/ShaderCFG.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -373,10 +374,15 @@ uint32_t ConstantOffset(IR::Value value) {
 } // namespace
 
 void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<const uint32_t> control,
-                                 ShaderTessellationInputInfo& info) {
-	const auto       local_program = Decoder::DecodeFrontProgram(local);
-	Decoder::Program control_program;
-	Decoder::DecodeProgram(control, control_program);
+                                 ShaderTessellationInputInfo& info, uint32_t wave_size) {
+	Decoder::Program local_program, control_program;
+	if (IsWholeHullProgram(local, ShaderType::Local)) {
+		local_program   = DecodeHullPart(local, ShaderType::Local, wave_size);
+		control_program = DecodeHullPart(control, ShaderType::TessellationControl, wave_size);
+	} else {
+		local_program = Decoder::DecodeFrontProgram(local);
+		Decoder::DecodeProgram(control, control_program);
+	}
 	ReflectTessellationLayout(local_program, true, info);
 	ReflectTessellationLayout(control_program, false, info);
 	LOGF("Tessellation interface: input_cp=%u output_cp=%u ls_stride=%u hs_stride=%u "

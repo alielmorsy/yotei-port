@@ -12,10 +12,12 @@
 #include "common/parallelFor.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -43,6 +45,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <fstream>
 #include <future>
 #include <limits>
@@ -744,7 +747,8 @@ const char* TessDropReasonName(TessDropReason reason) {
 
 void PipelineCache::LogTessDropOnce(TessDropReason reason, uint64_t ls_hash, uint64_t hs_hash,
                                     uint64_t tes_hash, uint64_t ps_hash, uint32_t tf_param,
-                                    const char* detail, const Common::CheckFailed& check) {
+                                    const char* detail, const Common::CheckFailed& check,
+                                    const DrawRegisters& registers) {
 	// Shaders without a hash are named by their address, of which there can be any number.
 	constexpr size_t MaxLines    = 256;
 	const uint64_t   key_words[] = {static_cast<uint64_t>(reason), ls_hash, hs_hash, tes_hash, ps_hash};
@@ -754,9 +758,50 @@ void PipelineCache::LogTessDropOnce(TessDropReason reason, uint64_t ls_hash, uin
 	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "TESS_DROP: reason={} ls=0x{:016x} hs=0x{:016x} tes=0x{:016x} ps=0x{:016x} tf_param=0x{:x} at {}:{} "
-	    "({})\n",
+	    "({}{}{})\n",
 	    TessDropReasonName(reason), ls_hash, hs_hash, tes_hash, ps_hash, tf_param, check.file, check.line,
-	    detail));
+	    detail, check.text.empty() ? "" : ": ", std::string_view {check.text}.substr(0, 300)));
+	constexpr size_t MaxStates = 32;
+	if (m_tess_drop_logged.size() <= MaxStates) {
+		const auto& vs     = registers.shaders.GetVs();
+		const auto& hs     = vs.hs_regs;
+		const auto  shader = [](uint64_t address) {
+			return address != 0 ? ShaderDescribe(address).text : std::string {"none"};
+		};
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "TESS_DROP_STATE: stages=0x{:x} ls_hs_config=0x{:x} hs_rsrc1=(vgprs={} float=0x{:x} "
+		    "ls_vgpr_comp={}) hs_rsrc2=(user={} lds={} shared_vgprs={} scratch={}) hs_user_data=0x{:x} "
+		    "gs_user={} marker=\"{}\"\n  ls {}\n  hs {}\n  tes {}\n",
+		    registers.context.GetShaderStages(), registers.context.GetShaderRegisters().m_vgtLsHsConfig,
+		    hs.rsrc1.vgprs, hs.rsrc1.float_mode, hs.rsrc1.ls_vgpr_component_count, hs.rsrc2.user_sgpr,
+		    hs.rsrc2.lds_size, hs.rsrc2.shared_vgprs, hs.rsrc2.scratch_en, hs.user_data_addr,
+		    vs.gs_regs.rsrc2.user_sgpr, GuestMarkers::Current(), shader(vs.ls_regs.data_addr),
+		    shader(hs.data_addr), shader(vs.es_regs.data_addr)));
+	}
+	if (reason == TessDropReason::MissingShader || reason == TessDropReason::Layout ||
+	    (reason == TessDropReason::Compile && std::string_view {detail} != "pixel")) {
+		LogRefusedShader(registers.shaders.GetVs().ls_regs.data_addr);
+		LogRefusedShader(registers.shaders.GetVs().hs_regs.data_addr);
+		if (std::string_view {detail} == "TES") LogRefusedShader(registers.shaders.GetVs().es_regs.data_addr);
+	}
+}
+
+void PipelineCache::LogRefusedShader(uint64_t address) {
+	// At most 8 * 64 KB of code, 1.2 MB of text.
+	constexpr size_t MaxShaders = 8, MaxWords = 16384, WordsPerLine = 64;
+	const auto       shader     = ShaderDescribe(address);
+	if (shader.code.empty() || m_tess_code_logged.size() >= MaxShaders ||
+	    !m_tess_code_logged.insert(shader.hash).second) {
+		return;
+	}
+	const auto words = shader.code.first(std::min(shader.code.size(), MaxWords));
+	auto       text  = fmt::format("REFUSED_SHADER: hash=0x{:016x} words={} listed={}, the words follow in hex\n",
+	                               shader.hash, shader.code.size(), words.size());
+	for (size_t i = 0; i < words.size(); i += WordsPerLine) {
+		text += fmt::format("REFUSED_CODE {:016x} {:05x}: {:08x}\n", shader.hash, i,
+		                    fmt::join(words.subspan(i, std::min(WordsPerLine, words.size() - i)), ""));
+	}
+	Log::WriteToConsoleAndLog(text);
 }
 
 bool PipelineCache::Program::SharesModules() const {
@@ -1143,6 +1188,10 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				    runtime, push_data, m_readers,
 				    materialized ? std::optional {hash} : std::nullopt);
 				cached.needs_readbacks |= needed;
+				if (std::is_same_v<InputInfo, ShaderComputeInputInfo> && missing == nullptr &&
+				    cached.needs_readbacks) [[unlikely]] {
+					PerfDiag::GetStats().readbacks_unprepared.fetch_add(1, std::memory_order_relaxed);
+				}
 			}
 		};
 		if (failed != nullptr) [[unlikely]] {
@@ -2119,6 +2168,7 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	const auto* module = program.FindKnownModule<false>(
 	    push_data, tables.specialization, hash, tables.resources, last.module, finder.serving_inputs);
 	if (module == nullptr || (m_list != nullptr && !module->listed)) [[unlikely]] {
+		PerfDiag::GetStats().missed_module.store(params.hash, std::memory_order_relaxed);
 		return miss(PerfDiag::RunMiss::NoModule);
 	}
 	tables.plan      = &program.resource_plan;
@@ -2170,21 +2220,75 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 	return true;
 }
 
-// KYTY_NOTE_READBACKS=1: also notes dispatches whose program once waited for GPU-written words. The GPU
-// thread then waits in place for the words of one that no other thread could prepare, as it does for draws,
-// instead of leaving the list. Off until a game run has shown that this pays.
-static const bool g_note_readbacks = [] {
-	const char* value = std::getenv("KYTY_NOTE_READBACKS");
-	return value != nullptr && value[0] == '1';
-}();
-
-bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions) const {
-	const auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
+bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions,
+                                    uint64_t window, uint64_t work) const {
+	const auto& recent   = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
+	const auto  readable = [&] {
+		return g_note_readbacks == 1 ||
+		       (g_note_readbacks != 0 && m_readable.holds && m_readable.program == &recent.program->second &&
+		        m_readable.window == window && m_readable.work == work);
+	};
 	return recent.program != nullptr && recent.shader_map == ShaderMapVersion() &&
 	       recent.thread_dimensions == uint8_t {thread_dimensions} &&
 	       SameBytes(recent.registers, regs.cs_regs) &&
-	       (!recent.program->second.needs_readbacks || g_note_readbacks) &&
+	       (!recent.program->second.needs_readbacks || readable()) &&
 	       !recent.program->second.skip_dispatch && recent.program->second.call_source == nullptr;
+}
+
+void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t window, uint64_t work) {
+	auto* const entry = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
+	if (entry == nullptr || !entry->second.needs_readbacks) [[likely]] {
+		return; // The count of work tells that it was in between.
+	}
+	auto&      program = entry->second;
+	const bool first   = std::exchange(program.readable_window, window) != window;
+	if (first && program.sits_out != 0) [[unlikely]] {
+		program.sits_out--;
+	}
+	// Anything else in the window may have written words that its next dispatches read. Then none is noted
+	// until the window ends, so that each can leave the list while it waits.
+	const bool alone = m_readable.holds && m_readable.program == &program &&
+	                   m_readable.work + m_readable.noted + 1u == work;
+	m_readable = {&program, window, work, 0u, program.sits_out == 0 && (first || alone)};
+}
+
+void PipelineCache::DispatchNoted(const HW::ComputeShaderInfo& regs) {
+	const auto& program = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program->second;
+	if (m_readable.program == &program) {
+		m_readable.noted++;
+	} else {
+		m_readable.holds = false;
+	}
+	if (program.needs_readbacks) {
+		PerfDiag::GetStats().readbacks_noted.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void PipelineCache::DispatchWaited(const HW::ComputeShaderInfo& regs) {
+	constexpr uint32_t Windows = 64; // About a second of the game's.
+	auto* const        entry   = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
+	if (entry == nullptr || !entry->second.needs_readbacks) {
+		return;
+	}
+	entry->second.sits_out = Windows;
+	m_readable.holds       = false;
+	PerfDiag::GetStats().readbacks_waited.fetch_add(1, std::memory_order_relaxed);
+}
+
+DispatchRepeats::NotNoted PipelineCache::WhyNotNoted(const HW::ComputeShaderInfo& regs,
+                                                     bool thread_dimensions) const {
+	using DispatchRepeats::NotNoted;
+	if (CanNoteDispatch(regs, thread_dimensions)) {
+		return NotNoted::Off;
+	}
+	const auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
+	if (recent.program == nullptr || recent.shader_map != ShaderMapVersion() ||
+	    recent.thread_dimensions != uint8_t {thread_dimensions} ||
+	    !SameBytes(recent.registers, regs.cs_regs)) {
+		return NotNoted::Unknown;
+	}
+	const auto& program = recent.program->second;
+	return program.skip_dispatch || program.call_source != nullptr ? NotNoted::Program : NotNoted::Readback;
 }
 
 template <bool GpuThread, typename GetStageProgram>
@@ -2237,7 +2341,7 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		                name(vertex_params[1].hash, vertex_regs.hs_regs.data_addr),
 		                name(vertex_params[2].hash, vertex_regs.es_regs.data_addr),
 		                pixel_active ? name(ps_hash, pixel_regs.ps_regs.data_addr) : 0u, sh.m_vgtTfParam,
-		                detail, *check);
+		                detail, *check, registers);
 	};
 	if (tess_active) [[unlikely]] {
 		// Guest geometry shaders run as host mesh shaders, which cannot follow tessellation.
@@ -2246,8 +2350,8 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 			          Common::CheckFailed {__FILE__, __LINE__});
 			return false;
 		}
-		if (vertex_regs.ls_regs.data_addr == 0 || vertex_regs.hs_regs.data_addr == 0 ||
-		    vertex_regs.es_regs.data_addr == 0) {
+		if (vertex_regs.ls_regs.data_addr == 0 || vertex_regs.es_regs.data_addr == 0 ||
+		    (vertex_regs.hs_regs.data_addr == 0 && !ShaderIsWholeHull(vertex_regs.ls_regs.data_addr))) {
 			drop_tess(TessDropReason::MissingShader, "no LS, HS or TES",
 			          Common::CheckFailed {__FILE__, __LINE__});
 			return false;
@@ -2269,15 +2373,17 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		if (inserted) {
 			if (const auto failed = Common::FailedCheck([&] {
 				    ShaderRecompiler::AnalyzeTessellationPrograms(
-				        vertex_params[0].code, vertex_params[1].code, layout->second.layout);
+				        vertex_params[0].code, vertex_params[1].code, layout->second.layout,
+				        vertex_info[0].wave_size);
 			    })) {
 				layout->second.failed = true;
+				layout->second.check  = *failed;
 				drop_tess(TessDropReason::Layout, "AnalyzeTessellationPrograms", failed);
 				return false;
 			}
 			StoreLayout(layout->first, layout->second.layout);
 		} else if (layout->second.failed) {
-			drop_tess(TessDropReason::Layout, "", {});
+			drop_tess(TessDropReason::Layout, "AnalyzeTessellationPrograms", layout->second.check);
 			return false;
 		}
 		// Isolines, points and power-of-two partitioning.
@@ -2407,13 +2513,16 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 	auto push_data = ShaderRecompiler::IR::PushData::GraphicsWindow(
 	    mesh_active, object_primitive_id, last_stage.user_clip_planes);
 	std::optional<Common::CheckFailed> stage_failed;
+	// A shader that failed once is not tried again, but may be met in another combination.
+	const Common::CheckFailed          failed_before {__FILE__, __LINE__, "refused before"};
 	if (pixel_active) {
 		const auto* pixel_module =
 		    program(last_pixel.params, pixel_info, push_data, &last_pixel.program,
 		            tess_active ? &stage_failed : nullptr);
 		if (pixel_module == nullptr) [[unlikely]] {
 			if (tess_active) {
-				drop_tess(TessDropReason::Compile, "pixel", stage_failed, last_pixel.params.hash);
+				drop_tess(TessDropReason::Compile, "pixel", stage_failed.value_or(failed_before),
+				          last_pixel.params.hash);
 			}
 			return false;
 		}
@@ -2431,7 +2540,8 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 		            tess_active ? &stage_failed : nullptr) == nullptr) [[unlikely]] {
 			if (tess_active) {
 				drop_tess(TessDropReason::Compile,
-				          ShaderRecompiler::StageName(vertex_info[i].logical_stage), stage_failed,
+				          ShaderRecompiler::StageName(vertex_info[i].logical_stage),
+				          stage_failed.value_or(failed_before),
 				          last_pixel.params.hash);
 				return false;
 			}

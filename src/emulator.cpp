@@ -196,7 +196,11 @@ void Run(const RunOptions& options) {
 		}
 	}
 	if (!title_id.empty()) {
-		Log::WriteToConsoleAndLog(fmt::format("Title ID: {}\n", title_id));
+		std::string version;
+		Loader::SystemContentParamSfoGetString("APP_VER", &version);
+		Log::WriteToConsoleAndLog(fmt::format("Title ID: {}, version {}, {} of {}\n", title_id,
+		                                      version.empty() ? "unknown" : version, KYTY_BUILD_LABEL,
+		                                      __DATE__));
 	}
 
 	int ok = atexit(KytyClose);

@@ -16,6 +16,7 @@ namespace Common {
 struct CheckFailed {
 	const char* file = "";
 	int         line = 0;
+	std::string text {}; // What the message would have said.
 };
 extern thread_local bool t_checks_throw;
 

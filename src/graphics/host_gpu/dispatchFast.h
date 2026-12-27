@@ -51,6 +51,16 @@ inline int g_dispatch_runs = [] {
 	return value == nullptr ? 1 : std::atoi(value);
 }();
 
+// Also notes dispatches whose program once waited for GPU-written words. KYTY_NOTE_READBACKS=2 notes those that
+// follow, in the same draw window and with nothing between them, a dispatch of the program that the GPU thread
+// did itself, so that its words could be read; 1 notes all. The GPU thread waits in place for the words of one
+// that no other thread could prepare. Off: in busy places of the game 2 left up to a quarter of them to the GPU
+// thread after all, without a gain. Not constant for the tests.
+inline int g_note_readbacks = [] {
+	const char* value = std::getenv("KYTY_NOTE_READBACKS");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
+
 // The draw threads read the tables of a stage themselves if the read-ahead helper has not.
 // KYTY_WORKER_READS=0 leaves those stages to the GPU thread, 2 lets the GPU thread find the programs
 // of every prepared draw again and counts the results that differ (for dispatches:

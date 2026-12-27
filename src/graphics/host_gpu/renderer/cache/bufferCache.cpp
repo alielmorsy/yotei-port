@@ -11,6 +11,7 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -358,6 +359,7 @@ RangeSet& BufferCache::UnstampedWrites() {
 }
 
 void BufferCache::NoteWriteToImages(uint64_t vaddr, uint64_t size) {
+	const DispatchRepeats::PartScope noting(DispatchRepeats::Part::Writes);
 	if (g_dedup_written == 0) [[unlikely]] {
 		m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 		return;
@@ -368,19 +370,23 @@ void BufferCache::NoteWriteToImages(uint64_t vaddr, uint64_t size) {
 		m_texture_cache.ForEachImageInRegion(vaddr, size, [&](ImageId, Image&) { return found = true; });
 		return found;
 	};
-	const auto epoch = m_texture_cache.m_resolve_cache.Epoch();
-	auto&      known = FindKnownWrite(vaddr, size);
-	if (known.images == epoch && !m_texture_cache.MayOverlapMetaFills(vaddr, size)) [[likely]] {
-		m_known_image_writes++;
-		if (g_dedup_written != 2) [[likely]] {
+	const auto epoch  = m_texture_cache.m_resolve_cache.Epoch();
+	auto&      known  = FindKnownWrite(vaddr, size);
+	const bool repeat = known.images == epoch;
+	const bool image  = !repeat && has_image();
+	known.images      = image ? 0 : epoch;
+	if (!image) [[likely]] {
+		// Only the GPU thread adds fills too. Others only take some away.
+		if (!m_texture_cache.MayOverlapMetaFills(vaddr, size)) [[likely]] {
+			(repeat ? m_known_image_writes : m_lone_writes)++;
+			if (g_dedup_written == 2 && m_texture_cache.InvalidateMemoryFromGPU(vaddr, size)) [[unlikely]] {
+				ReportKnownWrite("the change of an image or fill", vaddr, size);
+			}
 			return;
 		}
-		if (has_image()) {
-			ReportKnownWrite("the change of an image", vaddr, size);
-		}
+		m_writes_near_fills++;
 	}
-	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
-	known.images = has_image() ? 0 : epoch;
+	(void)m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 }
 
 bool BufferCache::LogGpuWrites() {
@@ -1370,6 +1376,7 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 		}
 		const bool recording = tick == m_scheduler.CurrentTick();
 		const bool pending   = tick != 0 && !m_scheduler.IsFinished(tick);
+		m_unfinished_reads += wait == nullptr && pending ? 1u : 0u;
 		// Of the graphics queue: the copy waits for the compute queue by a tick of its own.
 		const auto known     = m_scheduler.GetMasterSemaphore().KnownGraphicsTick();
 		if (wait != nullptr) {
@@ -1428,6 +1435,19 @@ bool BufferCache::HasUnfinishedWrites(uint64_t vaddr, uint64_t size) {
 	m_scheduler.GetMasterSemaphore().Refresh();
 	const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	return PendingWriteTick(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first) != 0;
+}
+
+void BufferCache::ReadAround(uint64_t vaddr, uint64_t size) {
+	const auto window  = Common::AlignDown(vaddr, DownloadWindowSize);
+	const auto read_on = [this](uint64_t at) {
+		if (HasGpuDirtyBytes(at, sizeof(uint32_t)) && !HasUnfinishedWrites(at, sizeof(uint32_t))) {
+			ReadMemory(at, sizeof(uint32_t));
+		}
+	};
+	read_on(Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE));
+	read_on(window + DownloadWindowSize);
+	read_on(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE) - sizeof(uint32_t));
+	read_on(window - sizeof(uint32_t));
 }
 
 bool FastReadbackPolls() {
@@ -1982,6 +2002,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
 	(void)SynchronizeBuffer(buffer, vaddr, size, is_written && written_parts.empty(), is_texel_buffer);
 	const auto note = [&](uint64_t address, uint64_t bytes) {
+		const DispatchRepeats::PartScope noting(DispatchRepeats::Part::Writes);
 		if (RepeatsKnownWrite(address, bytes)) {
 			return;
 		}
@@ -2476,9 +2497,13 @@ void BufferCache::DumpDiagStats(FILE* out) {
 	             m_total_used_memory / (1024.0 * 1024.0), m_trigger_gc_memory / (1024.0 * 1024.0),
 	             m_critical_gc_memory / (1024.0 * 1024.0),
 	             static_cast<unsigned long long>(m_gc_tick));
-	std::fprintf(out, "  KNOWN_WRITES: since the start %llu ranges and %llu image lookups left out, wrong %llu\n",
+	std::fprintf(out,
+	             "  KNOWN_WRITES: since the start %llu ranges and %llu image lookups left out, %llu new ranges "
+	             "without an image or fill, %llu looked up between fills, wrong %llu\n",
 	             static_cast<unsigned long long>(m_known_writes),
 	             static_cast<unsigned long long>(m_known_image_writes),
+	             static_cast<unsigned long long>(m_lone_writes),
+	             static_cast<unsigned long long>(m_writes_near_fills),
 	             static_cast<unsigned long long>(m_wrong_known_writes));
 }
 

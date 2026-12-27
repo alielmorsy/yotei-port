@@ -1,0 +1,315 @@
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
+
+#include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/drawStats.h"
+#include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/shader/shader.h"
+#include "kernel/memory.h"
+
+#include <algorithm>
+#include <chrono>
+#include <functional>
+#include <iterator>
+#include <type_traits>
+#include <vector>
+#include <xxhash.h>
+
+namespace Libs::Graphics::DispatchRepeats {
+
+namespace {
+
+constexpr uint32_t Slots       = 1u << 14u; // Two frames of dispatches that all differ.
+constexpr uint32_t Probes      = 8;
+constexpr uint32_t ShaderSlots = 512;
+constexpr size_t   MaxShaders  = 10; // Printed.
+// What an earlier dispatch read is kept up to here, which bounds the memory.
+constexpr size_t   MaxRanges = 32, MaxWords = 64;
+// Odd, so that lists which repeat a few dispatches are not always timed at the same one.
+constexpr uint32_t TimedInterval = 17;
+constexpr double   LongestNs     = 250'000; // Beyond, the thread waited or was off its core.
+constexpr size_t   Parts         = static_cast<size_t>(Part::Count);
+using Clock                      = std::chrono::steady_clock;
+
+struct Earlier {
+	uint64_t               key     = 0;
+	uint64_t               content = 0;
+	uint32_t               frame   = 0; // 0 if the slot is free.
+	bool                   known   = false; // Whether read holds all it read.
+	TableReadAhead::Origin read;
+};
+
+struct ShaderCounts {
+	uint64_t hash = 0;
+	Counts   counts;
+};
+
+struct State {
+	std::vector<Earlier>                                     earlier = std::vector<Earlier>(Slots);
+	std::array<ShaderCounts, ShaderSlots>                    shaders {};
+	ShaderCounts                                             other_shaders; // Without a place above.
+	Counts                                                   total;
+	std::array<uint64_t, static_cast<size_t>(NotNoted::Count)> not_noted {};
+	std::vector<uint32_t>                                    words; // Scratch.
+	uint32_t                                                 frame  = 2;
+	uint32_t                                                 frames = 0; // Since the last print.
+	uint32_t                                                 lost   = 0; // Dropped while they still counted.
+	// Of the timed ones.
+	std::array<uint64_t, Parts>                              ticks {};
+	uint64_t                                                 marks = 0;
+	uint32_t                                                 timed = 0, too_long = 0, calls = 0;
+	uint64_t                                                 first_ticks = Common::LongFrames::Detail::Ticks();
+	Clock::time_point                                        first_time  = Clock::now();
+};
+
+State& GetState() {
+	static State state;
+	return state;
+}
+
+double NsPerTick(const State& state) {
+	const auto ticks = Common::LongFrames::Detail::Ticks() - state.first_ticks;
+	const auto ns    = std::chrono::duration<double, std::nano>(Clock::now() - state.first_time).count();
+	return ticks != 0 ? ns / static_cast<double>(ticks) : 0.0;
+}
+
+template <typename T>
+void HashValues(uint64_t& hash, const T* values, size_t count) {
+	static_assert(std::has_unique_object_representations_v<T>);
+	DrawStats::HashCombine(hash, count);
+	DrawStats::HashCombine(hash, XXH3_64bits(values, count * sizeof(T)));
+}
+
+uint64_t HashKey(const HW::ComputeShaderInfo& regs, const ShaderStageRuntime& stage,
+                 const uint32_t (&groups)[3], uint32_t mode) {
+	const auto& user_data = regs.cs_user_sgpr.value;
+	uint64_t    hash      = reinterpret_cast<uintptr_t>(stage.module);
+	HashValues(hash, groups, std::size(groups));
+	HashValues(hash, &mode, 1);
+	HashValues(hash, user_data, std::min<size_t>(regs.cs_regs.user_sgpr, std::size(user_data)));
+	return hash;
+}
+
+// All that was made of the table words, but not the values of words that are left to the GPU.
+uint64_t HashInputs(const ShaderRecompiler::IR::ResourceSnapshot& inputs, std::vector<uint32_t>& words) {
+	uint64_t hash = 0;
+	for (const auto* values: {&inputs.buffers, &inputs.images, &inputs.samplers}) {
+		HashValues(hash, values->data(), values->size());
+	}
+	words.assign(inputs.flattened_srt.begin(), inputs.flattened_srt.end());
+	for (const auto& [index, address]: inputs.gpu_srt_words) {
+		if (index < words.size()) words[index] = 0;
+		DrawStats::HashCombine(hash, index);
+		DrawStats::HashCombine(hash, address);
+	}
+	HashValues(hash, words.data(), words.size());
+	HashValues(hash, inputs.table_offsets.data(), inputs.table_offsets.size());
+	HashValues(hash, &inputs.uniform_fill, 1);
+	return hash;
+}
+
+Counts& CountsOf(State& state, uint64_t shader) {
+	for (uint32_t probe = 0; probe < ShaderSlots; ++probe) {
+		auto& entry = state.shaders[(shader + probe) % ShaderSlots];
+		if (entry.counts.dispatches == 0) {
+			entry.hash = shader;
+		}
+		if (entry.hash == shader) {
+			return entry.counts;
+		}
+	}
+	return state.other_shaders.counts;
+}
+
+// The place of the latest dispatch with the key, or of the oldest one there.
+Earlier& FindEarlier(State& state, uint64_t key) {
+	auto* oldest = &state.earlier[key % Slots];
+	for (uint32_t probe = 0; probe < Probes; ++probe) {
+		auto& slot = state.earlier[(key + probe) % Slots];
+		if (slot.key == key && slot.frame != 0) {
+			return slot;
+		}
+		if (slot.frame < oldest->frame) {
+			oldest = &slot;
+		}
+	}
+	state.lost += oldest->frame + 1u >= state.frame ? 1u : 0u;
+	oldest->frame = 0;
+	return *oldest;
+}
+
+void PrintCounts(std::FILE* out, const Counts& counts, double frames) {
+	std::fprintf(out, "x%.1f prepared %.0f%%", counts.dispatches / frames,
+	             100.0 * counts.prepared / std::max(counts.dispatches, 1u));
+	for (size_t i = 0; i < counts.repeats.size(); ++i) {
+		const auto& repeat = counts.repeats[i];
+		std::fprintf(out,
+		             " | %s: same %.1f, inputs unchanged %.1f (GPU words or heap %.1f), stamps hold %.1f, with "
+		             "words compared %.1f (wrong %u), reads unknown %.1f",
+		             i == 0 ? "same frame" : "frame before", repeat.same / frames, repeat.unchanged / frames,
+		             repeat.special / frames, repeat.stamped / frames, repeat.held / frames, repeat.wrong,
+		             repeat.unread / frames);
+	}
+	std::fprintf(out, "\n");
+}
+
+} // namespace
+
+void CountNotNoted(NotNoted why) {
+	GetState().not_noted[static_cast<size_t>(why)]++;
+}
+
+void Note(TableReadAhead* ahead, const HW::ComputeShaderInfo& regs, const ShaderStageRuntime& stage,
+          const uint32_t (&groups)[3], uint32_t mode, const TableReadAhead::Origin* read) {
+	auto&       state   = GetState();
+	const auto& program = stage.module->info;
+	const auto  key     = HashKey(regs, stage, groups, mode);
+	const auto  content = HashInputs(*stage.resources, state.words);
+	auto&       earlier = FindEarlier(state, key);
+	auto&       before  = earlier.read;
+
+	Counts::Repeat repeat;
+	if (earlier.frame + 1u >= state.frame) {
+		repeat.same      = 1;
+		repeat.unchanged = earlier.content == content ? 1u : 0u;
+		repeat.special   = repeat.unchanged != 0 &&
+		                         (!stage.resources->gpu_srt_words.empty() || program.info.uses_image_heap)
+		                       ? 1u
+		                       : 0u;
+		repeat.unread    = earlier.known ? 0u : 1u;
+		const bool stamps = earlier.known && before.mappings == LibKernel::Memory::MappingEpoch() &&
+		                    std::ranges::all_of(before.held, [](const auto& range) {
+			                    return LibKernel::Memory::HasPageStamp(range.address, range.stamp);
+		                    });
+		const bool compares = !before.open.empty() || !before.assumed.empty();
+		repeat.stamped      = stamps && !compares ? 1u : 0u;
+		repeat.held  = stamps && (!compares || (ahead != nullptr && ahead->Holds(before))) ? 1u : 0u;
+		repeat.wrong = repeat.held != 0 && repeat.unchanged == 0 ? 1u : 0u;
+	}
+	const size_t when = earlier.frame == state.frame ? 0 : 1;
+	for (auto* counts: {&state.total, &CountsOf(state, program.shader_hash)}) {
+		counts->dispatches++;
+		counts->prepared += read != nullptr ? 1u : 0u;
+		auto& sum = counts->repeats[when];
+		sum.same += repeat.same;
+		sum.unchanged += repeat.unchanged;
+		sum.special += repeat.special;
+		sum.stamped += repeat.stamped;
+		sum.held += repeat.held;
+		sum.wrong += repeat.wrong;
+		sum.unread += repeat.unread;
+	}
+
+	earlier.key     = key;
+	earlier.content = content;
+	earlier.frame   = state.frame;
+	earlier.known   = read != nullptr && read->held.size() <= MaxRanges && read->open.size() <= MaxRanges &&
+	                read->open_words.size() <= MaxWords && read->assumed.size() <= MaxWords;
+	if (earlier.known) {
+		before.held       = read->held;
+		before.open       = read->open;
+		before.open_words = read->open_words;
+		before.assumed    = read->assumed;
+		before.mappings   = read->mappings;
+	}
+	g_timer.noted = true;
+}
+
+void EndFrame() {
+	auto& state = GetState();
+	state.frame++;
+	state.frames++;
+}
+
+Counts Take() {
+	auto& state   = GetState();
+	state.shaders = {};
+	state.other_shaders = {};
+	return std::exchange(state.total, {});
+}
+
+bool TimedDispatch::Begin() noexcept {
+	if (g_timer.on || ++GetState().calls % TimedInterval != 0) {
+		return false;
+	}
+	g_timer = {.on = true, .since = Common::LongFrames::Detail::Ticks()};
+	return true;
+}
+
+void TimedDispatch::End() noexcept {
+	Enter(Part::Run);
+	auto& timer = g_timer;
+	timer.on    = false;
+	if (!timer.noted) {
+		return; // Skipped, or it goes on when words were read back.
+	}
+	auto&    state = GetState();
+	uint64_t sum   = 0;
+	for (const auto ticks: timer.ticks) sum += ticks;
+	if (static_cast<double>(sum) * NsPerTick(state) > LongestNs) [[unlikely]] {
+		state.too_long++;
+		return;
+	}
+	for (size_t i = 0; i < Parts; ++i) state.ticks[i] += timer.ticks[i];
+	state.marks += timer.marks;
+	state.timed++;
+}
+
+void Print(std::FILE* out) {
+	auto&      state  = GetState();
+	const auto frames = static_cast<double>(std::max(std::exchange(state.frames, 0u), 1u));
+	std::fprintf(out, "  DISPATCH_REPEATS per frame, not noted:");
+	constexpr std::array<const char*, static_cast<size_t>(NotNoted::Count)> reasons {
+	    "off or counts from memory", "program not known", "waits for GPU words", "skipped or calls"};
+	for (size_t i = 0; i < reasons.size(); ++i) {
+		std::fprintf(out, "%s %s %.1f", i == 0 ? "" : " |", reasons[i],
+		             std::exchange(state.not_noted[i], 0) / frames);
+	}
+	std::fprintf(out, " | earlier ones without a place %.1f\n    all ", std::exchange(state.lost, 0u) / frames);
+	PrintCounts(out, state.total, frames);
+	std::vector<const ShaderCounts*> top;
+	for (const auto& shader: state.shaders) {
+		if (shader.counts.dispatches != 0) top.push_back(&shader);
+	}
+	std::ranges::sort(top, std::greater {}, [](const auto* shader) { return shader->counts.dispatches; });
+	top.resize(std::min(top.size(), MaxShaders));
+	for (const auto* shader: top) {
+		std::fprintf(out, "    0x%016llx ", static_cast<unsigned long long>(shader->hash));
+		PrintCounts(out, shader->counts, frames);
+	}
+	const auto dispatches = Take().dispatches;
+
+	static const double mark = [] {
+		constexpr uint32_t Calls = 4096;
+		uint64_t           last  = 0;
+		const auto         start = Clock::now();
+		for (uint32_t i = 0; i < Calls; ++i) last = std::max(last, Common::LongFrames::Detail::Ticks());
+		const auto ns = std::chrono::duration<double, std::nano>(Clock::now() - start).count();
+		return last != 0 ? ns / Calls : 0.0;
+	}();
+	const auto timed = static_cast<double>(std::max(state.timed, 1u));
+	const auto ns    = [&, scale = NsPerTick(state) / timed](Part part) {
+		return static_cast<double>(state.ticks[static_cast<size_t>(part)]) * scale;
+	};
+	constexpr std::array<const char*, Parts - 1u> names {"run",      "tables",   "images",  "buffers",
+	                                                     "writes",   "barriers", "commands", "rest"};
+	static_assert(static_cast<size_t>(Part::Own) == names.size());
+	std::fprintf(out, "  DISPATCH_TIMES in ns each, of %u timed (%u longer than %.0f us left out):", state.timed,
+	             state.too_long, LongestNs / 1e3);
+	double sum = 0;
+	for (size_t i = 0; i < names.size(); ++i) {
+		const auto time = ns(static_cast<Part>(i));
+		std::fprintf(out, " %s %.0f |", names[i], time);
+		sum += time;
+	}
+	std::fprintf(out,
+	             " together %.0f, %.2f ms per frame | not in it: counting repeats %.0f, %.2f ms per frame | in it: "
+	             "%.1f marks of %.0f ns\n",
+	             sum, sum * dispatches / 1e6 / frames, ns(Part::Own), ns(Part::Own) * dispatches / 1e6 / frames,
+	             static_cast<double>(state.marks) / timed, mark);
+	state.ticks    = {};
+	state.marks    = 0;
+	state.timed    = 0;
+	state.too_long = 0;
+}
+
+} // namespace Libs::Graphics::DispatchRepeats

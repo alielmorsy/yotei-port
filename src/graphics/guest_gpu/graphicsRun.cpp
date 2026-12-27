@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1366,20 +1367,32 @@ bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t
 	auto*       runs      = m_renderer.GetDrawRuns();
 	auto&       pipelines = m_renderer.GetPipelineCache();
 	const auto* execution = g_current_execution;
+	const bool  threads   = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	const auto  can_note  = [&] {
+		return pipelines.CanNoteDispatch(m_sh_ctx.GetCs(), threads, m_renderer.GetBufferCache().DrawWindow(),
+		                                 GetScheduler().WorkCount());
+	};
 	// A dispatch that ran before and waits for GPU-written words goes on as it began.
 	if (g_dispatch_runs == 0 || runs == nullptr || execution == nullptr ||
 	    PerfDiag::g_cp_opcode != Pm4::IT_DISPATCH_DIRECT || !execution->m_missing_inputs.empty() ||
 	    ComputeOverlapLevel() < 2 || x == 0 || y == 0 || z == 0 || graphics_debug_dump_enabled() ||
-	    !pipelines.CanNoteDispatch(
-	        m_sh_ctx.GetCs(), (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0)) {
+	    !can_note()) {
+		if (DispatchRepeats::g_enabled && x != 0 && y != 0 && z != 0 &&
+		    (execution == nullptr || execution->m_missing_inputs.empty())) [[unlikely]] {
+			DispatchRepeats::CountNotNoted(pipelines.WhyNotNoted(m_sh_ctx.GetCs(), threads));
+		}
 		return false;
 	}
 	if (runs->Full()) [[unlikely]] {
 		RecordNotedDraws();
+		if (!can_note()) {
+			return false; // Those may have written words that this one waits for.
+		}
 	}
+	pipelines.DispatchNoted(m_sh_ctx.GetCs());
 	PerfDiag::GetStats().dispatches_noted.fetch_add(1, std::memory_order_relaxed);
 	runs->Add(DispatchArgs {{x, y, z}, mode, IsAsyncComputeQueue()}, pipelines.GetReadAhead()->Here(),
-	          PerfDiag::g_cp_opcode, {m_ctx, m_ucfg, m_sh_ctx}, std::exchange(m_context_changed, false));
+	          PerfDiag::g_cp_opcode, {m_ctx, m_ucfg, m_sh_ctx}, false);
 	return true;
 }
 
@@ -1393,20 +1406,31 @@ void CommandProcessor::RecordNotedDraws() {
 	const auto here       = read_ahead.Here();
 	const auto opcode     = PerfDiag::g_cp_opcode;
 	do {
+		const DispatchRepeats::TimedDispatch timed(runs->HoldsDispatches());
 		auto& draw = runs->Next();
 		// The first follows on what was done before its packet.
 		ProcessBetweenPackets();
 		read_ahead.GoTo(draw.place);
 		PerfDiag::g_cp_opcode = draw.opcode;
-		GetScheduler().BindRegisters(*draw.context, draw.user_config, draw.shaders);
+		const auto* dispatch  = std::get_if<DispatchArgs>(&draw.args);
+		if (dispatch != nullptr) {
+			// It reads only the compute part of the shaders, see DrawRuns::Add. The rest just has to exist.
+			GetScheduler().BindRegisters(m_ctx, m_ucfg, draw.shaders);
+		} else {
+			GetScheduler().BindRegisters(*draw.context, draw.user_config, draw.shaders);
+		}
 		if (const auto* following = g_fetch_ahead ? runs->Following() : nullptr) {
 			executor.FetchAhead(*following);
 		}
-		if (const auto* dispatch = std::get_if<DispatchArgs>(&draw.args)) {
+		if (dispatch != nullptr) {
 			GetScheduler().CountWork();
 			const auto& [x, y, z] = dispatch->groups;
+			const auto waited     = m_renderer.GetBufferCache().UnfinishedReads();
 			executor.DispatchDirect(GetScheduler().Buffer(), x, y, z, dispatch->mode, dispatch->async_compute,
 			                        nullptr, &draw);
+			if (m_renderer.GetBufferCache().UnfinishedReads() != waited) [[unlikely]] {
+				m_renderer.GetPipelineCache().DispatchWaited(draw.shaders.GetCs());
+			}
 			runs->Done();
 			continue;
 		}
@@ -1816,6 +1840,11 @@ void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
 			read.vaddr = address;
 			read.size  = size;
 		}
+		if (g_note_readbacks == 2) [[unlikely]] {
+			// The dispatches that follow are noted then, and other threads can only read what is there.
+			PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
+			for (const auto& [address, size]: missing) m_renderer.GetBufferCache().ReadAround(address, size);
+		}
 		missing.clear();
 		dispatch(&missing);
 		if (!missing.empty()) {
@@ -1842,6 +1871,11 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 		                                              thread_group_y, thread_group_z, mode,
 		                                              IsAsyncComputeQueue(), missing);
 	});
+	if (const auto* execution = g_current_execution;
+	    execution != nullptr && execution->m_missing_inputs.empty() && !execution->m_suspended) [[likely]] {
+		m_renderer.GetPipelineCache().DispatchDone(m_sh_ctx.GetCs(), m_renderer.GetBufferCache().DrawWindow(),
+		                                           GetScheduler().WorkCount());
+	}
 }
 
 void CommandProcessor::ProcessPssr(const Pssr::Request& request) {

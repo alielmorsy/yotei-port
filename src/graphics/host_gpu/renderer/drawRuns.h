@@ -34,7 +34,8 @@ struct NotedDraw {
 	TableReadAhead::Place                     place;
 	uint32_t                                  opcode  = 0;
 	uint64_t                                  window  = 0; // BufferCache::DrawWindow() of its packet.
-	// Registers of the draw. The context is that of an earlier draw while it does not change.
+	// Registers of the draw. The context is that of an earlier draw while it does not change. A dispatch has
+	// only the compute part of the shaders: the rest is of whatever had the slot before, and the context null.
 	HW::Context*                              context = nullptr;
 	HW::UserConfig                            user_config;
 	HW::Shader                                shaders;
@@ -70,7 +71,8 @@ public:
 	// GPU thread, as everything below.
 	[[nodiscard]] bool Empty() const noexcept { return m_added == m_recorded; }
 	[[nodiscard]] bool Full() const noexcept { return m_added - m_recorded == MaxDraws; }
-	// Notes a draw with the registers it has now. context_changed: since the last draw added.
+	// Notes a draw with the registers it has now. context_changed: since the last draw added; dispatches
+	// do not look at it.
 	void               Add(const NotedArgs& args, const TableReadAhead::Place& place, uint32_t opcode,
 	                       const DrawRegisters& registers, bool context_changed);
 	// Whether the run is one of dispatches. Only while it is not empty.

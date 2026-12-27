@@ -468,6 +468,42 @@
         (void)textures.NoteMetaFill(slot(5), block, 0, false);
         Require(name, "noted fill", textures.MayOverlapMetaFills(slot(5), block) && !tell_images(slot(5)) &&
                     !textures.MayOverlapMetaFills(slot(5), block), "a repeated write left a fill as it was");
+
+        // Ranges that are written for the first time: left alone only without an image or fill in them.
+        const auto lone = [&](uint64_t address, uint64_t bytes) {
+          const auto before = cache.LoneWrites();
+          cache.NoteWriteToImages(address, bytes);
+          return cache.LoneWrites() != before;
+        };
+        const auto load = [&](ImageId id, const TextureCache::ImageDesc &of) {
+          (void)textures.FindTexture(id, of);
+          textures.UpdateImage(id);
+          return !TextureCacheTestAccess::IsBufferModified(textures, id);
+        };
+        Require(name, "new range", lone(slot(6), 0x100), "a range without anything in it was looked up twice");
+        Require(name, "new range of an image", load(image, desc) && !lone(slot(4), 0x100) &&
+                    TextureCacheTestAccess::IsBufferModified(textures, image),
+                "an image did not hear of the first write to a part of it");
+        // An image that comes after the range was found free.
+        Require(name, "free range", lone(slot(7), 0x4000), "a range without an image was not left alone");
+        auto later = MakeLinearDesc(slot(7), 0x4000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                    Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+        const auto late_image = textures.FindImage(later);
+        const auto known_before = cache.KnownImageWrites();
+        Require(name, "later image", load(late_image, later) && !lone(slot(7), 0x4000) &&
+                    cache.KnownImageWrites() == known_before &&
+                    TextureCacheTestAccess::IsBufferModified(textures, late_image),
+                "an image did not hear of a write to a range that was free before it");
+        (void)textures.NoteMetaFill(slot(5), 0x100, 0, false);
+        (void)textures.NoteMetaFill(slot(5) + 0x400, 0x100, 0, false);
+        Require(name, "between two fills", !lone(slot(5) + 0x200, 0x100) &&
+                    textures.MayOverlapMetaFills(slot(5), 0x100) &&
+                    textures.MayOverlapMetaFills(slot(5) + 0x400, 0x100), "a write beside the fills took one");
+        Require(name, "new range of a fill", !lone(slot(5), 0x100) &&
+                    !textures.MayOverlapMetaFills(slot(5), 0x100) &&
+                    textures.MayOverlapMetaFills(slot(5) + 0x400, 0x100), "a first write left a fill as it was");
+        Require(name, "last fill", !lone(slot(5) + 0x400, 0x100) && lone(slot(5) + 0x300, 0x10),
+                "the bounds of the fills outlived them");
         Require(name, "nothing missing", cache.WrongKnownWrites() == 0, "the check found a write missing");
       }
       g_dedup_written = saved;

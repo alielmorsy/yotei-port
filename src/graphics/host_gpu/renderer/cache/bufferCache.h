@@ -170,6 +170,7 @@ public:
 	// how often the check mode found that wrong.
 	[[nodiscard]] uint64_t                     KnownWrites() const noexcept { return m_known_writes; }
 	[[nodiscard]] uint64_t                     KnownImageWrites() const noexcept { return m_known_image_writes; }
+	[[nodiscard]] uint64_t                     LoneWrites() const noexcept { return m_lone_writes; }
 	[[nodiscard]] uint64_t                     WrongKnownWrites() const noexcept { return m_wrong_known_writes; }
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
@@ -230,6 +231,11 @@ public:
 	[[nodiscard]] bool HasPolledReadback() const { return !m_polled_readbacks.empty(); }
 	// Whether the GPU still has to finish a write to the range's pages.
 	[[nodiscard]] bool HasUnfinishedWrites(uint64_t vaddr, uint64_t size);
+	// GPU thread, after a range was read back: does the same with the rest of the write it was a part of, which
+	// ends at the pages or the window that were read. Leaves out unfinished writes.
+	void               ReadAround(uint64_t vaddr, uint64_t size);
+	// GPU thread: how many of its own reads had to wait for unfinished GPU work.
+	[[nodiscard]] uint64_t UnfinishedReads() const noexcept { return m_unfinished_reads; }
 	void               RunGarbageCollector();
 	void               DumpDiagStats(FILE* out);
 	// GPU thread, for MemoryMap: adds the guest ranges of the buffers.
@@ -493,6 +499,10 @@ private:
 	std::atomic<uint64_t>                             m_write_changes {1};
 	uint64_t                                          m_known_writes       = 0;
 	uint64_t                                          m_known_image_writes = 0;
+	// Ranges without an image or fill that were not known yet, and those the bounds of the fills held up.
+	uint64_t                                          m_lone_writes        = 0;
+	uint64_t                                          m_writes_near_fills  = 0;
+	uint64_t                                          m_unfinished_reads   = 0;
 	uint64_t                                          m_wrong_known_writes = 0;
 	// Of tick m_front_tick: what was uploaded in place, and what the copies ahead of it write and read.
 	uint64_t                                          m_front_tick = 0;

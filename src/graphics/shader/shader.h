@@ -407,6 +407,17 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data);
 // Grows with every mapped shader, also one that replaces another; never 0. What was made of a
 // mapped shader holds while this stays as it was before the shader was looked up.
 uint64_t ShaderMapVersion();
+// Whether the mapped shader is an LS and HS in one program. False for one that is not mapped.
+bool ShaderIsWholeHull(uint64_t addr);
+// Keeps a text about the header of a shader for ShaderDescribe.
+void ShaderNoteHeader(uint64_t addr, std::string text);
+struct ShaderListing {
+	std::string               text;
+	std::span<const uint32_t> code; // Empty for a shader that is not mapped.
+	uint64_t                  hash = 0;
+};
+// For reports, not for every draw.
+ShaderListing ShaderDescribe(uint64_t addr);
 uint32_t ShaderPixelExportTarget(uint32_t shader_mask, uint32_t export_index);
 
 void     ShaderDbgDumpInputInfo(const ShaderVertexInputInfo& info);

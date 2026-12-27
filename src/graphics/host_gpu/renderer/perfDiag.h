@@ -304,6 +304,10 @@ struct Stats {
 	Counter                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
 	Counter                           dispatches_prepared {0};
 	std::atomic<uint64_t>                           dispatches_wrong {0};
+	// Dispatches of programs that once waited for GPU-written words (KYTY_NOTE_READBACKS): noted, prepared by
+	// the GPU thread itself after all, and those of them that waited for unfinished GPU work.
+	Counter readbacks_noted {0}, readbacks_unprepared {0}, readbacks_waited {0};
+	Counter                           missed_module {0}; // The shader of the last RunMiss::NoModule.
 	// Stages whose images or buffers LookUpAhead found: used as they were, or checked one by one since
 	// something had changed or was not known.
 	Counter                           ahead_images {0};
@@ -1148,6 +1152,14 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.dispatches_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.dispatches_prepared.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.dispatches_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out,
+	             "  READBACK_RUNS per frame, of programs that wait for GPU words: noted %.1f, prepared by the GPU "
+	             "thread after all %.1f, waited there for unfinished work %.2f | last shader without a module "
+	             "0x%016llx\n",
+	             s.readbacks_noted.exchange(0, std::memory_order_relaxed) / frames,
+	             s.readbacks_unprepared.exchange(0, std::memory_order_relaxed) / frames,
+	             s.readbacks_waited.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.missed_module.load(std::memory_order_relaxed)));
 	std::fprintf(out,
 	             "  LOOK_AHEAD stages per frame: images used %.1f, looked at one by one %.1f | buffers used %.1f, "
 	             "searched again %.1f | wrong %llu\n",

@@ -6,6 +6,7 @@
 #include "common/file.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/parallelFor.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
@@ -36,6 +37,7 @@
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -44,6 +46,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderGaps.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -63,6 +66,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
@@ -114,6 +118,7 @@
 #include <future>
 #include <initializer_list>
 #include <limits>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -131,6 +136,7 @@
 #include <tuple>
 #include <vector>
 #include <xxhash.h>
+#include <zstd.h>
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <cerrno>
@@ -991,6 +997,8 @@ struct RenderExecutorTestAccess {
 };
 
 struct PipelineCacheTestAccess {
+  using ModuleInputs = PipelineCache::ModuleInputs;
+
   // Replaces each graphics pipeline whose stage ids name compiled modules with one created
   // from only its key and those modules. The GPU must be idle. Returns how many it replaced.
   static uint32_t RecreateGraphicsPipelines(PipelineCache &cache) {
@@ -1612,6 +1620,8 @@ void AppendStoreSgprPair(std::vector<u32> *code, u32 value_sgpr,
 }
 
 void AppendEnd(std::vector<u32> *code) { code->push_back(0xbf810000u); }
+
+#include "WholeHullPrograms.inc"
 
 std::string Hex(u32 value) {
   char buffer[32] = {};
@@ -31381,10 +31391,12 @@ public:
           registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
           registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
           user_config.SetPrimitiveType(Prospero::PrimitiveType::kPatch);
-          shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(local.data()));
-          shaders.SetHsShaderBase(reinterpret_cast<uint64_t>(control.data()));
-          shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(evaluation.data()));
           shaders.SetPsShaderBase(rect_ps); // Gives the first parameter's channels.
+          const auto draw_patch = [&](const std::vector<u32> &ls, const std::vector<u32> &hs,
+                                      const std::vector<u32> &tes) {
+          shaders.SetLsShaderBase(reinterpret_cast<uint64_t>(ls.data()));
+          shaders.SetHsShaderBase(reinterpret_cast<uint64_t>(hs.data())); // 0 without one.
+          shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(tes.data()));
           RenderColorInfo target{};
           RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), target, 0);
           vk::ClearValue clear{};
@@ -31394,7 +31406,9 @@ public:
           Require(label, "patch draw", RenderExecutorTestAccess::DrawAuto(
                       executor, scheduler.Current(), {.vertex_count = 4, .instance_count = 1}),
                   "the patch was dropped");
-          const auto pixels = ReadCachedTexel(name, context, target.image_id, {}, {extent, extent, 1});
+          return ReadCachedTexel(name, context, target.image_id, {}, {extent, extent, 1});
+          };
+          const auto pixels = draw_patch(local, control, evaluation);
           for (u32 i = 0; i < extent * extent; ++i) {
             const float u = (static_cast<float>(i % extent) + 0.5f) / static_cast<float>(extent);
             float expected = -2.f;
@@ -31408,6 +31422,31 @@ public:
                     "factor " + std::to_string(test.factor) + " did not give " +
                         std::to_string(test.segments) + " segments: " + std::to_string(value) +
                         " instead of " + std::to_string(expected) + " at " + std::to_string(i % extent));
+          }
+          // The same with a value from the last control point's LS, by two halves and by whole hull shaders.
+          static const auto carrying = [] {
+            std::vector<u32> code{EncodeVop2(0x0b, 24, InlineU32(64), 7), EncodeMubuf0(0x0d, 48),
+                                  EncodeMubuf1(10, 2, 24, 4)};
+            code.insert(code.end(), evaluation.begin(), evaluation.end());
+            code.insert(code.begin() + 3 + 5, EncodeVop2(0x03, 2, Vgpr(11), 2)); // v_add_f32 v2, v11, v2
+            return code;
+          }();
+          static std::list<HullPrograms> hulls;
+          const auto &hull = hulls.emplace_back(MakeHullPrograms(test.factor));
+          map(hull.local, Prospero::ShaderBinaryType::kHsFront);
+          map(hull.control, Prospero::ShaderBinaryType::kHsBack);
+          map(carrying, Prospero::ShaderBinaryType::kGs);
+          const auto halves = draw_patch(hull.local, hull.control, carrying);
+          for (u32 i = 0; i < extent * extent; ++i) {
+            const float plain = std::bit_cast<float>(pixels[i * 4]), value = std::bit_cast<float>(halves[i * 4]);
+            Require(label, "carried value", std::abs(value - (test.segments != 0 ? plain + 12.f : plain)) < 0.001f,
+                    "the LS's value did not come through the halves: " + std::to_string(value));
+          }
+          for (const auto &whole : hull.whole) {
+            map(whole, Prospero::ShaderBinaryType::kHs);
+            Require(label, "whole hull shader", draw_patch(whole, {}, carrying) == halves,
+                    "a whole hull shader drew something else than its halves, factor " +
+                        std::to_string(test.factor));
           }
         }
         Config::Load({.printf_direction = Config::LogDirection::Silent});
@@ -61525,6 +61564,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 #include "LeaveOutGpuTests.inc"
 #include "TrimTexturesGpuTests.inc"
 #include "DrawRunsTests.inc"
+#include "ShaderGapsTests.inc"
 
 // Vertex formats with the same channel count and type class (Uint, Sint, or any other as
 // Float) share a vertex module; each draw's pipeline holds its own format.
@@ -63170,6 +63210,8 @@ void CheckTessellationReflectionAndLowering() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+#include "WholeHullTests.inc"
+
 void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationShiftedStride", 124, 128);
   CheckTessellationProgram("TessellationMultipliedStride", 108, 112);
@@ -63180,6 +63222,7 @@ void CheckTessellationPrograms() {
   CheckTessellationPatchConstants();
   CheckTessellationSingleControlPoint();
   CheckTessellationReflectionAndLowering();
+  CheckWholeHullPrograms();
 }
 
 void CheckEmbeddedFetchVertexOffset() {
@@ -69316,6 +69359,10 @@ int main(int argc, char **argv) {
     CheckSharedGraphicsModules(vulkan);
     return 0;
   }
+  if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--shader-gaps") == 0) {
+    CheckShaderGaps();
+    return argc == 2 || ReportShaderGaps(argv[2]) ? 0 : 1; // The path of a shader list, which is only read.
+  }
   if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
     VulkanHarness vulkan;
     CheckRuns(vulkan);
@@ -69526,6 +69573,7 @@ int main(int argc, char **argv) {
     CheckEmbeddedFetchVertexOffset();
     CheckTessellationWaveSizes(vulkan);
     CheckTessellationSafetyAndSharing(vulkan);
+    CheckWholeHullRefusalLog(vulkan);
     CheckIndirectPatches(vulkan);
     return 0;
   }
@@ -70855,6 +70903,7 @@ int main(int argc, char **argv) {
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckTessellationSafetyAndSharing(vulkan);
+  CheckWholeHullRefusalLog(vulkan);
   CheckIndirectPatches(vulkan);
   CheckStableProgramIds(vulkan);
   CheckComputeQueueModules(vulkan);
@@ -70868,6 +70917,7 @@ int main(int argc, char **argv) {
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
   CheckOtherPlans(vulkan);
+  CheckShaderGaps();
   vulkan.CheckOrderedDispatch();
   vulkan.CheckZeroStrideBufferBinding();
   vulkan.CheckNullStorageBufferDescriptor();

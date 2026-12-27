@@ -49,6 +49,10 @@ struct GraphicContext;
 class CommandBuffer;
 class ShaderCompilePool;
 
+namespace DispatchRepeats {
+enum class NotNoted : uint8_t;
+} // namespace DispatchRepeats
+
 namespace ShaderRecompiler {
 struct CompileOptions;
 struct ShaderSource;
@@ -448,9 +452,18 @@ public:
 	                                      DrawTables& tables, ShaderComputeInputInfo& input_info);
 	[[nodiscard]] bool FinishComputeProgram(const HW::ComputeShaderInfo& regs, DrawTables& tables,
 	                                        const ShaderComputeInputInfo& input_info);
-	// Whether the dispatch's program was used lately and never waited for GPU-written words, which
-	// KYTY_NOTE_READBACKS=1 allows.
-	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions) const;
+	// Whether the dispatch's program was used lately and never waited for GPU-written words, or as
+	// g_note_readbacks allows. window and work: the draw window and CommandScheduler::WorkCount.
+	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions,
+	                                   uint64_t window = 0, uint64_t work = 0) const;
+	// GPU thread, for programs that wait for GPU-written words: after a direct dispatch that was not noted,
+	// after one was noted, and after a noted one had to wait for unfinished work.
+	void DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t window, uint64_t work);
+	void DispatchNoted(const HW::ComputeShaderInfo& regs);
+	void DispatchWaited(const HW::ComputeShaderInfo& regs);
+	// Statistics: why such a dispatch was not noted.
+	[[nodiscard]] DispatchRepeats::NotNoted WhyNotNoted(const HW::ComputeShaderInfo& regs,
+	                                                    bool thread_dimensions) const;
 
 	// Null unless KYTY_READ_AHEAD is set.
 	[[nodiscard]] TableReadAhead* GetReadAhead() const { return m_read_ahead.get(); }
@@ -492,6 +505,10 @@ private:
 		// Variants whose compile failed a check, see GetProgram. Of tessellation draws only.
 		std::vector<uint64_t>                        failed;
 		bool                                         needs_readbacks = false; // Seen to wait for them.
+		// Of such a program: the draw window of its last dispatch that was not noted, and in how many more
+		// windows none is noted, after one that had to wait.
+		uint64_t                                     readable_window = UINT64_MAX;
+		uint32_t                                     sits_out        = 0;
 		// A search for a module that serves another variant, everything it depended on, and the module
 		// it found. No module had the variant itself.
 		struct Served {
@@ -784,6 +801,15 @@ private:
 	LoadStats                                                                  m_load_stats;
 	uint32_t                                                                   m_baked = 0; // At the start, and not kept.
 	RecentPrograms                                                             m_recent_programs;
+	// The program with needs_readbacks that was last dispatched without being noted. Its words could be read
+	// then, which holds on while nothing but its own dispatches follows.
+	struct Readable {
+		const Program* program = nullptr;
+		uint64_t       window  = 0;
+		uint64_t       work    = 0; // CommandScheduler::WorkCount after it.
+		uint32_t       noted   = 0; // Of its dispatches since.
+		bool           holds   = false;
+	} m_readable;
 	[[nodiscard]] size_t RecentProgramSlot(uint64_t address) const {
 		return (address >> 8u) % (g_lookup_tables ? m_recent_programs.size() : 256u);
 	}
@@ -797,9 +823,11 @@ private:
 	struct TessLayoutEntry {
 		ShaderTessellationInputInfo layout;
 		bool                        failed = false;
+		Common::CheckFailed         check {}; // Why.
 	};
 	std::unordered_map<uint64_t, TessLayoutEntry> m_tess_layouts;
 	std::unordered_set<uint64_t>                  m_tess_drop_logged;
+	std::unordered_set<uint64_t>                  m_tess_code_logged;
 	uint32_t                                      m_tess_pipelines_created = 0;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
@@ -853,7 +881,9 @@ private:
 	                            std::optional<Common::CheckFailed>*    failed);
 	void LogTessDropOnce(TessDropReason reason, uint64_t ls_hash, uint64_t hs_hash, uint64_t tes_hash,
 	                     uint64_t ps_hash, uint32_t tf_param, const char* detail,
-	                     const Common::CheckFailed& check);
+	                     const Common::CheckFailed& check, const DrawRegisters& registers);
+	// The code of a shader that was refused, so that it can be put together again from the log.
+	void LogRefusedShader(uint64_t address);
 	// Compiles without touching the cache, so several threads may call it.
 	CompiledModule CompileInputs(const ProgramKey& key, ShaderRecompiler::CompileOptions options,
 	                             ShaderRecompiler::TranslateResult&&                 translated,

@@ -86,12 +86,14 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	EXIT_IF(Full());
 	auto& slot = At(m_added);
 	auto& draw = slot.draw;
+	const bool dispatch = std::holds_alternative<DispatchArgs>(args);
 	slot.progress.store(Progress::Waiting, std::memory_order_relaxed);
 	if (Empty()) {
 		m_waking     = false;
 		m_first      = m_added;
-		m_dispatches = std::holds_alternative<DispatchArgs>(args);
+		m_dispatches = dispatch;
 	}
+	EXIT_IF(m_dispatches != dispatch); // A draw may take its context from the one before it.
 	draw.ready       = false;
 	draw.tables.pixel.module = nullptr;
 	draw.args        = args;
@@ -109,13 +111,18 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.place       = place;
 	draw.opcode      = opcode;
 	draw.window      = m_context.GetBufferCache().DrawWindow();
-	draw.user_config = registers.user_config;
-	draw.shaders     = registers.shaders;
-	if (context_changed || Empty()) {
-		draw.own_context = registers.context;
-		draw.context     = &draw.own_context;
+	if (dispatch) {
+		draw.shaders.SetCs(registers.shaders.GetCs());
+		draw.context = nullptr;
 	} else {
-		draw.context = At(m_added - 1u).draw.context;
+		draw.user_config = registers.user_config;
+		draw.shaders     = registers.shaders;
+		if (context_changed || Empty()) {
+			draw.own_context = registers.context;
+			draw.context     = &draw.own_context;
+		} else {
+			draw.context = At(m_added - 1u).draw.context;
+		}
 	}
 	m_added++;
 	// Sequentially consistent, as are the sleeper's accesses: either it sees the draw or this sees it.

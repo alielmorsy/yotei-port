@@ -2937,10 +2937,11 @@ void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
 	}
 }
 
-void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
-	DropMetaFills(address, size);
+	bool             found = DropMetaFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		found = true;
 		image.ForgetFill();
 		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it. Nor
 		// does an idle texture, which would otherwise show its old bytes when it is used again.
@@ -2952,6 +2953,7 @@ void TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 		image.ClearGpuModified();
 		image.MarkBufferModified();
 	});
+	return found;
 }
 
 bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size) {
@@ -3149,10 +3151,11 @@ bool TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value,
 	return cleared;
 }
 
-void TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
+bool TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
 	if (m_meta_fills.empty()) {
-		return;
+		return false;
 	}
+	bool       found = false;
 	const auto end   = size > UINT64_MAX - address ? UINT64_MAX : address + size;
 	auto       entry = m_meta_fills.lower_bound(address);
 	if (entry != m_meta_fills.begin()) {
@@ -3166,6 +3169,7 @@ void TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
 			continue;
 		}
 		// One fill can clear the HTile of several surfaces: what lies outside the range stays.
+		found = true;
 		entry = m_meta_fills.erase(entry);
 		if (begin < address) {
 			m_meta_fills[begin] = {address - begin, fill.tick, fill.value, fill.in_memory};
@@ -3176,6 +3180,7 @@ void TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
 		}
 	}
 	UpdateMetaFillRangeLocked();
+	return found;
 }
 
 static bool HoldsFill(uint64_t address, uint64_t size, uint32_t value) {

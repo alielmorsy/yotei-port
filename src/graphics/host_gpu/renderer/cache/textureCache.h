@@ -113,7 +113,8 @@ public:
 	// The images that overlap a range, as text, or nothing if none begins at its address.
 	[[nodiscard]] std::string DescribeImagesAt(uint64_t address, uint64_t size);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
-	void               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
+	// Returns whether an image or fill was there.
+	bool               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
@@ -381,7 +382,7 @@ private:
 	[[nodiscard]] bool          TakeMetaFill(GuestRange range, uint32_t value);
 	uint64_t                    m_fill_epoch = 0; // GPU thread.
 	void                        ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta);
-	void                        DropMetaFills(uint64_t address, uint64_t size);
+	bool                        DropMetaFills(uint64_t address, uint64_t size); // Whether there were any.
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);

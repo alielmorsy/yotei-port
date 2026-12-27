@@ -1,0 +1,142 @@
+#ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHREPEATS_H_
+#define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHREPEATS_H_
+
+#include "common/longFrames.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <utility>
+
+namespace Libs::Graphics {
+
+struct ShaderStageRuntime;
+namespace HW {
+struct ComputeShaderInfo;
+} // namespace HW
+
+// How often a direct dispatch repeats an earlier one whose resolved shader inputs it could have used, and
+// where the GPU thread's time for dispatches goes. Changes nothing but the time. All of it is for the GPU
+// thread.
+namespace DispatchRepeats {
+
+// KYTY_DISPATCH_REPEATS=1. Not constant for the tests.
+inline bool g_enabled = [] {
+	const char* value = std::getenv("KYTY_DISPATCH_REPEATS");
+	return PerfDiag::g_enabled && value != nullptr && value[0] == '1';
+}();
+
+struct Counts {
+	// Dispatches with the module, user registers, group counts and mode of an earlier one, compared with
+	// the latest such.
+	struct Repeat {
+		uint32_t same      = 0;
+		uint32_t unchanged = 0; // Of these, those whose resolved inputs were the same too.
+		uint32_t special   = 0; // Of the unchanged, those that need GPU-written words or an image heap anew.
+		uint32_t stamped   = 0; // The page stamps alone tell that what the earlier one read is unchanged.
+		uint32_t held      = 0; // TableReadAhead::Holds tells it, the stamped ones among them.
+		uint32_t wrong     = 0; // Held, but the inputs are not the same.
+		uint32_t unread    = 0; // It is not known where the earlier one read.
+	};
+	uint32_t              dispatches = 0;
+	uint32_t              prepared   = 0; // By another thread, and used.
+	std::array<Repeat, 2> repeats {};     // Of one in the same frame; else of one in the frame before.
+};
+
+// Why a direct dispatch was not noted for the other threads (CommandProcessor::NoteDispatch).
+enum class NotNoted : uint8_t {
+	Off,      // Runs are off, or the counts came from memory.
+	Unknown,  // Its program was not used lately with these registers.
+	Readback, // The program once waited for GPU-written words.
+	Program,  // It is skipped or calls code that the GPU selects.
+	Count
+};
+void CountNotNoted(NotNoted why);
+
+// A dispatch whose inputs are resolved. read: what another thread read for it, if that was used.
+void Note(TableReadAhead* ahead, const HW::ComputeShaderInfo& regs, const ShaderStageRuntime& stage,
+          const uint32_t (&groups)[3], uint32_t mode, const TableReadAhead::Origin* read);
+void EndFrame();
+// All dispatches since the last call or print.
+Counts Take();
+void   Print(std::FILE* out);
+
+enum class Part : uint8_t {
+	Run,      // Around a noted one: the wait for its thread, requests between packets, fetching the next.
+	Tables,   // Checks or reads its tables and finds its program.
+	Images,   // And samplers and the image heap.
+	Buffers,  // Lookups and uploads.
+	Writes,   // Notes what it writes.
+	Barriers, // Its accesses, conflicts and the barrier before it.
+	Commands, // Descriptors, image barriers and the dispatch.
+	Rest,
+	Own, // What is counted here.
+	Count
+};
+
+// The dispatch that is timed, if one is.
+struct Timer {
+	bool                                                    on    = false;
+	bool                                                    noted = false; // It came as far as Note.
+	Part                                                    part  = Part::Run;
+	uint32_t                                                marks = 0;
+	uint64_t                                                since = 0;
+	std::array<uint64_t, static_cast<size_t>(Part::Count)> ticks {};
+};
+inline Timer g_timer;
+
+// The time from here on belongs to the part. Returns the one that ends.
+inline Part Enter(Part part) noexcept {
+	auto& timer = g_timer;
+	if (!timer.on) [[likely]] {
+		return part;
+	}
+	const auto now = Common::LongFrames::Detail::Ticks();
+	timer.ticks[static_cast<size_t>(timer.part)] += now - timer.since;
+	timer.since = now;
+	timer.marks++;
+	return std::exchange(timer.part, part);
+}
+
+class PartScope {
+public:
+	explicit PartScope(Part part) noexcept: m_last(Enter(part)) {}
+	~PartScope() noexcept { Enter(m_last); }
+	PartScope(const PartScope&)            = delete;
+	PartScope& operator=(const PartScope&) = delete;
+
+private:
+	Part m_last;
+};
+
+// Times one in a few of the dispatches in whose scope it is.
+class TimedDispatch {
+public:
+	explicit TimedDispatch(bool wanted) noexcept {
+		if (g_enabled && wanted) [[unlikely]] {
+			m_times = Begin();
+		}
+	}
+	~TimedDispatch() noexcept {
+		if (m_times) [[unlikely]] {
+			End();
+		}
+	}
+	TimedDispatch(const TimedDispatch&)            = delete;
+	TimedDispatch& operator=(const TimedDispatch&) = delete;
+
+private:
+	static bool Begin() noexcept;
+	static void End() noexcept;
+
+	bool m_times = false;
+};
+
+} // namespace DispatchRepeats
+} // namespace Libs::Graphics
+
+#endif // EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_DISPATCHREPEATS_H_

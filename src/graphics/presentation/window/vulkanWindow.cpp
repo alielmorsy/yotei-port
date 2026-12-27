@@ -578,7 +578,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.physical_device_properties = properties2.properties;
 	graphics.max_push_descriptors       = push_descriptor.maxPushDescriptors;
 	graphics.mesh_shader_properties     = mesh_properties;
-	LOGF("Select device: %s\n", graphics.physical_device_properties.deviceName.data());
+	Log::WriteToConsoleAndLog(fmt::format("GPU: {}, vendor 0x{:x}, driver version 0x{:x}\n",
+	                                      graphics.physical_device_properties.deviceName.data(),
+	                                      graphics.physical_device_properties.vendorID,
+	                                      graphics.physical_device_properties.driverVersion));
 
 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;
 	graphics.subgroup_size     = properties11.subgroupSize;

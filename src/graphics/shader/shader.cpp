@@ -137,6 +137,41 @@ static ShaderMapEntry ShaderGetMappedData(uint64_t addr, const char* label) {
 	EXIT("%s shader=0x%016" PRIx64 " is missing from ShaderMap\n", label, addr);
 }
 
+bool ShaderIsWholeHull(uint64_t addr) {
+	bool whole = false;
+	(void)Common::FailedCheck([&] {
+		whole = ShaderGetMappedData(addr, "ShaderIsWholeHull():").data.type == Prospero::ShaderBinaryType::kHs;
+	});
+	return whole;
+}
+
+static std::unordered_map<uint64_t, std::string> g_shader_headers; // Under g_shader_map_mutex.
+
+void ShaderNoteHeader(uint64_t addr, std::string text) {
+	std::scoped_lock lock(g_shader_map_mutex);
+	g_shader_headers[addr] = std::move(text);
+}
+
+ShaderListing ShaderDescribe(uint64_t addr) {
+	std::scoped_lock lock(g_shader_map_mutex);
+	const auto       found = g_shader_map->find(addr);
+	if (found == g_shader_map->end()) {
+		return {.text = fmt::format("0x{:x} not mapped", addr)};
+	}
+	const auto&   data = found->second.data;
+	ShaderListing listing {
+	    .text = fmt::format("0x{:x} type={} hash=0x{:016x} bytes={} scratch={} inputs={} vb_reg={} attrib_reg={}{}",
+	                        addr, static_cast<uint32_t>(data.type), found->second.hash, data.code_size_bytes,
+	                        data.scratch_size_dwords, data.num_input_semantics, data.vertex.vertex_buffer_reg,
+	                        data.vertex.vertex_attrib_reg, data.vertex_error != nullptr ? " bad-metadata" : ""),
+	    .code = {reinterpret_cast<const uint32_t*>(addr), data.code_size_bytes / sizeof(uint32_t)},
+	    .hash = found->second.hash};
+	if (const auto header = g_shader_headers.find(addr); header != g_shader_headers.end()) {
+		listing.text += " " + header->second;
+	}
+	return listing;
+}
+
 static ShaderParams GetShaderParams(uint64_t shader_addr, uint64_t hash,
 	                                std::span<const uint32_t> user_data,
 	                                const ShaderMappedData& data, uint32_t user_data_base = 0) {
@@ -670,10 +705,13 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
                             std::array<ShaderVertexInputInfo, 3>& input_info) {
 	const auto& sh        = context.GetShaderRegisters();
 	const auto [local, local_hash] = ShaderGetMappedData(regs.ls_regs.data_addr, "ShaderGetInputInfoLS():");
-	const auto [control, control_hash] = ShaderGetMappedData(regs.hs_regs.data_addr, "ShaderGetInputInfoHS():");
+	// A whole hull shader sets the address of the LS alone. The wave starts there and runs into the HS.
+	const bool whole        = local.type == Prospero::ShaderBinaryType::kHs;
+	const auto control_addr = whole ? regs.ls_regs.data_addr : regs.hs_regs.data_addr;
+	const auto [control, control_hash] = ShaderGetMappedData(control_addr, "ShaderGetInputInfoHS():");
 	const auto [evaluation, evaluation_hash] = ShaderGetMappedData(regs.es_regs.data_addr, "ShaderGetInputInfoTES():");
-	EXIT_NOT_IMPLEMENTED(local.type != Prospero::ShaderBinaryType::kHsFront ||
-	                     control.type != Prospero::ShaderBinaryType::kHsBack ||
+	EXIT_NOT_IMPLEMENTED((!whole && (local.type != Prospero::ShaderBinaryType::kHsFront ||
+	                                 control.type != Prospero::ShaderBinaryType::kHsBack)) ||
 	                     evaluation.type != Prospero::ShaderBinaryType::kGs);
 	const auto stages = context.GetShaderStages();
 	EXIT_NOT_IMPLEMENTED((stages & 0x4u) == 0);
@@ -682,7 +720,7 @@ PrepareTessellationPrograms(const HW::VertexShaderInfo& regs, const HW::Context&
 	const auto evaluation_users = std::span(regs.gs_user_sgpr.value, regs.gs_regs.rsrc2.user_sgpr);
 	std::array<ShaderParams, 3> params {
 	    GetShaderParams(regs.ls_regs.data_addr, local_hash, local_users, local),
-	    GetShaderParams(regs.hs_regs.data_addr, control_hash, local_users, control, 8u),
+	    GetShaderParams(control_addr, control_hash, local_users, control, 8u),
 	    GetShaderParams(regs.es_regs.data_addr, evaluation_hash, evaluation_users,
 	                    evaluation),
 	};

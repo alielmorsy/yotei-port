@@ -744,6 +744,21 @@ int KYTY_SYSV_ABI AgcCreateShader(Shader** dst, void* header, const volatile voi
 	map.scratch_size_dwords = h->scratch_size_dw_per_thread;
 
 	ShaderMapUserData(base, map);
+	if (map.type == Prospero::ShaderBinaryType::kHs) {
+		// Which registers the header of a whole hull shader has, for the report of a refused one.
+		std::string text = fmt::format("header={} stages=0x{:x} sh=", h->header_size,
+		                               h->specials != nullptr ? h->specials->vgt_shader_stages_en.value : 0u);
+		for (uint32_t i = 0; h->sh_registers != nullptr && i < h->num_sh_registers; i++) {
+			text += fmt::format("{}{:x}:{:x}", i == 0 ? "" : ",", h->sh_registers[i].offset,
+			                    h->sh_registers[i].value);
+		}
+		text += " cx=";
+		for (uint32_t i = 0; h->cx_registers != nullptr && i < h->num_cx_registers; i++) {
+			text += fmt::format("{}{:x}:{:x}", i == 0 ? "" : ",", h->cx_registers[i].offset,
+			                    h->cx_registers[i].value);
+		}
+		ShaderNoteHeader(base, std::move(text));
+	}
 
 	EXIT_NOT_IMPLEMENTED((base & 0xFFFF0000000000FFull) != 0);
 
