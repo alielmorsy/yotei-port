@@ -5149,6 +5149,8 @@ public:
   void CheckQueueSwitchCoalesce() {
     constexpr const char *name = "QueueSwitchCoalesce";
     const auto saved = g_coalesce_queue_switch;
+    const auto saved_skip = g_skip_empty_submits;
+    g_skip_empty_submits = false;
     const auto run_case = [&](bool coalesce) {
       g_coalesce_queue_switch = coalesce;
       EnsureRuntimeContext();
@@ -5190,6 +5192,7 @@ public:
     const auto ticks_off = run_case(false);
     const auto ticks_on = run_case(true);
     g_coalesce_queue_switch = saved;
+    g_skip_empty_submits = saved_skip;
     std::printf("[host]    QueueSwitchCoalesce ticks: off=%llu on=%llu\n",
                 static_cast<unsigned long long>(ticks_off),
                 static_cast<unsigned long long>(ticks_on));

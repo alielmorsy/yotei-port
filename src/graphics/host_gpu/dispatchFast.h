@@ -179,12 +179,20 @@ inline int g_async_compute = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
-// Once every guest queue is stopped and one of them waits for a label held for the compute queue, have the
-// graphics queue wait for those dispatches on the card and store the label at once. 0 stops the command
-// processor until they are done. Not constant for the tests.
+// Once every guest queue is stopped and one of them waits for a label held for the compute queue, or for the
+// dispatches before a store that follows a CS_PARTIAL_FLUSH, have the graphics queue wait for those dispatches
+// on the card and store at once. Later labels are not held either while it waits for all of them. 0 stops the
+// command processor until they are done. Not constant for the tests.
 inline int g_async_early_labels = [] {
 	const char* value = std::getenv("KYTY_ASYNC_EARLY_LABELS");
 	return value == nullptr ? 1 : std::atoi(value);
+}();
+
+// A list that ends or stops with nothing recorded since the last submission, for example right after an early
+// one, makes no empty submission. KYTY_SKIP_EMPTY_SUBMITS=0 makes it. Not constant for the tests.
+inline bool g_skip_empty_submits = [] {
+	const char* value = std::getenv("KYTY_SKIP_EMPTY_SUBMITS");
+	return value == nullptr || value[0] != '0';
 }();
 
 // The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.

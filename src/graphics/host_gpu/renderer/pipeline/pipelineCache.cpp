@@ -2022,10 +2022,29 @@ bool PipelineCache::FinishStage(const DrawTables& tables, DrawTables::Stage& sta
 	return true;
 }
 
+void PipelineCache::CountOutdated(const DrawTables& tables, const DrawTables::Stage& stage, bool dispatch) const {
+	if (!PerfDiag::g_enabled) {
+		return;
+	}
+	auto why = PerfDiag::RunMiss::Words;
+	if (tables.shader_map != ShaderMapVersion() || stage.read.mappings != LibKernel::Memory::MappingEpoch()) {
+		why = PerfDiag::RunMiss::Mapping;
+	} else if (!std::ranges::all_of(stage.read.held, [](const auto& range) {
+		           return LibKernel::Memory::HasPageStamp(range.address, range.stamp);
+	           })) {
+		why = PerfDiag::RunMiss::Page;
+	}
+	PerfDiag::RecordRunMiss(dispatch, why);
+}
+
 bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
                                            const DrawRenderState& state) {
-	if ((state.ps_active && !FinishStage(tables, tables.pixel)) || !FinishStage(tables, tables.vertex))
-	    [[unlikely]] {
+	if (state.ps_active && !FinishStage(tables, tables.pixel)) [[unlikely]] {
+		CountOutdated(tables, tables.pixel, false);
+		return false;
+	}
+	if (!FinishStage(tables, tables.vertex)) [[unlikely]] {
+		CountOutdated(tables, tables.vertex, false);
 		return false;
 	}
 	if (g_worker_reads == 2) [[unlikely]] {
@@ -2052,6 +2071,10 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
                                                ProgramEntry**               known,
                                                const TableReadAhead::Place& place, Finder& finder,
                                                DrawTables::Stage& tables) {
+	const auto miss = [](PerfDiag::RunMiss why) -> const ShaderModule* {
+		PerfDiag::RecordRunMiss(std::is_same_v<InputInfo, ShaderComputeInputInfo>, why);
+		return nullptr;
+	};
 	auto* entry = known != nullptr ? *known : nullptr;
 	if (entry == nullptr) {
 		finder.key.stage           = StageOptions(input_info, m_profile).stage;
@@ -2060,14 +2083,14 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 		BuildStageStaticKey(input_info, finder.key.static_state);
 		const auto found = m_program_cache.find(finder.key);
 		if (found == m_program_cache.end()) [[unlikely]] {
-			return nullptr;
+			return miss(PerfDiag::RunMiss::NoProgram);
 		}
 		entry = &*found;
 		if (known != nullptr) *known = entry;
 	}
 	const Program& program = entry->second;
 	if (program.skip_dispatch || program.call_source != nullptr) [[unlikely]] {
-		return nullptr;
+		return miss(PerfDiag::RunMiss::NoProgram);
 	}
 	ShaderRecompiler::IR::SrtRuntime runtime {
 	    .user_data   = std::span(params.user_data).first(params.user_data_count),
@@ -2083,7 +2106,7 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	    (g_worker_reads == 0 ||
 	     !m_read_ahead->ReadHere(finder.taker, program.resource_plan, runtime, tables.resources,
 	                             tables.specialization, tables.read, &hash))) {
-		return nullptr;
+		return miss(PerfDiag::RunMiss::NoTables);
 	}
 	if (tables.read.shader_base != 0) tables.reader = DescriptorReader::DrawThread;
 	auto& last = finder.last[(reinterpret_cast<uintptr_t>(&program) >> 6u) % finder.last.size()];
@@ -2093,7 +2116,7 @@ const ShaderModule* PipelineCache::FindProgram(const ShaderParams& params, Input
 	const auto* module = program.FindKnownModule<false>(
 	    push_data, tables.specialization, hash, tables.resources, last.module, finder.serving_inputs);
 	if (module == nullptr || (m_list != nullptr && !module->listed)) [[unlikely]] {
-		return nullptr;
+		return miss(PerfDiag::RunMiss::NoModule);
 	}
 	tables.plan      = &program.resource_plan;
 	input_info.stage = {.module      = module,
@@ -2125,6 +2148,7 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
                                          const ShaderComputeInputInfo& input_info) {
 	auto& stage = tables.vertex;
 	if (!FinishStage(tables, stage)) [[unlikely]] {
+		CountOutdated(tables, stage, true);
 		return false;
 	}
 	if (g_dispatch_runs == 2) [[unlikely]] {
@@ -2143,11 +2167,20 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 	return true;
 }
 
+// KYTY_NOTE_READBACKS=1: also notes dispatches whose program once waited for GPU-written words. The GPU
+// thread then waits in place for the words of one that no other thread could prepare, as it does for draws,
+// instead of leaving the list. Off until a game run has shown that this pays.
+static const bool g_note_readbacks = [] {
+	const char* value = std::getenv("KYTY_NOTE_READBACKS");
+	return value != nullptr && value[0] == '1';
+}();
+
 bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions) const {
 	const auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
 	return recent.program != nullptr && recent.shader_map == ShaderMapVersion() &&
 	       recent.thread_dimensions == uint8_t {thread_dimensions} &&
-	       SameBytes(recent.registers, regs.cs_regs) && !recent.program->second.needs_readbacks &&
+	       SameBytes(recent.registers, regs.cs_regs) &&
+	       (!recent.program->second.needs_readbacks || g_note_readbacks) &&
 	       !recent.program->second.skip_dispatch && recent.program->second.call_source == nullptr;
 }
 

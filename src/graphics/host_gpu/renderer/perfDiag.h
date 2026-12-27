@@ -163,8 +163,30 @@ private:
 	std::atomic<uint64_t> m_value;
 };
 
+// Why the GPU thread prepared a noted draw or dispatch itself (DrawRuns).
+enum class RunMiss : uint8_t {
+	OwnShort,    // No other thread had begun it, in a run too short to wake one for.
+	Own,         // The same in a longer run.
+	NoProgram,   // The shader is not known yet, or calls code that the GPU selects.
+	NoTables,    // Neither the read-ahead nor the thread itself could read its tables.
+	NoModule,    // None is known for what the tables hold.
+	FailedCheck,
+	Mapping,     // Prepared, but a mapping changed since.
+	Page,        // Prepared, but a page of its tables was stored to since, maybe beside them.
+	Words,       // Prepared, but words changed or the GPU wrote them.
+	Count,
+};
+inline constexpr std::array<const char*, static_cast<size_t>(RunMiss::Count)> kRunMissNames {
+    "not begun in a short run", "not begun", "no program", "no tables", "no module", "failed check",
+    "mapping changed", "page stored to", "words changed"};
+
 struct Stats {
 	std::array<Counter, static_cast<size_t>(AsyncWait::Count)> async_waits {};
+	// By RunMiss, of draws and of dispatches.
+	std::array<std::array<Counter, static_cast<size_t>(RunMiss::Count)>, 2> run_misses {};
+	// Of SynchronizeBda: the time until all pages are closed, what it uploads, and the buffers done in one
+	// go with the one before them.
+	Counter bda_close_ns {0}, bda_upload_bytes {0}, bda_upload_copies {0}, bda_buffers_joined {0};
 	Counter                           async_submits {0};
 	Counter                           async_dispatches {0};
 	Counter                           async_signals {0}; // Held back until the work is done.
@@ -423,6 +445,9 @@ inline void NoteBdaCause(WriteHistory::BdaCause cause, uint32_t opcode = 0) {
 }
 
 inline Stats& GetStats() noexcept;
+inline void RecordRunMiss(bool dispatch, RunMiss why) noexcept {
+	GetStats().run_misses[dispatch ? 1 : 0][static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
+}
 inline void RecordBdaSync(bool filled, std::chrono::steady_clock::duration time) {
 	GetStats().bda_sync_ns.fetch_add(
 	    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(time).count()),
@@ -1107,6 +1132,11 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		print_syncs(syncs);
 		std::fprintf(out, "]");
 	}
+	std::fprintf(out, "\n    in all: closing pages %.2f ms, %.1f copies, %.2f MB, buffers joined with the one before %.1f",
+	             static_cast<double>(s.bda_close_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
+	             s.bda_upload_copies.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<double>(s.bda_upload_bytes.exchange(0, std::memory_order_relaxed)) / 1048576.0 / frames,
+	             s.bda_buffers_joined.exchange(0, std::memory_order_relaxed) / frames);
 	history.bda_syncs = {};
 	history.bda_packets.clear();
 	std::fprintf(out,
@@ -1158,6 +1188,14 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6,
 	             s.indirect_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames);
+	for (size_t kind = 0; kind < s.run_misses.size(); ++kind) {
+		std::fprintf(out, "    %s not prepared, per frame:", kind == 0 ? "draws" : "dispatches");
+		for (size_t why = 0; why < kRunMissNames.size(); ++why) {
+			std::fprintf(out, "%s %s %.1f", why == 0 ? "" : " |", kRunMissNames[why],
+			             s.run_misses[kind][why].exchange(0, std::memory_order_relaxed) / frames);
+		}
+		std::fprintf(out, "\n");
+	}
 	std::fprintf(out,
 	             "  BUFFER_LOOKUPS of reads per frame: by a noted one %.1f, without %.1f, of them with the place "
 	             "taken by another page %.1f\n",

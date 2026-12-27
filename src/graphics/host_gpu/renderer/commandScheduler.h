@@ -185,6 +185,9 @@ public:
 	void           Flush(SubmitInfo& submit);
 	void           FlushFrame();
 	void           QueueBuffer();
+	// Whether a submission now would carry or finish anything: commands, a draw or dispatch that was begun,
+	// or an operation deferred to the current tick.
+	[[nodiscard]] bool HoldsWork();
 	// Before a draw or dispatch: submits the recorded work once enough of it waits on an idle GPU,
 	// so that a later readback does not find all of it still ahead.
 	void           CountWork();
@@ -288,9 +291,15 @@ public:
 	void                 WaitForCompute(PerfDiag::AsyncWait cause);
 	// Whether dispatches of the current guest queue, or signals after them, are not done yet.
 	[[nodiscard]] bool   ComputeBehind();
+	// Whether the graphics queue already waits for all of those dispatches and no store is held back. Then
+	// a label can be stored at once, as in ReleaseStores.
+	[[nodiscard]] bool   ComputeCovered() const noexcept {
+		return m_async_tick == 0 && !RecordsCompute() && m_held_stores.empty();
+	}
 	// Runs a signal to the guest on the GPU thread once those dispatches are done, in the order of the
 	// calls: store, which writes the label at address, and then interrupt, if any. That one also waits for
-	// what is recorded for the graphics queue so far. ReleaseStores can run store earlier.
+	// what is recorded for the graphics queue so far. ReleaseStores can run store earlier. Without a store
+	// only the interrupt is held.
 	void                 AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
 	                                  uint64_t size, Common::UniqueFunction<void>&& interrupt);
 	// GPU thread, between lists: whether a store to these bytes is held back.

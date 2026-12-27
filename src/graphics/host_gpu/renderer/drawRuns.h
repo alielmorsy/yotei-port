@@ -113,6 +113,7 @@ private:
 	// Draws are counted from the start. Those before m_claimed belong to one thread each.
 	uint64_t                                            m_added    = 0;
 	uint64_t                                            m_recorded = 0;
+	uint64_t                                            m_first    = 0; // Of this run.
 	bool                                                m_waking   = false; // In this run.
 	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.

@@ -574,6 +574,10 @@ void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
   auto &refused = PerfDiag::GetStats().textures_refused;
   auto &waits = PerfDiag::GetStats().run_wait_ns;
   prepared = refused = 0;
+  auto &noted = PerfDiag::GetStats().dispatches_noted;
+  auto &misses = PerfDiag::GetStats().run_misses[1];
+  noted = 0;
+  for (auto &miss : misses) miss = 0;
   StartLookedAhead();
   std::chrono::nanoseconds recording{}; // Reading the packets and recording the dispatches.
   for (u32 round = 0; round < rounds; ++round) {
@@ -668,6 +672,11 @@ void CheckDispatchRuns(VulkanHarness &vulkan, bool gpu_words = false) {
   const bool none = g_dispatch_runs == 0 || (gpu_words && assumes != nullptr && assumes[0] == '0');
   Require(name, "use", none ? by_threads <= rounds : by_threads > rounds * count / 4,
           "other threads prepared hardly any dispatch, or did with the runs off");
+  uint64_t missed = 0;
+  for (const auto &miss : misses) missed += miss.load();
+  Require(name, "misses", by_threads + missed == noted.load(),
+          fmt::format("{} dispatches noted, but {} prepared and {} with a reason why not", noted.load(), by_threads,
+                      missed));
   Require(name, "refused textures", refused != 0, "no texture was refused, so nothing was tested");
   Require(name, "check mode", PerfDiag::GetStats().dispatches_wrong == 0,
           "a prepared dispatch differs from one prepared in order");
@@ -1145,8 +1154,76 @@ void CheckIndirectPatches(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// Pages stored to on both sides of the border of two buffers that touch, and in one behind a gap. Each buffer
+// gets its own bytes, though the pages of the first two are closed as one.
+void CheckBdaTouchingBuffers(VulkanHarness &vulkan) {
+  constexpr const char *name = "BdaTouchingBuffers";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x100000, page = BufferCache::CACHING_PAGESIZE;
+  constexpr uint64_t output = base + 0x80000;
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.MapMemory(base, size);
+    auto &cache = context.GetBufferCache();
+    // The words around the border, the ends of both, and one behind the gap.
+    constexpr std::array places{base, base + page - 4, base + page, base + 2 * page - 4, base + 3 * page + 8};
+    const auto left = cache.FindBuffer(base, page), right = cache.FindBuffer(base + page, page);
+    (void)cache.FindBuffer(base + 3 * page, page);
+    Require(name, "buffers", left != right && cache.FindBuffer(base, page) == left, "the two buffers became one");
+    context.PrepareBda();
+    auto &joined = PerfDiag::GetStats().bda_buffers_joined;
+    for (u32 round = 1; round <= 3; ++round) {
+      for (u32 i = 0; i < places.size(); ++i) {
+        *reinterpret_cast<volatile u32 *>(places[i]) = round * 100u + i;
+      }
+      const auto before = joined.load();
+      context.PrepareBda();
+      Require(name, "joined", joined.load() > before, "buffers that touch were not done as one");
+      for (u32 i = 0; i < places.size(); ++i) {
+        Require(name, "clean", !cache.IsRegionCpuModified(places[i], 4), "a stored page was not uploaded");
+      }
+      // From the buffers themselves: BufferCache::CopyBuffer would take the words from guest memory.
+      const auto [target, offset] = cache.ObtainBuffer(output, sizeof(u32) * places.size(), true);
+      for (u32 i = 0; i < places.size(); ++i) {
+        auto &source = cache.GetBuffer(cache.FindBuffer(places[i], 4));
+        const vk::BufferCopy copy{source.Offset(places[i]), offset + i * sizeof(u32), sizeof(u32)};
+        context.GetCommandScheduler().Current().Handle().copyBuffer(source.Handle(), target->Handle(), 1, &copy);
+      }
+      (void)cache.StampGpuWrites();
+      std::array<u32, places.size()> got{};
+      cache.ReadMemory(output, sizeof(got));
+      LibKernel::Memory::TryReadBacking(output, got.data(), sizeof(got));
+      for (u32 i = 0; i < places.size(); ++i) {
+        Require(name, "words", got[i] == round * 100u + i,
+                fmt::format("round {} place {}: {}", round, i, got[i]));
+      }
+    }
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
+  CheckBdaTouchingBuffers(vulkan);
   const auto reads = g_worker_reads, dispatches = g_dispatch_runs, looks = g_look_ahead;
   CheckDrawRuns(vulkan);
   CheckDispatchRuns(vulkan);

@@ -424,6 +424,8 @@ public:
 	                                          const DrawRenderState& state);
 	// The same for one stage.
 	[[nodiscard]] bool FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const;
+	// Statistics: why FinishStage has just refused the stage.
+	void CountOutdated(const DrawTables& tables, const DrawTables::Stage& stage, bool dispatch) const;
 	[[nodiscard]] std::shared_mutex& Readers() const { return m_readers; }
 	// GPU thread, while the finder is not in use.
 	void AddCounts(Finder& finder);
@@ -445,7 +447,8 @@ public:
 	                                      DrawTables& tables, ShaderComputeInputInfo& input_info);
 	[[nodiscard]] bool FinishComputeProgram(const HW::ComputeShaderInfo& regs, DrawTables& tables,
 	                                        const ShaderComputeInputInfo& input_info);
-	// Whether the dispatch's program was used lately and never waited for GPU-written words.
+	// Whether the dispatch's program was used lately and never waited for GPU-written words, which
+	// KYTY_NOTE_READBACKS=1 allows.
 	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions) const;
 
 	// Null unless KYTY_READ_AHEAD is set.

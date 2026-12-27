@@ -2607,27 +2607,43 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	std::vector<vk::BufferCopy> copies;
 	std::vector<BufferUpload>   uploads;
 	uint64_t                    total_size = 0;
+	uint64_t                    joined     = 0;
 	const auto synchronize = [&](uint64_t begin, uint64_t end) {
 		mapped.ForEachInRange(begin, end - begin, [&](uint64_t start, uint64_t finish) {
 			auto it = m_buffers.upper_bound(start);
 			if (it != m_buffers.begin()) {
 				--it;
 			}
-			for (; it != m_buffers.end() && it->first < finish; ++it) {
-				auto&      buffer = m_slot_buffers[it->second];
-				const auto first  = std::max(buffer.CpuAddress(), start);
-				const auto last   = std::min(buffer.CpuAddress() + buffer.Size(), finish);
+			while (it != m_buffers.end() && it->first < finish) {
+				const auto end_of = [&](auto entry) {
+					return entry->first + m_slot_buffers[entry->second].Size();
+				};
+				const auto first = std::max(it->first, start);
+				auto       last  = std::min(end_of(it), finish);
+				auto       owner = it++;
 				if (first < last) {
+					// Buffers that touch are done as one, so that one call closes the pages of all.
+					for (; it != m_buffers.end() && it->first == last && last < finish; ++it) {
+						last = std::min(end_of(it), finish);
+						joined++;
+					}
 					// Reads follow every range's protection; a write in between re-queues its page.
 					m_memory_tracker.ForEachUploadRange(
 					    first, last - first, false,
 					    [&](uint64_t address, uint64_t bytes) noexcept {
-						    if (uploads.empty() || uploads.back().buffer != &buffer) {
-							    uploads.push_back({&buffer, 0});
+						    while (bytes != 0) { // In ascending order, as the buffers are.
+							    while (end_of(owner) <= address) ++owner;
+							    auto&      buffer = m_slot_buffers[owner->second];
+							    const auto part   = std::min(bytes, end_of(owner) - address);
+							    if (uploads.empty() || uploads.back().buffer != &buffer) {
+								    uploads.push_back({&buffer, 0});
+							    }
+							    copies.emplace_back(total_size, buffer.Offset(address), part);
+							    uploads.back().end = copies.size();
+							    total_size += part;
+							    address += part;
+							    bytes -= part;
 						    }
-						    copies.emplace_back(total_size, buffer.Offset(address), bytes);
-						    uploads.back().end = copies.size();
-						    total_size += bytes;
 					    },
 					    []() noexcept {});
 				}
@@ -2650,6 +2666,14 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	if (track_seq) [[unlikely]] {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}
+	auto& stats = PerfDiag::GetStats();
+	stats.bda_close_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                                       std::chrono::steady_clock::now() - start)
+	                                                       .count()),
+	                             std::memory_order_relaxed);
+	stats.bda_upload_bytes.fetch_add(total_size, std::memory_order_relaxed);
+	stats.bda_upload_copies.fetch_add(copies.size(), std::memory_order_relaxed);
+	stats.bda_buffers_joined.fetch_add(joined, std::memory_order_relaxed);
 	UploadCopies(uploads, copies, total_size);
 	PerfDiag::RecordBdaSync(!queued.Empty(), std::chrono::steady_clock::now() - start);
 }

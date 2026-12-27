@@ -358,7 +358,8 @@
       finish();
     }
     {
-      // A store of the command processor after a flush is a label as well.
+      // A store of the command processor after a flush is a label as well. Without the early ones it waits.
+      g_async_early_labels = 0;
       volatile u32 done = 0, beside = 0;
       store(1, 90);
       List list, second;
@@ -382,6 +383,67 @@
       Require(name, "stopped list", stats.async_signals.load() == signals,
               "going on with a stopped list was counted as a held signal");
       check(15, 100, "dispatch before a store");
+      g_async_early_labels = 1;
+    }
+    for (u32 round = 0; round < 4; ++round) {
+      // With them, nothing else can run, so the store comes at once, and so does the label after it. The
+      // graphics queue waits instead, also with a fill of what the dispatch writes.
+      const bool dma = round % 2 != 0;
+      const u32 start = 100 * (round + 9);
+      auto *const label = reinterpret_cast<volatile u32 *>(slot(30));
+      volatile u32 after = 0, last = 0;
+      store(1, start);
+      *label = 0;
+      const auto fill = [](List &list, uint64_t to, u32 value) {
+        list.insert(list.end(), {KYTY_PM4(7, Pm4::IT_DMA_DATA, 0), 2u << 29u, value, 0,
+                                 static_cast<u32>(to), static_cast<u32>(to >> 32u), 4});
+      };
+      List list, next;
+      dispatch(list, cloth, 1, 15);
+      flush(list);
+      if (dma) {
+        fill(list, slot(15), start + 30);
+        fill(list, slot(30), 5);
+      } else {
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(label), high(label), 5});
+      }
+      release(list, &after, 1);
+      wait(next, label, 5);
+      dispatch(next, plain, 15, 3);
+      release(next, &last, 1);
+      close();
+      gpu.SubmitCompute(queue, list);
+      const bool early = reaches(*label, 5, Long) && reaches(after, 1, Long);
+      store(1, start + 50); // The guest may reuse it now.
+      gpu.Submit(next);
+      const bool went_on = reaches(last, 1, Long);
+      bool finished = false;
+      gpu.SendCommandSync([&] {
+        scheduler.Flush();
+        finished = scheduler.IsFinished(scheduler.CurrentTick() - 1);
+      });
+      open();
+      Require(name, dma ? "early fill" : "early store", early && went_on,
+              "a list stood still between a flush and a store");
+      Require(name, "early store order", !async || !finished,
+              "graphics work behind an early store did not wait for the compute queue");
+      check(15, dma ? start + 30 : start + 10, "dispatch before an early store");
+      check(3, dma ? start + 31 : start + 11, "graphics work behind an early store");
+      finish();
+    }
+    {
+      // A list that records nothing makes no submission of its own.
+      volatile u32 done = 0;
+      List list{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&done), high(&done), 1};
+      uint64_t before = 0, after = 0;
+      finish();
+      gpu.SendCommandSync([&] { before = scheduler.CurrentTick(); });
+      gpu.Submit(list);
+      Require(name, "store alone", reaches(done, 1, Long), "a store was lost");
+      gpu.WaitForIdle();
+      gpu.SendCommandSync([&] { after = scheduler.CurrentTick(); });
+      Require(name, "empty submission", !g_skip_empty_submits || after == before,
+              "a list without work was submitted");
     }
     {
       // Pages that shaders missed are reported in every frame, also while the compute queue is busy.

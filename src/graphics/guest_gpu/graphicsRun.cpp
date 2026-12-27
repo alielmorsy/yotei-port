@@ -49,6 +49,12 @@ namespace Libs::Graphics {
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
 static thread_local bool          g_yielded_to_compute = false;
+static thread_local bool          g_awaits_compute     = false; // See Submission::awaits_compute.
+
+// Whether a signal to the guest has to wait until dispatches on the card's compute queue are done.
+static bool HoldsForCompute(CommandScheduler& scheduler) {
+	return scheduler.ComputeBehind() && (g_async_early_labels == 0 || !scheduler.ComputeCovered());
+}
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -243,9 +249,11 @@ bool GuestGpu::ReleaseHeldLabels() {
 	{
 		Common::LockGuard lock(m_queue_mutex);
 		if (std::ranges::none_of(m_queues, [&](const auto& queue) {
-			    return !queue.empty() && queue.front().execution.m_wait.size != 0 &&
-			           scheduler.HoldsStore(queue.front().execution.m_wait.address,
-			                                queue.front().execution.m_wait.size);
+			    return !queue.empty() &&
+			           (queue.front().awaits_compute ||
+			            (queue.front().execution.m_wait.size != 0 &&
+			             scheduler.HoldsStore(queue.front().execution.m_wait.address,
+			                                  queue.front().execution.m_wait.size)));
 		    })) {
 			return false;
 		}
@@ -680,7 +688,10 @@ void GuestGpu::ThreadRun(void* data) {
 						gpu->m_processing = true;
 					} else {
 						if (g_async_early_labels != 0 &&
-						    gpu->m_renderer.GetCommandScheduler().HoldsSignals()) [[unlikely]] {
+						    (gpu->m_renderer.GetCommandScheduler().HoldsSignals() ||
+						     std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
+							     return !queue.empty() && queue.front().awaits_compute;
+						     }))) [[unlikely]] {
 							gpu->m_queue_mutex.Unlock();
 							const bool released = gpu->ReleaseHeldLabels();
 							gpu->m_queue_mutex.Lock();
@@ -773,6 +784,7 @@ void GuestGpu::ThreadRun(void* data) {
 		}
 
 		g_yielded_to_compute = false;
+		g_awaits_compute     = false;
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
@@ -784,8 +796,9 @@ void GuestGpu::ThreadRun(void* data) {
 			gpu->WatchQueues();
 		}
 		if (!complete) {
-			submission.blocked   = !g_yielded_to_compute;
-			g_yielded_to_compute = false;
+			submission.blocked        = !g_yielded_to_compute;
+			submission.awaits_compute = g_awaits_compute;
+			g_yielded_to_compute      = false;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
 			gpu->m_submission_count++;
 		} else {
@@ -837,6 +850,10 @@ bool GuestGpu::Process(Submission& submission) {
 					m_pending_flush       = true;
 					m_pending_flush_queue = submission.queue_id;
 					m_pending_flush_tick  = m_renderer.GetCommandScheduler().CurrentTick();
+				} else if (g_skip_empty_submits && !cp.NeedsFlush() &&
+				           !m_renderer.GetCommandScheduler().HoldsWork()) {
+					m_renderer.GetOcclusionQueries().Publish();
+					m_pending_flush = false;
 				} else {
 					cp.BufferFlush();
 					m_pending_flush = false;
@@ -1172,7 +1189,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			ProcessBetweenPackets();
 		}
 		if (m_stops_for_compute && StoresFromProcessor(opcode)) [[unlikely]] {
-			if (GetScheduler().ComputeBehind()) {
+			if (HoldsForCompute(GetScheduler())) {
 				// After a CS_PARTIAL_FLUSH such a store tells the guest that the dispatches are done.
 				// The list can be tried again before that.
 				if (!std::exchange(m_resumes_after_compute, true)) {
@@ -1186,6 +1203,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 						}
 					});
 				}
+				g_awaits_compute = true;
 				SuspendPm4();
 				return;
 			}
@@ -1884,8 +1902,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 	// Dispatches on the card's compute queue run beside the work after them, so the guest learns of
 	// their end when it comes. Reading GDS waits for everything anyway.
-	const bool held = data_sel != 5 && GetScheduler().ComputeBehind();
-	if (held) [[unlikely]] {
+	if (data_sel != 5 && HoldsForCompute(GetScheduler())) [[unlikely]] {
 		// An interrupt also waits for the list's other work, as below.
 		m_needs_flush |= interrupt;
 		Common::UniqueFunction<void> trigger;
@@ -1908,10 +1925,15 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
 	if (interrupt) {
 		m_needs_flush = true;
-		GetScheduler().DeferPriorityOperation(
-		    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
-			    renderer.TriggerInterrupt(event_id, interrupt_context_id);
-		    });
+		auto trigger  = [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
+			renderer.TriggerInterrupt(event_id, interrupt_context_id);
+		};
+		if (data_sel != 5 && GetScheduler().ComputeBehind()) [[unlikely]] {
+			// Its label is stored, but it still comes after the dispatches and older held interrupts.
+			GetScheduler().AfterCompute({}, 0, 0, std::move(trigger));
+		} else {
+			GetScheduler().DeferPriorityOperation(std::move(trigger));
+		}
 	}
 }
 

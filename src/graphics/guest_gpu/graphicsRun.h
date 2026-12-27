@@ -73,6 +73,8 @@ private:
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
+		// Stopped before a store until dispatches on the card's compute queue are done.
+		bool                      awaits_compute  = false;
 		uint64_t                  flip_request_id = 0;
 		std::shared_ptr<TableReadAhead::List> read_ahead; // Null when nothing reads it ahead.
 	};
@@ -85,7 +87,7 @@ private:
 	static void       RunReadback(ReadbackRequest& request, bool inside_packet);
 
 	// GPU thread, while all queues are stopped: stores the labels held for the card's compute queue if one
-	// of the queues waits for such a label.
+	// of the queues waits for such a label, or for the dispatches themselves.
 	bool              ReleaseHeldLabels();
 	void              WatchQueues() { // Under m_queue_mutex.
 		m_watch_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);

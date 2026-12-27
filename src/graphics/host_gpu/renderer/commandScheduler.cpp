@@ -912,6 +912,19 @@ void CommandScheduler::QueueBuffer() {
 	BeginNext();
 }
 
+bool CommandScheduler::HoldsWork() {
+	// Without early submissions nobody counts the draws and dispatches of the tick.
+	if (!m_early_submit || m_work_tick == CurrentTick() || m_command.m_touched || m_async_open ||
+	    !m_pending_buffers.empty() || !m_first_barriers.empty() || !m_first_copies.empty()) {
+		return true;
+	}
+	std::lock_guard lock(m_operation_mutex);
+	const auto      waits = [&](const auto& operations) {
+		return !operations.empty() && operations.back().tick == CurrentTick();
+	};
+	return waits(m_pending_operations) || waits(m_priority_operations);
+}
+
 void CommandScheduler::CountWork() {
 	constexpr uint32_t WorkPerCheck = 16;
 	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
@@ -1315,7 +1328,9 @@ bool CommandScheduler::TakesCompute() {
 
 void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
                                     uint64_t size, Common::UniqueFunction<void>&& interrupt) {
-	m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now()});
+	if (store) {
+		m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now()});
+	}
 	const bool all_work = static_cast<bool>(interrupt);
 	auto       run      = [this, until = m_stores_run + m_held_stores.size(),
 	                       interrupt = std::move(interrupt)] {

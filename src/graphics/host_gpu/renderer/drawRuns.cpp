@@ -89,6 +89,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	slot.progress.store(Progress::Waiting, std::memory_order_relaxed);
 	if (Empty()) {
 		m_waking     = false;
+		m_first      = m_added;
 		m_dispatches = std::holds_alternative<DispatchArgs>(args);
 	}
 	draw.ready       = false;
@@ -134,6 +135,8 @@ NotedDraw& DrawRuns::Next() {
 	m_at.store(first, std::memory_order_relaxed);
 	if (m_claimed.load(std::memory_order_relaxed) == first &&
 	    m_claimed.compare_exchange_strong(first, first + 1u, std::memory_order_acquire)) {
+		PerfDiag::RecordRunMiss(m_dispatches, m_added - m_first < WorthWaking ? PerfDiag::RunMiss::OwnShort
+		                                                                      : PerfDiag::RunMiss::Own);
 		return slot.draw;
 	}
 	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
@@ -227,6 +230,7 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 		}
 	} catch (const Common::CheckFailed&) {
 		draw.ready = false; // The GPU thread comes to the same check.
+		PerfDiag::RecordRunMiss(std::holds_alternative<DispatchArgs>(draw.args), PerfDiag::RunMiss::FailedCheck);
 	}
 	// From here on the GPU thread may give the slot to another draw.
 	slot.progress.store(Progress::Done, std::memory_order_release);
