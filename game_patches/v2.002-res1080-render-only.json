@@ -9,7 +9,7 @@
       "name": "Lock render size at 1920x1080",
       "memory": [
         {
-          "offset": "EE01EC",
+          "offset": "DE01EC",
           "off": "8B8B10EE3200",
           "on": "B90F00000090"
         }

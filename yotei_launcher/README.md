@@ -1,6 +1,6 @@
 # Yōtei Launcher
 
-Starts your own copy of Ghost of Yōtei (PPSA26344, version 1.512; with 2.002 the render size can be set, from 1920 × 1080 up, but not output, frame limit or detail) in the KytyPS5 emulator. No typing.
+Starts your own copy of Ghost of Yōtei (PPSA26344, version 1.512 or 2.002) in the KytyPS5 emulator. No typing.
 
 - **Play** shows the picture settings and input device. Click an underlined value to change it. The launcher backs up your save before each start unless you turn that off.
 - **Picture**: a suggestion for your PC, output resolution, render size, DLSS or FSR 3, frame generation (on/off and how many), ray tracing, detail, HDR, full screen.

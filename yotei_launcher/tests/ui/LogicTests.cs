@@ -166,21 +166,18 @@ static class LogicTests
         Yes(lod[0].Picture && Patches.Combine(none, lod).Refused.Count == 1 && !files[0].Picture, "what the Picture page sets is never a patch too");
     }
 
-    // The game's version 2.002: only the render size, at the place and with the bytes a player found.
+    // The game's version 2.002: the same changes at its own places, as find_patch.py found them in its eboot.bin.
     static void NewerGame()
     {
         const string v = Logic.NewerVersion;
-        var body = Logic.BuildPatch(new Settings(), v);
-        var found = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "game_patches", "v2.002-res1080-render-only.json")))!;
-        Yes(Bytes(body).OrderBy(p => p.Key).SequenceEqual(Bytes(found).OrderBy(p => p.Key)) && body["version"]!.ToString() == v, "1080p for 2.002");
-        foreach (var o in Logic.Outputs) foreach (var c in Logic.Scales)
+        JsonNode File_(string name) => JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "game_patches", name)))!;
+        foreach (var (detail, end) in new[] { ("full", ""), ("low", "-low") })
         {
-            var x = With(y => { y.Output = o.Id; y.Scale = c.Id; y.Fps = 60; y.Detail = "low"; });
-            var r = Logic.RenderSize(x, version: v);
-            var write = Logic.BuildPatch(x, v)["mods"]!.AsArray().Single()!["memory"]!.AsArray().Single()!;
-            Yes(r.W >= 1920 && r.W * 9 == r.H * 16, "size " + r);
-            Same(write["on"]!.ToString(), "B9" + ((3840 - r.W) / 128).ToString("X2") + "00000090", "index for " + r);
+            var body = Logic.BuildPatch(With(x => x.Detail = detail), v);
+            Yes(Bytes(body).OrderBy(p => p.Key).SequenceEqual(Bytes(File_($"v2.002-q60-res1440-render1792x1008{end}.json")).OrderBy(p => p.Key)) && body["version"]!.ToString() == v, "2.002, detail " + detail);
         }
+        var small = Bytes(Logic.BuildPatch(With(x => x.Output = "1920x1080"), v)); // entry 15 of the table is its own render size there
+        foreach (var (at, value) in Bytes(File_("v2.002-res1080-render-only.json"))) if (at < 0xDE01F1) Yes(small.ContainsKey(at), "the render size is at the player's place");
         var e = new Emulator();
         string Patch(string version) => e.Fill(new Settings(), new Info { GameVersion = version }, false)["game"]!["patch"]!.ToString();
         Yes(Patch("") == "game_patch.json" && Patch(v) == "game_patch.json" && Patch("01.700.000") == "", "no patch for an unknown version");

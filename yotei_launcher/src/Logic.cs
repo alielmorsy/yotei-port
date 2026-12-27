@@ -28,8 +28,18 @@ public enum PadButtons
 public static class Logic
 {
     public const string TitleId = "PPSA26344", GameVersion = "01.512.000", NewerVersion = "02.002.000";
-    /// Of the newer version only the place of the render size is known: no smaller output than 4K, no frame limit, no detail.
-    public static bool Knows(string version) => version is GameVersion or NewerVersion;
+    /// Where a version of the game keeps what the patch changes, as game_patches/find_patch.py prints it. The words are the code in front of the
+    /// changed number, or all of it. Another version: run the script on its eboot.bin and add a line.
+    sealed record Places(int Table, int Output, int High, string HighCode, string WideCode, int Width, string WidthCode, int Height, string HeightCode, int Whole,
+        int Lock, string LockCode, int Late, int Early, string Flag, int Detail, int Lamps);
+    static readonly Dictionary<string, Places> Known = new()
+    {
+        [GameVersion] = new(0x1A785E0, 0xD5C5D2, 0xD5CA0A, "C705DC625A04", "C70572EA2704", 0xD5E3C4, "817B24", 0xD5E3CD, "817B28", 0xD5E445,
+            0xD5E33C, "8B8B48783200", 0xD5E86E, 0xD5E821, "07753200", 0x1F9BFC0, 0x1346B8C),
+        [NewerVersion] = new(0x1AF8190, 0xDDE5E5, 0xDDE9C0, "C705D6395E04", "C7059C4B2B04", 0xDE020B, "BA", 0xDE021F, "81F6", 0xDE0271,
+            0xDE01EC, "8B8B10EE3200", 0xDE077B, 0xDE0723, "E7EA3200", 0x20382E0, 0x13B813C),
+    };
+    public static bool Knows(string version) => Known.ContainsKey(version);
 
     public static readonly Output[] Outputs = [new("1280x720", 1280, 720, "720p"), new("1920x1080", 1920, 1080, "1080p"), new("2560x1440", 2560, 1440, "1440p"), new("3840x2160", 3840, 2160, "4K")];
     public static readonly Scale[] Scales = [new("native", "Native", 1), new("quality", "Quality", 0.7), new("balanced", "Balanced", 0.6), new("performance", "Performance", 0.5)];
@@ -82,10 +92,9 @@ public static class Logic
 
     public static Output OutputOf(Settings s) => Outputs.First(o => o.Id == s.Output);
     // Whole steps of 128x72, like the game's own size table.
-    public static Pixels RenderSize(Settings s, string? scale = null, string version = GameVersion)
+    public static Pixels RenderSize(Settings s, string? scale = null)
     {
         var steps = (int)Math.Floor(OutputOf(s).W * Scales.First(x => x.Id == (scale ?? s.Scale)).Ratio / 128 + 0.5);
-        if (version == NewerVersion) steps = Math.Max(steps, 15); // the smallest in the game's own size table
         return new(steps * 128, steps * 72);
     }
     public static bool IsTested(Settings s) => Tested.Contains(s.Output + "/" + s.Scale) && s.Detail == "full";
@@ -116,48 +125,46 @@ public static class Logic
 
     public static JsonObject BuildPatch(Settings s, string version = GameVersion)
     {
-        static JsonObject Write(string offset, string off, string on) => new() { ["offset"] = offset, ["off"] = off, ["on"] = on };
+        var at = Known.GetValueOrDefault(version) ?? Known[GameVersion];
+        static JsonObject Write(int offset, string off, string on) => new() { ["offset"] = offset.ToString("X"), ["off"] = off, ["on"] = on };
         var mods = new JsonArray();
         void Mod(string name, params JsonNode?[] memory) => mods.Add((JsonNode)new JsonObject { ["name"] = name, ["memory"] = new JsonArray(memory) });
 
         var output = OutputOf(s);
-        var render = RenderSize(s, version: version);
+        var render = RenderSize(s);
         var stock = Enumerable.Range(0, 16).Select(i => new Pixels(3840 - i * 128, 2160 - i * 72)).ToArray();
-        if (version == NewerVersion)
-        {
-            // Its size table is taken to be the same: entry 15 gives 1920x1080 there too, the others are untested.
-            Mod($"Lock render size at {render.W}x{render.H}", Write("EE01EC", "8B8B10EE3200", "B9" + U32(Array.IndexOf(stock, render)) + "90"));
-            return Whole("Render size for version 02.002.000 found by a player");
-        }
         var sizes = stock.Select(p => p.W > output.W ? new Pixels(output.W, output.H) : p).ToArray();
         var index = Array.FindLastIndex(sizes, p => p.W == render.W);
         if (index < 0) { index = 15; sizes[15] = render; }
-        if (Table(sizes) != Table(stock)) Mod($"Size table: at most {output.W}x{output.H}", Write("1A785E0", Table(stock), Table(sizes)));
+        if (Table(sizes) != Table(stock)) Mod($"Size table: at most {output.W}x{output.H}", Write(at.Table, Table(stock), Table(sizes)));
         if (output.W != 3840)
         {
             string w = U32(output.W), h = U32(output.H), w4 = U32(3840), h4 = U32(2160);
             Mod($"Output {output.W}x{output.H}",
-                Write("D5C5D2", "48B9" + w4 + h4, "48B9" + w + h),
-                Write("D5CA0A", "C705DC625A04" + h4, "C705DC625A04" + h),
-                Write("D5CA14", "C70572EA2704" + w4, "C70572EA2704" + w),
-                Write("D5E3C4", "817B24" + w4, "817B24" + w),
-                Write("D5E3CD", "817B28" + h4, "817B28" + h),
-                Write("D5E445", "48BA" + w4 + h4, "48BA" + w + h));
+                Write(at.Output, "48B9" + w4 + h4, "48B9" + w + h),
+                Write(at.High, at.HighCode + h4, at.HighCode + h),
+                Write(at.High + 10, at.WideCode + w4, at.WideCode + w),
+                Write(at.Width, at.WidthCode + w4, at.WidthCode + w),
+                Write(at.Height, at.HeightCode + h4, at.HeightCode + h),
+                Write(at.Whole, "48BA" + w4 + h4, "48BA" + w + h));
         }
-        Mod($"Lock render size at {render.W}x{render.H}", Write("D5E33C", "8B8B48783200", "B9" + U32(index) + "90"));
+        Mod($"Lock render size at {render.W}x{render.H}", Write(at.Lock, at.LockCode, "B9" + U32(index) + "90"));
         if (s.Fps == 60)
             Mod("Unlock 30 FPS flip rate in Quality mode (60 FPS)",
-                Write("D5E86E", "0FB683077532008D740001", "0FB6830775320089C69090"),
-                Write("D5E821", "0FB6B307753200FFC6", "0FB6B3077532009090"));
+                Write(at.Late, "0FB683" + at.Flag + "8D740001", "0FB683" + at.Flag + "89C69090"),
+                Write(at.Early, "0FB6B3" + at.Flag + "FFC6", "0FB6B3" + at.Flag + "9090"));
         var detail = Details.First(d => d.Id == s.Detail);
         if (detail.Lod != 0)
         {
-            var memory = new List<JsonNode?> { Write("1F9BFC4", F32(1), F32(detail.Lod)), Write("1F9BFC8", U32(0), U32(detail.Sun - 4)) };
-            if (detail.Small) memory.AddRange([Write("1F9BFCC", U32(0), F32(0.05f)), Write("1346B8C", "41BF0800000083F808", "41BF0200000083F802")]);
+            var memory = new List<JsonNode?> { Write(at.Detail + 4, F32(1), F32(detail.Lod)), Write(at.Detail + 8, U32(0), U32(detail.Sun - 4)) };
+            if (detail.Small) memory.AddRange([Write(at.Detail + 12, U32(0), F32(0.05f)), Write(at.Lamps, "41BF0800000083F808", "41BF0200000083F802")]);
             Mod($"World detail: {detail.Name}", memory.ToArray());
         }
-        return Whole("Resolution lock and detail values from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou)");
-        JsonObject Whole(string credits) => new() { ["name"] = "Ghost of Yotei", ["id"] = TitleId, ["version"] = version, ["process"] = "eboot.bin", ["credits"] = credits, ["mods"] = mods };
+        return new JsonObject
+        {
+            ["name"] = "Ghost of Yotei", ["id"] = TitleId, ["version"] = version, ["process"] = "eboot.bin",
+            ["credits"] = "Resolution lock and detail values from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou)", ["mods"] = mods,
+        };
     }
 
     // ---- command line, for an emulator that does not know config.json ----

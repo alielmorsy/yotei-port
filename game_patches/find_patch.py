@@ -82,9 +82,14 @@ def main():
     table, _ = find(image, 'size table', esc(old_table))
 
     # The function that takes the size: compare with 4K, load 4K, and before both the read of the chosen entry.
-    width, _ = find(image, 'width compare', esc(b'\x81\x7b\x24' + w4) + b'(?=..' + esc(b'\x81\x7b\x28' + h4) + b')')
-    height = width + 9
-    whole, _ = find(image, 'size in the same function', esc(b'\x48\xba' + size4), width, 0x400)
+    whole, _ = find(image, 'size', esc(b'\x48\xba' + size4))
+    # cmp [rbx+24h], 3840 and cmp [rbx+28h], 2160 in 1.512; mov edx, 3840 and xor esi, 2160 in 2.002.
+    for wide, high in ((b'\x81\x7b\x24', b'\x81\x7b\x28'), (b'\xba', b'\x81\xf6')):
+        pattern = esc(wide + w4) + b'.{0,32}?(' + esc(high + h4) + b')'
+        if any(re.search(pattern, b[max(whole - va - 0x100, 0):whole - va], re.S) for va, b in image if va <= whole < va + len(b)):
+            break
+    width, m = find(image, 'width and height compare', pattern, whole - 0x80, 0x80)
+    height = width + m.start(1) - m.start()
     lock, m = find(image, 'chosen entry', b'\x8b\x8b..[\x20-\x40]\x00', width - 0x80, 0x80)
     old_lock = m.group()
 
@@ -116,8 +121,8 @@ def main():
             (output, b'\x48\xb9' + size4, b'\x48\xb9' + osize),
             (pair, b'\xc7\x05' + at_h + h4, b'\xc7\x05' + at_h + oh),
             (pair + 10, b'\xc7\x05' + at_w + w4, b'\xc7\x05' + at_w + ow),
-            (width, b'\x81\x7b\x24' + w4, b'\x81\x7b\x24' + ow),
-            (height, b'\x81\x7b\x28' + h4, b'\x81\x7b\x28' + oh),
+            (width, wide + w4, wide + ow),
+            (height, high + h4, high + oh),
             (whole, b'\x48\xba' + size4, b'\x48\xba' + osize))))
     base.append((f'Lock render size at {args.render[0]}x{args.render[1]}', writes((lock, old_lock, b'\xb9' + u32(index) + b'\x90'))))
     if args.fps == 60:
