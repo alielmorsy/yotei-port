@@ -14,6 +14,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <queue>
@@ -288,8 +289,15 @@ public:
 	// Whether dispatches of the current guest queue, or signals after them, are not done yet.
 	[[nodiscard]] bool   ComputeBehind();
 	// Runs a signal to the guest on the GPU thread once those dispatches are done, in the order of the
-	// calls. all_work: also what is recorded for the graphics queue so far.
-	void                 AfterCompute(Common::UniqueFunction<void>&& operation, bool all_work);
+	// calls: store, which writes the label at address, and then interrupt, if any. That one also waits for
+	// what is recorded for the graphics queue so far. ReleaseStores can run store earlier.
+	void                 AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
+	                                  uint64_t size, Common::UniqueFunction<void>&& interrupt);
+	// GPU thread, between lists: whether a store to these bytes is held back.
+	[[nodiscard]] bool   HoldsStore(uint64_t address, uint64_t size) const;
+	// Runs all of them now. What the guest does once it sees them gets to the card in later submissions of
+	// the graphics queue, so that queue waits for the dispatches first. Interrupts stay held.
+	void                 ReleaseStores();
 	// The same for going on with a list. It is no signal: nobody waits for it but that list.
 	void                 ResumeAfterCompute(Common::UniqueFunction<void>&& operation);
 	[[nodiscard]] bool   HoldsSignals() const noexcept {
@@ -383,6 +391,13 @@ private:
 		uint64_t compute_tick = 0;
 	};
 
+	struct HeldStore {
+		Common::UniqueFunction<void>          run;
+		uint64_t                              address = 0;
+		uint64_t                              size    = 0;
+		std::chrono::steady_clock::time_point since;
+	};
+
 	struct SubmitScratch {
 		std::vector<vk::CommandBufferSubmitInfo> cmd_infos;
 		std::vector<vk::SemaphoreSubmitInfo>     wait_infos;
@@ -392,6 +407,7 @@ private:
 	void     BeginNext();
 	void     WaitTick(uint64_t tick, bool finished);
 	void     QueueAfterCompute(Common::UniqueFunction<void>&& operation, bool all_work);
+	void     RunHeldStores(uint64_t until);
 	void     AfterComputeThread(std::stop_token stop);
 	// The command buffer for BarrierFirst and CopyFirst, or null without any.
 	[[nodiscard]] vk::CommandBuffer RecordFirst();
@@ -459,6 +475,8 @@ private:
 	uint64_t                             m_async_last       = 0;
 	uint64_t                             m_async_waited     = 0; // Highest the graphics queue waited for.
 	uint64_t                             m_graphics_wait    = 0; // For the next graphics submission.
+	std::deque<HeldStore>                m_held_stores; // GPU thread only, like the count of those run.
+	uint64_t                             m_stores_run       = 0;
 	std::mutex                           m_after_mutex;
 	std::condition_variable_any          m_after_available;
 	std::queue<AfterOperation>           m_after_compute;

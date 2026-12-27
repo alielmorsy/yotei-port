@@ -201,6 +201,8 @@
       gpu.Submit(list);
       finish();
     }
+    // Held labels first without the early ones, which would let the third list of a round go on.
+    const auto old_early_labels = std::exchange(g_async_early_labels, 0);
     for (u32 round = 0; round < 3; ++round) {
       // Graphics work beside dispatches that cannot go on.
       volatile u32 done = 0, beside = 0, after = 0;
@@ -241,6 +243,43 @@
               "a label was lost behind the compute queue");
       check(3, start + 20, "dispatches in order");
       check(6, start + 21, "graphics work behind a label");
+    }
+    g_async_early_labels = 1;
+    for (u32 round = 0; round < 3; ++round) {
+      // A graphics list waits for a held label and nothing else can run: the label comes at once and the
+      // graphics queue waits instead. The guest may then reuse what the dispatches still have to read.
+      volatile u32 done = 0, after = 0, reused = 0;
+      const u32 start = 100 * (round + 5);
+      store(1, start);
+      store(2, 0);
+      List first, second, third;
+      dispatch(first, round == 1 ? cloth_by_address : cloth, 1, 2);
+      release(first, &done, 1);
+      wait(second, &done, 1);
+      dispatch(second, plain, 2, 3);
+      release(second, &after, 1);
+      dispatch(third, plain, 1, 6);
+      release(third, &reused, 1);
+      close();
+      gpu.SubmitCompute(queue, first);
+      gpu.Submit(second);
+      const bool early = reaches(done, 1, Long) && reaches(after, 1, Long);
+      store(1, start + 50);
+      gpu.Submit(third);
+      const bool went_on = reaches(reused, 1, Long);
+      bool finished = false;
+      gpu.SendCommandSync([&] {
+        scheduler.Flush();
+        finished = scheduler.IsFinished(scheduler.CurrentTick() - 1);
+      });
+      open();
+      Require(name, "early label", early && went_on, "a graphics list stood still for a held label");
+      Require(name, "early label order", !async || !finished,
+              "graphics work behind an early label did not wait for the compute queue");
+      check(2, start + 10, "input reused after an early label");
+      check(3, start + 11, "graphics work behind an early label");
+      check(6, start + 51, "upload behind an early label");
+      finish();
     }
     {
       // The same guest queue goes on with work that stays on the graphics queue, and again.
@@ -541,6 +580,7 @@
     context.ShutdownGpu();
     scheduler.GetGpuTimer().Print(stdout, 1.0, 1);
     g_async_compute_shaders = old_shaders;
+    g_async_early_labels = old_early_labels;
     m_runtime_context.async_compute = false;
     m_device.destroySemaphore(gate, nullptr);
     Require(name, "release",

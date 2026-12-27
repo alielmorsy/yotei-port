@@ -1313,20 +1313,48 @@ bool CommandScheduler::TakesCompute() {
 	                              (!RecordsCompute() && !HoldsSignals() && IsFinished(m_async_last)));
 }
 
-void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& operation, bool all_work) {
-	const auto start = std::chrono::steady_clock::now();
-	auto       run   = [this, operation = std::move(operation), start]() mutable {
-		operation();
-		const auto held  = std::chrono::steady_clock::now() - start;
+void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
+                                    uint64_t size, Common::UniqueFunction<void>&& interrupt) {
+	m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now()});
+	const bool all_work = static_cast<bool>(interrupt);
+	auto       run      = [this, until = m_stores_run + m_held_stores.size(),
+	                       interrupt = std::move(interrupt)] {
+		RunHeldStores(until);
+		if (interrupt) {
+			interrupt();
+		}
+		m_after_count.fetch_sub(1, std::memory_order_release);
+	};
+	m_after_count.fetch_add(1, std::memory_order_relaxed);
+	QueueAfterCompute(std::move(run), all_work);
+}
+
+void CommandScheduler::RunHeldStores(uint64_t until) {
+	while (m_stores_run < until) {
+		const auto store = std::move(m_held_stores.front());
+		m_held_stores.pop_front();
+		m_stores_run++;
+		store.run();
+		const auto held  = std::chrono::steady_clock::now() - store.since;
 		auto&      stats = PerfDiag::GetStats();
 		stats.async_signals.fetch_add(1, std::memory_order_relaxed);
 		stats.async_signal_ns.fetch_add(
 		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(held).count()),
 		    std::memory_order_relaxed);
-		m_after_count.fetch_sub(1, std::memory_order_release);
-	};
-	m_after_count.fetch_add(1, std::memory_order_relaxed);
-	QueueAfterCompute(std::move(run), all_work);
+	}
+}
+
+bool CommandScheduler::HoldsStore(uint64_t address, uint64_t size) const {
+	return std::ranges::any_of(m_held_stores, [&](const auto& store) {
+		return address < store.address + store.size && store.address < address + size;
+	});
+}
+
+void CommandScheduler::ReleaseStores() {
+	WaitForCompute(PerfDiag::AsyncWait::Queue);
+	// The dispatches may not have reached the driver yet, which closes the pages they write.
+	m_context.GetPageManager().FinishCloses();
+	RunHeldStores(m_stores_run + m_held_stores.size());
 }
 
 void CommandScheduler::ResumeAfterCompute(Common::UniqueFunction<void>&& operation) {

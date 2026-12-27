@@ -388,6 +388,7 @@ void RayTracing::Apply(Area& area) {
 		return states[index].fail == 0 &&
 		       states[index].end - states[index].begin <= area.covered[index];
 	};
+	std::vector<uint32_t> rested;
 	for (uint32_t index = 0; index < states.size(); ++index) {
 		auto&       blas  = m_blases[index];
 		const auto& state = states[index];
@@ -399,14 +400,44 @@ void RayTracing::Apply(Area& area) {
 		if (!complete(index)) {
 			continue;
 		}
-		if (blas.known && blas.topology == state.topology && blas.geometry != state.geometry) {
-			blas.dynamic = true;
+		const bool reshaped = blas.known && blas.topology != state.topology;
+		const bool moved    = blas.known && !reshaped && blas.geometry != state.geometry;
+		blas.dynamic        = blas.dynamic || moved;
+		blas.reshaped       = blas.reshaped || reshaped;
+		blas.same_geometry  = moved || reshaped ? 0 : blas.same_geometry + 1;
+		blas.same_topology  = reshaped ? 0 : blas.same_topology + 1;
+		// Once per rest, as those that stay latched below would be looked at for every readback.
+		if ((blas.dynamic && blas.same_geometry == blas.rest) ||
+		    (blas.reshaped && blas.same_topology == blas.rest)) [[unlikely]] {
+			rested.push_back(index);
 		}
-		blas.reshaped = blas.reshaped || (blas.known && blas.topology != state.topology);
 		blas.topology = state.topology;
 		blas.geometry = state.geometry;
 		blas.known    = true;
 		blas.seen     = std::min(blas.seen + 1, SettleReadbacks);
+	}
+	// Only the held hashes let later calls use a mirror before the readback of its build, and only pairs
+	// at the BLAS root have them. A last build holds the hashes of what it was built from, and undoes what
+	// the updates did to the quality of the tree.
+	std::erase_if(rested, [&](uint32_t index) {
+		return m_early == 0 || std::ranges::any_of(m_pairs, [&](const Pair& pair) {
+			       return pair.blas == index && (pair.root & ~1u) != RootLink;
+		       });
+	});
+	for (const auto index: rested) {
+		auto& blas = m_blases[index];
+		if (blas.same_geometry >= blas.rest) {
+			blas.dynamic = false;
+		}
+		if (blas.same_topology >= blas.rest) {
+			blas.reshaped = false;
+		}
+		blas.rest = std::min(blas.rest * 2, MaxRestReadbacks);
+		for (auto& pair: m_pairs) {
+			if (pair.blas == index) {
+				pair.built = false;
+			}
+		}
 	}
 	// Links that changed under the same records need a new walk.
 	for (const auto index: area.verified) {
@@ -577,9 +608,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			pair.update_serial          = serial;
 			pair.build_serial           = rebuild ? serial : pair.build_serial;
 			pair.geometry_known         = false;
-			// An animated one is updated every call and needs no hash. An update keeps the topology
-			// of the build, whose triangles decide which ones it can move.
-			pair.held = early && !blas.dynamic && (rebuild || was_held);
+			// An update keeps the topology of the build, whose triangles decide which ones it can move.
+			// An animated one is updated every call, but its last build may be of records that no
+			// readback has shown yet.
+			pair.held = early && (rebuild || was_held);
 			if (pair.held) {
 				const uint32_t skipped = rebuild ? 0 : 4;
 				held.push_back({sizeof(Context) + sizeof(BlasState) * pair.blas + skipped,

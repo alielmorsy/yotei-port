@@ -238,6 +238,22 @@ void GuestGpu::SpinForQueues() {
 	}
 }
 
+bool GuestGpu::ReleaseHeldLabels() {
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		if (std::ranges::none_of(m_queues, [&](const auto& queue) {
+			    return !queue.empty() && queue.front().execution.m_wait.size != 0 &&
+			           scheduler.HoldsStore(queue.front().execution.m_wait.address,
+			                                queue.front().execution.m_wait.size);
+		    })) {
+			return false;
+		}
+	}
+	scheduler.ReleaseStores();
+	return true;
+}
+
 void GuestGpu::ProcessReadbacks() {
 	std::vector<std::shared_ptr<ReadbackRequest>> requests;
 	{
@@ -663,6 +679,20 @@ void GuestGpu::ThreadRun(void* data) {
 						flush_tick        = gpu->m_pending_flush_tick;
 						gpu->m_processing = true;
 					} else {
+						if (g_async_early_labels != 0 &&
+						    gpu->m_renderer.GetCommandScheduler().HoldsSignals()) [[unlikely]] {
+							gpu->m_queue_mutex.Unlock();
+							const bool released = gpu->ReleaseHeldLabels();
+							gpu->m_queue_mutex.Lock();
+							if (released) {
+								for (auto& queue: gpu->m_queues) {
+									if (!queue.empty()) {
+										queue.front().blocked = false;
+									}
+								}
+								continue;
+							}
+						}
 						gpu->m_processing = false;
 						const auto                     idle_since = std::chrono::steady_clock::now();
 						const PerfDiag::GpuThreadScope stopped(PerfDiag::GpuThreadTime::Stopped);
@@ -1858,12 +1888,16 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (held) [[unlikely]] {
 		// An interrupt also waits for the list's other work, as below.
 		m_needs_flush |= interrupt;
-		GetScheduler().AfterCompute([this, data_sel, address, data, interrupt, interrupt_context_id] {
-			StoreEndOfPipe(data_sel, address, data);
-			if (interrupt) {
+		Common::UniqueFunction<void> trigger;
+		if (interrupt) {
+			trigger = [this, interrupt_context_id] {
 				m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
-			}
-		}, interrupt);
+			};
+		}
+		const uint64_t size = data_sel == 0 ? 0 : data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t);
+		GetScheduler().AfterCompute(
+		    [this, data_sel, address, data] { StoreEndOfPipe(data_sel, address, data); },
+		    reinterpret_cast<uint64_t>(address), size, std::move(trigger));
 		return;
 	}
 

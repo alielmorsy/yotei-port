@@ -1887,7 +1887,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
-	auto vk_buffer = buffer.Handle();
+	const bool synced    = buffer.IsSynced(); // Handle forgets it.
+	auto       vk_buffer = buffer.Handle();
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
@@ -1939,9 +1940,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		shader_write_stages |= vk::PipelineStageFlagBits::eFragmentShader;
 	}
 	if (shader_write_stages) {
-		// As for dispatches, buffer writes wait for earlier accesses to the memory.
+		// As for dispatches, buffer writes wait for earlier accesses to the memory, unless a full barrier
+		// came after them. Handle ordered the dispatches since.
 		buffer.EndRendering();
-		ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
+		if (!synced) {
+			ShaderWriteHazardBarrier(vk_buffer, shader_write_stages);
+		}
 	}
 	uint64_t pass_before_stats = 0;
 	bool     ended_for_stats   = false;

@@ -179,6 +179,14 @@ inline int g_async_compute = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
+// Once every guest queue is stopped and one of them waits for a label held for the compute queue, have the
+// graphics queue wait for those dispatches on the card and store the label at once. 0 stops the command
+// processor until they are done. Not constant for the tests.
+inline int g_async_early_labels = [] {
+	const char* value = std::getenv("KYTY_ASYNC_EARLY_LABELS");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
 // The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
 inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
                                                       0x45901a54018384eaull, 0x666c48a90778606cull};

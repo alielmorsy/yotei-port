@@ -21,6 +21,9 @@ namespace {
 
 constexpr size_t MaxPageFaults    = 1024;
 constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(uint64_t);
+// Of a workgroup of the scan: 64 invocations of four words each, 128 MiB of guest memory.
+constexpr uint64_t PagesPerGroup = 64 * 128;
+constexpr uint64_t ScanGroups    = (BufferCache::CACHING_NUMPAGES + PagesPerGroup - 1) / PagesPerGroup;
 
 } // namespace
 
@@ -30,7 +33,8 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
       m_fault_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                      BufferCache::CACHING_NUMPAGES / 8),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
-                        MaxPendingFaults * PageFaultAreaSize) {
+                        MaxPendingFaults * PageFaultAreaSize),
+      m_scanned_groups(ScanGroups) {
 	SetVulkanObjectNameF(m_graphics.device, m_fault_buffer.Handle(), "Fault Buffer");
 
 	const vk::DescriptorSetLayoutBinding bindings[] {
@@ -54,9 +58,17 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
 	                                           &m_fault_process_pipeline_layout),
 	    "create fault-buffer pipeline layout");
 
-	m_fault_process_pipeline =
-	    CreateComputePipeline(m_graphics.device, FAULT_BUFFER_PROCESS_SPV,
-		                      m_fault_process_pipeline_layout, "create fault-buffer pipeline");
+	const auto                    shader = CompileSPV(FAULT_BUFFER_PROCESS_SPV, m_graphics.device);
+	vk::ComputePipelineCreateInfo pipeline_info {};
+	pipeline_info.flags        = vk::PipelineCreateFlagBits::eDispatchBase;
+	pipeline_info.stage.stage  = vk::ShaderStageFlagBits::eCompute;
+	pipeline_info.stage.module = shader;
+	pipeline_info.stage.pName  = "main";
+	pipeline_info.layout       = m_fault_process_pipeline_layout;
+	const auto pipeline_result = m_graphics.device.createComputePipelines(
+	    nullptr, 1, &pipeline_info, nullptr, &m_fault_process_pipeline);
+	m_graphics.device.destroyShaderModule(shader, nullptr);
+	RequireVulkanSuccess(pipeline_result, "create fault-buffer pipeline");
 	SetVulkanObjectNameF(m_graphics.device, m_fault_process_pipeline, "Fault Buffer Parser");
 }
 
@@ -64,6 +76,19 @@ FaultManager::~FaultManager() {
 	m_graphics.device.destroyPipeline(m_fault_process_pipeline, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_fault_process_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_fault_process_desc_layout, nullptr);
+}
+
+void FaultManager::NoteGuestMemory(uint64_t vaddr, uint64_t size) noexcept {
+	if (size == 0) {
+		return;
+	}
+	const auto first = BufferCache::PageIndex(vaddr) / PagesPerGroup;
+	const auto last  = BufferCache::PageIndex(vaddr + size - 1) / PagesPerGroup;
+	for (auto group = first; group <= last && group < ScanGroups; ++group) {
+		if (!m_scanned_groups[group].load(std::memory_order_relaxed)) [[unlikely]] {
+			m_scanned_groups[group].store(true, std::memory_order_relaxed);
+		}
+	}
 }
 
 void FaultManager::ProcessFaultBuffer() {
@@ -81,7 +106,10 @@ void FaultManager::ProcessFaultBuffer() {
 	m_download_buffer.Flush(offset, PageFaultAreaSize);
 
 	vk::BufferMemoryBarrier2 pre_barrier {};
-	pre_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	// Only shaders touch the bitmap once it is cleared.
+	constexpr auto shader_stages =
+	    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	pre_barrier.srcStageMask  = shader_stages;
 	pre_barrier.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
 	pre_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
 	pre_barrier.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
@@ -90,7 +118,14 @@ void FaultManager::ProcessFaultBuffer() {
 	pre_barrier.size           = m_fault_buffer.Size();
 	auto post_barrier         = pre_barrier;
 	post_barrier.srcStageMask  = vk::PipelineStageFlagBits2::eComputeShader;
-	post_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	post_barrier.dstStageMask  = shader_stages;
+	auto host_barrier          = post_barrier;
+	host_barrier.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+	host_barrier.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	host_barrier.buffer        = m_download_buffer.Handle();
+	host_barrier.offset        = offset;
+	host_barrier.size          = PageFaultAreaSize;
+	const std::array after {post_barrier, host_barrier};
 
 	const vk::DescriptorBufferInfo infos[] {
 	    {m_fault_buffer.Handle(), 0, m_fault_buffer.Size()},
@@ -114,10 +149,17 @@ void FaultManager::ProcessFaultBuffer() {
 	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_fault_process_pipeline);
 	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute,
 	                             m_fault_process_pipeline_layout, 0, writes);
-	const auto num_threads    = BufferCache::CACHING_NUMPAGES / 128; // Four words per invocation.
-	const auto num_workgroups = (num_threads + 63) / 64;
-	command.dispatch(static_cast<uint32_t>(num_workgroups), 1, 1);
-	dependency.pBufferMemoryBarriers = &post_barrier;
+	for (uint32_t group = 0; group < ScanGroups; ++group) {
+		const auto first = group;
+		while (group < ScanGroups && m_scanned_groups[group].load(std::memory_order_relaxed)) {
+			++group;
+		}
+		if (group != first) {
+			command.dispatchBase(first, 0, 0, group - first, 1, 1);
+		}
+	}
+	dependency.bufferMemoryBarrierCount = static_cast<uint32_t>(after.size());
+	dependency.pBufferMemoryBarriers    = after.data();
 	command.pipelineBarrier2(dependency);
 
 	const auto area = m_current_area;

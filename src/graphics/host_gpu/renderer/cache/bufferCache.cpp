@@ -100,7 +100,10 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		const auto destination_offset = buffer.Offset(address);
 		EXIT_IF(destination_offset > buffer.Size() || chunk > buffer.Size() - destination_offset);
 		m_scheduler.EndRendering();
-		const auto command = m_scheduler.Current().Handle(PerfDiag::ComputeBarrier::Upload);
+		// One barrier, also for the pending dispatches, as for other uploads.
+		const auto command = g_one_barrier
+		                         ? m_scheduler.Current().SyncAll(PerfDiag::ComputeBarrier::Upload)
+		                         : m_scheduler.Current().Handle(PerfDiag::ComputeBarrier::Upload);
 		vk::BufferMemoryBarrier2 before {};
 		before.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
 		before.srcAccessMask = vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite;
@@ -115,7 +118,9 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 		dependency.dependencyFlags          = vk::DependencyFlagBits::eByRegion;
 		dependency.bufferMemoryBarrierCount = 1;
 		dependency.pBufferMemoryBarriers    = &before;
-		command.pipelineBarrier2(dependency);
+		if (!g_one_barrier) [[unlikely]] {
+			command.pipelineBarrier2(dependency);
+		}
 		const vk::BufferCopy copy {offset, destination_offset, chunk};
 		command.copyBuffer(m_staging_buffer.Handle(), buffer.Handle(), 1, &copy);
 		auto after          = before;
@@ -132,15 +137,15 @@ void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* 
 }
 
 void BufferCache::Register(BufferId id) {
-	ChangeRegister<true>(id);
+	ChangeRegister<true>(id, false);
 }
 
-void BufferCache::Unregister(BufferId id) {
-	ChangeRegister<false>(id);
+void BufferCache::Unregister(BufferId id, bool replaced) {
+	ChangeRegister<false>(id, replaced);
 }
 
 template <bool insert>
-void BufferCache::ChangeRegister(BufferId id) {
+void BufferCache::ChangeRegister(BufferId id, [[maybe_unused]] bool replaced) {
 	// Dispatches on the compute queue may read by address through the table.
 	m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Table);
 	auto& buffer = m_slot_buffers[id];
@@ -168,7 +173,8 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_buffers.emplace(buffer.CpuAddress(), id);
 		m_total_used_memory += buffer.Size();
 		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
-		std::vector<vk::DeviceAddress> addresses;
+		static thread_local std::vector<vk::DeviceAddress> addresses; // Keeps its memory.
+		addresses.clear();
 		addresses.reserve(size_pages);
 		for (uint64_t i = 0; i < size_pages; ++i) {
 			addresses.push_back(buffer.BufferDeviceAddress() + (i << CACHING_PAGEBITS));
@@ -180,8 +186,9 @@ void BufferCache::ChangeRegister(BufferId id) {
 		m_buffers.erase(m_buffers.find(buffer.CpuAddress()));
 		m_total_used_memory -= buffer.Size();
 		m_lru_cache.Free(buffer.lru_id);
-		m_bda_pagetable_buffer.Fill(table_offset,
-		                            size_pages * sizeof(vk::DeviceAddress), 0);
+		if (!replaced) {
+			m_bda_pagetable_buffer.Fill(table_offset, size_pages * sizeof(vk::DeviceAddress), 0);
+		}
 		buffer.is_deleted = true;
 	}
 }
@@ -190,8 +197,8 @@ void BufferCache::TouchBuffer(const Buffer& buffer) {
 	m_lru_cache.Touch(buffer.lru_id, m_gc_tick);
 }
 
-void BufferCache::DeleteBuffer(BufferId id) {
-	Unregister(id);
+void BufferCache::DeleteBuffer(BufferId id, bool replaced) {
+	Unregister(id, replaced);
 	if (m_scheduler.Active()) {
 		m_scheduler.DeferOperation([this, id] { RetireBuffer(id); });
 	} else {
@@ -1647,7 +1654,7 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 		PerfDiag::ScopedWriter writer(PerfDiag::Writer::BufferMerge);
 		NoteGpuWrite(overlap.CpuAddress(), overlap.Size());
 	}
-	DeleteBuffer(overlap_id);
+	DeleteBuffer(overlap_id, true);
 }
 
 BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
@@ -1860,7 +1867,8 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	    });
 	// Dispatches on the compute queue wait for the tick's graphics part, so they get the uploads made for
 	// them, and those they do not wait for are not theirs: what the CPU may store meanwhile, the guest
-	// told it by a label, and no label comes before they are done.
+	// told it by a label, and no label comes before they are done or the graphics queue waits for them
+	// (ReleaseStores).
 	const CommandScheduler::HoistScope hoist(m_scheduler);
 	m_scheduler.NoteUpload();
 	if (UploadFirst(*source.first, uploads, copies)) [[likely]] {
@@ -2569,6 +2577,7 @@ void BufferCache::ProcessFaultBuffer() {
 void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	m_fault_manager.NoteGuestMemory(begin, end - begin); // All that is mapped comes through here.
 	std::lock_guard lock(m_bda_sync_mutex);
 	m_bda_sync.Add(begin, end - begin);
 }

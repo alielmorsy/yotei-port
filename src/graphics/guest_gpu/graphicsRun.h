@@ -84,6 +84,9 @@ private:
 	};
 	static void       RunReadback(ReadbackRequest& request, bool inside_packet);
 
+	// GPU thread, while all queues are stopped: stores the labels held for the card's compute queue if one
+	// of the queues waits for such a label.
+	bool              ReleaseHeldLabels();
 	void              WatchQueues() { // Under m_queue_mutex.
 		m_watch_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
 	}

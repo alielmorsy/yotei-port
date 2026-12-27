@@ -5,7 +5,9 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <vector>
 
 namespace Libs::Graphics {
 
@@ -21,6 +23,9 @@ public:
 
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return &m_fault_buffer; }
 	void                  ProcessFaultBuffer();
+	// Guest memory that shaders may read by address. Only what was noted once is scanned for faults; the
+	// reports of other pages wait in the bitmap until it is. From any thread.
+	void NoteGuestMemory(uint64_t vaddr, uint64_t size) noexcept;
 
 private:
 	GraphicContext&                            m_graphics;
@@ -29,6 +34,7 @@ private:
 	Buffer                                     m_fault_buffer;
 	Buffer                                     m_download_buffer;
 	std::array<uint64_t, MaxPendingFaults>      m_fault_areas {};
+	std::vector<std::atomic<bool>>             m_scanned_groups; // Per workgroup of the scan.
 	uint32_t                                   m_current_area = 0;
 	vk::DescriptorSetLayout                    m_fault_process_desc_layout = nullptr;
 	vk::Pipeline                               m_fault_process_pipeline = nullptr;

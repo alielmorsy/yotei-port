@@ -57,6 +57,10 @@ private:
 	// A new BLAS is updated every call until this many readbacks saw it, as it may be animated. A
 	// frame has two calls, so they span more than one frame.
 	static constexpr uint32_t SettleReadbacks = 4;
+	// A BLAS updated or rebuilt every call is left alone after this many readbacks without a change, twice
+	// as many each time it moves again: the calls until a readback shows that walk it instead.
+	static constexpr uint32_t RestReadbacks    = 128;
+	static constexpr uint32_t MaxRestReadbacks = 128 << 8;
 
 	struct Structure {
 		std::unique_ptr<Buffer>      buffer;
@@ -77,8 +81,11 @@ private:
 		uint32_t                topology = 0; // Hashes of the last complete readback.
 		uint32_t                geometry = 0;
 		bool                    known    = false;
-		bool                    dynamic  = false; // Its geometry changed: updated every call.
-		bool                    reshaped = false; // Its records changed: rebuilt every call.
+		bool                    dynamic  = false; // Its geometry changed lately: updated every call.
+		bool                    reshaped = false; // Its records changed lately: rebuilt every call.
+		uint32_t                same_geometry = 0; // Complete readbacks since the last change.
+		uint32_t                same_topology = 0;
+		uint32_t                rest          = RestReadbacks; // Of those it takes to end the above.
 		uint32_t                seen     = 0; // Complete readbacks, counted up to SettleReadbacks.
 		bool                    listed   = false; // Its listing gave the records: built before known.
 	};

@@ -334,13 +334,15 @@ private:
 	[[nodiscard]] uint64_t HotCopyLimit(bool refresh);
 	void                   StartHotCopies(uint64_t limit);
 	[[nodiscard]] OverlapResult ResolveOverlaps(uint64_t vaddr, uint64_t size);
+	// The new buffer must be registered next, over the whole overlap: its addresses replace those of the old.
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
 	void                   Register(BufferId id);
-	void Unregister(BufferId id);
+	// replaced: a buffer registered next covers it, so its addresses stay in the shaders' table until then.
+	void Unregister(BufferId id, bool replaced = false);
 	template <bool insert>
-	void ChangeRegister(BufferId id);
-	void DeleteBuffer(BufferId id);
+	void ChangeRegister(BufferId id, bool replaced);
+	void DeleteBuffer(BufferId id, bool replaced = false);
 	// Destroys an unregistered buffer whose last tick is done, once no guest transfer reads it. Waiting for
 	// one here held up the GPU thread for 100 ms and more, as it can land late.
 	void RetireBuffer(BufferId id);
