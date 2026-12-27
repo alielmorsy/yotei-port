@@ -20,7 +20,7 @@ public partial class PicturePage : Page
 
     void Follow(object? sender, PropertyChangedEventArgs? e)
     {
-        foreach (var c in Scales) c.Sub = Logic.RenderSize(M.S, (string)c.Value).ToString();
+        foreach (var c in Scales) c.Sub = Logic.RenderSize(M.S, (string)c.Value, M.Info.PatchVersion).ToString();
     }
 
     async void OnGetDlss(object? sender, RoutedEventArgs e) => await M.GetDlss();
@@ -50,7 +50,11 @@ public sealed partial class Model
         }
     }
     public string OutputHelp => "What you see on the screen. " + (Info.Screen == OutputSize ? "The same as your screen." : $"Your screen is {Info.Screen}.");
-    public string? ScaleWarn => Logic.IsTested(S) ? null : "Nobody has tested this combination yet.";
+    public string? ScaleWarn => Info.PatchVersion == Logic.NewerVersion
+        ? "Game version 2.002 always works out 4K and draws at least 1920\u00a0×\u00a01080." + (RenderSize.W == 1920 ? "" : " Only that size has been tested.")
+        : !AllPatches ? VersionWarn : Logic.IsTested(S) ? null : "Nobody has tested this combination yet.";
+    public bool AllPatches => Info.PatchVersion == Logic.GameVersion;
+    public string? VersionWarn => AllPatches ? null : $"Not possible yet with version {Info.GameVersion} of the game.";
     public string? UpscalerWarn => HasDlss ? null : "DLSS is not here yet, so FSR 3 is used.";
     public string UpscalerHelp => HasDlss ? "DLSS needs an NVIDIA RTX card. FSR 3 is the game's own and runs on every card." : "Needs an NVIDIA RTX card. Comes from NVIDIA, under NVIDIA's licence.";
     public string? FrameGenWarn => HasFsr ? null : "Its files from AMD are not here yet.";
@@ -61,8 +65,8 @@ public sealed partial class Model
     public bool RealFrameGen { get => Generates; set { if (HasFsr) S.FrameGen = value; } }
 
     // ---- the stage ----
-    bool Native => RenderSize == OutputSize;
-    public string DrawnHead => Native ? "Every pixel is drawn" : $"{100.0 * RenderSize.W * RenderSize.H / (OutputSize.W * OutputSize.H):0}\u00a0% of the pixels are drawn";
+    bool Native => RenderSize == GameSize;
+    public string DrawnHead => Native ? "Every pixel is drawn" : $"{100.0 * RenderSize.W * RenderSize.H / (GameSize.W * GameSize.H):0}\u00a0% of the pixels are drawn";
     public string DrawnText => Native ? "The sharpest and the slowest choice." : $"{UpscalerName} works out the rest.";
     public double MadeShare => Generates ? S.FrameGenMax / 100 : 0;
     public string FramesText => Generates ? $"40 real frames can become up to {Math.Floor(40 + 0.4 * S.FrameGenMax)} on the screen." : "Only real frames.";

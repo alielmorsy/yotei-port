@@ -181,7 +181,9 @@ public sealed partial class Model : INotifyPropertyChanged
     public string UpscalerName => S.Upscaler == "dlss" && HasDlss ? "DLSS" : "FSR 3";
     public bool Generates => S.FrameGen && HasFsr;
     public Pixels OutputSize { get { var o = Logic.OutputOf(S); return new(o.W, o.H); } }
-    public Pixels RenderSize => Logic.RenderSize(S);
+    public Pixels RenderSize => Logic.RenderSize(S, version: Info.PatchVersion);
+    /// What the upscaler works out. The newer game version always makes 4K.
+    public Pixels GameSize => Info.PatchVersion == Logic.NewerVersion ? new(3840, 2160) : OutputSize;
     public LaunchFacts Facts => new(Info.GameDir, Emulator.PatchFile, Info.DlssDir, Info.FsrDir, Pad != null, Exe?.MouseLook == true);
 
     // ---- what the pages do ----

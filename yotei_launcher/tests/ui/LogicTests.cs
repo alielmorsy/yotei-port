@@ -159,10 +159,32 @@ static class LogicTests
         var (_, refused) = Patches.Combine(some, files);
         Yes(refused["b.json"].Contains("“Less fog”") && refused["own.json"].Contains("Picture page"), "the reason is said");
         // The files of the package all set size or detail, for use without the launcher.
-        foreach (var p in Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches"))) Yes(p is { Fault: null, Picture: true }, p.File + ": " + p.Fault);
+        foreach (var version in new[] { Logic.GameVersion, Logic.NewerVersion }) foreach (var p in Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches"), version))
+            Yes(p.Picture && p.Fault == null == (p.Body!["version"]!.ToString() == version), p.File + ": " + p.Fault);
         Yes(Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches")).Length > 0, "the package's patches");
         GamePatch[] lod = [Patches.Read("l.json", PatchFile("Lod", "1F9BFC4", "00000000"))];
         Yes(lod[0].Picture && Patches.Combine(none, lod).Refused.Count == 1 && !files[0].Picture, "what the Picture page sets is never a patch too");
+    }
+
+    // The game's version 2.002: only the render size, at the place and with the bytes a player found.
+    static void NewerGame()
+    {
+        const string v = Logic.NewerVersion;
+        var body = Logic.BuildPatch(new Settings(), v);
+        var found = JsonNode.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "game_patches", "v2.002-res1080-render-only.json")))!;
+        Yes(Bytes(body).OrderBy(p => p.Key).SequenceEqual(Bytes(found).OrderBy(p => p.Key)) && body["version"]!.ToString() == v, "1080p for 2.002");
+        foreach (var o in Logic.Outputs) foreach (var c in Logic.Scales)
+        {
+            var x = With(y => { y.Output = o.Id; y.Scale = c.Id; y.Fps = 60; y.Detail = "low"; });
+            var r = Logic.RenderSize(x, version: v);
+            var write = Logic.BuildPatch(x, v)["mods"]!.AsArray().Single()!["memory"]!.AsArray().Single()!;
+            Yes(r.W >= 1920 && r.W * 9 == r.H * 16, "size " + r);
+            Same(write["on"]!.ToString(), "B9" + ((3840 - r.W) / 128).ToString("X2") + "00000090", "index for " + r);
+        }
+        var e = new Emulator();
+        string Patch(string version) => e.Fill(new Settings(), new Info { GameVersion = version }, false)["game"]!["patch"]!.ToString();
+        Yes(Patch("") == "game_patch.json" && Patch(v) == "game_patch.json" && Patch("01.700.000") == "", "no patch for an unknown version");
+        Yes(Patches.Read("x.json", PatchFile("Fog", "100", "00", v), v) is { Fault: null, Picture: false } && Patches.Read("x.json", PatchFile("Fog", "100", "00"), v).Fault!.Contains(Logic.GameVersion), "extra patches go by the game's version");
     }
 
     public static void Run()
@@ -244,6 +266,7 @@ static class LogicTests
         ConfigFile();
         Files();
         ExtraPatches();
+        NewerGame();
 
         // DualSense report: cross + L1 + right on the pad, left stick up, 80 % and charging. Cable, then Bluetooth.
         foreach (var wireless in new[] { false, true })

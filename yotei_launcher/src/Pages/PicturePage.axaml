@@ -29,7 +29,7 @@
     <TextBlock Classes="h2" Text="Motion"/>
     <Border Classes="group">
       <StackPanel>
-        <ui:Row x:Name="Fps" Title="Frame rate limit" Help="The game's Quality mode stops at 30. 60 lifts that.">
+        <ui:Row x:Name="Fps" Title="Frame rate limit" Help="The game's Quality mode stops at 30. 60 lifts that." Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Limits}" ui:Pick.Value="{Binding S.Fps}"/>
         </ui:Row>
         <ui:Row x:Name="FrameGen" Title="Frame generation" Help="{Binding FrameGenHelp}" Warn="{Binding FrameGenWarn}">
@@ -56,7 +56,7 @@
         <ui:Row x:Name="RayTracing" Title="Ray tracing on the card" Help="Uses the ray tracing units of your graphics card.">
           <CheckBox IsChecked="{Binding S.RayTracing}"/>
         </ui:Row>
-        <ui:Row x:Name="Detail" Title="World detail" Help="Lower means simpler models in the distance and fewer shadows.">
+        <ui:Row x:Name="Detail" Title="World detail" Help="Lower means simpler models in the distance and fewer shadows." Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Details}" ui:Pick.Value="{Binding S.Detail}"/>
         </ui:Row>
         <ui:Row x:Name="TextureSkip" Classes="last" Title="Texture sharpness" Help="Leaving out the finest level saves a lot of video memory. For 8 GB cards, stay at Sharp.">
@@ -86,7 +86,7 @@
       <StackPanel MaxWidth="900" HorizontalAlignment="Stretch" Margin="0,0,12,0">
         <TextBlock Classes="head" Text="{Binding DrawnHead}"/>
         <TextBlock Classes="soft" Text="{Binding DrawnText}" Margin="0,8,0,0"/>
-        <ui:FrameView Source="{Binding Art}" Drawn="{Binding RenderSize}" Whole="{Binding OutputSize}" Margin="0,16,0,0"/>
+        <ui:FrameView Source="{Binding Art}" Drawn="{Binding RenderSize}" Whole="{Binding GameSize}" Margin="0,16,0,0"/>
         <Border Height="1" Background="{DynamicResource Line}" Margin="0,20,0,16"/>
         <TextBlock Text="{Binding FramesText}" FontWeight="Bold" FontSize="16" TextWrapping="Wrap"/>
         <TextBlock Classes="soft" Text="{Binding FramesNote}" Margin="0,4,0,12"/>

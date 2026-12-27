@@ -12,18 +12,19 @@ public static class Patches
 {
     sealed record Write(string Mod, ulong From, ulong To);
 
-    public static GamePatch[] Load(string folder) => !Directory.Exists(folder) ? []
+    public static GamePatch[] Load(string folder, string version = Logic.GameVersion) => !Directory.Exists(folder) ? []
         : Directory.GetFiles(folder, "*.json").Order(StringComparer.OrdinalIgnoreCase).Select(f =>
         {
-            try { return Read(Path.GetFileName(f), File.ReadAllText(f)); }
+            try { return Read(Path.GetFileName(f), File.ReadAllText(f), version); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return new(Path.GetFileName(f), Path.GetFileName(f), "", null, e.Message); }
         }).ToArray();
 
     // Every place the Picture page can write to, with any choice. Size, frame limit and detail have one switch, not two.
-    static readonly List<Write> OfPicture = Writes(Logic.BuildPatch(new Settings { Output = "1920x1080", Fps = 60, Detail = "low" }))!;
+    static readonly List<Write> OfPicture = All(Logic.GameVersion), OfNewer = All(Logic.NewerVersion);
+    static List<Write> All(string version) => Writes(Logic.BuildPatch(new Settings { Output = "1920x1080", Fps = 60, Detail = "low" }, version))!;
     static bool Meet(Write a, Write b) => a.From < b.To && b.From < a.To;
 
-    public static GamePatch Read(string file, string text)
+    public static GamePatch Read(string file, string text, string version = Logic.GameVersion)
     {
         var body = Config.Parse(text);
         string Of(string key) => body?[key]?.ToString() ?? "";
@@ -33,9 +34,11 @@ public static class Patches
         var title = named ? Of("name") : mods.Length > 0 ? string.Join(", ", mods) : file;
         var fault = body == null || Writes(body) is not { } writes ? "This file is damaged."
             : Of("id") != Logic.TitleId || !Of("process").Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ? "This patch is for another game."
-            : Of("version") != Logic.GameVersion ? $"This patch is for version {Of("version")} of the game."
+            : Of("version") != version ? $"This patch is for version {Of("version")} of the game."
             : writes.Count == 0 ? "Nothing in this file is turned on." : null;
-        return new(file, title, named && mods.Length > 0 ? $"{file}: {string.Join(", ", mods)}" : file, body, fault, fault == null && Writes(body!)!.Any(w => OfPicture.Any(o => Meet(w, o))));
+        // Also when it is for the other version of the game.
+        var places = Of("version") == Logic.GameVersion ? OfPicture : Of("version") == Logic.NewerVersion ? OfNewer : [];
+        return new(file, title, named && mods.Length > 0 ? $"{file}: {string.Join(", ", mods)}" : file, body, fault, body != null && Writes(body) is { } all && all.Any(w => places.Any(o => Meet(w, o))));
     }
 
     static IEnumerable<JsonObject> Mods(JsonObject body) => (body["mods"] as JsonArray ?? []).OfType<JsonObject>().Where(m => m["enabled"]?.GetValueKind() != JsonValueKind.False);
@@ -62,9 +65,9 @@ public static class Patches
     }
 
     /// The patch for this start, and for every file that cannot be used now the reason. Between two that do not fit together the first one in the list stays.
-    public static (JsonObject Patch, Dictionary<string, string> Refused) Combine(Settings s, GamePatch[] files)
+    public static (JsonObject Patch, Dictionary<string, string> Refused) Combine(Settings s, GamePatch[] files, string version = Logic.GameVersion)
     {
-        var patch = Logic.BuildPatch(s);
+        var patch = Logic.BuildPatch(s, version);
         var taken = Writes(patch)!.Select(w => (Write: w, By: "the launcher itself")).ToList();
         var refused = new Dictionary<string, string>();
         foreach (var file in files.OrderBy(f => !s.Patches.Contains(f.File)))

@@ -22,6 +22,8 @@ namespace Yotei
     {
         public Exe[] Exes = [];
         public string GameDir = "", DlssDir = "", FsrDir = "", GameVersion = "";
+        /// The version to write the patch for. Not read yet counts as the usual one.
+        public string PatchVersion => GameVersion == "" ? Logic.GameVersion : GameVersion;
         public string AskedGame = ""; // the setting that GameDir was looked up for
         public GamePatch[] Patches = [];
         public bool GameOk;
@@ -99,6 +101,8 @@ namespace Yotei
         {
             var next = config.DeepClone().AsObject();
             Config.Write(next, s, info.AskedGame == s.GameDir ? Short(info.GameDir) : "", padConnected);
+            // The emulator does not start with a patch for another version. Without one, an unknown version runs as it is.
+            if (!Logic.Knows(info.PatchVersion)) next["game"]!["patch"] = "";
             return next;
         }
 
@@ -107,7 +111,7 @@ namespace Yotei
         {
             if (File.Exists(ConfigFile) && Edited) ReadConfig(out _); // for the keys that are not ours
             var next = Fill(s, info, padConnected);
-            Put(PatchFile, Config.Text(Patches.Combine(s, info.Patches).Patch));
+            Put(PatchFile, Config.Text(Patches.Combine(s, info.Patches, info.PatchVersion).Patch));
             Put(ConfigFile, Config.Text(next));
             config = next;
             seen = File.GetLastWriteTimeUtc(ConfigFile);
@@ -179,7 +183,7 @@ namespace Yotei
             string First(string file, string own, string usual) => (own != "" ? [Full(own)] : new[] { Path.Combine(Root, usual), Root }).FirstOrDefault(p => File.Exists(Path.Combine(p, file))) ?? "";
             info.DlssDir = First("nvngx_dlss.dll", s.DlssDir, "dlss");
             info.FsrDir = First("amd_fidelityfx_loader_vk.dll", s.FsrDir, "fsr");
-            info.Patches = Patches.Load(Path.Combine(Root, "game_patches"));
+            info.Patches = Patches.Load(Path.Combine(Root, "game_patches"), info.PatchVersion);
             info.Gpus = Gpus();
             info.Pc = FindPc(info.Gpus);
             return info;

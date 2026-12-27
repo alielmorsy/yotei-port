@@ -167,7 +167,7 @@ public sealed partial class Model
 
     // ---- extra game patches ----
     /// File name and the reason for every one that cannot be used now.
-    public Dictionary<string, string> Refused => Patches.Combine(S, Info.Patches).Refused;
+    public Dictionary<string, string> Refused => Patches.Combine(S, Info.Patches, Info.PatchVersion).Refused;
     /// Those the player wants and does not get.
     public string? PatchWarning
     {

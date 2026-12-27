@@ -30,7 +30,7 @@ public partial class PlayPage : Page
         Intro.IsVisible = !M.Ready;
         Intro.Text = M.Exe == null ? "Two things are needed, then you can play." : "Put your game into the folder “game”.";
         Summary.IsVisible = M.Ready;
-        var native = M.RenderSize == M.OutputSize;
+        var native = M.RenderSize == M.GameSize;
         Scaler.Content = native ? "Native" : M.UpscalerName;
         SourceSize.Text = native ? "" : $"from {M.RenderSize}";
         Tracing.Content = s.RayTracing ? "On the graphics card" : "Without card support";
@@ -42,7 +42,7 @@ public partial class PlayPage : Page
         ExeFind.Classes.Set("ink", !hasExe); GameOpen.Classes.Set("ink", hasExe);
         StyleStep(ExeStep, ExeStepText, hasExe, "1");
         StyleStep(GameStep, GameStepText, info.GameOk, "2");
-        var wrong = info.GameOk && info.GameVersion != Logic.GameVersion ? $"This is version {info.GameVersion}. The resolution patch only fits {Logic.GameVersion}." : M.PatchWarning;
+        var wrong = info.GameOk && !Logic.Knows(info.PatchVersion) ? $"This is version {info.GameVersion}. Render size, frame limit and detail only work with {Logic.GameVersion}, the render size also with {Logic.NewerVersion}." : M.PatchWarning;
         Wrong.IsVisible = wrong != null;
         Wrong.Text = wrong;
 
@@ -71,7 +71,7 @@ public partial class PlayPage : Page
     static string Since(TimeSpan t) => t.TotalMinutes < 1 ? "less than a minute" : t.TotalHours < 1 ? $"{(int)t.TotalMinutes} min" : $"{(int)t.TotalHours} h {t.Minutes} min";
 
     void OnOutput(object? sender, RoutedEventArgs e) => M.Go("picture", "Output");
-    void OnScaler(object? sender, RoutedEventArgs e) => M.Go("picture", M.RenderSize == M.OutputSize ? "Scale" : "Upscaler");
+    void OnScaler(object? sender, RoutedEventArgs e) => M.Go("picture", M.RenderSize == M.GameSize ? "Scale" : "Upscaler");
     void OnTracing(object? sender, RoutedEventArgs e) => M.Go("picture", "RayTracing");
     void OnFrames(object? sender, RoutedEventArgs e) => M.Go("picture", "FrameGen");
     void OnInput(object? sender, RoutedEventArgs e) => M.Go("controls", M.Pad == null ? "keyboard" : "pad");
