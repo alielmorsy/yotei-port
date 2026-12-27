@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <filesystem>
 #include <future>
@@ -209,6 +210,16 @@ struct GraphicContext {
 	                                            VulkanImage& image);
 	// Format, width, height, levels, usage, flags and first level of a large texture.
 	using LevelKind = std::array<uint32_t, 7>;
+	struct LastBlocks { // Numbers of shared blocks at the end of a run, and their types of memory.
+		uint32_t texture_type = 0;
+		uint32_t textures     = 0;
+		uint32_t other_type   = 0;
+		uint32_t others       = 0;
+
+		bool operator==(const LastBlocks&) const = default;
+	};
+	// As many of them as may be made ahead with that many bytes free on the card, and for textures in system memory.
+	[[nodiscard]] static constexpr LastBlocks CapBlocks(LastBlocks last, uint64_t card, uint64_t host);
 	// Before the card is busy: reads what earlier runs found out from the file, measures the usual kinds that
 	// are missing there, and allocates the blocks that the last run needed (KYTY_FIRST_BLOCKS=0: not). An idle
 	// card takes 0.1 s for all that, where one that draws stood still for seconds. Without a file, nothing
@@ -282,16 +293,11 @@ private:
 	[[nodiscard]] std::optional<uint64_t> FindLevels(const vk::ImageCreateInfo& info, uint32_t first_level);
 	// Adds the kinds, unless there is no memory for it now.
 	void MeasureLevels(std::span<const LevelKind> kinds, Levels& levels);
-	struct LastBlocks { // Numbers of shared blocks, and their types of memory.
-		uint32_t texture_type = 0;
-		uint32_t textures     = 0;
-		uint32_t other_type   = 0;
-		uint32_t others       = 0;
-	};
 	// False if there is no file or anything about it is odd.
 	[[nodiscard]] bool ReadLevels(Levels& levels, LastBlocks& blocks) const;
 	void               WriteLevels(const Levels& levels, const LastBlocks& blocks) const;
-	void               ReserveBlocks(const LastBlocks& last);
+	void               ReserveBlocks(LastBlocks last);
+	void               FreeMeasureBuffer();
 
 	struct Freed {
 		vk::Image     image      = nullptr; // Or a buffer.
@@ -323,11 +329,17 @@ private:
 	std::future<Levels>   m_measuring; // The same with one more.
 	std::filesystem::path m_levels_path;
 	LastBlocks            m_last_blocks;
+	// What MeasureLevels reads back into, one call at a time.
+	vk::Buffer            m_measure_buffer = nullptr;
+	VmaAllocation         m_measure_memory = nullptr;
+	VmaAllocationInfo     m_measure_info {};
+	uint64_t              m_measure_size = 0;
 	std::array<std::atomic<VmaPool>, VK_MAX_MEMORY_TYPES> m_texture_pools {}; // By memory type.
 
 	mutable std::mutex                        m_blocks_mutex;
 	std::vector<std::pair<VmaPool, uint32_t>> m_blocks; // A pool with one block each, and its memory type.
 	size_t                                    m_first_blocks = 0; // Made ahead. They stay while there is room.
+	std::chrono::steady_clock::time_point     m_last_trim;        // Free thread.
 
 	std::mutex                  m_free_mutex;
 	std::condition_variable_any m_free_added;

@@ -452,6 +452,13 @@ public:
 	                                            const ShaderRecompiler::IR::DescriptorValue& value,
 	                                            bool stencil_clear = false);
 	[[nodiscard]] const std::optional<Refusal>& RefusedBy() const { return m_refused; }
+	static constexpr uint64_t HugeTextureBytes = 256ull << 20u;
+	// Whether the last ResolveTexture was given a descriptor of more than that, whatever it bound of it.
+	[[nodiscard]] bool IsHuge() const { return m_described_bytes > HugeTextureBytes; }
+	// Once per descriptor.
+	void ReportHugeTexture(std::string_view place, std::string_view reader,
+	                       const ShaderRecompiler::IR::DescriptorValue& value,
+	                       const TextureBinding&                        binding) const;
 
 private:
 	// False, with nothing drawn, when the draw's indirect records or instance count need the CPU.
@@ -576,6 +583,8 @@ private:
 	std::vector<ImageId>                  m_bound_images;
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.
 	std::optional<Refusal>                m_refused;      // Of the last ResolveTexture.
+	uint64_t                              m_described_bytes = 0; // To the last ResolveTexture.
+	std::string_view                      m_draw_kind       = "draw"; // For reports.
 	// Descriptors that describe no texture, by their hash. The words alone decide that, so they stay so.
 	struct KnownRefusal {
 		ShaderRecompiler::IR::ImageResource   resource;

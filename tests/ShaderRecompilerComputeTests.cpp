@@ -3017,6 +3017,11 @@ public:
       const bool filled = fill(10, GraphicContext::MemoryBlockSize / 2);
       const auto most = graphics.GetBlocks().second;
       empty();
+      for (int i = 0; i < 100 && graphics.GetBlocks().second >= most; ++i) { // One leaves at a time, then a pause.
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        (void)fill(1, 64u << 10u);
+        empty();
+      }
       Require(name, "empty blocks", filled && most >= 5 * GraphicContext::MemoryBlockSize &&
                   graphics.GetBlocks().second < most && graphics.GetBlocks().first == before_all.first,
               "all empty blocks stayed");
@@ -17753,6 +17758,147 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // Render targets share blocks, where a new one does not show what was there before.
+  void CheckSharedTargets(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "SharedTargets";
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    constexpr uint64_t size = 0x200000;
+    cache.UnmapMemory(base, 2 * size);
+    std::memset(memory, 0x33, size);
+    std::memset(memory + size, 0x5a, size);
+    const auto create = [&](uint64_t offset) {
+      auto desc = MakeLinearDesc(base + offset, uint64_t{704} * 704 * 4, vk::Format::eR8G8B8A8Unorm,
+                                 Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+                                 {704, 704, 1}, 1, 4, 1);
+      desc.info.UpdateSize();
+      const auto id = cache.FindImage(desc);
+      (void)cache.FindTexture(id, desc);
+      return id;
+    };
+    const auto first = create(0);
+    const auto second = create(size);
+    if (cache.GetImage(first).backing.own_memory || cache.GetImage(second).backing.own_memory) {
+      cache.UnmapMemory(base, 2 * size);
+      std::printf("[gpu]     %-32s skipped: each target has memory of its own\n", name);
+      return;
+    }
+    Require(name, "contents", ReadCachedTexel(name, context, first).front() == 0x33333333u &&
+                ReadCachedTexel(name, context, second).front() == 0x5a5a5a5au,
+            "targets in shared memory do not hold their own texels");
+    cache.UnmapMemory(base, 2 * size);
+
+    // Nothing is loaded into one with several samples.
+    const auto multisampled = [&](uint64_t offset) {
+      auto desc = MakeLinearDesc(base + offset, 0x100000, vk::Format::eR8G8B8A8Unorm,
+                                 Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+                                 {256, 256, 1}, 1, 4, 4);
+      desc.type = TextureCache::BindingType::RenderTarget;
+      desc.info.tile_mode = Prospero::TileMode::kRenderTarget;
+      desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      return cache.FindImage(desc);
+    };
+    const auto white = multisampled(0);
+    auto &image = cache.GetImage(white);
+    scheduler.Current().EndRendering();
+    image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+                  scheduler.Current().Handle());
+    vk::ClearColorValue ones{};
+    ones.setFloat32({1.0f, 1.0f, 1.0f, 1.0f});
+    const vk::ImageSubresourceRange all{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+    scheduler.Current().Handle().clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal,
+                                                 &ones, 1, &all);
+    Require(name, "cleared", ReadCachedTexel(name, context, white).front() == 0xffffffffu,
+            "a multisampled target was not cleared");
+    cache.UnmapMemory(base, 2 * size);
+    scheduler.Finish();
+    m_runtime_context.WaitForFrees(); // So that the next one can get the same place.
+    Require(name, "new target", ReadCachedTexel(name, context, multisampled(size)).front() == 0,
+            "a new multisampled target shows what was in its memory before");
+    cache.UnmapMemory(base, 2 * size);
+    scheduler.Finish();
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // What the last run needed is allocated before anything asks for it.
+  void CheckFirstBlocks() {
+    constexpr const char *name = "FirstBlocks";
+    const auto off = [](const char *variable) {
+      const auto *value = std::getenv(variable);
+      return value != nullptr && value[0] == '0';
+    };
+    if (!m_memory_budget || off("KYTY_FIRST_BLOCKS") || off("KYTY_KEEP_BLOCKS")) {
+      std::printf("[host]    %-32s skipped: no memory budget, or turned off\n", name);
+      return;
+    }
+    const auto begin = [&] {
+      auto graphics = std::make_unique<GraphicContext>();
+      graphics->instance = m_instance;
+      graphics->physical_device = m_physical_device;
+      graphics->physical_device_properties = m_physical_device.getProperties();
+      graphics->physical_device_memory_properties = m_memory_properties;
+      graphics->device = m_device;
+      graphics->queue_family = m_queue_family;
+      graphics->queue = m_queue;
+      graphics->memory_budget_ext_enabled = true;
+      Require(name, "allocator", graphics->CreateAllocator(), "could not create an allocator");
+      return graphics;
+    };
+    const auto path = std::filesystem::temp_directory_path() / "kyty_first_blocks_test.levels";
+    std::filesystem::remove(path);
+    auto graphics = begin();
+    VmaAllocationCreateInfo local{};
+    local.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    uint32_t type = 0;
+    Require(name, "memory type",
+            vmaFindMemoryTypeIndex(graphics->allocator, ~0u, &local, &type) == VK_SUCCESS,
+            "the device has no memory of its own");
+    graphics->PrepareTextures(path, {});
+    Require(name, "first run", graphics->memories_made == 0, "blocks were made though no run needed any");
+    graphics->SaveTextures();
+    graphics->DestroyAllocator();
+
+    // The numbers of blocks follow the ten words that describe the file and the device.
+    std::array<uint32_t, 14> words{};
+    std::ifstream(path, std::ios::binary).read(reinterpret_cast<char *>(words.data()), sizeof(words));
+    const std::array<uint32_t, 4> blocks{type, 2, type, 3};
+    std::ranges::copy(blocks, words.begin() + 10);
+    const uint64_t checksum = XXH3_64bits(words.data() + 2, sizeof(words) - sizeof(checksum));
+    std::memcpy(words.data(), &checksum, sizeof(checksum));
+    std::ofstream(path, std::ios::binary | std::ios::trunc)
+        .write(reinterpret_cast<const char *>(words.data()), sizeof(words));
+
+    graphics = begin();
+    graphics->PrepareTextures(path, {});
+    constexpr auto Block = GraphicContext::MemoryBlockSize;
+    const auto made = graphics->memories_made.load();
+    Require(name, "next run", made == 5 && graphics->GetTextureBlocks() == std::pair{uint64_t{0}, 2 * Block} &&
+                graphics->GetBlocks() == std::pair{uint64_t{0}, 3 * Block},
+            "the blocks of the last run were not made ahead: " + std::to_string(made));
+    const vk::BufferCreateInfo info{.size = 2u << 20u, .usage = vk::BufferUsageFlagBits::eStorageBuffer};
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation allocation = nullptr;
+    VmaAllocationInfo allocated{};
+    Require(name, "first buffer", graphics->CreateBufferInBlock(info, buffer, allocation, allocated) &&
+                graphics->memories_made == made,
+            "a buffer got new memory though blocks were made ahead");
+    if (graphics->physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu &&
+        !off("KYTY_CACHE_BUDGET_FIX")) {
+      const auto holes = 5 * Block - graphics->GetBlocks().first;
+      const auto all = graphics->GetDeviceMemoryUsage();
+      Require(name, "holes", all >= holes && graphics->GetCacheMemoryUsage() <= all - holes,
+              "unused parts of blocks count as used");
+    }
+    graphics->DeleteBuffer(buffer, allocation);
+    graphics->WaitForFrees();
+    Require(name, "kept blocks", graphics->IsCardFull() ||
+                graphics->GetBlocks() == std::pair{uint64_t{0}, 3 * Block},
+            "blocks made ahead left with the last buffer");
+    graphics->DestroyAllocator();
+    std::filesystem::remove(path);
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
   // A large image whose memory the guest gave to another stays for the next of its kind, at any address,
   // which starts as empty as with new memory.
   void CheckKeptLargeImages(RenderContext &context, uint8_t *memory, uint64_t base) {
@@ -18270,6 +18416,22 @@ public:
             }
           }
         };
+        // The finest level takes 2 MB before the part of the block that belongs to the texture.
+        const auto place = [&](ImageId id) {
+          VmaAllocationInfo info{};
+          vmaGetAllocationInfo(m_runtime_context.allocator, cache.GetImage(id).backing.allocation, &info);
+          return info;
+        };
+        const auto lies_over = [&](ImageId id) {
+          const auto own = place(id);
+          return std::ranges::any_of(ids, [&](ImageId other) {
+            const auto under = place(other);
+            return other != id && under.deviceMemory == own.deviceMemory && under.offset < own.offset &&
+                   under.offset + under.size > own.offset - 2048 * 2048 / 2;
+          });
+        };
+        Require(name, "shared memory", std::ranges::any_of(ids, lies_over),
+                "no finest level lies over another texture, so the rest shows nothing");
         expect("own memory", 3);
         // Copies into the last one leave out the level that lies over the others.
         auto &last = cache.GetImage(ids[2]);
@@ -18402,6 +18564,7 @@ public:
     CheckFullCardTextures(context, memory + 0x380000, base + 0x380000);
     CheckScratchShrink(context);
     CheckKeptLargeImages(context, memory, base);
+    CheckSharedTargets(context, memory, base);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);
@@ -32932,10 +33095,12 @@ public:
 #include "DispatchReplayGpuTests.inc"
 #include "GuestInputGpuTests.inc"
 #include "OptHeapTests.inc"
+#include "HugeTextureGpuTests.inc"
 #include "OptBufferTests.inc"
 
 private:
   bool m_unused_attachments = false;
+  bool m_memory_budget = false;
   bool m_depth_bias_control = false;
   bool m_pipeline_cache_control = false;
   bool m_rasterization_supported = true;
@@ -33414,6 +33579,16 @@ private:
     }
     if (m_unused_attachments) {
       device_extensions.push_back(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+    }
+    uint32_t extension_count = 0;
+    (void)m_physical_device.enumerateDeviceExtensionProperties(nullptr, &extension_count, nullptr);
+    std::vector<vk::ExtensionProperties> extensions(extension_count);
+    (void)m_physical_device.enumerateDeviceExtensionProperties(nullptr, &extension_count, extensions.data());
+    m_memory_budget = std::ranges::any_of(extensions, [](const auto &extension) {
+      return std::strcmp(extension.extensionName.data(), VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
+    });
+    if (m_memory_budget) {
+      device_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     }
     if (m_depth_bias_control) {
       device_extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
@@ -69759,6 +69934,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckResidentImageHeap();
     vulkan.CheckImageHeapChanges();
+    vulkan.CheckHugeTextureLayer();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--descriptor-heap-only") == 0) {
@@ -70204,6 +70380,7 @@ int main(int argc, char **argv) {
     vulkan.CheckUnifiedTextureCacheFlow();
     vulkan.CheckImageFlips();
     vulkan.CheckTextureLevelsFile();
+    vulkan.CheckFirstBlocks();
     for (const bool overlaid : {false, true}) vulkan.CheckSkippedTextureLevels(overlaid);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
@@ -70586,6 +70763,7 @@ int main(int argc, char **argv) {
   CheckIndirectImageKeySwitch(vulkan);
   vulkan.CheckResidentImageHeap();
   vulkan.CheckImageHeapChanges();
+  vulkan.CheckHugeTextureLayer();
   CheckDynamicSampleOffsets(vulkan, 32u);
   CheckDynamicSampleOffsets(vulkan, 64u);
   CheckFiniteFirstLaneImageChoice(vulkan);

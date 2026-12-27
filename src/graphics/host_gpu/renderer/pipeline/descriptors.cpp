@@ -653,7 +653,28 @@ struct TextureDescription {
 	TextureCache::ImageDesc desc;
 	Prospero::BufferFormat  format      = Prospero::BufferFormat::kInvalid;
 	vk::Format              view_format = vk::Format::eUndefined; // Of a storage image.
+	uint64_t                described_bytes = 0; // With the layers that nothing reads.
 };
+
+// Leaves of a huge array only the layer that a view of one layer reads. Image heaps offer every row that a
+// key could select, also those past the end of the game's table. Half a descriptor can be left there, and
+// whatever follows it gives its DEPTH: 1 GB that each write into it by the CPU would load again.
+void KeepViewedLayer(TextureCache::ImageDesc& desc) {
+	auto&      info   = desc.info;
+	const auto layers = info.resources.layers;
+	if (info.data.size <= RenderExecutor::HugeTextureBytes || layers == 1 || !info.IsTiled() ||
+	    desc.type != TextureCache::BindingType::Texture || desc.view_info.type != vk::ImageViewType::e2D ||
+	    info.data.size % layers != 0) [[likely]] {
+		return;
+	}
+	const auto layer = std::exchange(desc.view_info.base_layer, 0u);
+	const auto slice = info.data.size / layers;
+	info.data        = {info.data.address + layer * slice, slice};
+	auto& metadata   = info.metadata.range;
+	metadata         = {metadata.address + layer * (metadata.size / layers), metadata.size / layers};
+	info.resources.layers = 1;
+	info.UpdateSize();
+}
 
 } // namespace
 
@@ -808,6 +829,8 @@ static bool DescribeTexture(const RenderContext&                       context,
 	// Fetches and gathers take texels as they are; table textures are only sampled by known games.
 	desc.info.all_levels = !resource.heap && !resource.sample_access_only;
 	desc.stencil_clear = stencil_clear;
+	texture.described_bytes = desc.info.data.size;
+	KeepViewedLayer(desc);
 	return true;
 }
 
@@ -815,6 +838,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
                                               const ShaderRecompiler::IR::DescriptorValue& value,
                                               bool stencil_clear) {
 	m_refused.reset();
+	m_described_bytes = 0;
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -876,6 +900,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 	if (!used) {
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
+	m_described_bytes = texture.described_bytes;
 	auto& desc = texture.desc;
 
 	// What still fails below is a fault of ours, or images at the address that cannot be told apart.
@@ -948,6 +973,22 @@ void ReportBadTexture(uint64_t shader, std::string_view place, std::string_view 
 	    check.line, reader, state));
 }
 
+void RenderExecutor::ReportHugeTexture(std::string_view place, std::string_view reader,
+                                       const ShaderRecompiler::IR::DescriptorValue& value,
+                                       const TextureBinding&                        binding) const {
+	if (!ShaderRecompiler::IR::FirstBadDescriptor(XXH3_64bits(value.dwords.data(), sizeof(value.dwords)), 0,
+	                                              "huge texture")) {
+		return;
+	}
+	const auto& info = binding.desc.info;
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "GPU: huge texture of {} MB, bound as {} MB with {} layers at 0x{:x}: {} of a {}, last shader "
+	    "0x{:016x}, {} descriptor={:08x}, read by {}\n",
+	    m_described_bytes >> 20u, info.data.size >> 20u, info.resources.layers, info.data.address,
+	    binding.image_id ? "used" : "not used", m_draw_kind, PerfDiag::g_image_shader, place,
+	    fmt::join(value.dwords, ","), reader));
+}
+
 void ReportBadTarget(std::string_view kind, uint32_t slot, GuestRange range,
                      std::span<const std::byte> registers) {
 	if (!ShaderRecompiler::IR::FirstBadDescriptor(range.address, slot, kind)) {
@@ -960,6 +1001,22 @@ void ReportBadTarget(std::string_view kind, uint32_t slot, GuestRange range,
 	    kind, slot, range.address, range.size, fmt::join(words, ",")));
 }
 
+static std::string_view ReaderName(DescriptorReader reader) {
+	switch (reader) {
+		case DescriptorReader::Helper: return "the helper";
+		case DescriptorReader::DrawThread: return "a draw thread";
+		default: return "the GPU thread";
+	}
+}
+
+static std::string ImagePlace(const ShaderStageRuntime& stage, uint32_t image) {
+	const auto& program  = stage.module->info;
+	const auto& resource = program.info.images[image];
+	return fmt::format("stage={} image={} source={} first_use_pc=0x{:x} written={}",
+	                   static_cast<uint32_t>(program.stage), image, resource.source, resource.first_use_pc,
+	                   resource.written);
+}
+
 static void ReportBadTexture(const ShaderStageRuntime& stage, uint32_t image,
                              const RenderExecutor::Refusal& refusal) {
 	const auto& program = stage.module->info;
@@ -967,11 +1024,7 @@ static void ReportBadTexture(const ShaderStageRuntime& stage, uint32_t image,
 	if (!ShaderRecompiler::IR::FirstBadDescriptor(program.shader_hash, image, check.file, check.line)) {
 		return;
 	}
-	const auto& resource = program.info.images[image];
-	const auto& used     = stage.resources->images[image];
-	const auto  reader   = stage.reader == DescriptorReader::Helper       ? "the helper"
-	                       : stage.reader == DescriptorReader::DrawThread ? "a draw thread"
-	                                                                      : "the GPU thread";
+	const auto& used = stage.resources->images[image];
 	ShaderRecompiler::IR::ResourceSnapshot again;
 	const ShaderRecompiler::IR::DescriptorValue* now = nullptr;
 	if (PipelineCache::ReadAgain(stage, again)) {
@@ -981,11 +1034,8 @@ static void ReportBadTexture(const ShaderStageRuntime& stage, uint32_t image,
 		      : image < again.images.size() ? &again.images[image]
 		                                    : nullptr;
 	}
-	ReportBadTexture(program.shader_hash,
-	                 fmt::format("stage={} image={} source={} first_use_pc=0x{:x} written={}",
-	                             static_cast<uint32_t>(program.stage), image, resource.source,
-	                             resource.first_use_pc, resource.written),
-	                 reader, used, check, refusal.unsupported, now);
+	ReportBadTexture(program.shader_hash, ImagePlace(stage, image), ReaderName(stage.reader), used, check,
+	                 refusal.unsupported, now);
 }
 
 static ShaderSamplerResource SamplerDescriptor(const ShaderRecompiler::IR::CompiledShaderInfo& program,
@@ -1471,6 +1521,10 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 						auto binding = ResolveTexture(resource, snapshot.images[i]);
 						if (m_refused) [[unlikely]] {
 							ReportBadTexture(runtime, i, *m_refused);
+						}
+						if (IsHuge()) [[unlikely]] {
+							ReportHugeTexture(ImagePlace(runtime, i), ReaderName(runtime.reader),
+							                  snapshot.images[i], binding);
 						}
 						binding.mip_views.swap(image.mip_views);
 						binding.mip_views.clear();

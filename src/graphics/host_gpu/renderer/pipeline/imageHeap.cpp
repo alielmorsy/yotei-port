@@ -790,6 +790,10 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		if (const auto& refusal = executor.RefusedBy()) [[unlikely]] {
 			ReportBadTexture(m_elements[index], refusal->check, refusal->unsupported);
 		}
+		if (executor.IsHuge() && m_elements[index].first.view != nullptr) [[unlikely]] {
+			executor.ReportHugeTexture(PlaceName(m_elements[index].first), "the GPU thread for the image heap",
+			                           m_elements[index].key.value, binding);
+		}
 		if (binding.image_id) {
 			auto& image   = textures.GetImage(binding.image_id);
 			auto& element = m_elements[index];
@@ -811,6 +815,12 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	WriteDescriptors();
 }
 
+std::string ImageHeap::PlaceName(const Place& place) {
+	const auto& view = *place.view;
+	return fmt::format("table=0x{:x} size=0x{:x} offset=0x{:x}", view.memory.base, view.memory.size,
+	                   view.first + place.probe * view.step);
+}
+
 void ImageHeap::ReportBadTexture(const Element& element, const Common::CheckFailed& check,
                                  bool unsupported) const {
 	const auto shader = PerfDiag::g_image_shader;
@@ -824,10 +834,8 @@ void ImageHeap::ReportBadTexture(const Element& element, const Common::CheckFail
 	now.dwords.fill(0u);
 	const bool read = LibKernel::Memory::TryReadBacking(
 	    view.memory.base + offset, now.dwords.data(), std::min<uint64_t>(bytes, view.memory.size - offset));
-	Graphics::ReportBadTexture(
-	    shader, fmt::format("table=0x{:x} size=0x{:x} offset=0x{:x}", view.memory.base, view.memory.size, offset),
-	    "the GPU thread for the image heap", element.key.value, check, unsupported,
-	    read ? &now : nullptr);
+	Graphics::ReportBadTexture(shader, PlaceName(element.first), "the GPU thread for the image heap",
+	                           element.key.value, check, unsupported, read ? &now : nullptr);
 }
 
 void ImageHeap::WriteDescriptors() {

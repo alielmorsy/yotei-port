@@ -2310,7 +2310,7 @@ void BufferCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
 	}
-	if (m_total_used_memory < m_trigger_gc_memory) {
+	if (m_total_used_memory < m_trigger_gc_memory && !m_graphics.IsCardFull()) {
 		return;
 	}
 

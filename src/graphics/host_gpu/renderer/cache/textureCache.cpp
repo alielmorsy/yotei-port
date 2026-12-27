@@ -295,6 +295,11 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 			created.time += time;
 			created.longest = std::max(created.longest, time);
 			created.count++;
+		} else if (auto& image = m_slot_images[id];
+		           image.backing.image != nullptr && !image.backing.own_memory && m_scheduler.Active() &&
+		           (info.samples > 1 || info.data.Empty() ||
+		            info.metadata.compression != VideoOutCompression::Uncompressed)) {
+			ZeroImage(image); // InitializeImage loads nothing into it, and the block still holds older images.
 		}
 	}
 	RegisterImage(id);
@@ -3523,10 +3528,11 @@ void TextureCache::RunGarbageCollector() {
 		m_3s_tick      = tick;
 		m_3s_start     = now;
 	}
-	if (m_total_used_memory < m_trigger_gc_memory) {
+	// Holes in shared blocks do not count as used, but they are no room for what fits into none of them.
+	if (m_total_used_memory < m_trigger_gc_memory && !m_card_full) {
 		return;
 	}
-	bool pressured = m_total_used_memory >= m_pressure_gc_memory;
+	bool pressured = m_total_used_memory >= m_pressure_gc_memory || m_card_full;
 	// From the critical amount to the whole budget, images leave ever sooner and in greater numbers. A
 	// step to 20 frames at the critical amount freed 40 images a frame, of which the game made 2 of 3 again
 	// about 40 frames later, so the usage stayed where it was.
@@ -3613,7 +3619,7 @@ void TextureCache::RunGarbageCollector() {
 		--deletions;
 		FreeImage(id);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
-		if (m_total_used_memory < m_pressure_gc_memory && pressured) {
+		if (m_total_used_memory < m_pressure_gc_memory && pressured && !m_card_full) {
 			deletions >>= 1;
 			pressured = false;
 		}

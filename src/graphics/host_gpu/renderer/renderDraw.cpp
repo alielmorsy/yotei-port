@@ -2213,6 +2213,10 @@ bool RenderExecutor::DrawsNothing(const CommandBuffer& buffer, const DrawIndirec
 	return true;
 }
 
+static std::string_view DrawKindName(bool indirect, bool noted) {
+	return indirect ? (noted ? "indirect draw of a run" : "indirect draw") : noted ? "draw of a run" : "draw";
+}
+
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
                                NotedDraw* noted) {
 	KYTY_PROFILER_FUNCTION();
@@ -2277,6 +2281,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 
 	std::optional<DrawRenderState> own_state;
 	auto& state = DrawState(noted, own_state, args.indirect);
+	m_draw_kind = DrawKindName(args.indirect.address != 0, noted != nullptr);
 	const DrawCallInfo draw {true, args.index_count, args.instance_count};
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
@@ -2417,6 +2422,7 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 
 	std::optional<DrawRenderState> own_state;
 	auto& state = DrawState(noted, own_state, args.indirect);
+	m_draw_kind = DrawKindName(args.indirect.address != 0, noted != nullptr);
 	if (!GetDrawTopology(ucfg, state.topology)) {
 		ListDraw(buffer, draw, state, {}, state.indirect_draw, "no-topology");
 		if (is_patch) [[unlikely]] {

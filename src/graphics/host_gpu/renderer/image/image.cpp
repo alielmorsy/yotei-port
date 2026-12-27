@@ -782,27 +782,32 @@ std::vector<GraphicContext::LevelKind> UsualLargeTextures(GraphicContext& graphi
 	                                                  {Guest::kBc6SFloat, vk::Format::eBc6HSfloatBlock},
 	                                                  {Guest::kBc7UNorm, vk::Format::eBc7UnormBlock},
 	                                                  {Guest::kBc7Srgb, vk::Format::eBc7SrgbBlock}};
-	constexpr vk::Extent2D sizes[] {{2048, 2048}, {4096, 4096}, {1024, 2048},
-	                                {2048, 1024}, {512, 2048},  {2048, 512}};
+	constexpr vk::Extent2D sizes[] {{2048, 2048}, {4096, 4096}, {1024, 2048}, {2048, 1024}, {512, 2048},
+	                                {2048, 512},  {2048, 4096}, {4096, 2048}, {1024, 4096}, {4096, 1024}};
 	std::vector<GraphicContext::LevelKind> kinds;
 	ImageInfo                              info;
 	info.tile_mode = Prospero::TileMode::kStandard64KB;
+	const auto add = [&](Guest guest, vk::Format format, vk::Extent2D size, uint32_t levels) {
+		info.guest_format     = guest;
+		info.pixel_format     = format;
+		info.extent           = vk::Extent3D {size.width, size.height, 1};
+		info.resources.levels = levels;
+		const auto first      = FirstLoadedLevel(graphics, info);
+		if (first == 0 || !Supported(graphics, info)) {
+			return;
+		}
+		const auto usage = ImageUsageFlags(graphics, info);
+		kinds.push_back({static_cast<uint32_t>(format), size.width, size.height, levels,
+		                 static_cast<uint32_t>(usage),
+		                 static_cast<uint32_t>(ImageCreateFlags(graphics, info, usage)), first});
+	};
 	for (const auto& [guest, format]: formats) {
 		for (const auto size: sizes) {
-			info.guest_format     = guest;
-			info.pixel_format     = format;
-			info.extent           = vk::Extent3D {size.width, size.height, 1};
-			info.resources.levels = static_cast<uint32_t>(std::bit_width(std::max(size.width, size.height)));
-			const auto first = FirstLoadedLevel(graphics, info);
-			if (first == 0 || !Supported(graphics, info)) {
-				continue;
-			}
-			const auto usage = ImageUsageFlags(graphics, info);
-			kinds.push_back({static_cast<uint32_t>(format), size.width, size.height, info.resources.levels,
-			                 static_cast<uint32_t>(usage),
-			                 static_cast<uint32_t>(ImageCreateFlags(graphics, info, usage)), first});
+			add(guest, format, size,
+			    static_cast<uint32_t>(std::bit_width(std::max(size.width, size.height))));
 		}
 	}
+	add(Guest::kBc7UNorm, vk::Format::eBc7UnormBlock, sizes[0], 6); // PPSA26344 has one.
 	return kinds;
 }
 

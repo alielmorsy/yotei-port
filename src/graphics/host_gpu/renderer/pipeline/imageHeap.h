@@ -10,6 +10,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -133,6 +134,7 @@ private:
 	[[nodiscard]] bool Refresh(Memory& memory);
 	void               ReportBadTexture(const Element& element, const Common::CheckFailed& check,
 	                                    bool unsupported) const;
+	static std::string PlaceName(const Place& place);
 	// Notes that the views have to probe these bytes again.
 	static void        NoteChanged(Memory& memory, size_t begin, size_t end);
 	// The copy of another table that a new one of this size can take over, or null.
