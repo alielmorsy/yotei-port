@@ -41,6 +41,7 @@
 #include <bit>
 #include <cinttypes>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
@@ -97,10 +98,12 @@ void DumpDescriptorStats() {
 	const uint64_t d_fb      = stats.draws_fallback.load(std::memory_order_relaxed);
 	const uint64_t upd_wr    = stats.update_descriptor_writes.load(std::memory_order_relaxed);
 	const uint64_t transits  = stats.transit_barriers.load(std::memory_order_relaxed);
-	LOGF("[DescStats] pipelines=%" PRIu64 " (push=%" PRIu64 " fallback=%" PRIu64
-	     ") desc_count avg=%.1f max=%" PRIu64 " | commits=%" PRIu64 " (empty=%" PRIu64
-	     " push=%" PRIu64 " fallback=%" PRIu64 ") update_writes=%" PRIu64 " transits=%" PRIu64 "\n",
-	     p_total, p_push, p_fb, desc_avg, desc_max, commits, empty, d_push, d_fb, upd_wr, transits);
+	// Not the log, which may be silent.
+	std::fprintf(stderr,
+	             "[DescStats] pipelines=%" PRIu64 " (push=%" PRIu64 " fallback=%" PRIu64
+	             ") desc_count avg=%.1f max=%" PRIu64 " | commits=%" PRIu64 " (empty=%" PRIu64
+	             " push=%" PRIu64 " fallback=%" PRIu64 ") update_writes=%" PRIu64 " transits=%" PRIu64 "\n",
+	             p_total, p_push, p_fb, desc_avg, desc_max, commits, empty, d_push, d_fb, upd_wr, transits);
 }
 
 void UpdateMax(std::atomic<uint64_t>& target, uint64_t value) noexcept {
@@ -136,8 +139,8 @@ void RecordPipelineDescriptorLayout(uint64_t descriptor_count, uint32_t max_push
 	auto& stats = GetDescriptorStats();
 	std::call_once(stats.init_once, [max_push_descriptors, &stats]() {
 		stats.max_push_descriptors.store(max_push_descriptors, std::memory_order_relaxed);
-		LOGF("[DescStats] init max_push_descriptors=%u push_allowed=%d\n", max_push_descriptors,
-		     PushDescriptorsAllowed() ? 1 : 0);
+		std::fprintf(stderr, "[DescStats] init max_push_descriptors=%u push_allowed=%d\n",
+		             max_push_descriptors, PushDescriptorsAllowed() ? 1 : 0);
 		std::atexit(DumpDescriptorStats);
 	});
 	if (uses_push_descriptors) {

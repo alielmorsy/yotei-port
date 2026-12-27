@@ -16,6 +16,7 @@
 #include <atomic>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <xxhash.h>
 
@@ -104,6 +105,41 @@ void ValidateOptionalRange(GuestRange range, const char* name) {
 		     static_cast<unsigned long long>(range.address),
 		     static_cast<unsigned long long>(range.size));
 	}
+}
+
+// KYTY_NARROW_IMAGE_STAGES=0: attachments wait in, and are waited for from, all shader stages too.
+const bool g_narrow_image_stages = [] {
+	const char* value = std::getenv("KYTY_NARROW_IMAGE_STAGES");
+	return value == nullptr || value[0] != '0';
+}();
+
+// The stages of an access. The same access must always give the same stages: GetBarriers leaves out a
+// barrier between two equal ones without comparing the stages.
+[[nodiscard]] vk::PipelineStageFlags2 AccessStages(vk::AccessFlags2 access) {
+	constexpr auto transfer =
+	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	constexpr auto color =
+	    vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite;
+	constexpr auto depth = vk::AccessFlagBits2::eDepthStencilAttachmentRead |
+	                       vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
+	if (g_narrow_image_stages && access) {
+		if (!(access & ~color)) {
+			return vk::PipelineStageFlagBits2::eColorAttachmentOutput;
+		}
+		if (!(access & ~depth)) {
+			return vk::PipelineStageFlagBits2::eEarlyFragmentTests |
+			       vk::PipelineStageFlagBits2::eLateFragmentTests;
+		}
+	}
+	vk::PipelineStageFlags2 stages {};
+	if (access & transfer) {
+		stages |= vk::PipelineStageFlagBits2::eTransfer;
+	}
+	if (!access || (access & ~transfer)) {
+		stages |=
+		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
+	}
+	return stages;
 }
 
 } // namespace
@@ -220,19 +256,8 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 
 void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destination_access,
                     std::optional<ImageSubresourceRange> range, vk::CommandBuffer command_buffer) {
-	const auto transfer_access =
-	    vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
-	vk::PipelineStageFlags2 destination_stage {};
-	if (static_cast<bool>(destination_access & transfer_access)) {
-		destination_stage |= vk::PipelineStageFlagBits2::eTransfer;
-	}
-	if (!destination_access ||
-	    static_cast<bool>(destination_access & ~vk::AccessFlags2 {transfer_access})) {
-		destination_stage |=
-		    vk::PipelineStageFlagBits2::eAllGraphics | vk::PipelineStageFlagBits2::eComputeShader;
-	}
 	const auto barriers =
-	    GetBarriers(destination_layout, destination_access, destination_stage, range);
+	    GetBarriers(destination_layout, destination_access, AccessStages(destination_access), range);
 	if (barriers.empty()) {
 		return;
 	}

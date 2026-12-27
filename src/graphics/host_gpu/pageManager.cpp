@@ -104,6 +104,14 @@ const bool g_close_unlocked = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// Pages between two ranges that one closing call may pass over though they are right already. A
+// call costs about 1.7 us and each page it covers 0.03 us. KYTY_PROTECT_MAX_GAP_PAGES=0: any number.
+const uint64_t g_max_protect_gap = [] {
+	const char* value = std::getenv("KYTY_PROTECT_MAX_GAP_PAGES");
+	const int   pages = value == nullptr ? 64 : std::atoi(value);
+	return pages <= 0 ? UINT64_MAX : static_cast<uint64_t>(pages) * PAGE_SIZE;
+}();
+
 // The manager whose pages the calling thread closes late.
 thread_local const PageManager* t_closes_late = nullptr;
 
@@ -347,6 +355,10 @@ struct PageManager::Impl {
 			// Whoever closes a page at once relies on it, also if its watcher is not the first.
 			const bool overdue = track && is_read && !late && region.queued && region.late.Get(page_index);
 			if ((watcher_edge && old_perms != new_perms) || overdue) {
+				if (track && range_bytes != 0 &&
+				    potential_range_bytes - range_bytes - PAGE_SIZE > g_max_protect_gap) {
+					release_pending();
+				}
 				// Stores must trap as soon as the state says so. They do already on a watched page.
 				late = late && old_perms != Common::VirtualMemory::Mode::ReadWrite;
 				if (range_bytes == 0) {

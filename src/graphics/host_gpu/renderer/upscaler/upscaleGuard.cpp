@@ -8,10 +8,10 @@
 #include "graphics/host_gpu/renderer/image/image.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Libs::Graphics {
@@ -19,11 +19,6 @@ namespace {
 
 // The name of the pass in the GPU profile.
 constexpr uint64_t PROFILE_ID = 0xf5f3000000000003ull;
-
-const bool g_enabled = [] {
-	const char* value = std::getenv("KYTY_UPSCALE_GUARD");
-	return value == nullptr || value[0] != '0';
-}();
 
 struct Parameters {
 	uint32_t size[2];
@@ -101,7 +96,11 @@ void UpscaleGuard::Create(CommandScheduler& scheduler) {
 void UpscaleGuard::Check(CommandScheduler& scheduler, std::span<const Input> inputs,
                          const float (&motion_scale)[2], uint32_t width, uint32_t height,
                          uint64_t frame) {
-	if (!g_enabled) {
+	if (g_upscale_guard == 0) {
+		return;
+	}
+	const bool counts = g_upscale_guard == 2;
+	if (!counts && std::ranges::none_of(inputs, [](const Input& input) { return input.kind == Motion; })) {
 		return;
 	}
 	if (m_graphics == nullptr) {
@@ -115,15 +114,19 @@ void UpscaleGuard::Check(CommandScheduler& scheduler, std::span<const Input> inp
 	const auto span    = timer.BeginSpan(PROFILE_ID, true);
 	using Stage        = vk::PipelineStageFlagBits2;
 	using Access       = vk::AccessFlagBits2;
-	// The last use of the counts was a copy from them.
-	Barrier(command, Stage::eTransfer, {}, Stage::eTransfer, Access::eTransferWrite);
-	command.fillBuffer(m_counts->Handle(), 0, COUNTS_SIZE, 0);
-	Barrier(command, Stage::eTransfer, Access::eTransferWrite, Stage::eComputeShader,
-	        Access::eShaderRead | Access::eShaderWrite);
+	// Without counting, the shader still adds to the counts, only with atomics, and nothing reads them.
+	if (counts) [[unlikely]] {
+		// The last use of the counts was a copy from them.
+		Barrier(command, Stage::eTransfer, {}, Stage::eTransfer, Access::eTransferWrite);
+		command.fillBuffer(m_counts->Handle(), 0, COUNTS_SIZE, 0);
+		Barrier(command, Stage::eTransfer, Access::eTransferWrite, Stage::eComputeShader,
+		        Access::eShaderRead | Access::eShaderWrite);
+	}
 
 	const auto usable = [&](const Input& input) {
 		const std::string_view numeric = vk::componentNumericFormat(input.view.format, 0);
-		return !input.image->info.IsDepth() && input.image->backing.samples == 1 &&
+		return (counts || input.kind == Motion) && !input.image->info.IsDepth() &&
+		       input.image->backing.samples == 1 &&
 		       (numeric == "SFLOAT" || numeric == "UFLOAT") &&
 		       (m_graphics->GetFormatProperties(input.view.format).optimalTilingFeatures &
 		        vk::FormatFeatureFlagBits::eStorageImage);
@@ -179,7 +182,7 @@ void UpscaleGuard::Check(CommandScheduler& scheduler, std::span<const Input> inp
 		}
 	}
 	// With all of them waiting for the GPU, this frame is not counted.
-	if (const auto free = std::ranges::find(m_busy, false); free != m_busy.end()) {
+	if (const auto free = std::ranges::find(m_busy, false); counts && free != m_busy.end()) {
 		const auto slot = static_cast<size_t>(free - m_busy.begin());
 		*free           = true;
 		Barrier(command, Stage::eComputeShader, Access::eShaderWrite, Stage::eTransfer,
@@ -190,6 +193,19 @@ void UpscaleGuard::Check(CommandScheduler& scheduler, std::span<const Input> inp
 		scheduler.DeferOperation([this, slot, frame] { Read(slot, frame); });
 	}
 	timer.EndSpan(span);
+}
+
+void UpscaleGuard::NoteMotionChecked(const Input& input, uint64_t frame) {
+	m_checked_motion = {input.image->backing.image, input.view, input.width, input.height, frame};
+}
+
+bool UpscaleGuard::TakeMotionChecked(const Input& input, uint64_t frame) {
+	const auto checked = std::exchange(m_checked_motion, {});
+	return g_upscale_guard == 1 && checked.image && checked.image == input.image->backing.image &&
+	       checked.frame == frame && checked.view.format == input.view.format &&
+	       checked.view.base_level == input.view.base_level &&
+	       checked.view.base_layer == input.view.base_layer && checked.width >= input.width &&
+	       checked.height >= input.height;
 }
 
 void UpscaleGuard::Read(size_t slot, uint64_t frame) {
@@ -219,8 +235,13 @@ void UpscaleGuard::Print() const {
 	if (m_frames == 0) {
 		return;
 	}
-	auto text = fmt::format("Upscaler input: checked {} times", m_frames);
-	for (size_t kind = 0; kind < KindCount; ++kind) {
+	const bool counts = g_upscale_guard == 2;
+	auto       text   = fmt::format("Upscaler input: checked {} times", m_frames);
+	if (!counts) {
+		text += ", motion only and not counted (KYTY_UPSCALE_GUARD=2 counts)";
+	}
+	// The CPU finds a bad pre-exposure and always counts it.
+	for (size_t kind = counts ? 0 : PreExposure; kind < KindCount; ++kind) {
 		text += fmt::format(" | {}: {} texels in {} frames", NAMES[kind], m_totals[kind].texels,
 		                    m_totals[kind].frames);
 	}

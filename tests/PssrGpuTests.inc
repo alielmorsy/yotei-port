@@ -235,6 +235,7 @@
             0, 0x38007e00, 0x7c000000, 0x00004000,  // Still; NaN in x; Inf in y; 8 pixels to the right.
             0x00003c00, 0x3400b800, 0x7e007e00, 0xc2000000}); // 4 pixels; short; NaN; 6 pixels up.
         write_linear(exposure, std::array<u32, 1>{0x7fc00000});
+        const int guard_mode = std::exchange(g_upscale_guard, 2);
         UpscaleGuard guard;
         const auto check = [&](const ShaderTextureResource &texture, UpscaleGuard::Kind kind) {
           auto binding = resolve(texture);
@@ -262,6 +263,30 @@
         Require(name, "guard counts", counted(UpscaleGuard::Color, 3) && counted(UpscaleGuard::Motion, 3) &&
             counted(UpscaleGuard::LongMotion, 2) && counted(UpscaleGuard::Exposure, 1),
             "bad texels were counted wrongly");
+        // By default only motion is checked, uncounted, and not again right after frame generation did.
+        g_upscale_guard = 1;
+        write_linear(color, std::array<u32, 16>{0x38007e00, 0x3c003800});
+        write_linear(motion, std::array<u32, 8>{0x38007e00, 0x00003c00});
+        Require(name, "default guard, color", check(color, UpscaleGuard::Color) == std::vector<u32>{
+            0x38007e00, 0x3c003800, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "the color was checked");
+        Require(name, "default guard, motion", check(motion, UpscaleGuard::Motion) == std::vector<u32>{
+            0, 0x00003c00, 0, 0, 0, 0, 0, 0}, "a bad vector stayed or a good one changed");
+        scheduler.PopPendingOperations();
+        Require(name, "default guard counts", counted(UpscaleGuard::Color, 3) &&
+            counted(UpscaleGuard::Motion, 3), "the default guard counted");
+        auto binding = resolve(motion);
+        (void)cache.FindTexture(binding.image_id, binding.desc);
+        const UpscaleGuard::Input checked{&cache.GetImage(binding.image_id), binding.desc.view_info,
+                                          UpscaleGuard::Motion, 4, 2};
+        guard.NoteMotionChecked(checked, 7);
+        Require(name, "motion of a later frame", !guard.TakeMotionChecked(checked, 8), "it was taken as checked");
+        guard.NoteMotionChecked(checked, 7);
+        Require(name, "motion checked once", guard.TakeMotionChecked(checked, 7) &&
+            !guard.TakeMotionChecked(checked, 7), "it was not taken as checked exactly once");
+        g_upscale_guard = 2;
+        guard.NoteMotionChecked(checked, 7);
+        Require(name, "counting checks again", !guard.TakeMotionChecked(checked, 7), "it was skipped");
+        g_upscale_guard = guard_mode;
       }
       context.UnmapMemory(base, size);
       scheduler.Finish();

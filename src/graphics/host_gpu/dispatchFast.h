@@ -122,11 +122,11 @@ inline int g_full_writers = [] {
 }();
 
 // Decode signed-normalized color formats for buffer-clear image clears (e.g. R16G16Snorm targets
-// cleared by 444dcb1ad39517da). Default off; KYTY_SNORM_IMAGE_CLEARS=1 enables this (dword fills
-// only, never DCC/CMASK register clears).
+// cleared by 444dcb1ad39517da): dword fills only, never DCC/CMASK register clears.
+// KYTY_SNORM_IMAGE_CLEARS=0 turns it off.
 inline const bool g_snorm_image_clears = [] {
 	const char* value = std::getenv("KYTY_SNORM_IMAGE_CLEARS");
-	return value != nullptr && value[0] != '0';
+	return value == nullptr || value[0] != '0';
 }();
 
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead

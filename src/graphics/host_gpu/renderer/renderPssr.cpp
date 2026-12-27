@@ -302,9 +302,11 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 			std::array checks {checked(input, UpscaleGuard::Color),
 			                   checked(*dlss_bindings[1], UpscaleGuard::Motion),
 			                   checked(dlss_bindings[2] ? *dlss_bindings[2] : input, UpscaleGuard::Exposure)};
-			m_upscale_guard.Check(m_context.GetCommandScheduler(),
-			                      std::span(checks).first(dlss_bindings[2] ? 3 : 2),
-			                      request.motion_scale, request.width, request.height, m_frame);
+			if (!m_upscale_guard.TakeMotionChecked(checks[1], m_frame)) {
+				m_upscale_guard.Check(m_context.GetCommandScheduler(),
+				                      std::span(checks).first(dlss_bindings[2] ? 3 : 2),
+				                      request.motion_scale, request.width, request.height, m_frame);
+			}
 		}
 		if (readable && Upscale(command, request, inputs)) {
 			ResetBindings();
@@ -441,6 +443,7 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		                                  request.width, request.height};
 		m_upscale_guard.Check(m_context.GetCommandScheduler(), {&motion, 1}, request.motion_scale,
 		                      request.width, request.height, m_frame);
+		m_upscale_guard.NoteMotionChecked(motion, m_frame);
 		generator->Prepare(m_context.GetCommandScheduler(), resources[0], resources[1]);
 	}
 	ResetBindings();

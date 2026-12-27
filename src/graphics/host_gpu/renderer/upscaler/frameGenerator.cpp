@@ -19,6 +19,8 @@ namespace {
 // The name of the interpolation in the GPU profile.
 constexpr uint64_t PROFILE_ID = 0xf5f3000000000001ull;
 
+// Around AMD's library, which does not tell the stages and accesses of its first and last commands. What it
+// reads may come from draws, dispatches or copies, so neither side can be narrower.
 void MemoryBarrier(vk::CommandBuffer command) {
 	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
 	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,

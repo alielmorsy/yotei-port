@@ -924,6 +924,9 @@ void RenderExecutor::ConvertThreadCounts(CommandBuffer& buffer, vk::DeviceAddres
 	                      sizeof(params), &params);
 	command.dispatch(1, 1, 1);
 	if (g_thread_count_slots) [[likely]] {
+		// Not a barrier from compute to compute and indirect: the dispatch that follows writes, and after
+		// an indirect one or a draw m_synced is false, so it would add the barrier of the pending dispatches
+		// and a full one. This one stands for all three.
 		(void)buffer.SyncAll(PerfDiag::ComputeBarrier::Command);
 	} else {
 		ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);

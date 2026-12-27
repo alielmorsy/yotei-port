@@ -2651,10 +2651,15 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		});
 	};
 	// Ranges a few pages apart are done as one. The pages between them are closed already, and one
-	// call that closes them all costs less than two.
-	constexpr uint64_t MaxGap = 32 * TRACKER_PAGE_SIZE;
-	uint64_t           begin  = 0;
-	uint64_t           end    = 0;
+	// call that closes them all costs less than two, up to about 50 pages between them.
+	// KYTY_BDA_MAX_GAP_PAGES sets how many; beyond KYTY_PROTECT_MAX_GAP_PAGES only lookups are saved.
+	static const uint64_t MaxGap = [] {
+		const char* value = std::getenv("KYTY_BDA_MAX_GAP_PAGES");
+		return static_cast<uint64_t>(value == nullptr ? 32 : std::max(std::atoi(value), 0)) *
+		       TRACKER_PAGE_SIZE;
+	}();
+	uint64_t begin = 0;
+	uint64_t end   = 0;
 	queued.ForEach([&](uint64_t first, uint64_t last) {
 		if (end == 0 || first - end > MaxGap) {
 			if (end != 0) synchronize(begin, end);

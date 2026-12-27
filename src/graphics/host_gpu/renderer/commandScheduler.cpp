@@ -1553,11 +1553,15 @@ vk::CommandBuffer CommandScheduler::RecordFirst() {
 			const vk::MemoryBarrier barrier {.srcAccessMask = written, .dstAccessMask = used};
 			buffer.pipelineBarrier(from, to, {}, 1, &barrier, 0, nullptr, 0, nullptr);
 		};
-		order(vk::PipelineStageFlagBits::eAllCommands, any, vk::PipelineStageFlagBits::eTransfer, copy);
+		// Any stage of earlier submissions may have used these buffers, and any of this one may next. Reads
+		// before a copy only need the order, so just writes are made available.
+		order(vk::PipelineStageFlagBits::eAllCommands, vk::AccessFlagBits::eMemoryWrite,
+		      vk::PipelineStageFlagBits::eTransfer, copy);
 		for (size_t i = 0; i < m_first_copies.size(); ++i) {
 			const auto& entry = m_first_copies[i];
 			if (entry.ordered && i != 0) [[unlikely]] {
-				order(vk::PipelineStageFlagBits::eTransfer, copy, vk::PipelineStageFlagBits::eTransfer, copy);
+				order(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
+				      vk::PipelineStageFlagBits::eTransfer, copy);
 			}
 			buffer.copyBuffer(entry.source, entry.destination, entry.count,
 			                  m_first_regions.data() + entry.first);
