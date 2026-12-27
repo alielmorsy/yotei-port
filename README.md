@@ -19,6 +19,8 @@ Work in progress, but playable. Tested on one PC: RTX 3070 Ti 8 GB, Ryzen 7 5700
 
 These are real frames, without generated ones, from our own play sessions. Your numbers will differ.
 
+> [!INFO]
+> Help Needed, If you played long enough that made your shaderlist bigger be a good guy and open a PR for it to help new players with a smoother gameplay
 ## Features
 
 **Picture**
