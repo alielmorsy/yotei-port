@@ -237,6 +237,10 @@ bool ShouldShareUniformHalf(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	    (op == Op::LoadAddressU32 && ctx.Memory(inst).kind == IR::ResourceKind::ScalarAddress)) {
 		return true;
 	}
+	if (op == Op::ReadLane) {
+		const auto lane = inst.Arg(1).Resolve();
+		return lane.IsImmediate() && lane.GetType() == IR::Type::U32 && lane.U32() < 64u;
+	}
 	const auto* env = std::getenv("KYTY_SHARE_UNIFORM_HALF");
 	if (env != nullptr && std::strcmp(env, "0") == 0) {
 		return false;
@@ -565,6 +569,18 @@ uint32_t ValueEmitContext::Shuffle(const IR::Inst& inst, size_t index, uint32_t 
 	                          EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 32)),
 	                          ConstantU32(state, 0));
 	state.builder.AddFunction(spv::OpSelect, type, value, in_high, high, low);
+	return value;
+}
+
+uint32_t ValueEmitContext::ShuffleInHalf(const IR::Inst& inst, size_t index, uint32_t lane) {
+	const auto type  = TypeId(state, inst.Arg(index).GetType());
+	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	if (other_half != nullptr) {
+		lane = EmitBinaryU32(state, spv::OpBitwiseAnd, lane, ConstantU32(state, 31));
+	}
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpGroupNonUniformShuffle, type, value, scope, Arg(inst, index),
+	                          lane);
 	return value;
 }
 

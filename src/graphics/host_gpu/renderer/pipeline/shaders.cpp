@@ -1,5 +1,6 @@
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -19,7 +20,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <fmt/format.h>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -434,8 +437,21 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	vk::Pipeline built;
 	const auto   result =
 	    graphics.device.createGraphicsPipelines(driver_cache, 1, &pipeline_info, nullptr, &built);
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess &&
-	                     !(only_cached && result == vk::Result::ePipelineCompileRequired));
+	if (result != vk::Result::eSuccess &&
+	    !(only_cached && result == vk::Result::ePipelineCompileRequired)) {
+		std::string stage_info;
+		for (const auto* stage: stages) {
+			if (stage != nullptr) {
+				stage_info += fmt::format(" s{}=0x{:016x}(id={})",
+				                          static_cast<unsigned>(stage->info.stage),
+				                          stage->info.shader_hash, stage->id);
+			}
+		}
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Vulkan: createGraphicsPipelines failed: result={} ({}) only_cached={}{}\n",
+		    vk::to_string(result), static_cast<int32_t>(result), only_cached, stage_info));
+		EXIT_NOT_IMPLEMENTED(true);
+	}
 
 	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
 	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
@@ -477,7 +493,13 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (only_cached && result == vk::Result::ePipelineCompileRequired) {
 		return false;
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	if (result != vk::Result::eSuccess) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Vulkan: createComputePipelines failed: result={} ({}) only_cached={} cs=0x{:016x}(id={})\n",
+		    vk::to_string(result), static_cast<int32_t>(result), only_cached,
+		    module.info.shader_hash, module.id));
+		EXIT_NOT_IMPLEMENTED(true);
+	}
 	pipeline.Publish(built);
 	return true;
 }

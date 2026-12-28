@@ -1,5 +1,9 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 
+#include <array>
+#include <bit>
+#include <utility>
+
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
 uint32_t EmitAndConstant(EmitterState& state, uint32_t value, uint32_t mask) {
@@ -123,7 +127,56 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 	                     EmitBitcastF32ToU32(state, rhs), max_value);
 }
 
-uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
+uint32_t EmitFPMedTri32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	// With two non-NaN F32 immediates ordered lo <= hi (and -0.0 < +0.0), NClamp(x, lo, hi)
+	// matches both native_float_min_max and relaxed_float on finite, +-inf, +-0.0, and NaN inputs.
+	if (state.profile.native_float_min_max || state.profile.relaxed_float) {
+		const std::array<IR::Value, 3> raw {inst.Arg(0).Resolve(), inst.Arg(1).Resolve(),
+		                                    inst.Arg(2).Resolve()};
+		struct ConstArg {
+			size_t   index;
+			uint32_t bits;
+		};
+		std::array<ConstArg, 3> consts {};
+		size_t                  const_count = 0;
+		for (size_t i = 0; i < 3; ++i) {
+			if (raw[i].IsImmediate() && raw[i].GetType() == IR::Type::F32) {
+				const auto bits = std::bit_cast<uint32_t>(raw[i].F32Value());
+				if ((bits & 0x7fffffffu) <= 0x7f800000u) {
+					consts[const_count++] = {i, bits};
+				}
+			}
+		}
+		if (const_count >= 2) {
+			const auto total_order_key = [](uint32_t bits) {
+				return (bits & 0x80000000u) != 0 ? ~bits : (bits ^ 0x80000000u);
+			};
+			auto lo = consts[0].bits;
+			auto hi = consts[1].bits;
+			if (total_order_key(hi) < total_order_key(lo)) {
+				std::swap(lo, hi);
+			}
+			if (const_count == 3) {
+				auto mid = consts[2].bits;
+				if (total_order_key(mid) < total_order_key(lo)) {
+					mid = lo;
+				} else if (total_order_key(mid) > total_order_key(hi)) {
+					mid = hi;
+				}
+				return ConstantF32(state, mid);
+			}
+			const size_t x_index = 3u - consts[0].index - consts[1].index;
+			const auto   result  = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state),
+			                          GLSLstd450NClamp, ctx.Def(raw[x_index]),
+			                          ConstantF32(state, lo), ConstantF32(state, hi));
+			return result;
+		}
+	}
+	const auto a = ctx.Arg(inst, 0);
+	const auto b = ctx.Arg(inst, 1);
+	const auto c = ctx.Arg(inst, 2);
 	if (state.profile.relaxed_float) {
 		// The smallest pairwise maximum; a NaN source gives the minimum of the other two.
 		const auto ab = EmitMinMaxF32Value(state, a, b, true);

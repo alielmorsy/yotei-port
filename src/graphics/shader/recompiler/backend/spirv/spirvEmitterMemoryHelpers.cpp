@@ -827,9 +827,13 @@ void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind) {
 
 bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto& state = ctx.state;
-	// The other half of the wave still has its atomic to come. LDS barriers are cheap.
-	if (ctx.half + 1u != state.lane_count || state.program.dispatcher_fallback ||
-	    ctx.Memory(inst).kind == IR::ResourceKind::Lds) {
+	// Parallel halves of one Wave64 atomic need no fence between each other; only the last half
+	// emits the trailing fence when a following memory op exists.
+	if (ctx.half + 1u != state.lane_count) {
+		return false;
+	}
+	// LDS barriers are cheap; keep the conservative fence on dispatcher fallback.
+	if (state.program.dispatcher_fallback || ctx.Memory(inst).kind == IR::ResourceKind::Lds) {
 		return true;
 	}
 	const auto orders = [](const IR::Inst& other) {

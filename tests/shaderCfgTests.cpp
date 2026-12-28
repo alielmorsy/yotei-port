@@ -2278,6 +2278,263 @@ void TestAtomicBarriersNeedAFollower() {
         "an atomic in a loop lost its barrier");
 }
 
+void TestShaderPasses1228() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+
+  // Pass #1: Intra-half DPP / Permlane16 / const-lane ReadLane (Wave64 on Wave32)
+  {
+    ShaderComputeInputInfo compute_info{};
+    compute_info.threads_num[0] = compute_info.wave_size = 64u;
+    compute_info.host_subgroup_size = 32u;
+    compute_info.threads_num[1] = compute_info.threads_num[2] = 1u;
+    Program program;
+    program.stage = ShaderType::Compute;
+    program.wave_size = 64u;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+
+    const auto src = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)}));
+    auto &dpp_xor = block->AppendNewInst(ValueOpcode::DppMoveU32, {src, Value(true)});
+    dpp_xor.SetFlags(DppMoveFlags{.control = 0x4eu});
+    auto &dpp_quad = block->AppendNewInst(ValueOpcode::DppMoveU32, {src, Value(true)});
+    dpp_quad.SetFlags(DppMoveFlags{.control = 0x55u});
+    auto &dpp_ror = block->AppendNewInst(ValueOpcode::DppMoveU32, {src, Value(true)});
+    dpp_ror.SetFlags(DppMoveFlags{.control = 0x128u});
+    auto &perm_id = block->AppendNewInst(
+        ValueOpcode::Permlane16U32,
+        {src, Value(0x76543210u), Value(0xfedcba98u), Value(true), Value(0u)});
+    perm_id.SetFlags(PermlaneFlags{.x16 = true, .bound_control = true});
+    auto &rl_hi = block->AppendNewInst(ValueOpcode::ReadLane, {src, Value(35u)});
+    for (auto *inst : {&dpp_xor, &dpp_quad, &dpp_ror, &perm_id, &rl_hi}) {
+      block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(inst)});
+    }
+    CollectShaderInfo(program, {.compute = &compute_info});
+    Spirv::Profile profile{};
+    profile.native_float_min_max = true;
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "OpGroupNonUniformShuffleXor") == 4u &&
+              CountText(text, "OpGroupNonUniformQuadBroadcast") == 2u &&
+              CountText(text, "OpGroupNonUniformShuffle ") == 2u &&
+              CountText(text, "OpGroupNonUniformBroadcast ") == 1u &&
+              CountText(text, "OpGroupNonUniformBallot") == 0u,
+          "Pass #1 subgroup op counts mismatch");
+  }
+
+  // Pass #2: Float FMin/FMax Wave64 reduction matching
+  for (const auto op : {ValueOpcode::FPMin32, ValueOpcode::FPMax32}) {
+    Program program;
+    program.stage = ShaderType::Compute;
+    program.wave_size = 64u;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+
+    const auto seed_f32 = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastF32U32,
+        {Value(&block->AppendNewInst(
+            ValueOpcode::GetBuiltin,
+            {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)}))}));
+    auto prefix = Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {seed_f32}));
+    for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
+      DppMoveFlags flags{.control = 0x110u + shift};
+      auto &move = block->AppendNewInst(ValueOpcode::DppMoveU32, {prefix, Value(true)});
+      move.SetFlags(flags);
+      const auto move_f = Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {Value(&move)}));
+      const auto prev_f = Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {prefix}));
+      const auto comb_u = Value(&block->AppendNewInst(
+          ValueOpcode::BitCastU32F32, {Value(&block->AppendNewInst(op, {move_f, prev_f}))}));
+      auto &upd = block->AppendNewInst(ValueOpcode::DppUpdateU32, {comb_u, prefix, Value(true)});
+      upd.SetFlags(flags);
+      prefix = Value(&upd);
+    }
+    auto &cross = block->AppendNewInst(
+        ValueOpcode::Permlane16U32,
+        {prefix, Value(UINT32_MAX), Value(UINT32_MAX), Value(true), Value(0u)});
+    cross.SetFlags(PermlaneFlags{.x16 = true, .bound_control = true});
+    const auto cross_f = Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {Value(&cross)}));
+    const auto pref_f = Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {prefix}));
+    const auto joined_u = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastU32F32, {Value(&block->AppendNewInst(op, {pref_f, cross_f}))}));
+    const auto lo_f = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastF32U32,
+        {Value(&block->AppendNewInst(ValueOpcode::ReadLane, {joined_u, Value(31u)}))}));
+    const auto hi_f = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastF32U32,
+        {Value(&block->AppendNewInst(ValueOpcode::ReadLane, {joined_u, Value(63u)}))}));
+    const auto reduced_u = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastU32F32, {Value(&block->AppendNewInst(op, {lo_f, hi_f}))}));
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {reduced_u});
+
+    ConstantPropagationPass(program.blocks, 64u);
+    const auto stats = EliminateReadLane(program, 64u);
+    Check(stats.rewritten_reductions == 1u, "Pass #2 float wave reduction did not match");
+    RemoveIdentities(program);
+    EliminateDeadCode(program.blocks);
+    for (const auto &inst : *block) {
+      Check(inst.GetOpcode() != ValueOpcode::DppMoveU32 &&
+                inst.GetOpcode() != ValueOpcode::Permlane16U32 &&
+                inst.GetOpcode() != ValueOpcode::ReadLane,
+            "Pass #2 float reduction scan survived DCE");
+    }
+    ShaderComputeInputInfo compute_info{};
+    compute_info.threads_num[0] = compute_info.wave_size = 64u;
+    compute_info.host_subgroup_size = 32u;
+    compute_info.threads_num[1] = compute_info.threads_num[2] = 1u;
+    CollectShaderInfo(program, {.compute = &compute_info});
+    Spirv::Profile profile{};
+    profile.native_float_min_max = true;
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    const char *expected = op == ValueOpcode::FPMax32 ? "OpGroupNonUniformFMax"
+                                                      : "OpGroupNonUniformFMin";
+    Check(CountText(text, expected) == 1u, "Pass #2 missing OpGroupNonUniformFMin/FMax");
+  }
+
+  // Pass #5: FPMedTri32 with 2 non-NaN F32 immediates -> NClamp (order + signed-zero + fallback)
+  {
+    auto emit_med3 = [](Value a, Value b, Value c, bool native_mm) {
+      ShaderComputeInputInfo compute_info{};
+      compute_info.threads_num[0] = compute_info.wave_size = 32u;
+      compute_info.threads_num[1] = compute_info.threads_num[2] = 1u;
+      Program program;
+      program.stage = ShaderType::Compute;
+      program.wave_size = 32u;
+      program.srt_plan_complete = true;
+      program.resource_tracking_complete = true;
+      program.block_storage.push_back(std::make_unique<Block>());
+      auto *block = program.block_storage.back().get();
+      program.blocks.push_back(block);
+      block->terminator.kind = CFG::TerminatorKind::Return;
+      const auto x = Value(&block->AppendNewInst(
+          ValueOpcode::BitCastF32U32,
+          {Value(&block->AppendNewInst(
+              ValueOpcode::GetBuiltin,
+              {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)}))}));
+      auto resolve = [&](Value v) { return v.IsEmpty() ? x : v; };
+      const auto med = Value(&block->AppendNewInst(
+          ValueOpcode::FPMedTri32, {resolve(a), resolve(b), resolve(c)}));
+      block->AppendNewInst(ValueOpcode::ReferenceU32,
+                           {Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {med}))});
+      CollectShaderInfo(program, {.compute = &compute_info});
+      Spirv::Profile profile{};
+      profile.native_float_min_max = native_mm;
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    const auto text_reordered = emit_med3(Value::F32(1.0f), Value{}, Value::F32(0.0f), true);
+    Check(CountText(text_reordered, " NClamp ") == 1u &&
+              CountText(text_reordered, " NMin ") == 0u &&
+              CountText(text_reordered, " NMax ") == 0u,
+          "Pass #5 FPMedTri32 constant bounds did not lower to NClamp");
+    const auto text_signed_zero = emit_med3(Value::F32(0.0f), Value::F32(-0.0f), Value{}, true);
+    Check(CountText(text_signed_zero, " NClamp ") == 1u &&
+              text_signed_zero.find("%float_n0 %float_0") != std::string::npos,
+          "Pass #5 FPMedTri32 did not order -0.0 below +0.0");
+    const auto text_fallback = emit_med3(Value{}, Value::F32(0.0f), Value::F32(1.0f), false);
+    Check(CountText(text_fallback, " NClamp ") == 0u,
+          "Pass #5 FPMedTri32 lowered to NClamp without native_float_min_max");
+    const float qnan = std::bit_cast<float>(0x7fc00000u);
+    const auto text_nan = emit_med3(Value{}, Value::F32(qnan), Value::F32(1.0f), true);
+    Check(CountText(text_nan, " NClamp ") == 0u,
+          "Pass #5 FPMedTri32 lowered NaN bound to NClamp");
+  }
+
+  // Pass #6: Wave64 atomic barriers (exit = 0, follower = 1)
+  {
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.wave_size = options.wave_size = 64u;
+    compute.host_subgroup_size = 32u;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    options.input_info.compute = &compute;
+    const auto barriers = [&](std::vector<uint32_t> code) {
+      code.push_back(EncodeSopp(0x01));
+      const auto result = RecompileForTest(code, options);
+      CheckSpirvBinaryValidates(result.spirv);
+      return CountText(DisassembleSpirvBinary(result.spirv), "OpMemoryBarrier %uint_1 %uint_72");
+    };
+    const uint32_t add = EncodeMubuf0(0x32, 0, false), operands = EncodeMubuf1(1, 0, 0);
+    const uint32_t store = EncodeMubuf0(0x1c, 16, false);
+    Check(barriers({add, operands}) == 0u, "Pass #6 Wave64 exit atomic emitted a device barrier");
+    Check(barriers({add, operands, store, operands}) == 1u,
+          "Pass #6 Wave64 atomic before store did not emit one trailing barrier");
+  }
+
+  // Pass #6: Uniform FindPageBases reuses half-0 page_entry
+  {
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.wave_size = options.wave_size = 64u;
+    compute.host_subgroup_size = 32u;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    options.input_info.compute = &compute;
+    const std::vector<uint32_t> code = {
+        EncodeFlat0(0x0c, 2, 0), EncodeFlat1(1, 0, 0, 2), // global_load_dword v1, v0, s[0:1]
+        EncodeFlat0(0x0c, 2, 4), EncodeFlat1(2, 0, 0, 2), // global_load_dword v2, v0, s[0:1] + 4
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 12, 0),
+        EncodeMubuf0(0x1c, 4, false), EncodeMubuf1(2, 12, 0),
+        EncodeSopp(0x01),
+    };
+    const auto result = RecompileForTest(code, options, {.begin = IR::PushData::DwordCount});
+    CheckSpirvBinaryValidates(result.spirv);
+    Check(CountText(DisassembleSpirvBinary(result.spirv), "OpName %page_entry") <= 1u,
+          "Pass #6 uniform Wave64 page base did not share LoadPageEntry across halves");
+  }
+
+  // Pass #4b: 32-bit-output k16_16_16_16Float uses packed 32-bit loads + 2 UnpackHalf2x16
+  {
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.wave_size = options.wave_size = 32u;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    options.input_info.compute = &compute;
+    std::array<uint32_t, 64> user_data{};
+    user_data[0] = 0x1000u;
+    user_data[1] = 8u << 16u;
+    user_data[2] = 64u;
+    user_data[3] = (4u << 0u) | (5u << 3u) | (6u << 6u) | (7u << 9u) |
+                   (static_cast<uint32_t>(Prospero::BufferFormat::k16_16_16_16Float) << 12u);
+    user_data[4] = 0x2000u;
+    user_data[5] = 4u << 16u;
+    user_data[6] = 64u;
+    user_data[7] = (4u << 0u) | (5u << 3u) | (6u << 6u) | (7u << 9u) |
+                   (static_cast<uint32_t>(Prospero::BufferFormat::k32Float) << 12u);
+    options.user_data = user_data;
+    // With a 32-bit buffer present, buffers (storage_buffers[2]) exists and packed loads fire.
+    const std::vector<uint32_t> packed_code = {
+        EncodeMubuf0(0x03, 0, false), EncodeMubuf1(0, 0, 0), // buffer_load_format_xyzw
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(0, 1, 0), // buffer_store_dword
+        EncodeSopp(0x01),
+    };
+    const auto packed_result = RecompileForTest(packed_code, options);
+    CheckSpirvBinaryValidates(packed_result.spirv);
+    Check(CountText(DisassembleSpirvBinary(packed_result.spirv), "UnpackHalf2x16") == 2u,
+          "Pass #4b k16_16_16_16Float f32 load should unpack 2 packed words");
+    // Without a 32-bit buffer, 16-bit-only shaders must fall back cleanly without crashing.
+    const std::vector<uint32_t> u16_only_code = {
+        EncodeMubuf0(0x03, 0, false), EncodeMubuf1(0, 0, 0), // buffer_load_format_xyzw
+        EncodeMubuf0(0x1f, 0, false), EncodeMubuf1(0, 0, 0), // buffer_store_format_xyzw
+        EncodeSopp(0x01),
+    };
+    const auto u16_only_result = RecompileForTest(u16_only_code, options);
+    CheckSpirvBinaryValidates(u16_only_result.spirv);
+  }
+}
+
 void TestAlignedGlobalLoad() {
   using namespace ShaderRecompiler;
   auto options = MakeCompileOptions(ShaderType::Compute);
@@ -14336,6 +14593,7 @@ int main() {
   TestCoherentAccessMasks();
   TestVectorBufferLoads();
   TestAtomicBarriersNeedAFollower();
+  TestShaderPasses1228();
   TestAlignedGlobalLoad();
   TestPixelLaneLds();
   TestNativeStoreCompletion();

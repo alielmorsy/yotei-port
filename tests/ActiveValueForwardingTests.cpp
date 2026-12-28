@@ -119,12 +119,18 @@ TEST(ActiveValueForwarding, KeepsValuesOtherLanesRead) {
 		     return s.Emit(ValueOpcode::WriteLane, {w, Value(9u), Value(3u)});
 	     }},
 	    {"reduce", [](Shader& s, Value w, Value) { return s.Emit(ValueOpcode::SubgroupReduceU32, {w}); }},
-	    {"dpp move", [](Shader& s, Value w, Value e) { return s.Emit(ValueOpcode::DppMoveU32, {w, e}); }},
+	    {"dpp move", [](Shader& s, Value w, Value e) {
+		     const auto moved = s.Emit(ValueOpcode::DppMoveU32, {w, e});
+		     moved.Instruction()->SetFlags(DppMoveFlags{.fetch_inactive = true});
+		     return moved;
+	     }},
 	    {"dpp update", [](Shader& s, Value w, Value e) {
 		     return s.Emit(ValueOpcode::DppUpdateU32, {Value(1u), w, e});
 	     }},
 	    {"permlane", [](Shader& s, Value w, Value e) {
-		     return s.Emit(ValueOpcode::Permlane16U32, {w, Value(0u), Value(0u), e, Value(0u)});
+		     const auto lane = s.Emit(ValueOpcode::Permlane16U32, {w, Value(0u), Value(0u), e, Value(0u)});
+		     lane.Instruction()->SetFlags(PermlaneFlags{.fetch_inactive = true});
+		     return lane;
 	     }},
 	    {"swizzle", op(ValueOpcode::SwizzleU32)},
 	    {"permute", op(ValueOpcode::PermuteU32)},

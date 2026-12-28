@@ -822,20 +822,53 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 }
 
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto&      state    = ctx.state;
-	const auto flags    = inst.Flags<IR::DppMoveFlags>();
-	const auto target   = EmitDppTargetLane(state, flags);
-	const auto shuffled = ctx.Shuffle(inst, 0, target.lane);
-	if (flags.fetch_inactive) {
-		// FI reads EXEC-disabled lanes; a vacated source is still out of bounds and reads zero.
-		return Select(state, TypeU32(state), target.valid, shuffled, ConstantU32(state, 0));
+	auto&      state       = ctx.state;
+	const auto flags       = inst.Flags<IR::DppMoveFlags>();
+	const auto type        = TypeId(state, inst.Arg(0).GetType());
+	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
+	const bool full_exec   = flags.fetch_inactive || inst.Arg(1).Resolve() == IR::Value(true);
+	uint32_t   shuffled    = 0;
+	uint32_t   target_lane = 0;
+	uint32_t   valid       = ConstantBool(state, true);
+	if (const auto xor_mask = DppXorMask(flags)) {
+		if (*xor_mask == 0u) {
+			shuffled = ctx.Arg(inst, 0);
+		} else {
+			shuffled = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, type, shuffled, scope,
+			                          ctx.Arg(inst, 0), ConstantU32(state, *xor_mask));
+		}
+	} else if (const auto quad_lane = DppQuadBroadcastLane(flags)) {
+		state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
+		shuffled = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, shuffled, scope,
+		                          ctx.Arg(inst, 0), ConstantU32(state, *quad_lane));
+	} else {
+		const auto target = EmitDppTargetLane(state, flags);
+		target_lane       = target.lane;
+		valid             = target.valid;
+		shuffled          = ctx.ShuffleInHalf(inst, 0, target.lane);
 	}
-	const auto ballot        = ctx.Ballot(inst.Arg(1));
-	const auto source_active = EmitBallotLaneActiveBool(state, ballot, target.lane);
-	const auto can_fetch     = state.builder.AllocateId();
-	state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), can_fetch, target.valid,
-	                          source_active);
-	return EmitNative<spv::OpSelect, IR::Type::U32>(ctx.state, can_fetch, shuffled,
+	if (full_exec) {
+		return valid == ConstantBool(state, true)
+		           ? shuffled
+		           : Select(state, TypeU32(state), valid, shuffled, ConstantU32(state, 0));
+	}
+	if (target_lane == 0u) {
+		target_lane = EmitDppTargetLane(state, flags).lane;
+	}
+	// Vacated row-shift lanes can point outside the subgroup; wrap keeps BallotBitExtract in bounds.
+	const auto safe_lane = valid == ConstantBool(state, true)
+	                           ? target_lane
+	                           : EmitAndConstant(state, target_lane,
+	                                             ctx.other_half != nullptr
+	                                                 ? 31u
+	                                                 : state.program.wave_size - 1u);
+	const auto source_active = EmitSourceLaneActive(ctx, ctx.Arg(inst, 1), safe_lane);
+	const auto can_fetch     = valid == ConstantBool(state, true)
+	                               ? source_active
+	                               : EmitLogicalAndBool(state, valid, source_active);
+	return EmitNative<spv::OpSelect, IR::Type::U32>(state, can_fetch, shuffled,
 	                                                ConstantU32(state, 0));
 }
 
@@ -884,14 +917,46 @@ uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitReadLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto lane = inst.Arg(1).Resolve();
+	if (lane.IsImmediate() && lane.GetType() == IR::Type::U32) {
+		const auto index = lane.U32();
+		if (ctx.other_half != nullptr ? index < 64u : index < ctx.state.program.wave_size) {
+			auto&      state     = ctx.state;
+			const auto type      = TypeId(state, inst.Arg(0).GetType());
+			const auto src       = ctx.other_half != nullptr ? ctx.HalfArg(inst, 0, index >> 5u)
+			                                                 : ctx.Arg(inst, 0);
+			const auto phys_lane = ctx.other_half != nullptr ? index & 31u : index;
+			const auto result    = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformBroadcast, type, result,
+			                          ConstantU32(state, spv::ScopeSubgroup), src,
+			                          ConstantU32(state, phys_lane));
+			return result;
+		}
+	}
 	return ctx.Shuffle(inst, 0, ctx.Arg(inst, 1));
 }
 
 uint32_t EmitSubgroupReduceU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	using Op = IR::ValueOpcode;
+	const auto op = inst.Flags<Op>();
+	if (op == Op::FPMin32 || op == Op::FPMax32) {
+		const bool max_value = op == Op::FPMax32;
+		auto&      state     = ctx.state;
+		const auto value =
+		    ctx.other_half != nullptr
+		        ? EmitMinMaxF32Value(state, EmitBitcastU32ToF32(state, ctx.HalfArg(inst, 0, 0)),
+		                             EmitBitcastU32ToF32(state, ctx.HalfArg(inst, 0, 1)),
+		                             max_value)
+		        : EmitBitcastU32ToF32(state, ctx.Arg(inst, 0));
+		const auto reduced = state.builder.AllocateId();
+		state.builder.AddFunction(
+		    max_value ? spv::OpGroupNonUniformFMax : spv::OpGroupNonUniformFMin, TypeF32(state),
+		    reduced, ConstantU32(state, spv::ScopeSubgroup), spv::GroupOperationReduce, value);
+		return EmitBitcastF32ToU32(state, reduced);
+	}
 	const auto [reduce, combine] =
 	    [&]() -> std::pair<spv::Op, uint32_t (*)(EmitterState&, uint32_t, uint32_t)> {
-		switch (inst.Flags<Op>()) {
+		switch (op) {
 			case Op::IAdd32: return {spv::OpGroupNonUniformIAdd, EmitIAdd32};
 			case Op::SMin32: return {spv::OpGroupNonUniformSMin, EmitSMin32};
 			case Op::SMax32: return {spv::OpGroupNonUniformSMax, EmitSMax32};
@@ -925,8 +990,33 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 }
 
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
-	auto&      state    = ctx.state;
-	const auto flags    = inst.Flags<IR::PermlaneFlags>();
+	auto&      state     = ctx.state;
+	const auto flags     = inst.Flags<IR::PermlaneFlags>();
+	const bool full_exec = flags.fetch_inactive || inst.Arg(3).Resolve() == IR::Value(true);
+	const auto lo        = inst.Arg(1).Resolve();
+	const auto hi        = inst.Arg(2).Resolve();
+	const bool identity =
+	    lo.IsImmediate() && lo.GetType() == IR::Type::U32 && lo.U32() == 0x76543210u &&
+	    hi.IsImmediate() && hi.GetType() == IR::Type::U32 && hi.U32() == 0xfedcba98u;
+	if (identity) {
+		uint32_t shuffled = ctx.Arg(inst, 0);
+		if (flags.x16) {
+			shuffled = state.builder.AllocateId();
+			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, TypeU32(state), shuffled,
+			                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0),
+			                          ConstantU32(state, 16u));
+		}
+		if (full_exec) {
+			return shuffled;
+		}
+		if (!flags.x16) {
+			return Select(state, TypeU32(state), ctx.Arg(inst, 3), shuffled, ctx.Arg(inst, 4));
+		}
+		const auto target = Binary(state, spv::OpBitwiseXor, TypeU32(state),
+		                           EmitSubgroupLocalInvocationId(state), ConstantU32(state, 16u));
+		return Select(state, TypeU32(state), EmitSourceLaneActive(ctx, ctx.Arg(inst, 3), target),
+		              shuffled, ctx.Arg(inst, 4));
+	}
 	const auto subid    = EmitSubgroupLocalInvocationId(state);
 	const auto row      = state.builder.AllocateId();
 	const auto lane     = state.builder.AllocateId();
@@ -956,8 +1046,8 @@ uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), index, shifted,
 	                          ConstantU32(state, 15));
 	state.builder.AddFunction(spv::OpBitwiseOr, TypeU32(state), target, row_value, index);
-	const auto shuffled = ctx.Shuffle(inst, 0, target);
-	if (flags.fetch_inactive) {
+	const auto shuffled = ctx.ShuffleInHalf(inst, 0, target);
+	if (full_exec) {
 		return shuffled;
 	}
 	return Select(state, TypeU32(state), EmitSourceLaneActive(ctx, ctx.Arg(inst, 3), target),

@@ -98,17 +98,21 @@ Value GetRealValue(PhiMap& phi_map, Value source, uint32_t lane, uint32_t wave_s
 	return Value(&phi);
 }
 
+bool IsFloatReduction(ValueOpcode operation) {
+	return operation == ValueOpcode::FPMin32 || operation == ValueOpcode::FPMax32;
+}
+
 // A full-EXEC prefix scan with both half-wave endpoint reads is a reduction. Wave64 first joins
 // the two rows of each half; a wave32 half is one row.
 // Fragment subgroups may have no physical invocation at either endpoint.
 class WaveReductionMatcher {
 public:
 	WaveReductionMatcher(const Block* block, ValueOpcode operation)
-	    : block(block), operation(operation) {}
+	    : block(block), operation(operation), is_float(IsFloatReduction(operation)) {}
 
 	Value Match(const Inst& reduction, uint32_t wave_size) const {
-		const auto* low  = Get(reduction.Arg(0), ValueOpcode::ReadLane);
-		const auto* high = Get(reduction.Arg(1), ValueOpcode::ReadLane);
+		const auto* low  = Get(AsU32(reduction.Arg(0)), ValueOpcode::ReadLane);
+		const auto* high = Get(AsU32(reduction.Arg(1)), ValueOpcode::ReadLane);
 		if (low == nullptr || high == nullptr || low->Arg(0).Resolve() != high->Arg(0).Resolve()) {
 			return {};
 		}
@@ -123,17 +127,17 @@ public:
 			return {};
 		}
 		if (wave_size == 32u) return MatchScan(low->Arg(0));
-		const auto* joined = Get(low->Arg(0), operation);
+		const auto* joined = Get(AsOpResult(low->Arg(0)), operation);
 		if (joined == nullptr) return {};
 		for (size_t index = 0; index < 2; index++) {
-			const auto* cross = Get(joined->Arg(index), ValueOpcode::Permlane16U32);
+			const auto* cross = Get(AsU32(joined->Arg(index)), ValueOpcode::Permlane16U32);
 			if (cross == nullptr) continue;
 			const auto flags  = cross->Flags<PermlaneFlags>();
-			const auto prefix = joined->Arg(1 - index).Resolve();
+			const auto prefix = cross->Arg(0).Resolve();
 			if (!flags.x16 || flags.fetch_inactive || !flags.bound_control ||
 			    cross->Arg(1).Resolve() != Value(UINT32_MAX) ||
 			    cross->Arg(2).Resolve() != Value(UINT32_MAX) || !FullExec(cross->Arg(3)) ||
-			    cross->Arg(0).Resolve() != prefix) {
+			    UnwrapCasts(joined->Arg(1 - index)) != UnwrapCasts(prefix)) {
 				continue;
 			}
 			if (const auto seed = MatchScan(prefix); !seed.IsEmpty()) return seed;
@@ -142,6 +146,37 @@ public:
 	}
 
 private:
+	Value AsU32(Value value) const {
+		value = value.Resolve();
+		if (!is_float) return value;
+		const auto* inst = value.TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::BitCastF32U32
+		           ? inst->Arg(0).Resolve()
+		           : value;
+	}
+
+	Value AsOpResult(Value value) const {
+		value = value.Resolve();
+		if (!is_float) return value;
+		const auto* inst = value.TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::BitCastU32F32
+		           ? inst->Arg(0).Resolve()
+		           : value;
+	}
+
+	Value UnwrapCasts(Value value) const {
+		value = value.Resolve();
+		if (!is_float) return value;
+		for (;;) {
+			const auto* inst = value.TryInstruction();
+			if (inst == nullptr || (inst->GetOpcode() != ValueOpcode::BitCastF32U32 &&
+			                        inst->GetOpcode() != ValueOpcode::BitCastU32F32)) {
+				return value;
+			}
+			value = inst->Arg(0).Resolve();
+		}
+	}
+
 	// The row scan's input.
 	Value MatchScan(Value prefix) const {
 		for (const uint32_t shift: {8u, 4u, 2u, 1u}) {
@@ -168,13 +203,14 @@ private:
 	Value MatchRow(Value value, uint32_t shift) const {
 		const auto* update = Get(value, ValueOpcode::DppUpdateU32);
 		if (update == nullptr || !IsRowShift(*update, shift) || !FullExec(update->Arg(2))) return {};
-		const auto* combined = Get(update->Arg(0), operation);
+		const auto* combined = Get(AsOpResult(update->Arg(0)), operation);
 		if (combined == nullptr) return {};
 		for (size_t index = 0; index < 2; index++) {
-			const auto* move = Get(combined->Arg(index), ValueOpcode::DppMoveU32);
+			const auto* move = Get(AsU32(combined->Arg(index)), ValueOpcode::DppMoveU32);
 			if (move == nullptr || !IsRowShift(*move, shift) || !FullExec(move->Arg(1))) continue;
-			const auto previous = combined->Arg(1 - index).Resolve();
-			if (move->Arg(0).Resolve() == previous && update->Arg(1).Resolve() == previous) {
+			const auto previous = update->Arg(1).Resolve();
+			if (move->Arg(0).Resolve() == previous &&
+			    UnwrapCasts(combined->Arg(1 - index)) == UnwrapCasts(previous)) {
 				return previous;
 			}
 		}
@@ -183,6 +219,7 @@ private:
 
 	const Block* block;
 	ValueOpcode  operation;
+	bool         is_float;
 };
 
 // Associative, commutative operations with a subgroup reduction; lanes combine in any order.
@@ -195,7 +232,9 @@ bool IsWaveReduction(ValueOpcode operation) {
 		case ValueOpcode::UMax32:
 		case ValueOpcode::BitwiseAnd32:
 		case ValueOpcode::BitwiseOr32:
-		case ValueOpcode::BitwiseXor32: return true;
+		case ValueOpcode::BitwiseXor32:
+		case ValueOpcode::FPMin32:
+		case ValueOpcode::FPMax32: return true;
 		default: return false;
 	}
 }
@@ -219,7 +258,13 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 					auto&      reduction =
 					    *block->PrependNewInst(position, ValueOpcode::SubgroupReduceU32, {seed});
 					reduction.SetFlags(opcode);
-					inst.ReplaceUsesWith(Value(&reduction));
+					if (IsFloatReduction(opcode)) {
+						auto& cast = *block->PrependNewInst(position, ValueOpcode::BitCastF32U32,
+						                                    {Value(&reduction)});
+						inst.ReplaceUsesWith(Value(&cast));
+					} else {
+						inst.ReplaceUsesWith(Value(&reduction));
+					}
 					stats.rewritten_reductions++;
 				}
 				continue;

@@ -25,7 +25,27 @@ Facts Union(const Facts& lhs, const Facts& rhs) {
 	return result;
 }
 
-// Whether each lane's result depends only on the same lane's arguments.
+// Pure operations whose result can depend on other lanes; not roots themselves, but when reached
+// they must not pass caller-lane facts to source lanes.
+bool IsPureCrossLane(ValueOpcode op) {
+	switch (op) {
+		case ValueOpcode::DppMoveU32:
+		case ValueOpcode::DppUpdateU32:
+		case ValueOpcode::Permlane16U32:
+		case ValueOpcode::ReadFirstLane:
+		case ValueOpcode::ReadLane:
+		case ValueOpcode::WriteLane:
+		case ValueOpcode::SubgroupReduceU32:
+		case ValueOpcode::SwizzleU32:
+		case ValueOpcode::PermuteU32:
+		case ValueOpcode::BpermuteU32:
+		case ValueOpcode::Ballot:
+		case ValueOpcode::WqmU64: return true;
+		default: return false;
+	}
+}
+
+// Everything that is not a value of its own lane is needed without conditions.
 bool IsLaneLocal(const Program& program, const Inst& inst) {
 	const auto op = inst.GetOpcode();
 	switch (op) {
@@ -84,7 +104,9 @@ public:
 	void Run() {
 		// Everything that is not a value of its own lane is needed without conditions.
 		for (auto& node: m_nodes) {
-			if (node.inst->GetOpcode() != ValueOpcode::Phi && !IsLaneLocal(m_program, *node.inst)) {
+			const auto op = node.inst->GetOpcode();
+			if (op != ValueOpcode::Phi && !IsLaneLocal(m_program, *node.inst) &&
+			    !IsPureCrossLane(op)) {
 				node.reached = true;
 				Queue(node);
 			}
@@ -169,6 +191,14 @@ private:
 	std::optional<Facts> ArgFacts(const Node& node, size_t arg) {
 		const auto& inst = *node.inst;
 		switch (inst.GetOpcode()) {
+			case ValueOpcode::DppMoveU32:
+				return arg == 0u && !inst.Flags<DppMoveFlags>().fetch_inactive
+				           ? Implied(inst.Arg(1), true)
+				           : Facts {};
+			case ValueOpcode::Permlane16U32:
+				return arg == 0u && !inst.Flags<PermlaneFlags>().fetch_inactive
+				           ? Implied(inst.Arg(3), true)
+				           : Facts {};
 			case ValueOpcode::Phi: return PhiArgFacts(node, arg);
 			case ValueOpcode::SelectU1:
 			case ValueOpcode::SelectU32:
@@ -183,6 +213,7 @@ private:
 				                                                              ValueOpcode::LogicalAnd));
 			default: break;
 		}
+		if (IsPureCrossLane(inst.GetOpcode())) return Facts {};
 		if (const auto active = ActiveArg(m_program, inst); active && arg != *active) {
 			// A resource handle's index selects the binding inside the same conditional access.
 			return Union(node.facts, Implied(inst.Arg(*active), true));

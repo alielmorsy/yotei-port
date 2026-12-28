@@ -28,6 +28,7 @@
 #include <optional>
 #include <ranges>
 #include <spirv/unified1/spirv.hpp>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -454,6 +455,116 @@ bool PrefersAwaited() {
 	return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
+// Checked dynamically so tests can toggle it with ScopedEnv.
+bool RebuildOnStartEnabled() noexcept {
+	const char* env = std::getenv("KYTY_REBUILD_ON_START");
+	return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
+}
+
+// Captures rebuilt module records while WarmUp compacts an outdated store under
+// KYTY_REBUILD_ON_START=1 (single-threaded on the WarmUp thread after ParallelFor).
+struct RebuildStoreCapture {
+	std::unordered_set<uint64_t>                           replaced_ids;
+	std::unordered_set<uint64_t>                           written_ids;
+	std::vector<std::pair<uint64_t, std::vector<uint8_t>>> records;
+};
+thread_local RebuildStoreCapture* g_rebuild_capture = nullptr;
+
+struct RebuildStoreCaptureGuard {
+	explicit RebuildStoreCaptureGuard(RebuildStoreCapture* capture) : prev(g_rebuild_capture) {
+		g_rebuild_capture = capture;
+	}
+	~RebuildStoreCaptureGuard() { g_rebuild_capture = prev; }
+	RebuildStoreCaptureGuard(const RebuildStoreCaptureGuard&)            = delete;
+	RebuildStoreCaptureGuard& operator=(const RebuildStoreCaptureGuard&) = delete;
+	RebuildStoreCapture* prev = nullptr;
+};
+
+struct RewrittenPlace {
+	uint64_t module = 0;
+	uint64_t offset = 0;
+	size_t   size   = 0;
+};
+
+// Atomically rewrites `path` with non-replaced old records, then `code`, the newly rebuilt
+// module records in `capture`, pipeline keys not about to be stored by WarmUp, and tessellation
+// layouts. Returns the new file size on success, or std::nullopt on failure (leaving `path` intact).
+std::optional<uint64_t> RewriteStoreOnStart(
+    const std::filesystem::path& path, std::span<const uint8_t> header,
+    std::span<const uint8_t> old_records, const RebuildStoreCapture& capture, uint64_t code,
+    const std::function<void(const std::function<void(std::span<const uint8_t>)>&)>&
+                                 write_remaining,
+    std::vector<RewrittenPlace>& new_places) {
+	const auto   temp_path = WithSuffix(path, ".tmp");
+	Common::File file;
+	if (!file.Create(temp_path)) {
+		return std::nullopt;
+	}
+	bool       complete = true;
+	uint64_t   offset   = 0;
+	const auto write    = [&](std::span<const uint8_t> bytes) {
+		uint32_t size = 0;
+		file.Write(bytes.data(), static_cast<uint32_t>(bytes.size()), &size);
+		complete = complete && size == bytes.size();
+		offset += bytes.size();
+	};
+	write(header);
+	std::span<const uint8_t> pending_code;
+	std::vector<uint8_t>     raw;
+	std::span<const uint8_t> packed;
+	for (auto records = old_records; !(packed = FirstPacked(records)).empty();
+	     records      = records.subspan(packed.size())) {
+		if (ReadFrame(packed, raw) == 0) {
+			break;
+		}
+		Reader reader {raw};
+		auto   type = Record::Module;
+		IoAll(reader, type);
+		if (!reader.ok) {
+			break;
+		}
+		if (type == Record::Code) {
+			pending_code = packed;
+		} else if (type == Record::Module) {
+			ShaderType            stage           = ShaderType::Unknown;
+			uint64_t              hash            = 0;
+			uint32_t              user_data_count = 0;
+			std::vector<uint32_t> static_state;
+			std::vector<uint8_t>  plan;
+			uint64_t              id = 0;
+			IoAll(reader, stage, hash, user_data_count, static_state, plan, id);
+			if (!reader.ok) {
+				break;
+			}
+			if (capture.replaced_ids.contains(id) || capture.written_ids.contains(id)) {
+				continue;
+			}
+			if (!pending_code.empty()) {
+				write(std::exchange(pending_code, {}));
+			}
+			new_places.push_back({id, offset, packed.size()});
+			write(packed);
+		}
+	}
+	write(Pack(CodeRecord(code)));
+	for (const auto& [id, record]: capture.records) {
+		new_places.push_back({id, offset, record.size()});
+		write(record);
+	}
+	write_remaining(write);
+	complete = file.Flush() && complete;
+	file.Close();
+	std::error_code error;
+	if (complete) {
+		std::filesystem::rename(temp_path, path, error);
+	}
+	if (!complete || error) {
+		std::filesystem::remove(temp_path, error);
+		return std::nullopt;
+	}
+	return offset;
+}
+
 std::vector<uint64_t> ReadWords(const std::filesystem::path& path) {
 	std::vector<uint8_t> bytes;
 	(void)ReadBytes(path, bytes);
@@ -604,43 +715,53 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	const auto threads = static_cast<uint32_t>(Common::ParallelThreads());
 	WarmUpActiveGuard active_guard(threads);
 
-	const auto start = std::chrono::steady_clock::now();
-	m_code           = CodeWithSwitches();
+	const auto start            = std::chrono::steady_clock::now();
+	const bool rebuild_on_start = RebuildOnStartEnabled() && !m_shader_list_path.empty();
+	const bool want_on_demand   = Config::PipelinesOnDemandEnabled() && m_driver_cache != nullptr &&
+	                              m_graphics.pipeline_cache_control_enabled;
+	std::vector<uint8_t> old_store_bytes;
+	std::vector<uint8_t> store_header;
+	uint64_t             store_kept_bytes = 0;
+	bool                 compact_store    = false;
+	m_code                                = CodeWithSwitches();
 	if (!path.empty()) {
-		const auto header = StoreHeader(m_graphics);
+		store_header = StoreHeader(m_graphics);
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
 		if (const auto renewed_path = WithSuffix(path, ".new");
 		    Common::File::IsFileExisting(renewed_path)) {
-			const auto shaders = WorkInRenewed(path, header);
+			const auto shaders = WorkInRenewed(path, store_header);
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "Shader cache: took over {} shaders renewed in the background\n", shaders));
 			std::error_code error;
 			std::filesystem::remove(renewed_path, error);
 		}
-		std::vector<uint8_t> bytes;
-		(void)ReadBytes(path, bytes);
-		SetShaderWarmUpFileBytes(bytes.size());
+		(void)ReadBytes(path, old_store_bytes);
+		SetShaderWarmUpFileBytes(old_store_bytes.size());
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Shader cache: compiling shaders and pipelines from {} ({:.1f} MB) with {} threads\n",
-		    Common::PathToString(path), static_cast<double>(bytes.size()) / 1'000'000.0, threads));
-		auto       records  = std::span<const uint8_t>(bytes);
-		const bool reusable = records.size() >= header.size() &&
-		                      std::ranges::equal(records.first(header.size()), header);
-		if (!reusable && !bytes.empty()) {
+		    Common::PathToString(path), static_cast<double>(old_store_bytes.size()) / 1'000'000.0,
+		    threads));
+		auto       records  = std::span<const uint8_t>(old_store_bytes);
+		const bool reusable = records.size() >= store_header.size() &&
+		                      std::ranges::equal(records.first(store_header.size()), store_header);
+		if (!reusable && !old_store_bytes.empty()) {
 			Log::WriteToConsoleAndLog(fmt::format(
 			    "Shader cache: made for another contract, GPU or setting (contract {:x} here), every shader "
 			    "is built anew\n",
 			    g_shader_build.contract));
 		}
 		m_store_readable = MeanTheSame(Version20Opcodes);
-		m_on_demand = Config::PipelinesOnDemandEnabled() && m_driver_cache != nullptr &&
-		              m_graphics.pipeline_cache_control_enabled &&
-		              (!reusable || m_store.OpenToRead(path));
+		// Defer opening m_store when KYTY_REBUILD_ON_START=1 so an outdated store can be replaced
+		// atomically via .tmp + rename without holding open handles to `path`.
+		if (!rebuild_on_start) {
+			m_on_demand = want_on_demand && (!reusable || m_store.OpenToRead(path));
+		}
 		if (reusable) {
 			SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
-			records              = records.subspan(header.size());
+			records              = records.subspan(store_header.size());
 			uint32_t record_step = 0;
-			while (!stop.stop_requested() && LoadRecord(records, bytes.size() - records.size())) {
+			while (!stop.stop_requested() &&
+			       LoadRecord(records, old_store_bytes.size() - records.size())) {
 				if ((++record_step & 31u) == 0u) {
 					SetShaderWarmUpLoadedCounts(static_cast<uint32_t>(m_program_cache.size()),
 					                            record_step);
@@ -652,16 +773,76 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			return;
 		}
 		// A damaged record ends the store; the records before it stay.
-		m_store.Open(path, header, reusable ? bytes.size() - records.size() : 0);
-		m_on_demand = m_on_demand && m_store.OpenToRead(path);
+		store_kept_bytes = reusable ? old_store_bytes.size() - records.size() : 0;
+		compact_store    = rebuild_on_start && reusable && m_old_modules != 0;
+		if (!compact_store) {
+			m_store.Open(path, store_header, store_kept_bytes);
+			m_on_demand = rebuild_on_start ? false : (m_on_demand && m_store.OpenToRead(path));
+			old_store_bytes.clear();
+		}
 	}
+	RebuildStoreCapture                     capture;
 	std::vector<const GraphicsPipelineKey*> listed_pipelines;
-	if (!m_shader_list_path.empty()) {
-		listed_pipelines = LoadShaderList(stop);
+	{
+		RebuildStoreCaptureGuard guard(compact_store ? &capture : nullptr);
+		if (!m_shader_list_path.empty()) {
+			listed_pipelines = LoadShaderList(stop);
+		}
+		DropServedModules();
+		MergeListedModules(stop);
 	}
-
-	DropServedModules();
-	MergeListedModules(stop);
+	const std::unordered_set<const GraphicsPipelineKey*> listed(listed_pipelines.begin(),
+	                                                            listed_pipelines.end());
+	if (compact_store) {
+		if (stop.stop_requested()) {
+			Log::WriteToConsoleAndLog("Shader cache: warmup cancelled before replacing store\n");
+			return;
+		}
+		if (!capture.records.empty() || !capture.replaced_ids.empty()) {
+			std::vector<RewrittenPlace> new_places;
+			const auto                  old_records =
+			    std::span<const uint8_t>(old_store_bytes)
+			        .subspan(store_header.size(), store_kept_bytes - store_header.size());
+			const auto write_remaining = [&](const std::function<void(std::span<const uint8_t>)>& write) {
+				for (const auto& key: m_known_graphics) {
+					if (!listed.contains(&key)) {
+						write(Pack(PipelineRecord(key)));
+					}
+				}
+				for (const auto& [key, entry]: m_tess_layouts) {
+					if (!entry.failed) {
+						write(Pack(LayoutRecord(key, entry.layout)));
+					}
+				}
+			};
+			if (const auto new_size = RewriteStoreOnStart(path, store_header, old_records, capture,
+			                                              m_code, write_remaining, new_places)) {
+				m_store_code  = m_code;
+				m_store_fixes = static_cast<uint32_t>(g_shader_build.fixes.size());
+				m_store.Open(path, store_header, *new_size);
+				m_on_demand = want_on_demand && m_store.OpenToRead(path);
+				if (m_on_demand) {
+					for (const auto& place: new_places) {
+						m_store.NotePlace(place.module, place.offset, place.size);
+					}
+				}
+			} else {
+				Log::WriteToConsoleAndLog(
+				    "Shader cache: cannot replace outdated store, appending rebuilt modules instead\n");
+				m_store.Open(path, store_header, store_kept_bytes);
+				m_store_code  = m_code;
+				m_store_fixes = static_cast<uint32_t>(g_shader_build.fixes.size());
+				m_store.AppendPacked(Pack(CodeRecord(m_code)));
+				for (auto& [id, record]: capture.records) {
+					m_store.AppendPacked(std::move(record));
+				}
+			}
+		} else {
+			m_store.Open(path, store_header, store_kept_bytes);
+		}
+		old_store_bytes.clear();
+		old_store_bytes.shrink_to_fit();
+	}
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "Shader cache: {} modules are current, {} are of an older build and used all the same, {} are "
 	    "rebuilt now, {} were left out for a fix\n",
@@ -709,9 +890,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		bool                               made  = false;
 		bool                               awaited = false; // The game was paused for one like it.
 	};
-	const std::unordered_set<const GraphicsPipelineKey*> listed(listed_pipelines.begin(),
-	                                                            listed_pipelines.end());
-	std::vector<Job>                                     jobs, others;
+	std::vector<Job> jobs, others;
 	const auto add = [&](const GraphicsPipelineKey* key, const std::array<const ShaderModule*, 4>& stages) {
 		const auto id = key != nullptr ? GraphicsPipelineKeyHash {}(*key) : stages[0]->id;
 		Job        job {.key = key, .stages = stages};
@@ -837,6 +1016,14 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	        .count(),
 	    m_known_graphics.size() + m_known_compute.size() - m_graphics_pipelines.size() -
 	        m_compute_pipelines.size()));
+	if (RebuildOnStartEnabled()) {
+		if (m_store) {
+			m_store.Flush();
+		}
+		if (m_list != nullptr && *m_list) {
+			m_list->Flush();
+		}
+	}
 }
 
 std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_token stop) {
@@ -851,6 +1038,20 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	}
 	SetShaderWarmUpFileBytes(bytes.size());
 	SetShaderWarmUpPhase(ShaderWarmUpPhase::LoadingModules);
+	const bool                                   rebuild_on_start = RebuildOnStartEnabled();
+	std::unordered_set<uint64_t>                 outdated_ids;
+	std::unordered_map<uint64_t, ProgramEntry*>  outdated_programs;
+	if (rebuild_on_start) {
+		for (auto& entry: m_program_cache) {
+			if (!entry.second.outdated) {
+				continue;
+			}
+			for (const auto& module: entry.second.modules) {
+				outdated_ids.insert(module.id);
+				outdated_programs.emplace(module.id, &entry);
+			}
+		}
+	}
 	const auto                              loaded = MapModules();
 	std::vector<ModuleInputs>               missing;
 	std::vector<GraphicsPipelineKey>        listed_keys;
@@ -895,7 +1096,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 				}
 				if (!identity) {
 					skipped++;
-				} else if (loaded.contains(inputs.id)) {
+				} else if (loaded.contains(inputs.id) && !outdated_ids.contains(inputs.id)) {
 					m_listed.insert(inputs.id);
 					current.insert_or_assign(*identity, inputs.id);
 					cached++;
@@ -964,10 +1165,15 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	}
 
 	// Of records with the same identity one is enough.
-	std::unordered_set<uint64_t> building;
+	std::unordered_set<uint64_t>                  building;
+	std::vector<std::pair<uint64_t, uint64_t>>    deduped_outdated;
 	cached += static_cast<uint32_t>(std::erase_if(missing, [&](const ModuleInputs& inputs) {
 		const auto identity = identities.at(inputs.id);
-		return current.contains(identity) || !building.insert(identity).second;
+		const bool drop     = current.contains(identity) || !building.insert(identity).second;
+		if (drop && outdated_ids.contains(inputs.id)) {
+			deduped_outdated.emplace_back(inputs.id, identity);
+		}
+		return drop;
 	}));
 
 	SetShaderWarmUpPhase(ShaderWarmUpPhase::RebuildingShaders);
@@ -982,8 +1188,52 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		results[i]  = RebuildModule(std::move(inputs));
 		IncrementShaderWarmUpPipelinesDone();
 	});
-	uint32_t                     rebuilt = 0, renamed = 0;
-	std::unordered_set<uint64_t> added;
+	const auto remove_outdated = [&](uint64_t old_id) {
+		const auto found = outdated_programs.find(old_id);
+		if (found == outdated_programs.end()) {
+			return;
+		}
+		auto* entry   = found->second;
+		auto& modules = entry->second.modules;
+		for (size_t idx = 0; idx < modules.size();) {
+			if (modules[idx].id != old_id) {
+				idx++;
+				continue;
+			}
+			m_graphics.device.destroyShaderModule(modules[idx].module, nullptr);
+			modules.erase(modules.begin() + static_cast<ptrdiff_t>(idx));
+			if (m_old_modules != 0) {
+				m_old_modules--;
+			}
+			if (g_rebuild_capture != nullptr) {
+				g_rebuild_capture->replaced_ids.insert(old_id);
+			}
+		}
+		outdated_programs.erase(found);
+		if (modules.empty() || std::ranges::none_of(modules, [&](const ShaderModule& module) {
+			    return outdated_programs.contains(module.id);
+		    })) {
+			entry->second.outdated = false;
+			ProgramKey stored_key  = entry->first;
+			stored_key.plan        = 0;
+			if (const auto first = m_program_cache.find(stored_key); first != m_program_cache.end()) {
+				bool any_outdated = false;
+				for (const ProgramEntry* cur = &*first; cur != nullptr; cur = cur->second.newer) {
+					any_outdated |= cur->second.outdated;
+				}
+				if (!any_outdated) {
+					if (const auto stored = m_stored.find(stored_key); stored != m_stored.end()) {
+						if (std::ranges::none_of(stored->second.modules, &StoredProgram::Module::broken)) {
+							stored->second.outdated = false;
+						}
+					}
+				}
+			}
+		}
+	};
+	uint32_t                               rebuilt = 0, renamed = 0;
+	std::unordered_set<uint64_t>           added;
+	std::unordered_map<uint64_t, uint64_t> remapped;
 	for (size_t i = 0; i < results.size(); ++i) {
 		auto& result = results[i];
 		if (!result) {
@@ -991,33 +1241,96 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			continue;
 		}
 		rebuilt++;
-		auto&      compiled = result->compiled;
-		const auto id       = compiled.module.id;
-		current.insert_or_assign(identities.at(missing[i].id), id);
-		if (id != missing[i].id) {
+		auto&      compiled     = result->compiled;
+		const auto id           = compiled.module.id;
+		const auto old_id       = missing[i].id;
+		const bool was_outdated = outdated_ids.contains(old_id);
+		current.insert_or_assign(identities.at(old_id), id);
+		if (was_outdated) {
+			remapped.insert_or_assign(old_id, id);
+			remove_outdated(old_id);
+			if (id != old_id && outdated_ids.contains(id)) {
+				remove_outdated(id);
+			}
+		}
+		if (id != old_id) {
 			// Listed under its new id as well, so that the next start finds it in the store.
 			renamed++;
 			missing[i].id = id;
 			m_listed.erase(id); // Two records may become one module; each needs its entry.
 			ListInputs(missing[i]);
 		}
-		if (loaded.contains(id) || !added.insert(id).second) {
+		if ((loaded.contains(id) && !outdated_ids.contains(id)) || !added.insert(id).second) {
 			m_graphics.device.destroyShaderModule(compiled.module.module, nullptr);
 			continue;
 		}
 		AddRebuilt(std::move(*result));
 		m_rebuilt_now++;
 	}
+	for (const auto& [old_id, identity]: deduped_outdated) {
+		if (const auto module = current.find(identity); module != current.end()) {
+			remapped.insert_or_assign(old_id, module->second);
+			remove_outdated(old_id);
+		}
+	}
+	if (!remapped.empty()) {
+		std::vector<GraphicsPipelineKey> to_reinsert;
+		std::erase_if(m_known_graphics, [&](const GraphicsPipelineKey& key) {
+			auto updated = key;
+			bool touched = false;
+			bool changed = false;
+			for (auto& id: updated.stage_ids) {
+				if (const auto mapped = remapped.find(id); mapped != remapped.end()) {
+					touched = true;
+					if (mapped->second != id) {
+						id      = mapped->second;
+						changed = true;
+					}
+				}
+			}
+			if (!touched) {
+				return false;
+			}
+			if (changed) {
+				if (m_names_motion_target) updated.NameMotionTarget();
+				to_reinsert.push_back(updated);
+				return true;
+			}
+			pipelines.push_back(&key);
+			return false;
+		});
+		for (const auto& key: to_reinsert) {
+			const auto [entry, inserted] = m_known_graphics.insert(key);
+			pipelines.push_back(&*entry);
+			if (inserted) {
+				StorePipeline(*entry);
+			}
+		}
+	}
 	for (auto& key: listed_keys) {
+		bool changed = false;
 		for (auto& id: key.stage_ids) {
-			const auto identity = loaded.contains(id) ? identities.end() : identities.find(id);
+			if (const auto mapped = remapped.find(id); mapped != remapped.end()) {
+				changed |= mapped->second != id;
+				id = mapped->second;
+				continue;
+			}
+			const auto identity = (loaded.contains(id) && !outdated_ids.contains(id))
+			                          ? identities.end()
+			                          : identities.find(id);
 			if (identity == identities.end()) continue;
-			if (const auto module = current.find(identity->second); module != current.end()) id = module->second;
+			if (const auto module = current.find(identity->second); module != current.end()) {
+				changed |= module->second != id;
+				id = module->second;
+			}
 		}
 		if (m_names_motion_target) key.NameMotionTarget();
 		const auto [entry, inserted] = m_known_graphics.insert(key);
 		if (inserted) {
 			pipelines.push_back(&*entry);
+			if (changed) {
+				StorePipeline(*entry);
+			}
 		} else {
 			cached++;
 		}
@@ -1174,6 +1487,12 @@ void PipelineCache::NoteSplitWaves(const ShaderModule& module, std::span<const u
 void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
                                 const ShaderModule& module, const std::vector<uint32_t>& spirv) {
 	NoteSplitWaves(module, spirv);
+	if (g_rebuild_capture != nullptr) {
+		g_rebuild_capture->written_ids.insert(module.id);
+		g_rebuild_capture->records.emplace_back(
+		    module.id, Pack(ModuleRecord(key, program.resource_plan, module, spirv)));
+		return;
+	}
 	if (!m_store) {
 		return;
 	}

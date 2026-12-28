@@ -17,6 +17,7 @@
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <spirv/unified1/GLSL.std.450.h>
 #include <string>
 #include <type_traits>
@@ -312,6 +313,7 @@ struct ValueEmitContext {
 	uint32_t              Ballot(IR::Value predicate);
 	uint32_t              FirstLane(uint32_t ballot);
 	uint32_t              Shuffle(const IR::Inst& inst, size_t index, uint32_t lane);
+	uint32_t              ShuffleInHalf(const IR::Inst& inst, size_t index, uint32_t lane);
 	uint32_t              Result(const IR::Inst& inst);
 	uint32_t              Define(const IR::Inst& inst, uint32_t value);
 	uint32_t              ResourceIndex(IR::Value value, IR::ValueOpcode opcode);
@@ -436,7 +438,9 @@ void     EmitMeshEntryPoint(EmitterState& state);
 uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32_t index = 0);
 uint32_t MeshPrimitivePointer(EmitterState& state, uint32_t component);
 
-DppTargetLane EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
+std::optional<uint32_t> DppXorMask(const IR::DppMoveFlags& flags);
+std::optional<uint32_t> DppQuadBroadcastLane(const IR::DppMoveFlags& flags);
+DppTargetLane           EmitDppTargetLane(EmitterState& state, const IR::DppMoveFlags& flags);
 
 uint32_t InputVariableForKind(const EmitterState& state, IR::StageInputKind kind);
 
