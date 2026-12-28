@@ -1,7 +1,7 @@
 # Ghost of Yōtei PC Port
 
 > [!IMPORTANT]
-> Please note this still very early in development contributing is very very welcomed. If you don't know what to do here, I suggest you to tell your claude probably to find How to optimize output shaders
+> Please note this still very early in development contributing is very very welcomed. Game is not tested on 2.002 yet. But some community members are helping me going through it. You are welcomed to help or wait till I get the new version which I hope 0.5.0 solve most of the bugs. Thanks for your patience 
 > 
 Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
