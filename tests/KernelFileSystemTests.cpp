@@ -807,17 +807,17 @@ void TestAddContent(const std::filesystem::path& root) {
   std::array<char, 32> init {}, boot {};
   Check(initialize(init.data(), boot.data()) == OK, "initialize add-on entitlements");
   uint32_t count = 0;
-  Check(list(0, nullptr, 0, &count) == OK && count == 69,
+  Check(list(0, nullptr, 0, &count) == OK && count == 70,
         "query existing and detected add-ons together");
-  Check(list(0, nullptr, 1, &count) == OK && count == 69,
+  Check(list(0, nullptr, 1, &count) == OK && count == 70,
         "count-only query ignores output capacity");
-  Check(list(1, nullptr, 0, &count) == OK && count == 69,
+  Check(list(1, nullptr, 0, &count) == OK && count == 70,
         "existing service-label handling remains unchanged");
-  std::array<Info, 6> info {};
-  info[5].package_type = 99;
-  Check(list(0, info.data(), 5, &count) == OK && count == 69 && info[5].package_type == 99,
+  std::array<Info, 7> info {};
+  info[6].package_type = 99;
+  Check(list(0, info.data(), 6, &count) == OK && count == 70 && info[6].package_type == 99,
         "truncated entitlement list reports total and respects output capacity");
-  constexpr std::array<const char*, 4> existing {"85y-je", "5d5c48", "_mtqu6", "GHOST2BASEME0000"};
+  constexpr std::array<const char*, 5> existing {"85y-je", "5d5c48", "_mtqu6", "GHOST2BASEME0000", "GHOSTYOTEIDUPLEX"};
   Info single {};
   for (size_t i = 0; i < existing.size(); ++i) {
     Check(std::strcmp(info[i].label.data, existing[i]) == 0 &&
@@ -826,25 +826,27 @@ void TestAddContent(const std::filesystem::path& root) {
               std::memcmp(&single, &info[i], sizeof(single)) == 0,
           "existing entitlements retain their order, metadata, and individual lookups");
   }
-  Check(std::strcmp(info[4].label.data, label(0).c_str()) == 0 &&
-            info[4].package_type == 2 && info[4].download_status == 4 &&
-            get(0, &info[4].label, &single) == OK &&
-            std::memcmp(&single, &info[4], sizeof(single)) == 0,
+  Check(std::strcmp(info[5].label.data, label(0).c_str()) == 0 &&
+            info[5].package_type == 2 && info[5].download_status == 4 &&
+            get(0, &info[5].label, &single) == OK &&
+            std::memcmp(&single, &info[5], sizeof(single)) == 0,
         "detected add-ons follow existing entitlements with matching individual lookups");
   Label missing {};
   std::memcpy(missing.data, "MISSING000000000", 16);
   MountPoint point {};
-  Check(get(0, &missing, &single) == static_cast<int>(0x817d0007u) &&
+  Check(get(0, &missing, &single) == OK &&
+            std::strcmp(single.label.data, "MISSING000000000") == 0 &&
+            single.package_type == 3 && single.download_status == 4 &&
             mount(0, &missing, &point) == static_cast<int>(0x80d90005u),
-        "unknown add-on returns entitlement and mount errors");
+        "unknown add-on license is accepted as PSAL while mount stays NOT_FOUND");
   Check(mount(0, nullptr, &point) == static_cast<int>(0x80d90002u) &&
             list(0, nullptr, 0, nullptr) == static_cast<int>(0x817d0002u),
         "null add-on parameters return parameter errors");
-  Check(mount(0, &info[4].label, &point) == OK &&
+  Check(mount(0, &info[5].label, &point) == OK &&
             !std::string_view(point.data).ends_with('/'),
         "mount owned add-on without trailing slash");
   MountPoint repeated {};
-  Check(mount(0, &info[4].label, &repeated) == static_cast<int>(0x80d90003u),
+  Check(mount(0, &info[5].label, &repeated) == static_cast<int>(0x80d90003u),
         "duplicate mount reports BUSY");
   const std::string mounted_file = std::string(point.data) + "/payload.txt";
   const int fd = FileSystem::KernelOpen(mounted_file.c_str(), 0, 0);
@@ -886,14 +888,14 @@ void TestAddContent(const std::filesystem::path& root) {
       Common::ParseAddContent("LICENSE000000001=" + Common::PathToString(user_dir));
   Check(licensed && replaced && duplicate, "user add-ons parse with and without extra data");
   Loader::AddContentLoad(folder, {*duplicate, *licensed, *replaced}, "PPSA11111");
-  Check(list(0, nullptr, 0, &count) == OK && count == 70,
+  Check(list(0, nullptr, 0, &count) == OK && count == 71,
         "user add-ons replace detected labels and append new ones");
   Label user {};
   std::memcpy(user.data, "LICENSE000000001", 17);
   Check(get(0, &user, &single) == OK && single.package_type == 3 && single.download_status == 0 &&
             mount(0, &user, &point) == static_cast<int>(0x80d90005u),
         "last entry of a label wins and a license-only add-on has no extra data to mount");
-  Check(mount(0, &info[4].label, &point) == OK, "user add-on mounts its extra data");
+  Check(mount(0, &info[5].label, &point) == OK, "user add-on mounts its extra data");
   const std::string user_file = std::string(point.data) + "/payload.txt";
   const int user_fd = FileSystem::KernelOpen(user_file.c_str(), 0, 0);
   std::array<char, 12> user_payload {};
@@ -905,7 +907,7 @@ void TestAddContent(const std::filesystem::path& root) {
         "user add-on replaces the detected folder of its label");
 
   Loader::AddContentLoad(folder / "missing", {}, "PPSA11111");
-  Check(list(0, info.data(), 5, &count) == OK && count == 4,
+  Check(list(0, info.data(), 6, &count) == OK && count == 5,
         "missing add-ons folder retains existing entitlements");
   for (size_t i = 0; i < existing.size(); ++i) {
     Check(std::strcmp(info[i].label.data, existing[i]) == 0 &&

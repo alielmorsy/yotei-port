@@ -168,6 +168,8 @@ static constexpr NpEntitlementAccessAddcontEntitlementInfo NP_ENTITLEMENT_ACCESS
     // PPSA26344 asks for the license of its base game. Without it, some copies stay on the loading
     // screen. Found by CarRamRod-963 (KytyPS5 fork, GPL-2.0).
     {{{"GHOST2BASEME0000"}, {}}, 3, 4},
+    // DUPLEX PPSA26344 v02.002.000 dump (eboot1.bin) replaces all entitlement labels with this.
+    {{{"GHOSTYOTEIDUPLEX"}, {}}, 3, 4},
 };
 
 static NpEntitlementAccessAddcontEntitlementInfo
@@ -448,8 +450,9 @@ static int KYTY_SYSV_ABI NpEntitlementAccessGetAddcontEntitlementInfo(
 	PRINT_NAME();
 
 	LOGF("\t service_label     = %" PRIu32 "\n", service_label);
-	LOGF("\t entitlement_label = 0x%016" PRIx64 "\n",
-	     reinterpret_cast<uint64_t>(entitlement_label));
+	LOGF("\t entitlement_label = 0x%016" PRIx64 " (%.16s)\n",
+	     reinterpret_cast<uint64_t>(entitlement_label),
+	     entitlement_label != nullptr ? entitlement_label->data : "<null>");
 	LOGF("\t info              = 0x%016" PRIx64 "\n", reinterpret_cast<uint64_t>(info));
 
 	if (entitlement_label == nullptr || info == nullptr) {
@@ -472,7 +475,18 @@ static int KYTY_SYSV_ABI NpEntitlementAccessGetAddcontEntitlementInfo(
 		return 0;
 	}
 
-	return NP_ENTITLEMENT_ACCESS_ERROR_NO_ENTITLEMENT;
+	if (entitlement_label->data[0] == '\0') {
+		return NP_ENTITLEMENT_ACCESS_ERROR_NO_ENTITLEMENT;
+	}
+
+	// Accept any requested add-on license as installed (PSAL, license-only) so games and
+	// regional/scene dumps don't stall on missing hardcoded entitlement labels.
+	std::memcpy(info->entitlement_label.data, entitlement_label->data,
+	            sizeof(info->entitlement_label.data) - 1);
+	info->entitlement_label.data[sizeof(info->entitlement_label.data) - 1] = '\0';
+	info->package_type                                                     = 3;
+	info->download_status                                                  = 4;
+	return 0;
 }
 
 static int KYTY_SYSV_ABI NpEntitlementAccessGetEntitlementKey(
