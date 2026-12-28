@@ -71,7 +71,8 @@ void                                   EndLiveShaderCompile(uint32_t duration_ms
                                                             bool     count_as_compiled) noexcept;
 [[nodiscard]] ShaderCompileHudSnapshot GetShaderCompileHudSnapshot() noexcept;
 
-void                     InitializeSplashScreen(const std::filesystem::path& sce_sys);
+void                     InitializeSplashScreen(const std::filesystem::path& app_dir,
+                                                const std::filesystem::path& update_dir);
 void                     HideSplashScreen();
 void                     InitializeSystemOverlayInput(SDL_Window* window);
 void                     ShutdownSystemOverlayInput();

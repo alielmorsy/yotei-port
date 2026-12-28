@@ -780,13 +780,16 @@ ShaderCompileHudSnapshot GetShaderCompileHudSnapshot() noexcept {
 	};
 }
 
-void InitializeSplashScreen(const std::filesystem::path& sce_sys) {
+void InitializeSplashScreen(const std::filesystem::path& app_dir,
+                            const std::filesystem::path& update_dir) {
 	const auto language = Config::GetConsoleLanguage();
 	for (size_t i = 0; i < g_splash_paths.size(); ++i) {
 		auto& path = g_splash_paths[i];
-		path       = sce_sys / fmt::format("pic{}_{:02}.dds", i + 1, language);
+		path       = Common::File::PreferUpdate(
+		    update_dir, app_dir, fmt::format("sce_sys/pic{}_{:02}.dds", i + 1, language));
 		if (!Common::File::IsFileExisting(path)) {
-			path = sce_sys / fmt::format("pic{}.dds", i + 1);
+			path = Common::File::PreferUpdate(update_dir, app_dir,
+			                                  fmt::format("sce_sys/pic{}.dds", i + 1));
 		}
 	}
 	int32_t attribute = 0;

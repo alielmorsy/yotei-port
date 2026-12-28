@@ -52,7 +52,9 @@ struct Lifecycle {
 	static constexpr auto emergency_shutdown = Libs::LibKernel::FileSystem::EmergencyShutdown;
 };
 
-void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only = false);
+// The files in update, if given, are used in place of those in folder. They are listed once, here.
+void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only = false,
+           const std::filesystem::path& update = {});
 void                  Umount(const std::string& folder_or_point);
 // Returns an empty path when the guest path has no mounted filesystem.
 std::filesystem::path GetRealFilename(const std::string& mounted_file_name);

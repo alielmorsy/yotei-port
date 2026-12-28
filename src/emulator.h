@@ -13,6 +13,7 @@ namespace Emulator {
 struct RunOptions {
 	Config::ConfigOptions                config;
 	std::filesystem::path                app0_dir;
+	std::filesystem::path                update_dir; // Its files come before those in app0_dir.
 	std::filesystem::path                elf;
 	std::vector<std::filesystem::path>   game_patches;
 	std::filesystem::path                addcont_dir;

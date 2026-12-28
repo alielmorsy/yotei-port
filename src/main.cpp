@@ -33,6 +33,8 @@ static void PrintUsage() {
 	::printf("  --config <json>                      Settings file. Default: config.json in the working\n"
 	         "                                       directory, if there is one.\n");
 	::printf("  --game <dir|elf|zar>                 Game directory, ELF, or ZArchive to load.\n");
+	::printf("  --update-dir <dir>                   Folder laid out like the game's; its files are used\n"
+	         "                                       in place of the game's (default: none).\n");
 	::printf("  --game-patch <json>                  ETAHen cheat file, can be repeated.\n");
 	::printf("  --addcont-dir <dir>                  Add-ons (DLC) folder (default: none).\n");
 	::printf(
@@ -336,17 +338,12 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 			const auto path = base / Common::PathFromUtf8(value);
 
 			if (Common::File::IsDirectoryExisting(path)) {
-				if (!Common::File::IsFileExisting(path / "eboot.bin")) {
-					::printf("The game folder does not contain eboot.bin: %s\n",
-					         Common::PathToString(path).c_str());
-					return false;
-				}
 				options.app0_dir = path;
 				options.elf      = "/app0/eboot.bin";
 			} else if (Common::IsSupportedArchive(path) && Common::File::IsFileExisting(path)) {
 				const auto root = Common::MakeArchivePath(path);
-				if (!Common::File::IsFileExisting(root / "eboot.bin")) {
-					::printf("Archive does not contain eboot.bin: %s\n", value.c_str());
+				if (!Common::File::IsDirectoryExisting(root)) {
+					::printf("The game archive cannot be read: %s\n", value.c_str());
 					return false;
 				}
 				options.app0_dir = root;
@@ -378,6 +375,19 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 				return false;
 			}
 			options.game_patches.push_back(path);
+		} else if (arg == "--update-dir") {
+			if (!options.update_dir.empty()) {
+				::printf("--update-dir can only be specified once\n");
+				return false;
+			}
+			value           = Common::FixFilenameSlash(value);
+			const auto path = base / Common::PathFromUtf8(value);
+
+			if (!Common::File::IsDirectoryExisting(path)) {
+				::printf("--update-dir must point to an existing folder: %s\n", value.c_str());
+				return false;
+			}
+			options.update_dir = path;
 		} else if (arg == "--addcont-dir") {
 			if (!options.addcont_dir.empty()) {
 				::printf("--addcont-dir can only be specified once\n");
@@ -580,6 +590,7 @@ static bool ApplyConfig(const Config::File& file, const RunOptions& command_line
 	for (const auto& [key, arguments]: file.settings) {
 		// These must exist, unless the command line names another one.
 		if ((key == "game.folder" && !command_line.app0_dir.empty()) ||
+		    (key == "game.updateFolder" && !command_line.update_dir.empty()) ||
 		    (key == "game.patch" && !command_line.game_patches.empty())) {
 			continue;
 		}
@@ -627,9 +638,16 @@ static int Main(const std::vector<std::string>& args) {
 	}
 
 	// The command line's win.
+	if (!command_line.update_dir.empty()) {
+		options.update_dir.clear();
+	}
 	if (!command_line.app0_dir.empty()) {
 		options.app0_dir.clear();
-	} else if (options.app0_dir.empty() && Common::File::IsFileExisting(root / "game/eboot.bin")) {
+	} else if (const auto& update_dir =
+	               command_line.update_dir.empty() ? options.update_dir : command_line.update_dir;
+	           options.app0_dir.empty() && Common::File::IsDirectoryExisting(root / "game") &&
+	           Common::File::IsFileExisting(
+	               Common::File::PreferUpdate(update_dir, root / "game", "eboot.bin"))) {
 		options.app0_dir = root / "game";
 		options.elf      = "/app0/eboot.bin";
 	}
@@ -657,6 +675,14 @@ static int Main(const std::vector<std::string>& args) {
 	if (options.app0_dir.empty()) {
 		PrintUsage();
 		return args.empty() ? 0 : 1;
+	}
+	// Not while parsing, as the update folder may come later and bring it.
+	if (options.elf == "/app0/eboot.bin" &&
+	    !Common::File::IsFileExisting(
+	        Common::File::PreferUpdate(options.update_dir, options.app0_dir, "eboot.bin"))) {
+		::printf("The game folder (--game or game.folder) does not contain eboot.bin: %s\n",
+		         Common::PathToString(options.app0_dir).c_str());
+		return 1;
 	}
 
 	Run(options);

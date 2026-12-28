@@ -10,7 +10,11 @@
 
 namespace Loader {
 
-void     SystemContentLoadParamSfo(const std::filesystem::path& file_name);
+// The other files come from update_dir or app_dir; without an app_dir, from the folder that
+// file_name's sce_sys is in.
+void     SystemContentLoadParamSfo(const std::filesystem::path& file_name,
+                                   const std::filesystem::path& app_dir    = {},
+                                   const std::filesystem::path& update_dir = {});
 bool     SystemContentIsTrinityMode();
 bool     SystemContentParamSfoGetInt(const char* name, int32_t* value);
 bool     SystemContentParamSfoGetString(const char* name, std::string* value);

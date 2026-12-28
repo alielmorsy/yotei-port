@@ -63,7 +63,7 @@ public partial class TrophiesPage : Page
     public override async void Shown()
     {
         var m = M;
-        var (game, emulator, language) = (m.Info.GameDir, Emulator.Root, m.S.Language);
+        var (game, emulator, language) = (m.Info.GameOk ? m.Info.GameFile("sce_sys", "trophy2", "trophy00.ucp") : "", Emulator.Root, m.S.Language);
         await m.Try(async () => tiles = (await Task.Run(() => m.Trophies.Load(game, emulator, language))).Select(t => new Tile(t)).ToArray());
         if (left) return;
         Lead.Text = tiles.Length == 0 ? "No trophy list found. It comes from your game folder." : "Kept on this PC. No PlayStation account is involved.";

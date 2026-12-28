@@ -45,7 +45,7 @@ static class LogicTests
         // Everything comes back as it was.
         var full = new Settings
         {
-            EmulatorExe = "versions/0.3.0/kyty_emulator.exe", GameDir = "F:\\Spiele\\Yōtei", DlssDir = "D:\\d", FsrDir = "mine/fsr", Output = "1920x1080", Scale = "balanced", Upscaler = "game", DlssPreset = "K", Fps = 30, FrameGen = false, FrameGenMax = 55,
+            EmulatorExe = "versions/0.3.0/kyty_emulator.exe", GameDir = "F:\\Spiele\\Yōtei", UpdateDir = "F:\\Spiele\\new", DlssDir = "D:\\d", FsrDir = "mine/fsr", Output = "1920x1080", Scale = "balanced", Upscaler = "game", DlssPreset = "K", Fps = 30, FrameGen = false, FrameGenMax = 55,
             RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
             Backup = false, Minimize = false, Language = 4, Audio = "Headphones", Audio3d = true, SkipIntro = false, Overlay = false, Logs = true, TrophyNotice = false, TrophySeconds = 9, Above = true, Compile = "never", ShaderThreads = 15, AmdCpu = true,
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
@@ -127,6 +127,20 @@ static class LogicTests
         Yes(e.Look(s) is { GameOk: true, GameVersion: "01.512.000" } found && found.GameDir == Root("game\\B"), "one folder deeper");
         Same(e.Fill(s, e.Look(s), false)["game"]!["folder"]!.ToString(), "game/B", "the emulator is told where");
         Same(e.Look(With(x => x.GameDir = "game/gone")).GameDir, Root("game\\B"), "renamed inside game");
+        // An update next to the game, that sorts in front of it.
+        Game("game/1"); File.WriteAllText(Root("game/1/sce_sys/param.json"), """{"titleId":"PPSA26344","contentVersion":"02.002.000"}""");
+        var updated = With(x => x.UpdateDir = "game/1");
+        Yes(e.Look(updated) is { GameVersion: "02.002.000" } u && u.GameDir == Root("game\\B") && u.UpdateDir == Root("game\\1"), "the update is not the game, and gives the version");
+        Make("game/1/sce_sys/pic0.png"); Make("game/B/sce_sys/pic0.png"); Make("game/B/sce_sys/icon0.png");
+        Yes(e.Look(updated) is var v && v.Art == Root("game/1\\sce_sys\\pic0.png").Replace('/', '\\') && v.GameFile("sce_sys", "icon0.png") == Root("game\\B\\sce_sys\\icon0.png"), "a file from the update first");
+        Same(e.Fill(updated, e.Look(updated), false)["game"]!["updateFolder"]!.ToString(), "game/1", "the emulator is told of the update");
+        File.Delete(Root("game/B/eboot.bin"));
+        Yes(e.Look(updated) is { GameOk: true } w && w.GameDir == Root("game\\B"), "eboot.bin only in the update");
+        Make("game/B/eboot.bin"); File.Delete(Root("game/1/sce_sys/param.json"));
+        Yes(e.Look(updated) is { GameVersion: "01.512.000", UpdateDir: not "" }, "an update without param.json");
+        Game("game/1", "PPSA00000");
+        Yes(e.Look(updated) is { GameOk: true, UpdateDir: "", GameVersion: "01.512.000" } && e.Look(With(x => x.UpdateDir = "gone")).UpdateDir == "", "an update for another game, or gone");
+        Directory.Delete(Root("game/1"), true);
         Game("other");
         Same(e.Look(With(x => x.GameDir = Root("other"))).GameDir, Root("other"), "chosen elsewhere");
         Yes(!e.Look(With(x => x.GameDir = "gone")).GameOk, "a chosen folder that is gone is not replaced silently");
@@ -187,7 +201,7 @@ static class LogicTests
     public static void Run()
     {
         var s = With(_ => { });
-        var facts = new LaunchFacts("F:\\game\\X", "p.json", "C:\\d l", "C:\\f", true, true);
+        var facts = new LaunchFacts("F:\\game\\X", "", "p.json", "C:\\d l", "C:\\f", true, true);
 
         // The default patch writes the same bytes as the file the owner plays with.
         var dir = new DirectoryInfo(AppContext.BaseDirectory);

@@ -25,6 +25,7 @@ struct Key {
 
 constexpr Key KEYS[] = {
     {"game.folder", Kind::Text, "--game"},
+    {"game.updateFolder", Kind::Text, "--update-dir"},
     {"game.patch", Kind::Text, "--game-patch"},
     {"game.addContentFolder", Kind::Text, "--addcont-dir"},
     {"game.language", Kind::Number, "--console-language"},

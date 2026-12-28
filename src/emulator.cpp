@@ -98,19 +98,21 @@ static void MountSandboxDirs() {
 	MountOrCreateDir("_TempData/" + title_id, "/temp");
 }
 
-static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& param_json,
-                 Common::Subsystems& subsystems) {
+static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& app0_dir,
+                 const std::filesystem::path& update_dir, Common::Subsystems& subsystems) {
 	EXIT_IF(!Common::Thread::IsMainThread());
 
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
 
-	if (Common::File::IsFileExisting(param_json)) {
-		Loader::SystemContentLoadParamSfo(param_json);
+	if (const auto param_json =
+	        Common::File::PreferUpdate(update_dir, app0_dir, "sce_sys/param.json");
+	    Common::File::IsFileExisting(param_json)) {
+		Loader::SystemContentLoadParamSfo(param_json, app0_dir, update_dir);
 	}
 	if (cfg.splash_enabled) {
-		Libs::Graphics::InitializeSplashScreen(param_json.parent_path());
+		Libs::Graphics::InitializeSplashScreen(app0_dir, update_dir);
 	}
 
 	// Initialization order is explicit; destruction is automatic and reversed.
@@ -178,9 +180,8 @@ void Run(const RunOptions& options) {
 		EXIT("ELF is required\n");
 	}
 
-	const auto         param_json = options.app0_dir / "sce_sys" / "param.json";
 	Common::Subsystems subsystems(true);
-	Init(options.config, param_json, subsystems);
+	Init(options.config, options.app0_dir, options.update_dir, subsystems);
 
 	PrintSystemInfo();
 	if (const auto awake = Common::Thread::KeepProcessAwake(); !awake.empty()) {
@@ -223,8 +224,8 @@ void Run(const RunOptions& options) {
 #endif
 
 	// /hostapp mounts the same folder writable.
-	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true);
-	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp");
+	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/app0", true, options.update_dir);
+	Libs::LibKernel::FileSystem::Mount(options.app0_dir, "/hostapp", false, options.update_dir);
 
 	MountSandboxDirs();
 

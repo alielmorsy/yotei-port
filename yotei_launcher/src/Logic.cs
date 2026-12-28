@@ -14,7 +14,7 @@ public readonly record struct Pixels(int W, int H)
 {
     public override string ToString() => $"{W}\u00a0×\u00a0{H}";
 }
-public sealed record LaunchFacts(string GameDir, string PatchFile, string DlssDir, string FsrDir, bool PadConnected, bool MouseLookOption);
+public sealed record LaunchFacts(string GameDir, string UpdateDir, string PatchFile, string DlssDir, string FsrDir, bool PadConnected, bool MouseLookOption);
 
 /// The buttons of a controller by the emulator's names.
 [Flags]
@@ -200,6 +200,7 @@ public static class Logic
         var output = OutputOf(s);
         var args = new List<string> { "--game", facts.GameDir, "--game-patch", facts.PatchFile, "--screen-width", output.W.ToString(), "--screen-height", output.H.ToString() };
         void Flag(bool on, params string[] names) { if (on) args.AddRange(names); }
+        Flag(facts.UpdateDir != "", "--update-dir", facts.UpdateDir);
         Flag(s.Fullscreen, "--fullscreen", "--hide-cursor");
         Flag(s.Hdr, "--hdr");
         Flag(s.Stretch, "--stretch");

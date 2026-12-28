@@ -595,7 +595,9 @@ void PlayGo::DbgPrint() {
 	LOGF("PlayGo: chunks num = %" PRIu16 "\n", m_chunks_num);
 }
 
-void SystemContentLoadParamSfo(const std::filesystem::path& file_name) {
+void SystemContentLoadParamSfo(const std::filesystem::path& file_name,
+                               const std::filesystem::path& app_dir,
+                               const std::filesystem::path& update_dir) {
 	auto* sc = Common::Singleton<SystemContent>::Instance();
 
 	if (!Common::File::IsFileExisting(file_name)) {
@@ -619,17 +621,20 @@ void SystemContentLoadParamSfo(const std::filesystem::path& file_name) {
 		                                    title_supports_trinity ? "yes" : "no"));
 	}
 
-	sc->icon_path = file_name.parent_path() / "icon0.png";
+	const auto app_root = app_dir.empty() ? file_name.parent_path().parent_path() : app_dir;
+	const auto find     = [&](const char* name) {
+		return Common::File::PreferUpdate(update_dir, app_root, name);
+	};
+	sc->icon_path = find("sce_sys/icon0.png");
 
 	if (!Common::File::IsFileExisting(sc->icon_path)) {
 		sc->icon_path.clear();
 	}
 
-	const auto app_root = file_name.parent_path().parent_path();
-	sc->playgo.Open(file_name.parent_path() / "playgo-chunk.dat");
-	sc->playgo.OpenChunkDefs(app_root / "playgo-chunks.xml");
-	sc->playgo.OpenChunkDefs(app_root / "playgo-chunkdefs.xml");
-	sc->playgo.OpenChunkManifest(app_root / "Data" / "chunkmanifest");
+	sc->playgo.Open(find("sce_sys/playgo-chunk.dat"));
+	sc->playgo.OpenChunkDefs(find("playgo-chunks.xml"));
+	sc->playgo.OpenChunkDefs(find("playgo-chunkdefs.xml"));
+	sc->playgo.OpenChunkManifest(find("Data/chunkmanifest"));
 	sc->playgo.DbgPrint();
 }
 

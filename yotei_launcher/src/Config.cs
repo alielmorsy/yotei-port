@@ -12,7 +12,7 @@ public static class Config
     // The name of a setting in Settings, and its place in the file.
     static readonly (string Key, string Path)[] Places =
     [
-        ("language", "game.language"), ("skipIntro", "game.skipIntro"),
+        ("updateDir", "game.updateFolder"), ("language", "game.language"), ("skipIntro", "game.skipIntro"),
         ("fullscreen", "display.fullscreen"), ("hdr", "display.hdr"), ("stretch", "display.stretch"), ("presentMode", "display.presentMode"), ("gpu", "display.gpu"), ("overlay", "display.overlay"),
         ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"),
         ("frameGen", "upscaling.frameGeneration.enabled"), ("frameGenMax", "upscaling.frameGeneration.maxPercent"),

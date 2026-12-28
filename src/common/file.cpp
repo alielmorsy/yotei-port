@@ -341,6 +341,12 @@ bool File::IsFileExisting(const std::filesystem::path& name) {
 	return info && info->is_file;
 }
 
+std::filesystem::path File::PreferUpdate(const std::filesystem::path& update,
+                                         const std::filesystem::path& folder,
+                                         const std::filesystem::path& name) {
+	return !update.empty() && IsFileExisting(update / name) ? update / name : folder / name;
+}
+
 bool File::CreateDirectory(const std::filesystem::path& path) {
 	if (IsArchivePath(path)) {
 		return false;

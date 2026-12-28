@@ -36,10 +36,12 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <random>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <vector>
 
 namespace Libs::AprShared {
@@ -58,6 +60,12 @@ enum class SpecialFile {
 	Random,
 };
 
+struct UpdateEntry {
+	std::filesystem::path path;
+	bool                  is_file;
+};
+using UpdateIndex = std::unordered_map<std::string, UpdateEntry>; // By UpdateKey.
+
 class MountPoints {
 public:
 	struct MountPair {
@@ -65,6 +73,8 @@ public:
 		std::string           point;
 		std::shared_ptr<Common::ArchiveReader> archive;
 		bool                                   read_only;
+		std::filesystem::path                  update_dir;
+		std::shared_ptr<const UpdateIndex>     update;
 	};
 
 	MountPoints() { EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread()); }
@@ -72,12 +82,16 @@ public:
 
 	KYTY_CLASS_NO_COPY(MountPoints);
 
-	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only);
+	void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only,
+	           const std::filesystem::path& update);
 	void Umount(const std::string& folder_or_point);
 
 	[[nodiscard]] std::filesystem::path ResolvePath(std::string_view mounted_name,
 	                                                bool*            read_only = nullptr);
 	[[nodiscard]] bool                  IsMountPoint(const std::string& point);
+	// Of a resolved host path, with the update folder's entries.
+	[[nodiscard]] std::vector<Common::File::DirEntry>
+	GetDirEntries(const std::filesystem::path& real_dir);
 
 private:
 	std::vector<MountPair> m_mount_pairs;
@@ -343,8 +357,41 @@ void FileDescriptors::CloseAll() {
 	}
 }
 
+// A path within the update folder, without case. The folder itself is "".
+static std::string UpdateKey(const std::filesystem::path& relative) {
+	auto key = Common::ToLower(Common::PathToGenericString(relative.lexically_normal()));
+	if (key.ends_with('/')) {
+		key.pop_back();
+	}
+	return key == "." ? std::string() : key;
+}
+
+static std::shared_ptr<const UpdateIndex> IndexUpdate(const std::filesystem::path& folder) {
+	auto            index = std::make_shared<UpdateIndex>();
+	uint64_t        files = 0;
+	std::error_code error;
+	index->emplace("", UpdateEntry {folder, false});
+	for (std::filesystem::recursive_directory_iterator
+	         it(folder, std::filesystem::directory_options::follow_directory_symlink, error),
+	     end;
+	     !error && it != end; it.increment(error)) {
+		std::error_code ignored;
+		const bool      is_file = !it->is_directory(ignored);
+		index->emplace(UpdateKey(it->path().lexically_relative(folder)),
+		               UpdateEntry {it->path(), is_file});
+		files += is_file ? 1 : 0;
+	}
+	if (error) {
+		EXIT("Can't read the update folder %s: %s\n", Common::PathToString(folder).c_str(),
+		     error.message().c_str());
+	}
+	Log::WriteToConsoleAndLog(
+	    fmt::format("Update folder: {}, {} files\n", Common::PathToString(folder), files));
+	return index;
+}
+
 void MountPoints::Mount(const std::filesystem::path& folder, const std::string& point,
-                        bool read_only) {
+                        bool read_only, const std::filesystem::path& update) {
 	Common::LockGuard lock(m_mutex);
 
 	auto point_str  = Common::FixDirectorySlash(point);
@@ -356,6 +403,12 @@ void MountPoints::Mount(const std::filesystem::path& folder, const std::string& 
 	p.point = point_str;
 	p.archive = Common::OpenArchive(folder);
 	p.read_only = read_only || Common::IsArchivePath(folder);
+	if (!update.empty()) {
+		// /app0 and /hostapp share one index.
+		const auto same = std::ranges::find(m_mount_pairs, update, &MountPair::update_dir);
+		p.update_dir    = update;
+		p.update        = same != m_mount_pairs.end() ? same->update : IndexUpdate(update);
+	}
 
 	m_mount_pairs.push_back(std::move(p));
 }
@@ -462,9 +515,26 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			rel_path = Common::RemoveFirst(rel_path, 1);
 		}
 
-		const auto native_rel_path = Common::PathFromUtf8(rel_path);
+		const auto         native_rel_path = Common::PathFromUtf8(rel_path);
+		const UpdateEntry* updated_dir     = nullptr;
+		if (p.update != nullptr) {
+			if (const auto found = p.update->find(UpdateKey(native_rel_path));
+			    found != p.update->end()) {
+				if (found->second.is_file) [[likely]] {
+					return found->second.path;
+				}
+				updated_dir = &found->second;
+			}
+		}
+		// A directory in both is the main folder's, so changes to it stay out of the update.
+		const auto main_or_update = [updated_dir](std::filesystem::path path) {
+			if (updated_dir != nullptr && !Common::File::IsDirectoryExisting(path)) {
+				return updated_dir->path;
+			}
+			return path;
+		};
 		if (Common::IsArchivePath(p.dir)) {
-			return p.dir / native_rel_path;
+			return main_or_update(p.dir / native_rel_path);
 		}
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -472,14 +542,47 @@ std::filesystem::path MountPoints::ResolvePath(std::string_view mounted_name, bo
 			::printf("FileSystem: Windows-incompatible guest filename: %.*s\n",
 			         static_cast<int>(mounted_name.size()), mounted_name.data());
 		}
-		return p.dir / native_rel_path;
+		return main_or_update(p.dir / native_rel_path);
 #else
-		return ResolvePathIgnoringCase(p.dir / native_rel_path);
+		return main_or_update(ResolvePathIgnoringCase(p.dir / native_rel_path));
 #endif
 	}
 
 	// Unmounted guest paths must not fall through to the host filesystem.
 	return {};
+}
+
+std::vector<Common::File::DirEntry>
+MountPoints::GetDirEntries(const std::filesystem::path& real_dir) {
+	auto entries = Common::File::GetDirEntries(real_dir);
+
+	Common::LockGuard lock(m_mutex);
+	for (const auto& p: m_mount_pairs) {
+		if (p.update == nullptr) {
+			continue;
+		}
+		const auto relative =
+		    real_dir.lexically_normal().lexically_relative(p.dir.lexically_normal());
+		if (relative.empty()) { // On another drive.
+			continue;
+		}
+		auto       prefix = UpdateKey(relative);
+		const auto update = p.update->find(prefix);
+		if (update == p.update->end() || update->second.is_file) {
+			continue;
+		}
+		if (!prefix.empty()) {
+			prefix += '/';
+		}
+		std::erase_if(entries, [&](const Common::File::DirEntry& entry) {
+			return entry.name == "." || entry.name == ".." ||
+			       p.update->contains(prefix + Common::ToLower(entry.name));
+		});
+		const auto updated = Common::File::GetDirEntries(update->second.path);
+		entries.insert(entries.begin(), updated.begin(), updated.end());
+		break;
+	}
+	return entries;
 }
 
 void Initialize() {
@@ -502,9 +605,10 @@ void Shutdown() {
 	g_mount_points = nullptr;
 }
 
-void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only) {
+void Mount(const std::filesystem::path& folder, const std::string& point, bool read_only,
+           const std::filesystem::path& update) {
 
-	g_mount_points->Mount(folder, point, read_only);
+	g_mount_points->Mount(folder, point, read_only, update);
 }
 
 void Umount(const std::string& folder_or_point) {
@@ -635,7 +739,7 @@ int KYTY_SYSV_ABI KernelOpen(const char* path, int flags, uint16_t mode) {
 
 		EXIT_NOT_IMPLEMENTED(rw_mode != Common::File::Mode::Read);
 
-		const auto entries = Common::File::GetDirEntries(file->real_name);
+		const auto entries = g_mount_points->GetDirEntries(file->real_name);
 		file->dirents      = PackDirents(entries);
 		file->dents_offset = 0;
 		file->directory    = true;
@@ -1277,7 +1381,7 @@ int StatHostPath(const std::filesystem::path& real_file_name, FileStat* sb) {
 	FileStat stat {};
 	stat.st_mode = 0000777u | (is_dir ? 0040000u : 0100000u);
 	const uint64_t size =
-	    is_dir ? PackDirents(Common::File::GetDirEntries(real_file_name)).size() : info->size;
+	    is_dir ? PackDirents(g_mount_points->GetDirEntries(real_file_name)).size() : info->size;
 	SetStatSize(&stat, size, is_dir);
 	SetStatTimes(&stat, is_dir ? std::nullopt : Common::File::GetTimes(real_file_name));
 	*sb = stat;

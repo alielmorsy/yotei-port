@@ -103,7 +103,7 @@ TEST_F(ConfigFile, FullExample) {
 	AddFile("game_patch.json", "{}");
 	ASSERT_EQ(LaunchWith(R"({
   "version": 1,
-  "game": { "folder": "game", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
+  "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
   "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
@@ -262,6 +262,41 @@ TEST_F(ConfigFile, StartsWithoutArguments) {
 	EXPECT_TRUE(Printed("eboot.bin") && Printed("game.folder"));
 	EXPECT_EQ(Launch({"--config", "gone.json"}), 1);
 	EXPECT_TRUE(Printed("gone.json: cannot be read"));
+}
+
+TEST_F(ConfigFile, UpdateFolder) {
+	AddFile("there/update/readme.txt");
+	AddFile("there/game/eboot.bin");
+	AddFile("there/settings.json", R"({ "game": { "updateFolder": "update" } })");
+	const std::vector<std::string> args {"--config", "there/settings.json"};
+	const auto                     there = std::filesystem::absolute("there");
+	ASSERT_EQ(Launch(args), 0);
+	ASSERT_TRUE(g_run.has_value());
+	EXPECT_EQ(g_run->update_dir, there / "update");
+
+	// Only the update has eboot.bin: for the default folder, a given one, and in any order.
+	std::filesystem::remove("there/game/eboot.bin");
+	EXPECT_EQ(Launch(args), 1) << "no eboot.bin at all";
+	EXPECT_FALSE(g_run.has_value());
+	AddFile("there/update/eboot.bin");
+	ASSERT_EQ(Launch(args), 0);
+	ASSERT_TRUE(g_run.has_value());
+	EXPECT_EQ(g_run->app0_dir, there / "game");
+	EXPECT_EQ(g_run->elf, "/app0/eboot.bin");
+	EXPECT_EQ(Launch({"--config", "there/settings.json", "--game", "there/game"}), 0);
+	EXPECT_EQ(Launch({"--game", "there/game", "--update-dir", "there/update"}), 0);
+	EXPECT_EQ(Launch({"--game", "there/game"}), 1);
+	EXPECT_TRUE(Printed("does not contain eboot.bin"));
+
+	EXPECT_EQ(LaunchWith(R"({ "game": { "updateFolder": "gone" } })"), 1);
+	EXPECT_TRUE(Printed("existing folder: gone") && Printed("game.updateFolder"));
+	ASSERT_EQ(Launch({"--update-dir", "there/update"}), 0) << "the command line's wins";
+	ASSERT_TRUE(g_run.has_value());
+	EXPECT_EQ(g_run->update_dir, "there/update");
+	EXPECT_EQ(Launch({"--update-dir", "gone"}), 1);
+	EXPECT_TRUE(Printed("--update-dir must point to an existing folder: gone"));
+	EXPECT_EQ(Launch({"--update-dir", "there/update", "--update-dir", "there/update"}), 1);
+	EXPECT_TRUE(Printed("only be specified once"));
 }
 
 TEST_F(ConfigFile, UnknownKeysWarn) {

@@ -15,6 +15,12 @@
             <Button Content="Choose" Tag="gameDir" Click="OnChoose" AutomationProperties.Name="Choose the game"/>
           </StackPanel>
         </ui:Row>
+        <ui:Row x:Name="UpdateDir" Title="Game update" Help="{Binding UpdatePlace}" Warn="{Binding UpdateMissing}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Content="None" Tag="updateDir" IsVisible="{Binding S.UpdateDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Play without the update"/>
+            <Button Content="Choose" Tag="updateDir" Click="OnChoose" AutomationProperties.Name="Choose the folder of the update"/>
+          </StackPanel>
+        </ui:Row>
         <ui:Row x:Name="DlssDir" Title="DLSS" Help="{Binding DlssPlace}" Warn="{Binding DlssMissing}">
           <StackPanel Orientation="Horizontal" Spacing="8">
             <Button Content="Automatic" Tag="dlssDir" IsVisible="{Binding S.DlssDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Find the DLSS file automatically"/>

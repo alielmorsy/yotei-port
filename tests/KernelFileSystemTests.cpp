@@ -1669,6 +1669,121 @@ void CheckUnicodePaths(const std::filesystem::path &root) {
   FileSystem::Umount("/app0");
 }
 
+// The names in a guest directory. Its stat sizes must agree with the listing.
+std::multiset<std::string> ListGuestDirectory(const char *path) {
+  const int fd = FileSystem::KernelOpen(path, 0x00020000, 0);
+  Check(fd >= 3, "open a directory of an updated folder");
+  FileSystem::FileStat path_stat{}, descriptor_stat{};
+  Check(FileSystem::KernelStat(path, &path_stat) == OK &&
+            FileSystem::KernelFstat(fd, &descriptor_stat) == OK &&
+            (path_stat.st_mode & 0170000u) == 0040000u &&
+            path_stat.st_size == descriptor_stat.st_size,
+        "path and descriptor stat of an updated directory agree");
+  std::vector<char> data(0x10000);
+  const int size = FileSystem::KernelGetdents(fd, data.data(), static_cast<int>(data.size()));
+  Check(size == path_stat.st_size && FileSystem::KernelClose(fd) == OK,
+        "the listing of an updated directory has its stat size");
+  std::multiset<std::string> names;
+  for (int offset = 0; offset < size;) {
+    uint16_t length = 0;
+    std::memcpy(&length, data.data() + offset + 4, sizeof(length));
+    Check(length >= 9 && length <= size - offset, "an updated directory's record fits");
+    const std::string name(data.data() + offset + 8, static_cast<uint8_t>(data[offset + 7]));
+    if (name != "." && name != "..") {
+      names.insert(name);
+    }
+    offset += length;
+  }
+  return names;
+}
+
+void CheckUpdateFolder(const std::filesystem::path &root) {
+  using Names = std::multiset<std::string>;
+  const auto game = root / "updated-game";
+  const auto update = root / "updated-game-update";
+  const auto write = [](const std::filesystem::path &path, std::string_view text) {
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary) << text;
+  };
+  const auto read = [](const char *path) {
+    const int fd = FileSystem::KernelOpen(path, 0, 0);
+    if (fd < 3) {
+      return std::string("missing");
+    }
+    std::array<char, 64> data{};
+    const auto size = FileSystem::KernelRead(fd, data.data(), data.size());
+    Check(size >= 0 && FileSystem::KernelClose(fd) == OK, "read a file of an updated folder");
+    return std::string(data.data(), static_cast<size_t>(size));
+  };
+  write(game / "eboot.bin", "old eboot");
+  write(game / "data" / "both.bin", "old");
+  write(game / "data" / "main.bin", "main");
+  write(game / "plain" / "main.bin", "plain");
+  write(update / "eboot.bin", "new eboot");
+  write(update / "Data" / "BOTH.bin", "new both");
+  write(update / "Data" / "update.bin", "update");
+  write(update / "extra" / "deep" / "only.bin", "only");
+  FileSystem::Mount(game, "/app0", true, update);
+  FileSystem::Mount(game, "/hostapp", false, update);
+
+  Check(FileSystem::GetRealFilename("/app0/eboot.bin") == update / "eboot.bin" &&
+            read("/app0/eboot.bin") == "new eboot" && read("/hostapp/eboot.bin") == "new eboot",
+        "eboot.bin comes from the update folder");
+  Check(read("/app0/data/both.bin") == "new both" && read("/app0/DATA/Both.BIN") == "new both" &&
+            read("/app0//data/../data/./both.bin") == "new both",
+        "a file in both folders is the update's, whatever the case");
+  Check(read("/app0/data/main.bin") == "main" && read("/app0/plain/main.bin") == "plain" &&
+            FileSystem::GetRealFilename("/app0/data/main.bin") == game / "data" / "main.bin",
+        "a file only in the main folder is the main folder's");
+  Check(read("/app0/data/update.bin") == "update" &&
+            read("/app0/extra/deep/only.bin") == "only" && read("/app0/data/none.bin") == "missing",
+        "a file only in the update folder is found");
+  FileSystem::FileStat stat{};
+  Check(FileSystem::KernelStat("/app0/data/both.bin", &stat) == OK && stat.st_size == 8 &&
+            FileSystem::KernelCheckReachability("/app0/extra") == OK,
+        "stat and reachability see the update folder");
+
+  Check(ListGuestDirectory("/app0/data") == Names{"BOTH.bin", "main.bin", "update.bin"} &&
+            ListGuestDirectory("/app0/DATA/") == Names{"BOTH.bin", "main.bin", "update.bin"},
+        "a directory in both folders lists each name once");
+  Check(ListGuestDirectory("/app0") == Names{"Data", "eboot.bin", "extra", "plain"} &&
+            ListGuestDirectory("/app0/extra") == Names{"deep"} &&
+            ListGuestDirectory("/app0/plain") == Names{"main.bin"},
+        "the root and directories in one folder list what is there");
+
+  Check(FileSystem::KernelOpen("/app0/eboot.bin", 1, 0) ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+            FileSystem::KernelUnlink("/app0/data/update.bin") ==
+                Libs::LibKernel::KERNEL_ERROR_EROFS &&
+            FileSystem::KernelRmdir("/app0/extra") == Libs::LibKernel::KERNEL_ERROR_EROFS,
+        "/app0 stays read-only with an update folder");
+  const int created = FileSystem::KernelOpen("/hostapp/extra/new.bin", 0x0601, 0666);
+  Check(created >= 3 && FileSystem::KernelClose(created) == OK &&
+            std::filesystem::exists(game / "extra" / "new.bin") &&
+            !std::filesystem::exists(update / "extra" / "new.bin") &&
+            ListGuestDirectory("/app0/extra") == Names{"deep", "new.bin"},
+        "a new file goes to the main folder, also into a directory of the update");
+
+  FileSystem::Umount("/hostapp");
+  FileSystem::Umount("/app0");
+  Check(FileSystem::GetRealFilename("/app0/eboot.bin").empty(), "unmount an updated folder");
+  FileSystem::Mount(game, "/app0", true);
+  Check(read("/app0/eboot.bin") == "old eboot" && read("/app0/data/update.bin") == "missing" &&
+            ListGuestDirectory("/app0/data") == Names{"both.bin", "main.bin"},
+        "a mount without an update folder keeps nothing of the last one");
+  FileSystem::Umount("/app0");
+
+  std::filesystem::remove(game / "eboot.bin");
+  FileSystem::Mount(game, "/app0", true, update);
+  Check(read("/app0/eboot.bin") == "new eboot", "the main folder may lack eboot.bin");
+  FileSystem::Umount("/app0");
+  std::filesystem::remove(update / "eboot.bin");
+  write(game / "eboot.bin", "old eboot");
+  FileSystem::Mount(game, "/app0", true, update);
+  Check(read("/app0/eboot.bin") == "old eboot", "the update folder may lack eboot.bin");
+  FileSystem::Umount("/app0");
+}
+
 void CheckUnicodeLogPath(const std::filesystem::path &root) {
   Config::ConfigOptions options;
   options.printf_direction = Config::LogDirection::File;
@@ -3342,6 +3457,7 @@ int main(int argc, char** argv) {
   CheckUnmappedPaths(temporary.Path());
   CheckArchiveMount(temporary.Path());
   CheckReadOnlyAppFolder(temporary.Path());
+  CheckUpdateFolder(temporary.Path());
   CheckUnicodePaths(temporary.Path());
   CheckUnicodeLogPath(temporary.Path());
   CheckDirectoryStream(temporary.Path());

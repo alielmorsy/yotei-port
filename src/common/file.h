@@ -88,6 +88,10 @@ public:
 
 	static bool IsDirectoryExisting(const std::filesystem::path& path);
 	static bool IsFileExisting(const std::filesystem::path& name);
+	// The file called name in the update folder if there is one, else its path in folder.
+	static std::filesystem::path PreferUpdate(const std::filesystem::path& update,
+	                                          const std::filesystem::path& folder,
+	                                          const std::filesystem::path& name);
 	static bool CreateDirectory(const std::filesystem::path& path);
 	static bool CreateDirectories(const std::filesystem::path& path);
 	static bool DeleteFile(const std::filesystem::path& name);

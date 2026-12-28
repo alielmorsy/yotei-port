@@ -4,12 +4,22 @@ using Avalonia.Platform.Storage;
 
 namespace Yotei;
 
-/// Asks for one of the three folders by letting the player point at the file that must be in it.
+/// Asks for a folder. Where one file must be in it, the player points at that.
 static class Folders
 {
-    /// key: gameDir, dlssDir or fsrDir
+    /// key: gameDir, updateDir, dlssDir or fsrDir
     public static async Task Choose(Visual from, Model m, string key)
     {
+        var storage = TopLevel.GetTopLevel(from)!.StorageProvider;
+        if (key == "updateDir")
+        {
+            var chosen = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "Choose the folder with the files of the update" });
+            if (chosen.Count == 0 || chosen[0].TryGetLocalPath() is not { } update) return;
+            m.S.UpdateDir = Emulator.Short(update);
+            await m.Look();
+            if (m.UpdateMissing is { } fault) m.Toast(fault);
+            return;
+        }
         var (title, name, pattern, missing) = key switch
         {
             "gameDir" => ("Choose eboot.bin in the folder of your game", "Game", "eboot.bin", "No eboot.bin of Ghost of Yōtei in that folder."),
@@ -17,7 +27,6 @@ static class Folders
             _ => ("Choose amd_fidelityfx_loader_vk.dll", "FidelityFX", "amd_fidelityfx_loader_vk.dll", "No FidelityFX files in that folder."),
         };
         var start = key switch { "gameDir" => m.Info.GameDir, "dlssDir" => m.Info.DlssDir, _ => m.Info.FsrDir };
-        var storage = TopLevel.GetTopLevel(from)!.StorageProvider;
         var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
         {
             Title = title, FileTypeFilter = [new FilePickerFileType(name) { Patterns = [pattern] }],

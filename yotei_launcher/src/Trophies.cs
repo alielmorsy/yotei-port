@@ -74,10 +74,10 @@ namespace Yotei
         static JsonNode? Parse(byte[]? data) => data == null ? null : JsonNode.Parse(Encoding.UTF8.GetString(data).TrimStart('\uFEFF'));
         static string Str(JsonNode? from, string key) => from?[key]?.ToString() ?? "";
 
-        public Trophy[] Load(string gameDir, string emulatorDir, int language)
+        /// path: trophy00.ucp of the game.
+        public Trophy[] Load(string path, string emulatorDir, int language)
         {
-            var path = Path.Combine(gameDir, "sce_sys", "trophy2", "trophy00.ucp");
-            if (gameDir == "" || !File.Exists(path)) return [];
+            if (!File.Exists(path)) return [];
             Open(path);
             var conf = Parse(Entry("tropconf.json")) ?? throw new InvalidDataException("The trophy file has no list.");
             Locales.TryGetValue(language, out var locale);

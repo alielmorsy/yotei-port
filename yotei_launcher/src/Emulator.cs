@@ -21,7 +21,13 @@ namespace Yotei
     public sealed class Info
     {
         public Exe[] Exes = [];
-        public string GameDir = "", DlssDir = "", FsrDir = "", GameVersion = "";
+        public string GameDir = "", UpdateDir = "", DlssDir = "", FsrDir = "", GameVersion = "";
+        /// Where the game reads this file: from the update if it has it.
+        public string GameFile(params string[] path)
+        {
+            var updated = Path.Combine([UpdateDir, .. path]);
+            return UpdateDir != "" && File.Exists(updated) ? updated : Path.Combine([GameDir, .. path]);
+        }
         /// The version to write the patch for. Not read yet counts as the usual one.
         public string PatchVersion => GameVersion == "" ? Logic.GameVersion : GameVersion;
         public string AskedGame = ""; // the setting that GameDir was looked up for
@@ -153,13 +159,16 @@ namespace Yotei
         }
 
         /// The folder itself or one in it, whichever holds the game. "" when none does.
-        static string FindGame(string folder, out string version)
+        static string FindGame(string folder, string update, out string version)
         {
             version = "";
             string[] inside = [];
             try { if (Directory.Exists(folder)) inside = Directory.GetDirectories(folder); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-            foreach (var d in inside.Order().Prepend(folder)) if (File.Exists(Path.Combine(d, "eboot.bin")) && ReadGame(d, out version)) return d;
+            // The update may lie next to the game, and is not the game. It may also bring the only eboot.bin.
+            var updated = update != "" && File.Exists(Path.Combine(update, "eboot.bin"));
+            foreach (var d in inside.Order().Prepend(folder))
+                if (!(update != "" && Path.GetFullPath(d).Equals(update, StringComparison.OrdinalIgnoreCase)) && (updated || File.Exists(Path.Combine(d, "eboot.bin"))) && ReadGame(d, out version)) return d;
             version = "";
             return "";
         }
@@ -171,12 +180,17 @@ namespace Yotei
             var info = new Info { AskedGame = s.GameDir };
             info.Exes = Exes().Select((x, i) => x.Exe.Version == "" && (i == 0 || x.Exe.Name == s.EmulatorExe) && KnowsMouseLook(x.File) ? x.Exe with { MouseLook = true } : x.Exe).ToArray();
 
+            var update = Path.TrimEndingDirectorySeparator(Full(s.UpdateDir));
+            // One without param.json is taken as it is.
+            var updateVersion = "";
+            if (Directory.Exists(update) && (ReadGame(update, out updateVersion) || !File.Exists(Path.Combine(update, "sce_sys", "param.json")))) info.UpdateDir = update;
             var chosen = Full(s.GameDir);
-            if (chosen != "") info.GameDir = FindGame(chosen, out info.GameVersion);
+            if (chosen != "") info.GameDir = FindGame(chosen, info.UpdateDir, out info.GameVersion);
             // A renamed folder inside game/ is found again.
-            if (info.GameDir == "" && (chosen + "\\").StartsWith(chosen == "" ? "" : GameFolder + "\\", StringComparison.OrdinalIgnoreCase)) info.GameDir = FindGame(GameFolder, out info.GameVersion);
+            if (info.GameDir == "" && (chosen + "\\").StartsWith(chosen == "" ? "" : GameFolder + "\\", StringComparison.OrdinalIgnoreCase)) info.GameDir = FindGame(GameFolder, info.UpdateDir, out info.GameVersion);
             info.GameOk = info.GameDir != "";
-            var art = Path.Combine(info.GameDir, "sce_sys", "pic0.png");
+            if (info.GameOk && info.UpdateDir != "" && updateVersion != "") info.GameVersion = updateVersion;
+            var art = info.GameFile("sce_sys", "pic0.png");
             if (info.GameOk && File.Exists(art)) info.Art = art;
 
             // A chosen folder is the only place, as for the emulator.

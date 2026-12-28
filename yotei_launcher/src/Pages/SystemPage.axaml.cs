@@ -105,7 +105,7 @@ public partial class SystemPage : Page
     async void OnChoose(object? sender, RoutedEventArgs e) { var m = M; await m.Try(() => Folders.Choose(this, m, (string)((Button)sender!).Tag!)); }
     void OnAutomatic(object? sender, RoutedEventArgs e)
     {
-        switch ((string)((Button)sender!).Tag!) { case "gameDir": M.S.GameDir = ""; break; case "dlssDir": M.S.DlssDir = ""; break; default: M.S.FsrDir = ""; break; }
+        switch ((string)((Button)sender!).Tag!) { case "gameDir": M.S.GameDir = ""; break; case "updateDir": M.S.UpdateDir = ""; break; case "dlssDir": M.S.DlssDir = ""; break; default: M.S.FsrDir = ""; break; }
         _ = M.Try(M.Look);
     }
     async void OnFolder(object? sender, RoutedEventArgs e) => await M.Try(() => { M.Emulator.OpenFolder("emulator"); return Task.CompletedTask; });
@@ -137,6 +137,9 @@ public sealed partial class Model
     public string VersionHelp => $"Saves and prepared effects are the same for all. This launcher is {Emulator.LauncherVersion}.";
     public string GamePlace => Info.GameOk ? Info.GameDir : S.GameDir != "" ? Emulator.Full(S.GameDir) : "Belongs into " + Emulator.GameFolder;
     public string? GameMissing => Info.GameOk ? null : NotFound;
+    public string UpdatePlace => S.UpdateDir == "" ? "A folder with the files of an update, laid out like the game. They are read in place of the game's own, eboot.bin too. The game stays as it is. Needs an emulator newer than 0.4.0."
+        : Emulator.Full(S.UpdateDir) + (Info.UpdateDir != "" && Info.GameVersion != "" ? $"\nThe game is version {Info.GameVersion} with it." : "");
+    public string? UpdateMissing => S.UpdateDir == "" || Info.UpdateDir != "" ? null : Directory.Exists(Emulator.Full(S.UpdateDir)) ? "This is for another game." : NotFound;
     public string DlssPlace => Place("NVIDIA's DLSS files", "dlss", S.DlssDir, Info.DlssDir);
     public string? DlssMissing => HasDlss ? null : NotFound;
     public string FsrPlace => Place("AMD's FidelityFX files", "fsr", S.FsrDir, Info.FsrDir);

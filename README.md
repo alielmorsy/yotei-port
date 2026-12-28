@@ -80,6 +80,7 @@ Everything stays in that one folder:
 |---|---|
 | `--config <file>` | Another settings file than `config.json` |
 | `--game <folder>` | The game's folder |
+| `--update-dir <folder>` | Folder with the files of an update, also `eboot.bin`. They are used in place of the game's. |
 | `--game-patch <file>` | One of the files in [game_patches](game_patches/README.md). Can be given several times. |
 | `--fsr3-to-dlss` | Runs DLSS in place of the game's FSR 3 |
 | `--dlss-preset <A-O>` | DLSS preset, the model's own by default |

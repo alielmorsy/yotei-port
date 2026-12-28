@@ -182,7 +182,7 @@ public sealed partial class Model : INotifyPropertyChanged
     public bool Generates => S.FrameGen && HasFsr;
     public Pixels OutputSize { get { var o = Logic.OutputOf(S); return new(o.W, o.H); } }
     public Pixels RenderSize => Logic.RenderSize(S);
-    public LaunchFacts Facts => new(Info.GameDir, Emulator.PatchFile, Info.DlssDir, Info.FsrDir, Pad != null, Exe?.MouseLook == true);
+    public LaunchFacts Facts => new(Info.GameDir, Emulator.Full(S.UpdateDir), Emulator.PatchFile, Info.DlssDir, Info.FsrDir, Pad != null, Exe?.MouseLook == true);
 
     // ---- what the pages do ----
     public void Go(string page, string? row = null) => Went?.Invoke(page, row);

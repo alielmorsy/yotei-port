@@ -19,7 +19,7 @@ public sealed class Settings : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
-    string emulatorExe = "", gameDir = "", dlssDir = "", fsrDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "",
+    string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "",
         detail = "full", presentMode = "Mailbox", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
@@ -32,8 +32,10 @@ public sealed class Settings : INotifyPropertyChanged
     public int Version { get; set; } = 1;
     /// One of Info.Exes by name, or "" for the newest.
     public string EmulatorExe { get => emulatorExe; set => Set(ref emulatorExe, value ?? ""); }
-    /// This and the next two: "" is automatic. A relative path counts from Emulator.Root.
+    /// This, DlssDir and FsrDir: "" is automatic. A relative path counts from Emulator.Root.
     public string GameDir { get => gameDir; set => Set(ref gameDir, value); }
+    /// A folder whose files are read in place of the game's. "" is none.
+    public string UpdateDir { get => updateDir; set => Set(ref updateDir, value); }
     public string DlssDir { get => dlssDir; set => Set(ref dlssDir, value); }
     public string FsrDir { get => fsrDir; set => Set(ref fsrDir, value); }
     public string Output { get => output; set => Set(ref output, value ?? output); }

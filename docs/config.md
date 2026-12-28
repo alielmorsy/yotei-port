@@ -26,7 +26,7 @@ These are the launcher's settings, not the built-in defaults.
 ```json
 {
   "version": 1,
-  "game": { "folder": "game", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
+  "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
   "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
@@ -57,7 +57,8 @@ These are the launcher's settings, not the built-in defaults.
 
 | Setting | Meaning |
 | --- | --- |
-| `game.folder` | Game folder, ELF or ZArchive. Not set: the folder `game`, if it holds `eboot.bin`. |
+| `game.folder` | Game folder, ELF or ZArchive. Not set: the folder `game`, if it or the update folder holds `eboot.bin`. |
+| `game.updateFolder` | Folder with the files of an update, laid out like the game folder, also `eboot.bin` and `sce_sys/param.json`. A file there is used in place of the game folder's; all others come from the game folder. It must exist, and is looked through once at the start. Also `--update-dir <folder>`. |
 | `game.patch` | Patch file. It must exist. |
 | `game.skipIntro` | Skips the emulator's splash screen and the game's logos and notices. |
 | `display.presentMode` | `Fifo`, `Mailbox` or `Immediate`. |
