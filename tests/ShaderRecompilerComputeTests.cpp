@@ -63212,6 +63212,105 @@ void CheckTessellationReflectionAndLowering() {
 
 #include "WholeHullTests.inc"
 
+// An LS and HS in one program, of which the HS goes on with registers of the LS.
+void CheckWholeHullRegisters() {
+  using namespace ShaderRecompiler;
+  constexpr const char *name = "WholeHullLsRegisters";
+  constexpr u32 points = 4, stride = 16;
+  // Lanes below the number of LS threads (byte 0 of s3) or of HS threads (byte 1).
+  const auto append_part = [](std::vector<u32> *code, u32 count_byte) {
+    code->push_back(EncodeSop1(0x04, 126, 193u));
+    code->push_back(EncodeVopc(0xd1, 249u, 3));
+    code->push_back(EncodeVopcSdwa(0, 0, 0, 6, count_byte, 0, 0, 0, 0, 0, 0, 0, 1));
+  };
+  const auto append_local = [](std::vector<u32> *code, u32 address) {
+    for (u32 i = 0; i < 5; i++) {
+      code->push_back(EncodeVop2(0x1a, 6 + i, InlineU32(1 + i), i % 2 == 0 ? 2 : 5));
+    }
+    code->push_back(EncodeVop2(0x1a, address, InlineU32(4), 3));
+    code->push_back(EncodeDs0(0xdf)); // ds_write_b128 v[6:9]; v10 is not stored.
+    code->push_back(EncodeDs1(0, 6, address));
+  };
+  const auto append_control = [](std::vector<u32> *code, u32 data) {
+    AppendVop3(code, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+    code->push_back(EncodeVop2(0x1a, 17, InlineU32(4), 16));
+    // Its unused data field is v0, and three registers from there would reach v2 of the LS.
+    code->push_back(EncodeDs0(0xfe)); // ds_read_b96
+    code->push_back(EncodeDs1(20, 0, 17));
+    code->push_back(EncodeMubuf0(0x1f));
+    code->push_back(EncodeMubuf1(20, 2, 17, 2));
+    code->push_back(EncodeMubuf0(0x1c, 12));
+    code->push_back(EncodeMubuf1(data, 2, 17, 2));
+    AppendEnd(code);
+  };
+  const auto whole = [&](u32 data) {
+    std::vector<u32> code;
+    code.push_back(EncodeSop1(0x04, 126, 193u));
+    AppendVop3(&code, 0x365, 0, 193u, InlineU32(0));
+    AppendVop3(&code, 0x366, 0, 193u, Vgpr(0));
+    append_part(&code, 0);
+    append_local(&code, 3);
+    append_part(&code, 1);
+    append_control(&code, data);
+    return code;
+  };
+  const auto tess_info = [&](u32 outputs) {
+    return ShaderTessellationInputInfo{.input_control_points = points,
+                                       .output_control_points = outputs,
+                                       .domain = 2,
+                                       .partitioning = 2,
+                                       .output_topology = 3};
+  };
+  const auto refused = [&](const std::vector<u32> &code, u32 outputs) {
+    auto tess = tess_info(outputs);
+    return Common::FailedCheck([&] { AnalyzeTessellationPrograms(code, code, tess); }).has_value();
+  };
+  auto tess = tess_info(points);
+  const auto stored = whole(9);
+  AnalyzeTessellationPrograms(stored, stored, tess);
+  Require(name, "interface", tess.ls_stride == stride && tess.hs_stride == stride,
+          "both parts of the program must reflect their strides");
+
+  // The same as halves, whose HS loads v9 itself.
+  std::vector<u32> local, control;
+  append_local(&local, 21);
+  local.push_back(EncodeSop1(0x20, 0, 6));
+  local.push_back(0xffffffffu);
+  AppendVop3(&control, 0x148, 16, Vgpr(1), InlineU32(8), InlineU32(5));
+  control.push_back(EncodeVop2(0x1a, 17, InlineU32(4), 16));
+  control.push_back(EncodeDs0(0x36, 12)); // ds_read_b32
+  control.push_back(EncodeDs1(9, 0, 17));
+  append_control(&control, 9);
+  const auto inputs = [](const std::string &assembly) {
+    u32 count = 0;
+    for (size_t at = 0; (at = assembly.find("OpAccessChain %_ptr_Input", at)) != std::string::npos; at++) count++;
+    return count;
+  };
+  const auto ls = CompileTessellationStage(name, stored, ShaderType::Local, tess);
+  const auto hs = CompileTessellationStage(name, stored, ShaderType::TessellationControl, tess);
+  const auto half_ls = CompileTessellationStage(name, local, ShaderType::Local, tess);
+  const auto half_hs = CompileTessellationStage(name, control, ShaderType::TessellationControl, tess);
+  using Attribute = IR::TessellationAttribute;
+  Require(name, "stores of the LS",
+          ls.assembly.find("VertexIndex") != std::string::npos &&
+              ls.addresses.count(Attribute::ControlOutput) == 0 &&
+              half_ls.addresses.count(Attribute::ControlOutput) == 0,
+          "the LS part must end before the HS");
+  Require(name, "register from the control point",
+          hs.assembly.find("InvocationId") != std::string::npos &&
+              hs.assembly.find("VertexIndex") == std::string::npos &&
+              inputs(hs.assembly) == inputs(half_hs.assembly) && inputs(hs.assembly) != 0,
+          "the HS must load the register that the LS stored for its control point");
+
+  Require(name, "register that was not stored", refused(whole(10), points),
+          "a register that only the LS had must refuse the program");
+  Require(name, "other number of control points", refused(whole(9), 3),
+          "lanes only keep their registers with as many control points out as in");
+  Require(name, "unused data field of a load", !refused(whole(20), 3),
+          "a load from LDS does not read its data field");
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckTessellationPrograms() {
   CheckTessellationProgram("TessellationShiftedStride", 124, 128);
   CheckTessellationProgram("TessellationMultipliedStride", 108, 112);
@@ -63223,6 +63322,7 @@ void CheckTessellationPrograms() {
   CheckTessellationSingleControlPoint();
   CheckTessellationReflectionAndLowering();
   CheckWholeHullPrograms();
+  CheckWholeHullRegisters();
 }
 
 void CheckEmbeddedFetchVertexOffset() {

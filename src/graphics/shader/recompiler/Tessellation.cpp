@@ -377,8 +377,9 @@ void AnalyzeTessellationPrograms(std::span<const uint32_t> local, std::span<cons
                                  ShaderTessellationInputInfo& info, uint32_t wave_size) {
 	Decoder::Program local_program, control_program;
 	if (IsWholeHullProgram(local, ShaderType::Local)) {
-		local_program   = DecodeHullPart(local, ShaderType::Local, wave_size);
-		control_program = DecodeHullPart(control, ShaderType::TessellationControl, wave_size);
+		const bool same = info.input_control_points == info.output_control_points;
+		local_program   = DecodeHullPart(local, ShaderType::Local, wave_size, same);
+		control_program = DecodeHullPart(control, ShaderType::TessellationControl, wave_size, same);
 	} else {
 		local_program = Decoder::DecodeFrontProgram(local);
 		Decoder::DecodeProgram(control, control_program);

@@ -491,7 +491,9 @@ ShaderSource PrepareShaderSource(std::span<const uint32_t> code, const CompileOp
 	if (!options.back_code.empty()) {
 		source.decoded = DecodeFusedProgram(code, options.back_code, source.code);
 	} else if (IsWholeHullProgram(code, options.stage)) {
-		source.decoded = DecodeHullPart(code, options.stage, options.wave_size);
+		const auto& tess = options.input_info.vertex->tess;
+		source.decoded   = DecodeHullPart(code, options.stage, options.wave_size,
+		                                  tess.input_control_points == tess.output_control_points);
 	} else if (options.stage == ShaderType::Local) {
 		source.decoded = Decoder::DecodeFrontProgram(code);
 		auto& handoff = source.decoded.instructions.back();

@@ -37,7 +37,18 @@ struct State {
 	bool                         hs = false; // Past the border.
 };
 
-enum class Edit : uint8_t { Keep, Drop, End, SaveExec, Unreached };
+enum class Edit : uint8_t { Keep, Drop, End, SaveExec, Point, Load, Unreached };
+
+// The load of what a store to LDS wrote, or 0. shortcut: not for DS_WRITE2, whose data are two registers.
+uint32_t LoadOfStore(Opcode opcode) {
+	switch (opcode) {
+		case Opcode::DS_WRITE_B32: return 0x36u;
+		case Opcode::DS_WRITE_B64: return 0x76u;
+		case Opcode::DS_WRITE_B96: return 0xfeu;
+		case Opcode::DS_WRITE_B128: return 0xffu;
+		default: return 0u;
+	}
+}
 
 bool IsSaveExec(Opcode opcode) {
 	return opcode >= Opcode::S_AND_SAVEEXEC_B32 && opcode <= Opcode::S_ANDN1_SAVEEXEC_B64;
@@ -148,8 +159,9 @@ void ForEachRead(const Instruction& inst, Fn&& fn) {
 		default: break;
 	}
 	read(inst.src0, address);
-	read(inst.src1, data);
-	read(inst.src2, data);
+	// The data fields of a DS load are decoded, but not read.
+	if (inst.family != Family::DS || inst.src_count > 1u) read(inst.src1, data);
+	if (inst.family != Family::DS || inst.src_count > 2u) read(inst.src2, data);
 	read(inst.src3, 1u);
 	if (ReadsData(inst)) read(inst.dst, std::max(inst.data_dwords, 1u));
 	switch (inst.opcode) {
@@ -190,6 +202,12 @@ void ForEachWritten(const Instruction& inst, uint32_t wave_size, Fn&& fn) {
 		}
 	}
 	if (WritesScc(inst)) fn(Scc);
+}
+
+// The registers whose values a store to LDS with one data field writes.
+template <typename Fn>
+void ForEachStored(const Instruction& inst, Fn&& fn) {
+	for (uint32_t i = 0; i < inst.data_dwords && inst.src1.reg + i < Scalars; i++) fn(inst.src1.reg + i);
 }
 
 std::optional<uint32_t> Constant(const Operand& operand) {
@@ -258,8 +276,9 @@ uint32_t HsCountBits(const Instruction& inst, const State& state) {
 // that both parts use; there EXEC stays as it was at the entry, which has all control points active.
 class HullPart {
 public:
-	HullPart(const Decoder::Program& program, bool control, uint32_t wave_size, uint32_t barrier)
-	    : m_instructions(program.instructions), m_control(control), m_wave_size(wave_size),
+	// With carry the HS part loads the registers that the LS stored in LDS, in place of the stores.
+	HullPart(const Decoder::Program& program, bool control, uint32_t wave_size, uint32_t barrier, bool carry)
+	    : m_instructions(program.instructions), m_control(control), m_carry(carry), m_wave_size(wave_size),
 	      m_barrier(barrier), m_edits(program.instructions.size()) {}
 
 	void Run() {
@@ -268,6 +287,7 @@ public:
 			m_border = false;
 			m_refusal.clear();
 			m_joins.clear();
+			bool point = m_carry;
 			m_state                                 = State {};
 			m_state->registers[Scalars + 3u].hs_count = 0xff00u; // Merged wave info.
 			for (uint32_t reg = 2; m_control && reg < 6u; reg++) m_state->registers[reg].ls = true;
@@ -276,6 +296,15 @@ public:
 				if (const auto join = m_joins.find(pc); join != m_joins.end()) Join(join->second, index);
 				if (const auto loop = m_loops.find(pc); loop != m_loops.end()) Join(loop->second, index);
 				m_edits[index] = m_state ? Step(index) : Edit::Unreached;
+				// v3 is the vertex of the LS. A free place before the first branch gets it from v1.
+				if (Decoder::IsDirectBranch(m_instructions[index].opcode)) point = false;
+				if (point && m_state && !m_state->hs &&
+				    (m_edits[index] == Edit::Drop ||
+				     m_instructions[index].opcode == Opcode::S_INST_PREFETCH)) {
+					m_edits[index]           = Edit::Point;
+					m_state->registers[3].ls = false;
+					point                    = false;
+				}
 			}
 		}
 	}
@@ -286,12 +315,20 @@ public:
 	void Apply(Decoder::Program& program) const {
 		for (uint32_t index = 0; index < program.instructions.size(); index++) {
 			auto&    inst = program.instructions[index];
-			uint32_t word = 0;
+			uint32_t word = 0, second = 0;
 			switch (m_edits[index]) {
 				case Edit::Keep: continue;
 				case Edit::Drop:
 				case Edit::Unreached: word = 0xbf800000u; break; // s_nop
 				case Edit::End: word = 0xbf810000u; break;       // s_endpgm
+				case Edit::Point: // v_bfe_u32 v3, v1, 8, 5
+					word   = 0xd5480003u;
+					second = 0x02151101u;
+					break;
+				case Edit::Load:
+					word   = 0xd8000000u | LoadOfStore(inst.opcode) << 18u | (inst.offset & 0xffffu);
+					second = inst.src1.reg << 24u | inst.src0.reg;
+					break;
 				case Edit::SaveExec: {
 					// s_mov_b32 or s_mov_b64 of EXEC to the destination.
 					uint32_t code = 0;
@@ -302,7 +339,7 @@ public:
 			}
 			const auto  pc         = inst.pc;
 			const auto  word_count = inst.word_count;
-			const std::array code {word};
+			const std::array code {word, second};
 			inst = {};
 			Decoder::DecodeInstruction(code, 0, inst);
 			inst.pc         = pc;
@@ -431,6 +468,11 @@ private:
 			Refuse(inst, "a store before the HS part");
 		}
 		if (inst.opcode == Opcode::S_BARRIER) return Edit::Drop;
+		if (m_carry && LoadOfStore(inst.opcode) != 0u && !ls_exec && inst.src0.kind == OperandKind::Vgpr &&
+		    !known[inst.src0.reg].ls) {
+			ForEachStored(inst, [&](uint32_t reg) { known[reg] = {}; });
+			return Edit::Load;
+		}
 		if (!m_control) {
 			ForEachWritten(inst, m_wave_size, [&](uint32_t reg) { known[reg].hs_count = hs_bits; });
 			return Edit::Keep;
@@ -463,6 +505,7 @@ private:
 
 	const std::vector<Instruction>& m_instructions;
 	bool                            m_control;
+	bool                            m_carry;
 	uint32_t                        m_wave_size;
 	uint32_t                        m_barrier; // The instruction that is the border, if EXEC shows none.
 	std::vector<Edit>               m_edits;
@@ -507,7 +550,8 @@ bool IsWholeHullProgram(std::span<const uint32_t> code, ShaderType stage) {
 	return false;
 }
 
-Decoder::Program DecodeHullPart(std::span<const uint32_t> code, ShaderType stage, uint32_t wave_size) {
+Decoder::Program DecodeHullPart(std::span<const uint32_t> code, ShaderType stage, uint32_t wave_size,
+                                bool same_points) {
 	Decoder::Program program;
 	Decoder::DecodeProgram(code, program);
 	const bool control = stage == ShaderType::TessellationControl;
@@ -517,11 +561,17 @@ Decoder::Program DecodeHullPart(std::span<const uint32_t> code, ShaderType stage
 		EXIT("whole hull shader: the LS part stores nothing in LDS, so it passes registers");
 	}
 	std::optional<HullPart> part;
-	part.emplace(program, control, wave_size, UINT32_MAX).Run();
+	uint32_t                barrier = UINT32_MAX;
+	part.emplace(program, control, wave_size, barrier, false).Run();
 	if (!part->HasBorder()) {
-		const auto barrier = BarrierBeforeLoads(program);
+		barrier = BarrierBeforeLoads(program);
 		if (barrier == UINT32_MAX) EXIT("whole hull shader: no border between the LS and the HS part");
-		part.emplace(program, control, wave_size, barrier).Run();
+		part.emplace(program, control, wave_size, barrier, false).Run();
+	}
+	// With as many control points out as in, a lane runs the LS and then the HS for the same control point,
+	// and the compiler may leave values in registers. Those also stored in LDS are inputs of that point.
+	if (control && same_points && !part->Refusal().empty()) {
+		part.emplace(program, control, wave_size, barrier, true).Run();
 	}
 	if (!part->HasBorder()) EXIT("whole hull shader: no path reaches the HS part");
 	if (!part->Refusal().empty()) EXIT("whole hull shader: %s", part->Refusal().c_str());
