@@ -112,6 +112,9 @@ def main():
     if not users:
         sys.exit('detail levels: no code uses them. Nothing written.')
     lamps, _ = find(image, 'lamp shadows', esc(bytes.fromhex('41bf0800000083f808440f4cf8')))
+    # The size of the block that ray tracing gets its memory from: mov eax, 19433C00h; add eax, [rbx+18h]; lea rsi, [rax+2105C00h].
+    rays, _ = find(image, 'ray tracing memory', esc(bytes.fromhex('b8003c4319034318488db0005c1002')))
+    rays += 8
 
     base = []
     if sizes != stock:
@@ -124,6 +127,8 @@ def main():
             (width, wide + w4, wide + ow),
             (height, high + h4, high + oh),
             (whole, b'\x48\xba' + size4, b'\x48\xba' + osize))))
+        # Without it the ray tracing modes stop the game with "Insufficient RTGI memory" below 4K. 128 MB more.
+        base.append(('More memory for ray tracing', writes((rays, bytes.fromhex('488db0005c1002'), bytes.fromhex('488db0005c100a')))))
     base.append((f'Lock render size at {args.render[0]}x{args.render[1]}', writes((lock, old_lock, b'\xb9' + u32(index) + b'\x90'))))
     if args.fps == 60:
         base.append(('Unlock 30 FPS flip rate in Quality mode (60 FPS)', writes(

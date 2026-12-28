@@ -51,6 +51,16 @@
       ]
     },
     {
+      "name": "More memory for ray tracing",
+      "memory": [
+        {
+          "offset": "1105B26",
+          "off": "488DB0005C1002",
+          "on": "488DB0005C100A"
+        }
+      ]
+    },
+    {
       "name": "Lock render size at 1792x1008",
       "memory": [
         {

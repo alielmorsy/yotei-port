@@ -18,6 +18,7 @@ resolution, so use one of them.
 | `v2.002-res1080-render-only.json` | For version 02.002.000: renders at 1920x1080; output is not changed (4K). |
 | `v2.002-q60-res1440-render1792x1008.json` | For version 02.002.000: like `q60-res1440-render1792x1008.json`. Not tested in the game yet. |
 | `v2.002-q60-res1440-render1792x1008-low.json` | The same with the values of `res1440-strong.json`. Not tested in the game yet. |
+| `v2.002-ray-tracing-memory.json` | For version 02.002.000: only 128 MB more memory for the ray tracing modes, against the stop with "Insufficient RTGI memory" below 4K output. For launcher 0.4.0, which does not do this itself: switch it on under System. Not tested in the game yet. |
 | `q60-res1440-render1792x1008.json` | Like `res1440-render1792x1008-quality.json`, and removes the 30 FPS cap of the Quality mode (up to 60). |
 | `q60-res1440-render2560x1440.json` | Like `res1440.json`, and removes the 30 FPS cap of the Quality mode (up to 60). |
 | `q60-res1440.json` | The same content as `q60-res1440-render2560x1440.json`. |

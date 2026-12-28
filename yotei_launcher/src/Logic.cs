@@ -31,13 +31,13 @@ public static class Logic
     /// Where a version of the game keeps what the patch changes, as game_patches/find_patch.py prints it. The words are the code in front of the
     /// changed number, or all of it. Another version: run the script on its eboot.bin and add a line.
     sealed record Places(int Table, int Output, int High, string HighCode, string WideCode, int Width, string WidthCode, int Height, string HeightCode, int Whole,
-        int Lock, string LockCode, int Late, int Early, string Flag, int Detail, int Lamps);
+        int Lock, string LockCode, int Late, int Early, string Flag, int Detail, int Lamps, int Rays = 0);
     static readonly Dictionary<string, Places> Known = new()
     {
         [GameVersion] = new(0x1A785E0, 0xD5C5D2, 0xD5CA0A, "C705DC625A04", "C70572EA2704", 0xD5E3C4, "817B24", 0xD5E3CD, "817B28", 0xD5E445,
             0xD5E33C, "8B8B48783200", 0xD5E86E, 0xD5E821, "07753200", 0x1F9BFC0, 0x1346B8C),
         [NewerVersion] = new(0x1AF8190, 0xDDE5E5, 0xDDE9C0, "C705D6395E04", "C7059C4B2B04", 0xDE020B, "BA", 0xDE021F, "81F6", 0xDE0271,
-            0xDE01EC, "8B8B10EE3200", 0xDE077B, 0xDE0723, "E7EA3200", 0x20382E0, 0x13B813C),
+            0xDE01EC, "8B8B10EE3200", 0xDE077B, 0xDE0723, "E7EA3200", 0x20382E0, 0x13B813C, 0x1105B26),
     };
     public static bool Knows(string version) => Known.ContainsKey(version);
 
@@ -147,6 +147,9 @@ public static class Logic
                 Write(at.Width, at.WidthCode + w4, at.WidthCode + w),
                 Write(at.Height, at.HeightCode + h4, at.HeightCode + h),
                 Write(at.Whole, "48BA" + w4 + h4, "48BA" + w + h));
+            // The game stops with "Insufficient RTGI memory" in its ray tracing modes when the largest size is not 4K: its one block of memory
+            // counts on what a smaller size frees there. 128 MB more. shortcut: not looked up for 1.512, add its place with an eboot.bin of it.
+            if (at.Rays != 0) Mod("More memory for ray tracing", Write(at.Rays, "488DB0005C1002", "488DB0005C100A"));
         }
         Mod($"Lock render size at {render.W}x{render.H}", Write(at.Lock, at.LockCode, "B9" + U32(index) + "90"));
         if (s.Fps == 60)
