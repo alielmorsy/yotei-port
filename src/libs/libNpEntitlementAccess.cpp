@@ -165,6 +165,9 @@ static constexpr NpEntitlementAccessAddcontEntitlementInfo NP_ENTITLEMENT_ACCESS
     {{{"85y-je"}, {}}, 3, 4},
     {{{"5d5c48"}, {}}, 3, 4},
     {{{"_mtqu6"}, {}}, 3, 4},
+    // PPSA26344 asks for the license of its base game. Without it, some copies stay on the loading
+    // screen. Found by CarRamRod-963 (KytyPS5 fork, GPL-2.0).
+    {{{"GHOST2BASEME0000"}, {}}, 3, 4},
 };
 
 static NpEntitlementAccessAddcontEntitlementInfo
