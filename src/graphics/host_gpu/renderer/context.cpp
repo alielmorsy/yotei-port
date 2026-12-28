@@ -4,6 +4,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -308,6 +309,9 @@ void CommandBuffer::BeginRendering(const RenderState& state) const {
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
 	Handle().beginRendering(rendering);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::BeginPass(state);
+	}
 	m_render_state = state;
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
@@ -322,6 +326,9 @@ void CommandBuffer::EndRendering() const {
 	}
 	Handle().endRendering();
 	m_rendering = false;
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::EndPass();
+	}
 }
 
 } // namespace Libs::Graphics

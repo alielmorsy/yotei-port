@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include <algorithm>
@@ -136,6 +137,9 @@ void MasterSemaphore::WaitFor(uint64_t tick, uint64_t compute) {
 	    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0)
 	        .count());
 	PerfDiag::RecordWait(PerfDiag::CurrentWaitReason(), dt_ns);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Waited(PerfDiag::WaitReasonName(PerfDiag::CurrentWaitReason()), dt_ns);
+	}
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	Refresh();
 }

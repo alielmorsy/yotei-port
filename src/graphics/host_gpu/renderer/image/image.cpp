@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
@@ -248,9 +249,20 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		    return barrier.oldLayout == ReadLayout() &&
 		           barrier.srcAccessMask == vk::AccessFlagBits2::eShaderRead;
 	    })) {
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::HeapLeave(serial, heap_refs.load(std::memory_order_relaxed));
+		}
 		HeapChanged();
 	}
 	state = {destination_stage, destination_access, destination_layout, by_dispatch};
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		if (!barriers.empty()) {
+			ChunkTrace::Barriers(
+			    serial, barriers.size(),
+			    barriers[0].subresourceRange.levelCount == VK_REMAINING_MIP_LEVELS ||
+			        barriers.size() == info.resources.levels * info.resources.layers);
+		}
+	}
 	return barriers;
 }
 

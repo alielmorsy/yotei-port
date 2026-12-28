@@ -15,6 +15,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -112,6 +113,9 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 			                               false) &&
 			            cache.IsWholeMeta(descriptor.Base48(), descriptor.GetSize());
 		}
+	}
+	if (clears && replaced && ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::MetaClear();
 	}
 	return clears && replaced;
 }
@@ -631,6 +635,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	using DispatchRepeats::Enter;
 	using DispatchRepeats::Part;
 	const DispatchRepeats::TimedDispatch timed(noted == nullptr); // Noted ones are from Next on.
+	const ChunkTrace::Work traced('d');
 	Enter(Part::Rest);
 	m_context.GetCommandScheduler().PopBeforeWork();
 	auto& sh_ctx = buffer.GetShaders();
@@ -687,6 +692,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		PerfDiag::GetStats().dispatches_prepared.fetch_add(1, std::memory_order_relaxed);
 		input_info = noted->compute;
 		read       = &noted->tables.vertex.read;
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::NotePrepared();
+		}
 	} else if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) {
 		return;
 	}
@@ -746,6 +754,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	const auto& program   = input_info.stage.module->info;
 	const auto& resources = *input_info.stage.resources;
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::NoteShader(input_info.stage);
+		ChunkTrace::NoteGroups(thread_group_x, thread_group_y, thread_group_z);
+	}
 	ShaderBufferResource fill {};
 	uint32_t             fill_value = 0;
 	uint64_t             fill_size  = 0;
@@ -753,6 +765,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const uint32_t           groups[] {thread_group_x, thread_group_y, thread_group_z};
 	auto&      scheduler = m_context.GetCommandScheduler();
 	const bool async     = RunsOnComputeQueue(m_context, input_info, mode);
+	if (async && ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::NoteAsync();
+	}
 	if (!async) [[likely]] {
 		(void)scheduler.Current(); // Waits if dispatches of this guest queue run on the compute queue.
 	}
@@ -786,6 +801,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		thread_group_x = input_info.workgroup_counts[0];
 		thread_group_y = input_info.workgroup_counts[1];
 		thread_group_z = input_info.workgroup_counts[2];
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::NoteGroups(thread_group_x, thread_group_y, thread_group_z);
+		}
 	}
 
 	buffer.EndRendering();
@@ -830,6 +848,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	bindings.gds_ordered = !joins;
 	CommitBindings(target, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::NoteBindings(m_context.GetTextureCache(), bindings);
+	}
 	Enter(Part::Barriers);
 	target.BeginCompute(access, storage_writes, joins);
 	Enter(Part::Commands);
@@ -1041,6 +1062,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	EXIT_IF(args_addr == 0 || (args_addr & 3u) != 0);
 	const bool counts_threads =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+	const ChunkTrace::Work traced('i');
 	m_context.GetCommandScheduler().PopBeforeWork();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};
@@ -1065,6 +1087,10 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_cpu_thread_counts.insert(cs_regs.cs_regs.data_addr);
 		ResetBindings();
 		return false;
+	}
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::NoteShader(input_info.stage);
+		ChunkTrace::NoteRange(args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
@@ -1124,6 +1150,9 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	bindings.gds_ordered = !joins;
 	CommitBindings(buffer, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::NoteBindings(m_context.GetTextureCache(), bindings);
+	}
 	const auto vk_buffer = buffer.Native();
 	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span =

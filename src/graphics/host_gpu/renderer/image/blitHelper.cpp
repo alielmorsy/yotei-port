@@ -5,6 +5,7 @@
 #include "gpu_blit_shaders/gpu_blit_depth_writes_spv.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -171,6 +172,10 @@ void BlitHelper::DrawDepth(vk::ImageView source, vk::ImageLayout source_layout, 
 	rendering.layerCount        = 1;
 	rendering.pDepthAttachment  = &depth_attachment;
 	command.beginRendering(&rendering);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::BeginPass(destination_view, true, destination_info.extent.width,
+		                      destination_info.extent.height, 1);
+	}
 
 	vk::DescriptorImageInfo descriptor_image {};
 	descriptor_image.imageView   = source;
@@ -197,6 +202,9 @@ void BlitHelper::DrawDepth(vk::ImageView source, vk::ImageLayout source_layout, 
 	GpuTimer::Note(GpuTimer::ImageCopy);
 	command.draw(3, 1, 0, 0);
 	command.endRendering();
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::EndPass();
+	}
 	// The helper pipeline has static state that invalidates the guest draw's dynamic state.
 	m_scheduler.GetDynamicState().Invalidate();
 }

@@ -13,6 +13,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/dispatchFast.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -968,6 +969,9 @@ bool CommandProcessor::CanRead(uint64_t address, uint64_t size) {
 void CommandProcessor::SuspendPm4() {
 	EXIT_IF(g_current_execution == nullptr);
 	g_current_execution->m_suspended = true;
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Suspend(PerfDiag::g_cp_opcode);
+	}
 }
 
 void CommandProcessor::ProcessBetweenPackets() {
@@ -1253,6 +1257,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		    (opcode == Pm4::IT_INDIRECT_BUFFER && KYTY_PM4_LEN(packet[0]) != 4u)) {
 			m_renderer.GetBufferCache().EndDrawWindow();
 			PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
+			if (ChunkTrace::g_enabled) [[unlikely]] {
+				ChunkTrace::Packet(opcode);
+			}
 		}
 		PerfDiag::g_cp_opcode = opcode;
 		if (read_ahead != nullptr) {

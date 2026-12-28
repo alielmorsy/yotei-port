@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 
 namespace Libs::Graphics {
@@ -348,6 +349,9 @@ vk::ImageView Image::FindView(const ImageViewInfo& view_info) {
 	    static_cast<vk::ImageAspectFlags::MaskType>(normalized.aspect), normalized.base_level,
 	    normalized.level_count, normalized.base_layer, normalized.layer_count);
 	views.push_back({normalized, view});
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::CreateView(serial, normalized, view);
+	}
 	return view;
 }
 

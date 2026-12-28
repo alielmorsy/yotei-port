@@ -15,6 +15,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -1263,6 +1264,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		pipelines.GetGraphicsPrograms(buffer, state, tables);
 	} else if (pipelines.FinishGraphicsPrograms(buffer, *tables, state)) [[likely]] {
 		PerfDiag::GetStats().draws_prepared.fetch_add(1, std::memory_order_relaxed);
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::NotePrepared();
+		}
 	} else {
 		state = {.topology                 = state.topology,
 		         .primitive_restart_enable = state.primitive_restart_enable,
@@ -1728,6 +1732,41 @@ bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& 
 	return true;
 }
 
+// For KYTY_CHUNK_TRACE, once the bindings are committed.
+static void TraceDraw(TextureCache& textures, const DrawRenderState& state,
+                      std::span<PreparedBindings* const> stages, const DrawTargets& targets,
+                      const DrawCallInfo& draw, const DrawEmitInfo& emit,
+                      const DrawIndexBufferSource& index_source) {
+	for (const auto* stage: stages) {
+		ChunkTrace::NoteShader(*stage->runtime);
+		ChunkTrace::NoteBindings(textures, *stage);
+	}
+	const auto& vertex = state.vertex_info[0];
+	if (vertex.stage.module->info.stage != ShaderType::Mesh) {
+		for (int i = 0; i < vertex.buffers_num; i++) {
+			ChunkTrace::NoteRange(vertex.buffers[i].addr, VertexBufferDescriptorSize(i, vertex), false);
+		}
+	}
+	if (draw.indexed) {
+		ChunkTrace::NoteRange(index_source.address,
+		                      uint64_t {draw.index_count} * index_source.guest_element_size, false);
+	}
+	if (emit.indirect.address != 0) {
+		ChunkTrace::NoteRange(emit.indirect.address,
+		                      uint64_t {emit.indirect.count} * emit.indirect.stride, false);
+	}
+	ChunkTrace::NoteRange(emit.indirect.count_address, sizeof(uint32_t), false);
+	ChunkTrace::NoteRange(emit.instance_count_address, sizeof(uint32_t), false);
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		const auto& color = targets.colors[i];
+		ChunkTrace::NoteTarget(textures.GetImage(color.image_id).serial, color.desc.view_info, true);
+	}
+	if (const auto& depth = targets.depth; depth.image_id) {
+		ChunkTrace::NoteTarget(textures.GetImage(depth.image_id).serial, depth.desc.view_info,
+		                       static_cast<bool>(depth.AttachmentWriteAspects()));
+	}
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1896,6 +1935,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		TraceDraw(m_context.GetTextureCache(), state, stages, m_targets, draw, emit, index_source);
+	}
 	if (!mesh_active) {
 		CommitIndexBuffer(vk_buffer, index_binding);
 	}
@@ -2251,6 +2293,7 @@ static std::string_view DrawKindName(bool indirect, bool noted) {
 bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
                                NotedDraw* noted) {
 	KYTY_PROFILER_FUNCTION();
+	const ChunkTrace::Work traced('G');
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopBeforeWork();
@@ -2389,6 +2432,7 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
                               NotedDraw* noted) {
 	KYTY_PROFILER_FUNCTION();
+	const ChunkTrace::Work traced('G');
 
 	EXIT_IF(args.offset_source == DrawOffsetSource::DrawState && args.first_instance != 0);
 	m_context.GetCommandScheduler().PopBeforeWork();

@@ -7,6 +7,7 @@
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -1260,6 +1261,9 @@ CommandBuffer& CommandScheduler::Buffer() {
 
 void CommandScheduler::BeginList(uint32_t guest_queue) {
 	m_guest_queue = guest_queue;
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Queue(guest_queue);
+	}
 	m_follows     = m_async_tick != 0 && guest_queue == m_async_queue;
 }
 
@@ -1477,6 +1481,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	const auto tick = m_master.NextTick();
 	submit.AddSignal(m_master.Handle(), tick);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Submit(tick, PerfDiag::WaitReasonName(PerfDiag::CurrentWaitReason()),
+		                   PerfDiag::g_cp_opcode);
+	}
 	m_graphics_wait          = 0;
 	auto&              pages = m_context.GetPageManager();
 	const QueuedSubmit work {

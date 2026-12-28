@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -303,6 +304,9 @@ ImageId TextureCache::InsertImage(const ImageInfo& info) {
 		}
 	}
 	RegisterImage(id);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::CreateImage(m_slot_images[id].serial, info.data.address, info.data.size);
+	}
 	if (!PerfDiag::g_enabled) {
 		return id;
 	}
@@ -543,6 +547,9 @@ void TextureCache::DeleteImage(ImageId id, bool retire) {
 	auto& image = m_slot_images[id];
 	if (!image.registered) {
 		return;
+	}
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::FreeImage(image.serial);
 	}
 	if (image.depth_id) {
 		std::erase(m_slot_images[image.depth_id].stencil_ids, id);
@@ -1559,6 +1566,10 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (upload) {
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::UploadImage(image.serial, image.info.data.address, image.info.data.size,
+			                        image.IsCpuDirty());
+		}
 		const auto  reason = !image.WasFilled()         ? PerfDiag::UploadReason::New
 		                     : image.IsBufferModified() ? PerfDiag::UploadReason::GpuWrite
 		                                                : PerfDiag::UploadReason::CpuWrite;
@@ -1701,6 +1712,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 					}
 				}
 				command.endRendering();
+				if (ChunkTrace::g_enabled) [[unlikely]] {
+					ChunkTrace::EndPass();
+				}
 				CommitGpuWrite(image);
 				return;
 			}
@@ -2591,6 +2605,9 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 		BeginColorRendering(image, format, range.baseMipLevel, range.baseArrayLayer,
 		                    range.layerCount, &clear, command.Handle());
 		command.Handle().endRendering();
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::EndPass();
+		}
 		CommitGpuWrite(image);
 		return;
 	}
@@ -2645,6 +2662,10 @@ vk::Rect2D TextureCache::BeginColorRendering(Image& image, vk::Format format, ui
 	rendering.colorAttachmentCount = 1;
 	rendering.pColorAttachments    = &attachment;
 	command.beginRendering(&rendering);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::BeginPass(attachment.imageView, false, rendering.renderArea.extent.width,
+		                      rendering.renderArea.extent.height, layers);
+	}
 	return rendering.renderArea;
 }
 
@@ -3135,6 +3156,9 @@ void TextureCache::UpdateMetaFillRangeLocked() {
 
 bool TextureCache::NoteMetaFill(uint64_t address, uint64_t size, uint32_t value, bool in_memory,
                                 bool keeps_stencil) {
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::MetaFill(address, size, value);
+	}
 	const bool clear   = IsHtileClear(value) && size != 0 && size <= UINT64_MAX - address;
 	const bool cleared = ClearMeta(address, size,
 	                               !IsHtileClear(value) ? HtileFill::Expand

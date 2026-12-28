@@ -9,6 +9,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
@@ -271,9 +272,16 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 			RequireVulkanSuccess(m_graphics.queue.bindSparse(1, &info, m_bda_bind_fence),
 			                     "bind BDA page table memory");
 		}
+		const auto traced_from = ChunkTrace::g_enabled ? std::chrono::steady_clock::now()
+		                                               : std::chrono::steady_clock::time_point {};
 		RequireVulkanSuccess(
 		    m_graphics.device.waitForFences(1, &m_bda_bind_fence, VK_TRUE, UINT64_MAX),
 		    "wait for BDA page table memory");
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::Waited("SparseBind", static_cast<uint64_t>(
+			                               (std::chrono::steady_clock::now() - traced_from) /
+			                               std::chrono::nanoseconds(1)));
+		}
 		m_bda_pagetable_buffer.Fill(chunk * BDA_BACKING_SIZE, BDA_BACKING_SIZE, 0);
 	}
 }
@@ -614,6 +622,9 @@ void BufferCache::SubmitTransfer(const Buffer& source, const StreamBuffer::Downl
 	                                              std::chrono::steady_clock::now() - start)
 	                                              .count());
 	PerfDiag::RecordWait(PerfDiag::CurrentWaitReason(), waited);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Waited(PerfDiag::WaitReasonName(PerfDiag::CurrentWaitReason()), waited);
+	}
 	if (finished) {
 		PerfDiag::RecordFinishedCopyWait(waited);
 	}
@@ -665,9 +676,16 @@ void BufferCache::WaitLanded(const GuestTransfer& transfer) const {
 	if (const auto* submits = SubmitsFor(transfer.finished); submits != nullptr) {
 		submits->Wait(transfer.submit);
 	}
+	const auto traced_from = ChunkTrace::g_enabled ? std::chrono::steady_clock::now()
+	                                               : std::chrono::steady_clock::time_point {};
 	RequireVulkanSuccess(
 	    m_graphics.device.waitForFences(1, &transfer.fence, VK_TRUE, UINT64_MAX),
 	    "wait for guest readback");
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Waited("GuestCopy", static_cast<uint64_t>(
+		                               (std::chrono::steady_clock::now() - traced_from) /
+		                               std::chrono::nanoseconds(1)));
+	}
 }
 
 bool BufferCache::IsUnused(const GuestTransfer& slot) const {
@@ -1674,6 +1692,9 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 		PerfDiag::ScopedWriter writer(PerfDiag::Writer::BufferMerge);
 		NoteGpuWrite(overlap.CpuAddress(), overlap.Size());
 	}
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::MergeBuffer(overlap.CpuAddress(), overlap.Size());
+	}
 	DeleteBuffer(overlap_id, true);
 }
 
@@ -1697,6 +1718,9 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 		JoinOverlap(id, old_id, !overlap.has_stream_leap);
 	}
 	Register(id);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::CreateBuffer(overlap.begin, overlap.end - overlap.begin);
+	}
 	return id;
 }
 
@@ -1868,6 +1892,15 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 	Common::LongFrames::AddUpload(total_size);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		size_t first = 0;
+		for (const auto& upload: uploads) {
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
+				ChunkTrace::UploadBuffer(upload.buffer->CpuAddress() + copy.dstOffset, copy.size);
+			}
+			first = upload.end;
+		}
+	}
 
 	const auto source = UploadMemory(
 	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
