@@ -37,8 +37,8 @@ static class LogicTests
             ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "20"), ("graphics.skipTextureLevels", "1"), ("shaders.threads", "8"),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
-            ("graphics.asyncCompute", "false"), ("graphics.tessellation", "false"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
-            ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"),
+            ("graphics.asyncCompute", "false"), ("graphics.tessellation", "false"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
+            ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"), ("advanced.chunks", "0"),
         }) Same(At(plain, path), value, path);
         Same(At(Written(new Settings(), pad: false), "controller.keymap.MouseLook"), "\"On\"", "mouse look without a controller");
 
@@ -49,8 +49,8 @@ static class LogicTests
             RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
             Backup = false, Minimize = false, Language = 4, Audio = "Headphones", Audio3d = true, SkipIntro = false, Overlay = false, Logs = true, TrophyNotice = false, TrophySeconds = 9, Above = true, Compile = "never", ShaderThreads = 15, AmdCpu = true,
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
-            AsyncCompute = true, Tessellation = true, LastParticleCount = true, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
-            UpscaleGuard = 2, EmitterLoads = 1, DrawSpin = 250, ProtectGapPages = 0, UploadGapPages = 48,
+            AsyncCompute = true, Tessellation = true, LastParticleCount = true, OcclusionQueries = false, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
+            UpscaleGuard = 2, EmitterLoads = 1, DrawSpin = 250, ProtectGapPages = 0, UploadGapPages = 48, Chunks = 1,
         };
         full.Keys = new(full.Keys) { ["Cross"] = "=", ["L1"] = "" };
         full.PadKeys = new(full.PadKeys) { ["Cross"] = "East", ["Circle"] = "South" };
@@ -61,6 +61,11 @@ static class LogicTests
             Same(Config.Read(Written(With(x => x.MouseLook = look), pad: pad)).MouseLook, look, "mouse look with a controller: " + pad);
         var none = With(x => { x.Keys = x.Keys.ToDictionary(p => p.Key, _ => ""); x.PadKeys = x.PadKeys.ToDictionary(p => p.Key, _ => ""); });
         Yes(Config.Read(Written(none)) is var back && Logic.SameKeys(back.Keys, none.Keys) && Logic.SameKeys(back.PadKeys, none.PadKeys), "no keys at all");
+
+        var developer = Config.Parse("""{"advanced":{"chunks":2}}""")!;
+        var checking = Config.Read(developer);
+        Yes(checking.Chunks == 2, "a value by hand is read");
+        Same(At(Written(checking, developer), "advanced.chunks"), "2", "check mode stays");
 
         // An edit by hand counts, what nobody here knows stays, and one bad value does not touch the others.
         var hand = Config.Parse("""

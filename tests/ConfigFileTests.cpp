@@ -52,6 +52,7 @@ protected:
 		                        "KYTY_SKIP_EMPTY_SUBMITS",
 		                        "KYTY_LOAD_IN_PLACE",
 		                        "KYTY_EMITTER_LOADS",
+		                        "KYTY_CHUNKS",
 		                        "KYTY_RT_EARLY",
 		                        "KYTY_UNIFORM_DESCRIPTORS",
 		                        "KYTY_VECTOR_LOADS",
@@ -113,7 +114,7 @@ TEST_F(ConfigFile, FullExample) {
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
   "advanced": {
     "asyncEarlyLabels": false, "upscaleGuard": 2, "fastImageClears": false, "narrowImageStages": true, "skipEmptySubmits": false, "loadInPlace": true, "emitterLoads": 3,
-    "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48
+    "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
   },
   "shaders": {
     "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
@@ -161,6 +162,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_SKIP_EMPTY_SUBMITS"), "0");
 	EXPECT_EQ(Variable("KYTY_LOAD_IN_PLACE"), "1");
 	EXPECT_EQ(Variable("KYTY_EMITTER_LOADS"), "3");
+	EXPECT_EQ(Variable("KYTY_CHUNKS"), "2");
 	EXPECT_EQ(Variable("KYTY_RT_EARLY"), "0");
 	EXPECT_EQ(Variable("KYTY_UNIFORM_DESCRIPTORS"), "1");
 	EXPECT_EQ(Variable("KYTY_VECTOR_LOADS"), "0");

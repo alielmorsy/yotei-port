@@ -78,6 +78,10 @@ static class ClickTests
         m.S.Hdr = true; m.S.UpscaleGuard = 2; Tests.Settle(w, 60);
         ClickIn(w, RowOf(w, "Advanced"), c => c is Button { Content: "Back to standard" });
         Yes(m.S is { AsyncCompute: false, UpscaleGuard: 1, Hdr: true } && !m.AdvancedChanged, "advanced back to standard, the rest stays");
+        Yes(m.S.OcclusionQueries, "occlusion queries are on by default");
+        ClickIn(w, RowOf(w, "OcclusionQueries"), c => c is CheckBox);
+        Yes(!m.S.OcclusionQueries && m.AdvancedChanged, "and can be switched off");
+        ClickIn(w, RowOf(w, "OcclusionQueries"), c => c is CheckBox);
         ClickIn(w, RowOf(w, "Advanced"), c => c is Button { Content: "Hide" });
         Yes(!RowOf(w, "AsyncCompute").IsEffectivelyVisible, "folded again");
 

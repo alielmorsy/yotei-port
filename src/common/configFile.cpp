@@ -69,6 +69,7 @@ constexpr Key KEYS[] = {
     {"advanced.drawSpin", Kind::Number, "KYTY_DRAW_SPIN"},
     {"advanced.protectGapPages", Kind::Number, "KYTY_PROTECT_MAX_GAP_PAGES"},
     {"advanced.uploadGapPages", Kind::Number, "KYTY_BDA_MAX_GAP_PAGES"},
+    {"advanced.chunks", Kind::Number, "KYTY_CHUNKS"},
     {"shaders.cache", Kind::Flag, "--shader-cache"},
     {"shaders.list", Kind::Flag, "--shader-list"},
     {"shaders.background", Kind::Flag, "KYTY_BACKGROUND_SHADERS"},

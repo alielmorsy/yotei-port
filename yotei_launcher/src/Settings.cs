@@ -23,8 +23,8 @@ public sealed class Settings : INotifyPropertyChanged
         detail = "full", presentMode = "Mailbox", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
-        asyncCompute, tessellation, lastParticleCount, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
-    int fps = 60, textureSkip = 1, gpu = -1, language = 1, upscaleGuard = 1, emitterLoads = 3;
+        asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
+    int fps = 60, textureSkip = 1, gpu = -1, language = 1, upscaleGuard = 1, emitterLoads = 3, chunks;
     double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
     string[] patches = [];
     Dictionary<string, string> keys = Logic.Preset("mouse"), padKeys = Logic.Preset("pad");
@@ -95,6 +95,7 @@ public sealed class Settings : INotifyPropertyChanged
     public bool AsyncCompute { get => asyncCompute; set => Set(ref asyncCompute, value); }
     public bool Tessellation { get => tessellation; set => Set(ref tessellation, value); }
     public bool LastParticleCount { get => lastParticleCount; set => Set(ref lastParticleCount, value); }
+    public bool OcclusionQueries { get => occlusionQueries; set => Set(ref occlusionQueries, value); }
     public bool AsyncEarlyLabels { get => asyncEarlyLabels; set => Set(ref asyncEarlyLabels, value); }
     public bool FastImageClears { get => fastImageClears; set => Set(ref fastImageClears, value); }
     public bool NarrowImageStages { get => narrowImageStages; set => Set(ref narrowImageStages, value); }
@@ -109,10 +110,12 @@ public sealed class Settings : INotifyPropertyChanged
     public double DrawSpin { get => drawSpin; set => Set(ref drawSpin, Math.Round(value)); }
     public double ProtectGapPages { get => protectGapPages; set => Set(ref protectGapPages, Math.Round(value)); }
     public double UploadGapPages { get => uploadGapPages; set => Set(ref uploadGapPages, Math.Round(value)); }
+    /// Only by hand in config.json: what it switches is not finished.
+    public int Chunks { get => chunks; set => Set(ref chunks, value); }
     public static readonly string[] Advanced =
     [
-        "asyncCompute", "tessellation", "lastParticleCount", "asyncEarlyLabels", "fastImageClears", "narrowImageStages", "skipEmptySubmits", "loadInPlace",
-        "rayTracingEarly", "uniformDescriptors", "vectorLoads", "backgroundShaders", "upscaleGuard", "emitterLoads", "drawSpin", "protectGapPages", "uploadGapPages",
+        "asyncCompute", "tessellation", "lastParticleCount", "occlusionQueries", "asyncEarlyLabels", "fastImageClears", "narrowImageStages", "skipEmptySubmits", "loadInPlace",
+        "rayTracingEarly", "uniformDescriptors", "vectorLoads", "backgroundShaders", "upscaleGuard", "emitterLoads", "drawSpin", "protectGapPages", "uploadGapPages", "chunks",
     ];
 
     public JsonObject ToNode() => JsonSerializer.SerializeToNode(this, SettingsJson.Default.Settings)!.AsObject();
@@ -130,9 +133,9 @@ public sealed class Settings : INotifyPropertyChanged
         ["frameGenMax"] = (1, 100), ["textureSkip"] = (0, 4), ["mouseSpeed"] = (0.1, 5), ["vibration"] = (0, 100), ["speaker"] = (0, 100),
         ["shaderThreads"] = (1, 64), ["trophySeconds"] = (5, 10), ["language"] = (0, 30), ["gpu"] = (-1, 16),
         ["waitWords"] = (0, 1000000), ["drawWords"] = (0, 1000000), ["sumWords"] = (0, 1000000),
-        ["upscaleGuard"] = (0, 2), ["emitterLoads"] = (0, 3), ["drawSpin"] = (0, 1000), ["protectGapPages"] = (0, 1024), ["uploadGapPages"] = (0, 256),
+        ["upscaleGuard"] = (0, 2), ["emitterLoads"] = (0, 3), ["drawSpin"] = (0, 1000), ["protectGapPages"] = (0, 1024), ["uploadGapPages"] = (0, 256), ["chunks"] = (0, 2),
     };
-    static readonly string[] Whole = ["textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads"];
+    static readonly string[] Whole = ["textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads", "chunks"];
 
     /// A damaged or older settings file must never stop the launcher: bad values fall back one by one.
     public static Settings Parse(string text) => Config.Parse(text) is { } saved ? Parse(saved) : new Settings();

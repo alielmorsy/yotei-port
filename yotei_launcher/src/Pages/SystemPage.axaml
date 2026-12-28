@@ -149,6 +149,9 @@
             <ui:Row x:Name="LastParticleCount" Title="Do not wait for particle counts" Help="Particles can stop or start a few frames late.&#x0a;graphics.lastParticleCount">
               <CheckBox IsChecked="{Binding S.LastParticleCount}"/>
             </ui:Row>
+            <ui:Row x:Name="OcclusionQueries" Title="Occlusion queries" Help="Tells the game what is really hidden. Without them everything counts as visible.&#x0a;graphics.occlusionQueries">
+              <CheckBox IsChecked="{Binding S.OcclusionQueries}"/>
+            </ui:Row>
             <ui:Row x:Name="UpscaleGuard" Title="Protection against a black picture" Help="Removes broken numbers before DLSS, FSR and frame generation.&#x0a;advanced.upscaleGuard">
               <ComboBox ItemsSource="{x:Static ui:SystemPage.Guards}" ui:Pick.Value="{Binding S.UpscaleGuard}"/>
             </ui:Row>
