@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/transferSubmits.h"
+#include "graphics/host_gpu/renderer/cache/uploadJobs.h"
 
 #include <array>
 #include <atomic>
@@ -549,6 +550,8 @@ private:
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	std::unique_ptr<StreamBuffer>                     m_device_buffer;
+	// After the staging buffer it writes to. Null with KYTY_UPLOAD_JOBS=0.
+	std::unique_ptr<UploadJobs>                       m_upload_jobs;
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);

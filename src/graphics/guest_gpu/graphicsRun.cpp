@@ -888,6 +888,7 @@ bool GuestGpu::Process(Submission& submission) {
 			m_renderer.GetPageManager().FinishCloses();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
+			m_renderer.GetCommandScheduler().DrainUploads();
 			m_suspend_point_ready.release();
 			break;
 	}

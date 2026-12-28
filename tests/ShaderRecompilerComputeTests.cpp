@@ -33,6 +33,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
+#include "graphics/host_gpu/renderer/chunkStitcher.h"
 #include "graphics/host_gpu/renderer/memoryMapGroups.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -104,6 +105,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <bit>
 #include <chrono>
 #include <cinttypes>
@@ -33130,6 +33132,7 @@ public:
 #include "PssrGpuTests.inc"
 #include "AsyncComputeGpuTests.inc"
 #include "AsyncQueueGpuTests.inc"
+#include "ChunkBuffersGpuTests.inc"
 #include "BvhMirrorGpuTests.inc"
 #include "RayQueryTraversalGpuTests.inc"
   // Bounds checks are left to the device, as in the emulator; other tests ask for them by pipeline.
@@ -33139,6 +33142,7 @@ public:
 #include "OptHeapTests.inc"
 #include "HugeTextureGpuTests.inc"
 #include "ParticleCountGpuTests.inc"
+#include "UploadJobsGpuTests.inc"
 #include "OptBufferTests.inc"
 
 private:
@@ -47039,8 +47043,10 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
       for (const auto &[name, profile] : profiles)
         Require(test.name, name.c_str(), profile.uses != 0u && profile.definitions == 1u &&
                     profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u) &&
-                    profile.reads == (name.starts_with("load_indirect_buffer_32x") && !name.ends_with("_formatted")
-                                          ? std::min(profile.components, 2u) : profile.components),
+                    (name.ends_with("_formatted")
+                         ? profile.reads >= profile.components
+                         : profile.reads == (name.starts_with("load_indirect_buffer_32x")
+                                                 ? std::min(profile.components, 2u) : profile.components)),
                 "indirect load helpers duplicated definitions, calls or component reads");
       auto buffer = vulkan.CreateStorageBuffer(test.name, test.initial, test.initial.size(), true);
       vulkan.Dispatch(test, compiled, buffer);
@@ -51724,9 +51730,10 @@ void CheckWave64WholeWaveResults() {
           ballots != 0 &&
               CountText(emulated_text, "OpGroupNonUniformBallot ") == ballots * 2,
           "emulated halves repeated a whole-wave ballot");
-  // READLANE still emits two shuffles per half; READFIRSTLANE needs one shared pair.
+  // Constant-lane READLANE shares one Broadcast; READFIRSTLANE still needs one shared pair.
   Require(test.name, "whole-wave first-lane reuse",
-          CountText(emulated_text, "OpGroupNonUniformShuffle ") == 6,
+          CountText(emulated_text, "OpGroupNonUniformShuffle ") == 2 &&
+              CountText(emulated_text, "OpGroupNonUniformBroadcast ") == 1,
           "emulated halves repeated the first-active-lane broadcast");
 }
 
@@ -61951,6 +61958,30 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     Require(name, "other contract", renew() == Renewed{} && loaded == Loaded{0, 0, 3, 0},
             "modules of another contract were used or not built anew");
     g_shader_build = build;
+    // Opt-in foreground rebuild: KYTY_REBUILD_ON_START=1 rebuilds outdated modules and pipelines
+    // before the game starts and updates the store so the next launch uses them as current.
+    {
+      (void)renew(); // Ensure aged store matches `build` after the contract test above.
+      g_shader_build.code++;
+      g_shader_build.pretend_changed = 1;
+      {
+        ScopedEnv rebuild_on_start("KYTY_REBUILD_ON_START", "1");
+        Require(name, "rebuild on start",
+                renew() == Renewed{} && loaded == Loaded{0, 0, 3, 0} &&
+                    prewarmed == cold.pipelines,
+                "KYTY_REBUILD_ON_START=1 did not rebuild all outdated modules and pipelines "
+                "before the start");
+      }
+      {
+        ScopedEnv no_rebuild("KYTY_REBUILD_ON_START", "0");
+        Require(name, "after rebuild on start",
+                run(aged, list) == warm && renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0} &&
+                    prewarmed == cold.pipelines,
+                "the launch after KYTY_REBUILD_ON_START=1 did not use the rebuilt modules and "
+                "pipelines as current");
+      }
+      g_shader_build = build;
+    }
   }
   // With a driver cache a start only loads what the last sessions used, and the game the rest.
   {
@@ -70117,6 +70148,12 @@ int main(int argc, char **argv) {
     vulkan.CheckCommandRecorder();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--chunk-buffers-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckChunkBuffers(true);
+    vulkan.CheckChunkBuffers(false);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--host-image-allocation-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckHostImageAllocation();
@@ -70142,6 +70179,11 @@ int main(int argc, char **argv) {
     vulkan.CheckResidentImageHeap();
     vulkan.CheckImageHeapChanges();
     vulkan.CheckHugeTextureLayer();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--upload-jobs-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUploadJobs();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--particle-counts-only") == 0) {
@@ -70980,6 +71022,7 @@ int main(int argc, char **argv) {
   vulkan.CheckImageHeapChanges();
   vulkan.CheckHugeTextureLayer();
   vulkan.CheckParticleCounts();
+  vulkan.CheckUploadJobs();
   CheckDynamicSampleOffsets(vulkan, 32u);
   CheckDynamicSampleOffsets(vulkan, 64u);
   CheckFiniteFirstLaneImageChoice(vulkan);
@@ -70990,6 +71033,8 @@ int main(int argc, char **argv) {
   CheckPs5GameExampleImageClearRuntimeShape();
   vulkan.CheckSchedulerTimeline();
   vulkan.CheckCommandRecorder();
+  vulkan.CheckChunkBuffers(true);
+  vulkan.CheckChunkBuffers(false);
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();

@@ -49,6 +49,10 @@ struct QueuedSubmit {
 	PageManager*                     pages;
 	uint64_t                         closes; // PageManager::Closes() when the commands ended.
 	bool                             compute; // On the compute queue.
+	// Copies to staging memory that have to be made first, and whether the recording thread submits.
+	UploadJobs*                      uploads  = nullptr;
+	uint64_t                         upload_jobs = 0;
+	bool                             recorded = false;
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
@@ -62,6 +66,9 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 	auto&       scratch = *static_cast<SubmitScratch*>(work.scratch);
 	// Once the GPU is done, completion labels tell the guest of what it wrote.
 	work.pages->FinishCloses(work.closes);
+	if (work.uploads != nullptr) {
+		work.uploads->FinishForSubmit(work.upload_jobs, !work.recorded);
+	}
 
 	scratch.cmd_infos.clear();
 	scratch.cmd_infos.reserve(count);
@@ -1251,7 +1258,42 @@ CommandBuffer& CommandScheduler::Current() {
 	if (m_follows && !m_hoists) [[unlikely]] {
 		WaitForCompute(PerfDiag::AsyncWait::Queue);
 	}
+	// What is recorded here knows nothing of the placed buffers.
+	if (m_foreign) [[unlikely]] {
+		m_foreign = false;
+		(void)m_command.SyncAll(PerfDiag::ComputeBarrier::Submit);
+	}
+	m_own = true;
 	return m_command;
+}
+
+void CommandScheduler::PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffers) {
+	CheckActive();
+	EXIT_IF(m_command.IsInvalid());
+	if (buffers.empty()) {
+		return;
+	}
+	// As any command of this guest queue, they follow its dispatches on the compute queue.
+	if (m_follows) [[unlikely]] {
+		WaitForCompute(PerfDiag::AsyncWait::Queue);
+	}
+	m_command.EndRendering();
+	if (m_own) {
+		m_own = false;
+		(void)m_command.SyncAll(PerfDiag::ComputeBarrier::Submit);
+	}
+	// A buffer without commands stays open and goes behind these. The first of a submission may hold the
+	// timer's start, which has to stay ahead of them.
+	if (m_command.m_touched || (m_pending_buffers.empty() && m_gpu_timer.Timing())) {
+		m_command.End();
+		m_pending_buffers.push_back(std::exchange(m_command.m_buffer, nullptr));
+		OpenBuffer(false);
+	}
+	for (const auto& buffer: buffers) {
+		m_pending_buffers.push_back(buffer.command);
+		m_placed.push_back(buffer);
+	}
+	m_foreign = true;
 }
 
 CommandBuffer& CommandScheduler::Buffer() {
@@ -1280,7 +1322,7 @@ CommandBuffer& CommandScheduler::OpenCompute() {
 		// Only one guest queue's order is kept.
 		WaitForCompute(PerfDiag::AsyncWait::Queue);
 	}
-	if (m_command.m_touched) {
+	if (RecordedGraphics()) {
 		// Earlier work goes to the card now. The tick then holds only what these dispatches need.
 		Flush();
 	}
@@ -1309,7 +1351,7 @@ void CommandScheduler::WaitForCompute(PerfDiag::AsyncWait cause) {
 		if (!IsFinished(m_async_tick)) {
 			PerfDiag::GetStats().async_waits[static_cast<size_t>(cause)].fetch_add(
 			    1, std::memory_order_relaxed);
-			if (m_command.m_touched) {
+			if (RecordedGraphics()) {
 				Flush(); // What is recorded already does not have to wait.
 			}
 		}
@@ -1421,15 +1463,21 @@ void CommandScheduler::AfterComputeThread(std::stop_token stop) {
 
 CommandBuffer& CommandScheduler::BeginCommand() {
 	EXIT_IF(!m_command.IsInvalid());
+	OpenBuffer(true);
+	return m_command;
+}
+
+void CommandScheduler::OpenBuffer(bool times) {
 	m_command.m_buffer = m_command_pool.Commit();
 	if (m_recorded) {
 		CommandRecorder::Route(m_command.m_buffer);
 	}
 	m_command.Begin();
 	m_dynamic_state.Invalidate();
-	m_gpu_timer.BeginBuffer();
+	if (times) {
+		m_gpu_timer.BeginBuffer();
+	}
 	m_command.m_touched = false;
-	return m_command;
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
@@ -1487,8 +1535,16 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	m_graphics_wait          = 0;
 	auto&              pages = m_context.GetPageManager();
-	const QueuedSubmit work {
-	    &m_graphics, &m_submit_scratch, submit, tick, &pages, pages.Closes(), false};
+	const QueuedSubmit work {&m_graphics,
+	                         &m_submit_scratch,
+	                         submit,
+	                         tick,
+	                         &pages,
+	                         pages.Closes(),
+	                         false,
+	                         m_upload_jobs,
+	                         m_upload_jobs != nullptr ? m_upload_jobs->Requested() : 0u,
+	                         m_recorded};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit2, &work, sizeof(work), m_pending_buffers);
 	} else {
@@ -1519,6 +1575,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	m_follows                = m_async_tick != 0 && m_guest_queue == m_async_queue;
 
 	m_pending_buffers.clear();
+	// Their pools wait for this tick.
+	for (const auto& buffer: m_placed) {
+		ChunkBuffers::Release(buffer, tick);
+	}
+	m_placed.clear();
 	m_command_pool.MaybeAdvanceSlot(tick);
 	if (async) {
 		m_async_pool->MaybeAdvanceSlot(tick);

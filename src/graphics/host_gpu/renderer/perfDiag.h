@@ -296,6 +296,12 @@ struct Stats {
 	Counter uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0};
 	Counter words_first {0}; // Calls that copied shader words ahead.
 	std::atomic<uint64_t> front_wrong {0}; // Since the start.
+	// Copies of uploaded bytes (KYTY_UPLOAD_JOBS): jobs made by other threads, pieces and jobs made by the
+	// GPU thread itself, and waits for a job that another thread was making.
+	Counter upload_jobs {0}, upload_job_bytes {0}, upload_inline {0}, upload_inline_bytes {0};
+	Counter upload_gpu_waits {0}, upload_gpu_wait_ns {0};
+	Counter upload_recorder_waits {0}, upload_recorder_wait_ns {0};
+	std::atomic<uint64_t> upload_wrong {0}; // Since the start, with KYTY_UPLOAD_JOBS=2.
 	Counter                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
 	Counter                           compute_write_barriers {0}; // Before a writer.
 	Counter                           compute_bda_reused {0}; // Of the same window.
@@ -1097,6 +1103,19 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.uploads_over_writes.exchange(0, std::memory_order_relaxed) / frames,
 	             s.words_first.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.front_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out,
+	             "\n  UPLOAD_JOBS per frame: elsewhere %.1f jobs %.2f MB, on the GPU thread %.1f %.2f MB | "
+	             "the GPU thread waited %.2f times %.0f ns, the recording thread %.2f times %.0f ns | "
+	             "changed before the submission %llu",
+	             s.upload_jobs.exchange(0, std::memory_order_relaxed) / frames,
+	             s.upload_job_bytes.exchange(0, std::memory_order_relaxed) / frames / (1024.0 * 1024.0),
+	             s.upload_inline.exchange(0, std::memory_order_relaxed) / frames,
+	             s.upload_inline_bytes.exchange(0, std::memory_order_relaxed) / frames / (1024.0 * 1024.0),
+	             s.upload_gpu_waits.exchange(0, std::memory_order_relaxed) / frames,
+	             s.upload_gpu_wait_ns.exchange(0, std::memory_order_relaxed) / frames,
+	             s.upload_recorder_waits.exchange(0, std::memory_order_relaxed) / frames,
+	             s.upload_recorder_wait_ns.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.upload_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out,
 	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f (after another "
 	             "command %.1f, pages waited then %.1f), and the barriers after them:",

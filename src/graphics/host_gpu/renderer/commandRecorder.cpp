@@ -101,6 +101,8 @@ std::atomic<uint64_t> g_load_wait_gpu_ns {0};
 
 // Set while the calling thread only destroys what a finished tick released (FinishedWork).
 thread_local bool t_finished_work = false;
+// See OwnPools.
+thread_local bool t_own_pools = false;
 
 class Recorder {
 public:
@@ -175,7 +177,7 @@ public:
 	// what it has not yet belongs to the open buffer: Vulkan forbids destroying what that names, and
 	// the worker does not use its pool before it sees the commands.
 	void DrainForObjects(Reason reason) {
-		if (reason == Reason::Destroy && t_finished_work) {
+		if ((reason == Reason::Destroy && t_finished_work) || (reason == Reason::Pool && t_own_pools)) {
 			return;
 		}
 		WaitForRead(m_write.load(std::memory_order_acquire), reason);
@@ -1314,6 +1316,14 @@ FinishedWork::FinishedWork(bool finished): m_outer(t_finished_work) {
 
 FinishedWork::~FinishedWork() {
 	t_finished_work = m_outer;
+}
+
+OwnPools::OwnPools(): m_outer(t_own_pools) {
+	t_own_pools = true;
+}
+
+OwnPools::~OwnPools() {
+	t_own_pools = m_outer;
 }
 
 void Install() {

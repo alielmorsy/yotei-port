@@ -1051,6 +1051,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:virtual_memory_allocation_tests> --red-zone-patcher-only)
 	add_test(NAME command_scheduler_timeline
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --scheduler-only)
+	add_test(NAME chunk_buffers
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --chunk-buffers-only)
 	add_test(NAME async_compute_queue
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --async-compute-only)
 	add_test(NAME stream_buffer_ring
@@ -1101,6 +1103,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
 	add_test(NAME buffer_cache_ranges
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
+	add_test(NAME buffer_cache_upload_jobs
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --upload-jobs-only)
 
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests

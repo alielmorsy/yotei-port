@@ -3,6 +3,8 @@
 
 #include "common/common.h"
 #include "common/uniqueFunction.h"
+#include "graphics/host_gpu/renderer/cache/uploadJobs.h"
+#include "graphics/host_gpu/renderer/chunkBuffers.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -62,6 +64,8 @@ public:
 
 	[[nodiscard]] static bool ProfileEnabled();
 	[[nodiscard]] static bool GroupsEnabled();
+	// Whether the buffers of the running submission are timed.
+	[[nodiscard]] bool        Timing() const noexcept { return m_open; }
 	void                      BeginBuffer();
 	// waits: the submission waits for the compute queue.
 	void                      EndBuffer(bool waits = false);
@@ -185,6 +189,13 @@ public:
 	void           Flush(SubmitInfo& submit);
 	void           FlushFrame();
 	void           QueueBuffer();
+	// Puts finished buffers of ChunkBuffers after everything recorded so far; what is recorded next comes
+	// after them, and the next submission takes all of it. Barriers between them are the caller's, written
+	// through Buffer(). Where this thread's own commands, those through Current(), meet them, a full
+	// barrier is put in.
+	void           PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffers);
+	// Command buffers that the next submission takes beside the open one.
+	[[nodiscard]] size_t PendingBuffers() const noexcept { return m_pending_buffers.size(); }
 	// Whether a submission now would carry or finish anything: commands, a draw or dispatch that was begun,
 	// or an operation deferred to the current tick.
 	[[nodiscard]] bool HoldsWork();
@@ -246,8 +257,17 @@ public:
 	// The guest may learn from now on that work recorded so far is done, or the command processor itself
 	// stores to guest memory. That says nothing about a submission in which nothing is recorded yet.
 	void               NoteGuestSignal() noexcept {
+		DrainUploads();
 		if (m_command.m_touched || RecordsCompute() || !m_pending_buffers.empty()) {
 			m_signal_tick = CurrentTick();
+		}
+	}
+	// The buffer cache's copies to staging memory that other threads make, or null.
+	void               SetUploadJobs(UploadJobs* jobs) noexcept { m_upload_jobs = jobs; }
+	// GPU thread, before the guest may rewrite memory: makes those that are pending.
+	void               DrainUploads() noexcept {
+		if (m_upload_jobs != nullptr) {
+			m_upload_jobs->Drain();
 		}
 	}
 	[[nodiscard]] bool GuestSignalled() const noexcept { return m_signal_tick == CurrentTick(); }
@@ -256,7 +276,9 @@ public:
 	[[nodiscard]] bool WrittenByAddress() const noexcept { return m_address_write_tick == CurrentTick(); }
 	[[nodiscard]] bool PreparesCompute() const noexcept { return m_prepares_compute; }
 	// Whether copies may go first at all.
-	[[nodiscard]] bool TakesCopiesFirst() const noexcept { return true; }
+	// shortcut: what placed buffers read is not known here, so no later copy of their submission goes
+	// ahead of them. Once they tell, let those that miss them.
+	[[nodiscard]] bool TakesCopiesFirst() const noexcept { return m_placed.empty(); }
 
 	[[nodiscard]] bool Active() const noexcept { return m_command.m_registers != nullptr; }
 	void                           CheckActive() const;
@@ -410,6 +432,10 @@ private:
 	};
 
 	void     BeginNext();
+	// A new buffer of the graphics queue; with times it starts the submission's timing.
+	void     OpenBuffer(bool times);
+	// Whether the graphics queue has recorded work that is not submitted.
+	[[nodiscard]] bool RecordedGraphics() const noexcept { return m_command.m_touched || !m_placed.empty(); }
 	void     WaitTick(uint64_t tick, bool finished);
 	void     QueueAfterCompute(Common::UniqueFunction<void>&& operation, bool all_work);
 	void     RunHeldStores(uint64_t until);
@@ -439,6 +465,7 @@ private:
 	};
 	std::vector<FirstCopy>               m_first_copies;
 	std::vector<vk::BufferCopy>          m_first_regions;
+	UploadJobs*                          m_upload_jobs     = nullptr;
 	uint64_t                             m_signal_tick     = 0; // Of the last guest signal.
 	uint64_t                             m_address_write_tick = 0; // Of the last NoteAddressWrites.
 	uint64_t                             m_bind_waited     = 0; // Highest GraphicContext::texture_binds.
@@ -455,6 +482,9 @@ private:
 	GpuTimer                             m_gpu_timer;
 	DynamicState                         m_dynamic_state;
 	std::vector<vk::CommandBuffer>       m_pending_buffers;
+	std::vector<ChunkBuffers::Buffer>    m_placed; // Those of m_pending_buffers that workers recorded.
+	bool                                 m_foreign = false; // Placed, and Current() has not been called since.
+	bool                                 m_own     = false; // Current() was called since the last placing.
 	SubmitScratch                        m_submit_scratch;
 	std::queue<PendingOperation>         m_pending_operations;
 	std::atomic<uint64_t>                m_first_pending {0}; // The tick of the first of them, or 0.

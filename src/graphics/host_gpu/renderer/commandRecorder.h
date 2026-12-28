@@ -93,6 +93,18 @@ private:
 	bool m_outer;
 };
 
+// While one lives, the calling thread's pool calls are on pools whose buffers the worker never records,
+// so they wait for nothing.
+class OwnPools {
+public:
+	OwnPools();
+	~OwnPools();
+	KYTY_CLASS_NO_COPY(OwnPools);
+
+private:
+	bool m_outer;
+};
+
 // Binds the pipeline that `wait(pipeline)` returns. Where commands are recorded by the worker, it is
 // the worker that waits, so the caller goes on while the pipeline is built. `pipeline` must live until
 // the worker has passed the bind.

@@ -1151,6 +1151,10 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
+	if (g_upload_jobs != 0) {
+		m_upload_jobs = std::make_unique<UploadJobs>(UploadJobs::Threads());
+		m_scheduler.SetUploadJobs(m_upload_jobs.get());
+	}
 	m_scheduler.BeginCommand();
 	auto* fault_buffer = m_fault_manager.GetFaultBuffer();
 	fault_buffer->Fill(0, fault_buffer->Size(), 0);
@@ -1205,6 +1209,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
+	m_scheduler.SetUploadJobs(nullptr);
+	m_upload_jobs.reset();
 	WaitGuestTransfers();
 	m_ready_submits.reset();
 	m_transfer_submits.reset();
@@ -1235,6 +1241,10 @@ void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 
 template <typename Queue>
 void BufferCache::InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue) {
+	// Also the GPU thread's own stores, which what it has recorded must not see.
+	if (GuestGpu::IsGpuThread()) {
+		m_scheduler.DrainUploads();
+	}
 	bool flushed = false;
 	// Queued before the pages open: another thread could store to an open page and submit work
 	// before this one goes on. And after a readback, which only queues it on the GPU thread.
@@ -1902,6 +1912,13 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 	}
 
+	// Only in the ring: its memory is not reused before the submission that waits for the copies.
+	auto* const jobs = g_upload_jobs != 0 && total_size >= UploadJobs::MinBytes &&
+	                           total_size <= m_staging_buffer.Size() && m_staging_buffer.IsCoherent()
+	                       ? m_upload_jobs.get()
+	                       : nullptr;
+	uint64_t    inline_pieces = 0;
+	uint64_t    inline_bytes  = 0;
 	const auto source = UploadMemory(
 	    m_graphics, m_scheduler, m_staging_buffer, total_size, 4,
 	    vk::BufferUsageFlagBits::eTransferSrc, [&](uint8_t* mapped, uint64_t base_offset) {
@@ -1909,15 +1926,30 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		    for (const auto& upload: uploads) {
 			    for (auto& copy: copies.subspan(first, upload.end - first)) {
 				    const auto address = upload.buffer->CpuAddress() + copy.dstOffset;
-				    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
-					                                         copy.size)) {
-					    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+				    // Memory without backing is read where the guest has it, which page protection
+				    // could by then forbid.
+				    if (jobs != nullptr && LibKernel::Memory::IsGuestBacked(address, copy.size))
+				        [[likely]] {
+					    jobs->Copy(address, mapped + copy.srcOffset, copy.size);
+				    } else {
+					    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
+					                                             copy.size)) {
+						    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
+					    }
+					    inline_pieces++;
+					    inline_bytes += copy.size;
 				    }
 				    copy.srcOffset += base_offset;
 			    }
 			    first = upload.end;
 		    }
+		    if (jobs != nullptr) {
+			    jobs->Publish();
+		    }
 	    });
+	auto& stats = PerfDiag::GetStats();
+	stats.upload_inline.fetch_add(inline_pieces, std::memory_order_relaxed);
+	stats.upload_inline_bytes.fetch_add(inline_bytes, std::memory_order_relaxed);
 	// Dispatches on the compute queue wait for the tick's graphics part, so they get the uploads made for
 	// them, and those they do not wait for are not theirs: what the CPU may store meanwhile, the guest
 	// told it by a label, and no label comes before they are done or the graphics queue waits for them
