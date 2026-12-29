@@ -18,6 +18,7 @@
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -633,6 +634,7 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 
 static CpuOnlyLoads g_cpu_only_loads;
 static uint64_t     g_emitter_copy = 0; // See EmitterCopy. Set before the game runs.
+static uint32_t     g_emitter_copy_moved = 0;
 
 // Returns false if the fault has to be handled as any other.
 static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, size_t place) {
@@ -644,6 +646,9 @@ static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, s
 	}
 	if (!g_cpu_only_loads.Checks()) [[likely]] {
 		stats.cpu_only_loads.fetch_add(1, std::memory_order_relaxed);
+		if (Libs::Graphics::WaitLog::g_touch) [[unlikely]] {
+			Libs::Graphics::WaitLog::Touch(false, vaddr, nullptr).Done(sizeof(value));
+		}
 		Loader::X64InstructionEmulator::CompleteLoad(info.native_context, CpuOnlyLoads::LoadLength,
 		                                             value, CpuOnlyLoads::Register(place));
 		return true;
@@ -659,7 +664,7 @@ static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, s
 		std::fprintf(stderr,
 		             "[EMITTER_LOADS] load at 0x%" PRIx64 " of 0x%" PRIx64 ": %" PRIu32
 		             " without a wait, %" PRIu32 " after it, last written by 0x%016" PRIx64 "\n",
-		             CpuOnlyLoads::Offsets[place], vaddr, value, finished,
+		             g_cpu_only_loads.Offset(place), vaddr, value, finished,
 		             Libs::LibKernel::Memory::LatestGpuWriter(vaddr, sizeof(value)));
 	}
 	return true; // The load runs again.
@@ -764,6 +769,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
 		}
+		const Libs::Graphics::WaitLog::PcScope pc_scope(info->exception_address);
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// Walkers ask before they load, so this is unmapped memory, a page that closed in
@@ -799,7 +805,8 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			        [](uint64_t vaddr, const void* data, uint64_t size) noexcept {
 				        return Libs::LibKernel::Memory::TryStoreGuest(
 				            vaddr, data, size, Libs::LibKernel::Memory::GuestWriteSource::Libc);
-			        })) {
+			        },
+			        g_emitter_copy_moved)) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				return true;
 			}
@@ -1500,14 +1507,17 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 #endif
 	// KYTY_EMITTER_LOADS: 0 off, 1 the proven places (default), 2 wait and compare at all, 3 all.
 	const auto emitter_loads = CpuOnlyLoads::ParseMode(std::getenv("KYTY_EMITTER_LOADS"));
+	bool       loads_found = false, matrices_copied = false, bones_written = false;
+	bool       counts_taken = false;
 	if (std::string title_id, version;
 	    !m_programs.empty() &&
 	    SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
 	    SystemContentParamSfoGetString("APP_VER", &version)) {
 		const auto* game = m_programs.front();
-		if (g_cpu_only_loads.Find(title_id, version,
-		                          reinterpret_cast<const uint8_t*>(game->base_vaddr),
-		                          game->mapped_size, emitter_loads)) {
+		loads_found = g_cpu_only_loads.Find(title_id, version,
+		                                    reinterpret_cast<const uint8_t*>(game->base_vaddr),
+		                                    game->mapped_size, emitter_loads);
+		if (loads_found) {
 			Log::WriteToConsoleAndLog(
 			    emitter_loads == CpuOnlyLoads::Mode::Check
 			        ? "Game: compares its emitter words before and after the wait.\n"
@@ -1518,15 +1528,19 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 	}
 	if (std::string title_id, version;
 	    !m_programs.empty() && SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
-	    title_id == "PPSA26344" && SystemContentParamSfoGetString("APP_VER", &version) &&
-	    version == "01.512.000") {
+	    title_id == "PPSA26344" && SystemContentParamSfoGetString("APP_VER", &version)) {
 		using Copy       = X64InstructionEmulator::EmitterCopy;
 		const auto* game = m_programs.front();
-		if (Copy::Offset + Copy::Code.size() <= game->mapped_size &&
-		    std::memcmp(reinterpret_cast<const void*>(game->base_vaddr + Copy::Offset),
-		                Copy::Code.data(), Copy::Code.size()) == 0) {
-			g_emitter_copy = game->base_vaddr + Copy::Offset;
-			Log::WriteToConsoleAndLog("Game: copies its emitter matrices without a wait.\n");
+		const auto* copy = Copy::Of(version);
+		if (copy != nullptr && copy->offset + Copy::Code.size() <= game->mapped_size) {
+			const auto code = Copy::MovedCode(copy->moved);
+			if (std::memcmp(reinterpret_cast<const void*>(game->base_vaddr + copy->offset),
+			                code.data(), code.size()) == 0) {
+				g_emitter_copy       = game->base_vaddr + copy->offset;
+				g_emitter_copy_moved = copy->moved;
+				matrices_copied      = true;
+				Log::WriteToConsoleAndLog("Game: copies its emitter matrices without a wait.\n");
+			}
 		}
 	}
 	// After the loads above, which look for code that this replaces.
@@ -1538,6 +1552,7 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		if (SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
 		    SystemContentParamSfoGetString("APP_VER", &version) &&
 		    ParticleCountHook::Matches(title_id, version, memory, game->mapped_size)) {
+			counts_taken = true;
 			ParticleCounts::Start(mode);
 			ParticleCountHook::Install(memory, {IsClosedToReads, StoreParticleRecord});
 			(void)Common::VirtualMemory::FlushInstructionCache(
@@ -1569,7 +1584,8 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			    0, UNRESOLVED_STUB_PAGE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
 			    "skin_matrix_thunk");
 			EXIT_NOT_IMPLEMENTED(thunk == 0);
-			auto* function = memory + SkinMatrixWrites::Game.offset;
+			auto* function = memory + SkinMatrixWrites::Of(version)->offset;
+			bones_written  = true;
 			SkinMatrixWrites::Install(function, reinterpret_cast<uint8_t*>(thunk),
 			                          {SkinMatricesWatched, WriteSkinMatrices, [] {
 				                           Libs::Graphics::PerfDiag::GetStats().skin_refused.fetch_add(
@@ -1580,6 +1596,34 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			    reinterpret_cast<uint64_t>(function), SkinMatrixWrites::Start.size());
 			Log::WriteToConsoleAndLog("Game: writes its bone matrices at once.\n");
 		}
+	}
+	// One line for every version of the game, so that nothing is off without notice.
+	if (std::string title_id, version;
+	    !m_programs.empty() && SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    title_id == "PPSA26344" && SystemContentParamSfoGetString("APP_VER", &version)) {
+		const bool known = CpuOnlyLoads::Of(version) != nullptr;
+		const auto state = [known](bool on, bool switched_off) {
+			return on             ? "on"
+			       : switched_off ? "off (switched off)"
+			       : known        ? "off (unknown code)"
+			                      : "off (unknown version)";
+		};
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Game speedups for version {}: emitter loads {}, emitter matrix copy {}, bone matrices {}, "
+		    "particle counts {}, shader special cases {}.\n",
+		    version, state(loads_found, emitter_loads == CpuOnlyLoads::Mode::Off),
+		    state(matrices_copied, false),
+		    state(bones_written,
+		          SkinMatrixMode() == 0 || Libs::LibKernel::Memory::FastWritesMode() == 0),
+		    counts_taken ? "on"
+		    : ParticleCounts::ParseMode(std::getenv("KYTY_LAST_PARTICLE_COUNT")) ==
+		            ParticleCounts::Mode::Off
+		        ? "off (switched off)"
+		        : "off (1.512 only)",
+		    version == "01.512.000" ? "on"
+		    : version == "02.002.000"
+		        ? "on, but for the fused MADs of one forward shader and the buffers of one cloth solver"
+		        : "off for changed shaders (unknown version)"));
 	}
 	CreateThreadTls();
 	Common::WriteFpEnv(Common::GuestFpEnv);

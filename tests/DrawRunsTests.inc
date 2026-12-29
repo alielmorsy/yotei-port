@@ -56,7 +56,8 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
     Require(name, "stored end",
             StoredEnd(appends, attribute, vertices, 5200) == 5156u && StoredEnd(appends, position, vertices, 5200) == 5160u &&
                 StoredEnd(appends, counter, vertices, 5200) == 0u && StoredEnd(appends, attribute, vertices, 5148) == 0u &&
-                StoredEnd(appends + 1u, attribute, vertices, 5200) == 0u,
+                StoredEnd(appends + 1u, attribute, vertices, 5200) == 0u &&
+                StoredEnd(0x8b91c681006e0586ull, attribute, vertices, 5200) == 5156u,
             "the bytes a shader leaves alone at the end of a buffer are wrong");
   }
   DescribeBuffers(graphics, stages, reader, ranges);

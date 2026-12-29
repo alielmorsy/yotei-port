@@ -6664,6 +6664,7 @@ uint8_t* g_copy_memory = nullptr;
 uint8_t* g_copy_target = nullptr;
 bool     g_copy_refuse = false;
 uint32_t g_copy_done   = 0;
+uint32_t g_copy_moved  = 0;
 
 LONG CALLBACK EmitterCopyHandler(EXCEPTION_POINTERS* exception) {
 	if (exception->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
@@ -6678,7 +6679,8 @@ LONG CALLBACK EmitterCopyHandler(EXCEPTION_POINTERS* exception) {
 		std::memcpy(g_copy_memory + (vaddr - reinterpret_cast<uint64_t>(g_copy_target)), data, size);
 		return size;
 	};
-	if (Loader::X64InstructionEmulator::TryEmulateEmitterCopy(exception->ContextRecord, read, write)) {
+	if (Loader::X64InstructionEmulator::TryEmulateEmitterCopy(exception->ContextRecord, read, write,
+	                                                          g_copy_moved)) {
 		g_copy_done++;
 		return EXCEPTION_CONTINUE_EXECUTION;
 	}
@@ -6688,8 +6690,10 @@ LONG CALLBACK EmitterCopyHandler(EXCEPTION_POINTERS* exception) {
 }
 
 // The copy as a whole leaves memory and registers as the game's own code does, also if it is refused.
-void TestEmitterCopy() {
+void TestEmitterCopyAt(uint32_t moved) {
 	const char* test       = "EmitterCopy";
+	using Copy             = Loader::X64InstructionEmulator::EmitterCopy;
+	g_copy_moved           = moved;
 	const auto  allocate   = [] {
 		return static_cast<uint8_t*>(
 		    VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -6700,7 +6704,7 @@ void TestEmitterCopy() {
 	Xbyak::CodeGenerator code(4096);
 	code.mov(code.rax, code.rcx);
 	code.vzeroall();
-	for (const auto byte: Loader::X64InstructionEmulator::EmitterCopy::Code) code.db(byte);
+	for (const auto byte: Copy::MovedCode(moved)) code.db(byte);
 	code.vmovups(code.ptr[code.rdx], code.ymm0);
 	code.vmovups(code.ptr[code.rdx + 32], code.ymm1);
 	code.vmovups(code.ptr[code.rdx + 64], code.ymm2);
@@ -6730,6 +6734,21 @@ void TestEmitterCopy() {
 	RemoveVectoredExceptionHandler(handler);
 	for (auto* memory: {expected, g_copy_memory, g_copy_target}) VirtualFree(memory, 0, MEM_RELEASE);
 	std::printf("[host]    %-48s ok\n", test);
+}
+
+void TestEmitterCopy() {
+	const char* test = "EmitterCopy";
+	using Copy       = Loader::X64InstructionEmulator::EmitterCopy;
+	Check(test,
+	      Copy::Of("01.512.000") != nullptr && Copy::Of("01.512.000")->moved == 0 &&
+	          Copy::Of("02.002.000") != nullptr && Copy::Of("02.002.000")->moved == 0x98 &&
+	          Copy::Of("02.003.000") == nullptr,
+	      "the code of each version");
+	// vmovups ymm0, [rax+0x2d8] is the first load of 02.002.000.
+	Check(test, Copy::MovedCode(0) == Copy::Code && Copy::MovedCode(0x98)[4] == 0xd8 &&
+	          Copy::MovedCode(0x98)[5] == 0x02,
+	      "the moved code");
+	for (const auto& game: Copy::Games) TestEmitterCopyAt(game.moved);
 }
 
 // Where the emulation of a loop stops, counted from the faulting store; 0 for its end.
@@ -6906,37 +6925,36 @@ LONG CALLBACK LoadHandler(EXCEPTION_POINTERS* exception) {
 	return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-// Only the known code of the known version is found, only the proven places by default, and each load
+// Only the known code of a known version is found, only the proven places by default, and each load
 // ends with the value in its register.
-void TestCpuOnlyLoads() {
+void TestCpuOnlyLoadsOf(const Loader::CpuOnlyLoads::Game& game) {
 	const char*        test = "CpuOnlyLoads";
 	using Loads             = Loader::CpuOnlyLoads;
 	using Mode              = Loads::Mode;
-	constexpr uint64_t size = 0x11f1000, load = 0x11ddb62;
-	auto*              code = static_cast<uint8_t*>(
+	constexpr uint64_t size = 0x126a000; // Past the last load of either version.
+	const uint64_t     load = game.code[0] + Loads::LoadAt[0], second = game.code[1] + Loads::LoadAt[1];
+	const uint64_t     third = game.code[2] + Loads::LoadAt[2];
+	const auto&        other = Loads::Games[&game == Loads::Games.data() ? 1 : 0];
+	auto*              code  = static_cast<uint8_t*>(
         VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
 	auto* closed = static_cast<uint8_t*>(
 	    VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS));
 	Check(test, code != nullptr && closed != nullptr, "failed to allocate the fixture");
-	std::ranges::copy(Loads::Store, code + 0x11dc04a);
-	std::ranges::copy(Loads::Load0, code + 0x11ddb3c);
-	std::ranges::copy(Loads::Load1, code + 0x11ddeef);
-	std::ranges::copy(Loads::StoreFirst, code + 0x11dc03e);
-	std::ranges::copy(Loads::Load2, code + 0x11f00aa);
-	Check(test,
-	      Loads::ParseMode(nullptr) == Mode::All && Loads::ParseMode("1") == Mode::Proven &&
-	          Loads::ParseMode("0") == Mode::Off && Loads::ParseMode("2") == Mode::Check &&
-	          Loads::ParseMode("3") == Mode::All,
-	      "the switch");
+	std::ranges::copy(game.store_code, code + game.store);
+	std::ranges::copy(Loads::Load0, code + game.code[0]);
+	std::ranges::copy(Loads::Load1, code + game.code[1]);
+	std::ranges::copy(Loads::StoreFirst, code + game.store_first);
+	std::ranges::copy(Loads::Load2, code + game.code[2]);
 	const auto base  = reinterpret_cast<uint64_t>(code);
-	const auto finds = [&](const char* title, const char* version, uint64_t bytes,
+	const auto finds = [&](const char* title, std::string_view version, uint64_t bytes,
 	                       Mode mode = Mode::Proven) {
 		Loads loads;
 		const bool found = loads.Find(title, version, code, bytes, mode);
-		const bool third = found && (mode == Mode::Check || mode == Mode::All);
+		const bool all   = found && (mode == Mode::Check || mode == Mode::All);
 		Check(test, loads.Place(base + load) == (found ? 0 : Loads::Count), "the first place");
-		Check(test, loads.Place(base + 0x11ddf07) == (found ? 1 : Loads::Count), "the second place");
-		Check(test, loads.Place(base + 0x11f00b1) == (third ? 2 : Loads::Count), "the third place");
+		Check(test, loads.Place(base + second) == (found ? 1 : Loads::Count), "the second place");
+		Check(test, loads.Place(base + third) == (all ? 2 : Loads::Count), "the third place");
+		Check(test, !found || loads.Offset(0) == load, "the address of a place");
 		Check(test, loads.Checks() == (found && mode == Mode::Check), "whether it compares");
 		Check(test,
 		      loads.Place(base + load + 3) == Loads::Count && loads.Place(base) == Loads::Count,
@@ -6944,21 +6962,24 @@ void TestCpuOnlyLoads() {
 		return found;
 	};
 	for (const auto mode: {Mode::Check, Mode::All}) {
-		Check(test, finds("PPSA26344", "01.512.000", size, mode), "the other modes");
+		Check(test, finds("PPSA26344", game.version, size, mode), "the other modes");
 	}
-	Check(test, !finds("PPSA26344", "01.512.000", size, Mode::Off), "switched off");
-	Check(test, finds("PPSA26344", "01.512.000", size), "the known version");
-	Check(test, !finds("PPSA26344", "01.511.000", size), "another version");
-	Check(test, !finds("PPSA00001", "01.512.000", size), "another game");
-	Check(test, !finds("PPSA26344", "01.512.000", 0x11f00b6), "a program that ends too early");
-	for (const uint64_t changed: {0x11dc040, 0x11dc04d, 0x11ddb3c, 0x11ddb64, 0x11ddeef, 0x11ddf09,
-	                              0x11f00aa, 0x11f00b3}) {
+	Check(test, !finds("PPSA26344", game.version, size, Mode::Off), "switched off");
+	Check(test, finds("PPSA26344", game.version, size), "the known version");
+	Check(test, !finds("PPSA26344", "02.003.000", size), "an unknown version");
+	Check(test, !finds("PPSA26344", other.version, size), "the code of another version");
+	Check(test, !finds("PPSA00001", game.version, size), "another game");
+	Check(test, !finds("PPSA26344", game.version, game.code[2] + Loads::Load2.size() - 1),
+	      "a program that ends too early");
+	for (const uint64_t changed:
+	     {game.store_first + 2, game.store + 2, game.code[0], game.code[0] + 40, game.code[1],
+	      game.code[1] + 26, game.code[2], game.code[2] + 9}) {
 		code[changed] ^= 1;
-		Check(test, !finds("PPSA26344", "01.512.000", size), "changed code");
+		Check(test, !finds("PPSA26344", game.version, size), "changed code");
 		code[changed] ^= 1;
 	}
 
-	Check(test, g_loads.Find("PPSA26344", "01.512.000", code, size, Mode::All), "found again");
+	Check(test, g_loads.Find("PPSA26344", game.version, code, size, Mode::All), "found again");
 	auto* handler = AddVectoredExceptionHandler(1, LoadHandler);
 	Check(test, handler != nullptr, "failed to install the load handler");
 	// uint64_t(record) in the host's calling convention around the load at its real address.
@@ -6970,7 +6991,6 @@ void TestCpuOnlyLoads() {
 	const auto edx  = run(closed + 0x40);
 	const auto want = static_cast<uint32_t>(reinterpret_cast<uint64_t>(closed) + 0x70);
 	// The third load, with its value in eax: mov rax, rcx before, ret after.
-	constexpr uint64_t third = 0x11f00b1;
 	std::ranges::copy(std::array<uint8_t, 3> {0x48, 0x89, 0xc8}, code + third - 3);
 	code[third + Loads::LoadLength] = 0xc3;
 	const auto rax = reinterpret_cast<uint64_t (*)(const uint8_t*)>(code + third - 3)(closed + 0x40);
@@ -6980,6 +7000,19 @@ void TestCpuOnlyLoads() {
 	      "the third load's value, zero-extended");
 	VirtualFree(code, 0, MEM_RELEASE);
 	VirtualFree(closed, 0, MEM_RELEASE);
+}
+
+void TestCpuOnlyLoads() {
+	const char* test = "CpuOnlyLoads";
+	using Loads      = Loader::CpuOnlyLoads;
+	using Mode       = Loads::Mode;
+	Check(test,
+	      Loads::ParseMode(nullptr) == Mode::All && Loads::ParseMode("1") == Mode::Proven &&
+	          Loads::ParseMode("0") == Mode::Off && Loads::ParseMode("2") == Mode::Check &&
+	          Loads::ParseMode("3") == Mode::All,
+	      "the switch");
+	Check(test, Loads::Of("02.003.000") == nullptr, "an unknown version");
+	for (const auto& game: Loads::Games) TestCpuOnlyLoadsOf(game);
 	std::printf("[host]    %-48s ok\n", test);
 }
 
@@ -6997,12 +7030,17 @@ void TestSkinMatrixWrites() {
 	SkinMatrixFixture reference, patched;
 	const auto        code  = patched.Code();
 	const auto        finds = [&](const char* title, const char* version, uint64_t size) {
-        return Writes::Matches(title, version, patched.Bytes(), size, code);
+        return Writes::Matches(title, version, patched.Bytes(), size, &code);
 	};
 	Check(test, finds("PPSA26344", "01.512.000", code.length), "the known version");
+	Check(test, finds("PPSA26344", "02.002.000", code.length), "the other known version");
 	Check(test, !finds("PPSA26344", "01.511.000", code.length), "another version");
 	Check(test, !finds("PPSA00001", "01.512.000", code.length), "another game");
 	Check(test, !finds("PPSA26344", "01.512.000", code.length - 1), "a program that ends too early");
+	Check(test,
+	      Writes::Of("01.512.000") == &Writes::Game && Writes::Of("02.002.000") == &Writes::Game2002 &&
+	          Writes::Of("02.003.000") == nullptr,
+	      "the code of each version");
 	Check(test, !Writes::Matches("PPSA26344", "01.512.000", patched.Bytes(), code.length),
 	      "a program that ends before the function");
 	for (const uint64_t changed: {uint64_t {0}, uint64_t {11}, uint64_t {12}, code.length - 1}) {

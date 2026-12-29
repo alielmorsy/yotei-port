@@ -12,7 +12,7 @@
 
 namespace Loader {
 
-// A function of Ghost of Yotei 1.512 computes the bone matrices of a character, 48 bytes each and
+// A function of Ghost of Yotei computes the bone matrices of a character, 48 bytes each and
 // often 664 of them, straight into memory of the frame that also holds GPU-written bytes. Each of its
 // three stores per matrix can fault, and after 512 of them the readback of up to 512 KB begins that
 // StoreLimit falls back to. Here it computes into a buffer of the thread, which is then written at once.
@@ -26,7 +26,14 @@ public:
 		uint64_t length;
 		uint64_t hash; // FNV-1a.
 	};
-	static constexpr Code Game {0x12efc00, 0x2be, 0x3998d14d8e755c86};
+	static constexpr Code Game {0x12efc00, 0x2be, 0x3998d14d8e755c86}; // Of 1.512.
+	// The same instructions, whose constants lie elsewhere.
+	static constexpr Code Game2002 {0x1364c80, 0x2be, 0x35a90e6464f3bd01};
+
+	// Null for a version nobody knows.
+	[[nodiscard]] static const Code* Of(std::string_view version) noexcept {
+		return version == "01.512.000" ? &Game : version == "02.002.000" ? &Game2002 : nullptr;
+	}
 
 	static constexpr size_t   MatrixSize = 48;
 	static constexpr int32_t  MaxCount   = 4096;
@@ -46,12 +53,16 @@ public:
 		return hash;
 	}
 
-	// `memory` is the main program as loaded, from its address 0.
+	// `memory` is the main program as loaded, from its address 0. `test` stands for the version's code.
 	[[nodiscard]] static bool Matches(std::string_view title_id, std::string_view version,
 	                                  const uint8_t* memory, uint64_t size,
-	                                  const Code& code = Game) noexcept {
-		return title_id == "PPSA26344" && version == "01.512.000" && code.offset <= size &&
-		       code.length <= size - code.offset && code.length > Start.size() &&
+	                                  const Code* test = nullptr) noexcept {
+		const auto* known = Of(version);
+		if (title_id != "PPSA26344" || known == nullptr) {
+			return false;
+		}
+		const auto& code = test != nullptr ? *test : *known;
+		return code.offset <= size && code.length <= size - code.offset && code.length > Start.size() &&
 		       std::memcmp(memory + code.offset, Start.data(), Start.size()) == 0 &&
 		       Hash(memory + code.offset, code.length) == code.hash;
 	}

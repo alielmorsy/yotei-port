@@ -327,7 +327,10 @@ void EnsureLdsStorage(EmitterState& state) {
 // barrier before the dispatch makes them visible.
 static bool IsClothSolver(uint64_t shader_hash) {
 	return shader_hash == 0x1e2d63c83d26e17cull || shader_hash == 0x45901a54018384eaull ||
-	       shader_hash == 0x41e54626019036bdull || shader_hash == 0x666c48a90778606cull;
+	       shader_hash == 0x41e54626019036bdull || shader_hash == 0x666c48a90778606cull ||
+	       // 02.002.000
+	       shader_hash == 0xfa1d388fee13854bull || shader_hash == 0x954024f4f04f71f9ull ||
+	       shader_hash == 0x6540d35b864ba0a8ull || shader_hash == 0x9343b120cf56a68cull;
 }
 
 bool SeesWorkgroupStoresOnly(const EmitterState& state, const IR::MemoryInfo& mem) {

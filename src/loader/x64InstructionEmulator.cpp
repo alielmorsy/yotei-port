@@ -1599,7 +1599,8 @@ bool TryEmulate(void* native_context) {
 	       TryEmulateCpuExtensions(context);
 }
 
-bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter write) {
+bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter write,
+                           uint32_t moved) {
 	using Copy = EmitterCopy;
 	Context    context {static_cast<decltype(Context::native)>(native_context)};
 	const auto constants = static_cast<uint64_t>(context.Gpr(0)); // RAX.
@@ -1607,8 +1608,8 @@ bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter wr
 	for (uint8_t i = 0; i < 4; ++i) {
 		if (!context.HasYmm(i)) return false;
 	}
-	if (!read(constants + Copy::From, data.data(), data.size()) ||
-	    write(constants + Copy::To, data.data(), data.size()) != data.size()) {
+	if (!read(constants + Copy::From + moved, data.data(), data.size()) ||
+	    write(constants + Copy::To + moved, data.data(), data.size()) != data.size()) {
 		return false; // The game's own code then copies all of it again.
 	}
 	for (uint8_t i = 0; i < 4; ++i) {

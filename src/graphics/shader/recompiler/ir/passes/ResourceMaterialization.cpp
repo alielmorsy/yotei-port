@@ -2419,7 +2419,7 @@ struct KnownBuffer {
 // The cloth solvers of Ghost of Yotei take the driver one to two minutes. Which of these buffers a piece
 // of cloth lacks, and two of their strides, change from place to place, and each new mix made the game
 // stand still for another module. This is what the shader lists have for each of them where it is there,
-// in any of the six solvers, which bind them in the same order. The first module gets all of it then, but
+// in any of the solvers that bind them in the same order. The first module gets all of it then, but
 // of what the shader writes (Points, Counters and one AnyStride) only while the descriptor is null.
 // Only empty buffers and strides follow it, so a wrong entry costs a compile and changes no result.
 std::span<const KnownBuffer> KnownBuffersOf(uint64_t shader) {
@@ -2456,6 +2456,21 @@ std::span<const KnownBuffer> KnownBuffersOf(uint64_t shader) {
 	    KnownBuffer {15u, Weights}, KnownBuffer {16u, Weight},     KnownBuffer {17u, Settings},
 	    KnownBuffer {18u, AnyStride}, KnownBuffer {20u, Constants}, KnownBuffer {21u, Links},
 	    KnownBuffer {22u, Counters}, KnownBuffer {23u, Points}};
+	// 02.002.000 binds them in another order.
+	static constexpr std::array Usual2002 {
+	    KnownBuffer {1u, Indices},    KnownBuffer {3u, Blend},      KnownBuffer {4u, AnyStride},
+	    KnownBuffer {7u, Weight},     KnownBuffer {8u, Counters},   KnownBuffer {12u, Points},
+	    KnownBuffer {16u, Weight},    KnownBuffer {17u, Weights},   KnownBuffer {18u, Indices},
+	    KnownBuffer {19u, Blend},     KnownBuffer {20u, Weight},    KnownBuffer {21u, Settings},
+	    KnownBuffer {22u, AnyStride}, KnownBuffer {23u, Weight},    KnownBuffer {24u, Constants},
+	    KnownBuffer {25u, Links},     KnownBuffer {26u, Points}};
+	static constexpr std::array Longer2002 {
+	    KnownBuffer {1u, Indices},    KnownBuffer {3u, Blend},      KnownBuffer {5u, AnyStride},
+	    KnownBuffer {8u, Weight},     KnownBuffer {9u, Counters},   KnownBuffer {13u, Points},
+	    KnownBuffer {17u, Weight},    KnownBuffer {18u, Weights},   KnownBuffer {19u, Indices},
+	    KnownBuffer {20u, Blend},     KnownBuffer {21u, Weight},    KnownBuffer {22u, Settings},
+	    KnownBuffer {23u, AnyStride}, KnownBuffer {24u, Weight},    KnownBuffer {25u, Constants},
+	    KnownBuffer {26u, Links},     KnownBuffer {27u, Points}};
 	switch (shader) {
 		case 0x1e2d63c83d26e17cull:
 		case 0x7368de33312c8441ull: return Longer;
@@ -2463,6 +2478,11 @@ std::span<const KnownBuffer> KnownBuffersOf(uint64_t shader) {
 		case 0x41e54626019036bdull:
 		case 0x666c48a90778606cull: return Usual;
 		case 0x600b87890d8df145ull: return Shorter;
+		case 0xfa1d388fee13854bull: return Longer2002;
+		case 0x954024f4f04f71f9ull:
+		case 0x6540d35b864ba0a8ull:
+		case 0x9343b120cf56a68cull:
+		case 0x9d041667a02720e3ull: return Usual2002;
 		default: return {};
 	}
 }

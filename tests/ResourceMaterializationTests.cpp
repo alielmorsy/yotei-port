@@ -2482,6 +2482,9 @@ void TestKnownBuffersShareModule() {
   constexpr uint64_t solver = 0x600b87890d8df145ull;
   constexpr uint32_t runtime = BufferResource::RuntimeStride;
   Check(KnowsBuffers(solver) && !KnowsBuffers(0x8ad8ff5709db5098ull), "another shader has known buffers");
+  for (const uint64_t hash : {0xfa1d388fee13854bull, 0x954024f4f04f71f9ull, 0x6540d35b864ba0a8ull,
+                              0x9343b120cf56a68cull, 0x9d041667a02720e3ull})
+    Check(KnowsBuffers(hash), "a solver of 02.002.000 has no known buffers");
   ResourcePlan plan;
   plan.stage = ShaderType::Compute;
   plan.shader_hash = solver;

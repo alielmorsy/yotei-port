@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 namespace Loader::X64InstructionEmulator {
 
@@ -31,12 +32,28 @@ using LoadReader = bool (*)(uint64_t vaddr, void* data, uint64_t size) noexcept;
 // CMP m32/m64, imm. False, with nothing changed, for other instructions or if `read` returns false.
 [[nodiscard]] bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read);
 
-// Ghost of Yotei 1.512 copies the matrices of a particle emitter's constants to those of the last frame
+// Ghost of Yotei copies the matrices of a particle emitter's constants to those of the last frame
 // with seven loads and seven stores of 32 bytes. Its shaders only read them, but other bytes of the page
 // are written by the GPU, so each of the fourteen faults.
 struct EmitterCopy {
-	static constexpr uint64_t Offset = 0x11d4a2e;
-	static constexpr uint64_t From = 0x194, To = 0x260, Bytes = To - From;
+	static constexpr uint64_t From = 0x194, To = 0x260, Bytes = To - From; // In 1.512.
+
+	// Where a version of the game has the code, and how far its constants moved.
+	struct Game {
+		std::string_view version;
+		uint64_t         offset;
+		uint32_t         moved;
+	};
+	static constexpr std::array<Game, 2> Games {
+	    {{"01.512.000", 0x11d4a2e, 0}, {"02.002.000", 0x124e68d, 0x98}}};
+
+	// Null for a version nobody knows.
+	[[nodiscard]] static const Game* Of(std::string_view version) noexcept {
+		for (const auto& game: Games) {
+			if (game.version == version) return &game;
+		}
+		return nullptr;
+	}
 	// vmovups ymm0, [rax+0x240] to vmovups [rax+0x260], ymm0. At the end YMM0 to 3 hold the first 128 bytes.
 	static constexpr std::array<uint8_t, 112> Code {
 	    0xc5, 0xfc, 0x10, 0x80, 0x40, 0x02, 0x00, 0x00, 0xc5, 0xfc, 0x11, 0x80, 0x0c, 0x03, 0x00, 0x00,
@@ -46,12 +63,25 @@ struct EmitterCopy {
 	    0xc5, 0xfc, 0x10, 0x90, 0xd4, 0x01, 0x00, 0x00, 0xc5, 0xfc, 0x10, 0x98, 0xf4, 0x01, 0x00, 0x00,
 	    0xc5, 0xfc, 0x11, 0x98, 0xc0, 0x02, 0x00, 0x00, 0xc5, 0xfc, 0x11, 0x90, 0xa0, 0x02, 0x00, 0x00,
 	    0xc5, 0xfc, 0x11, 0x88, 0x80, 0x02, 0x00, 0x00, 0xc5, 0xfc, 0x11, 0x80, 0x60, 0x02, 0x00, 0x00};
+
+	// Code with the constants moved: every instruction has 8 bytes, the last 4 its displacement.
+	[[nodiscard]] static constexpr std::array<uint8_t, 112> MovedCode(uint32_t moved) noexcept {
+		auto code = Code;
+		for (size_t at = 4; at < code.size(); at += 8) {
+			uint32_t value = 0;
+			for (size_t i = 0; i < 4; ++i) value |= static_cast<uint32_t>(code[at + i]) << (8 * i);
+			value += moved;
+			for (size_t i = 0; i < 4; ++i) code[at + i] = static_cast<uint8_t>(value >> (8 * i));
+		}
+		return code;
+	}
 };
 // Returns how many bytes it wrote.
 using BlockWriter = size_t (*)(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 // Completes that code as a whole when its first load faulted. False if `read` or `write` refuses: all of
-// it can run again then.
-[[nodiscard]] bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter write);
+// it can run again then. `moved` is that of the version.
+[[nodiscard]] bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter write,
+                                         uint32_t moved = 0);
 
 // The copy and fill loops of the guest's libc, known by their code. The loop at the faulting store
 // still writes from there to the address returned; 0 if there is none. `readable` tells whether
