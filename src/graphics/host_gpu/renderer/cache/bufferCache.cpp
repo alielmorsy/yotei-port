@@ -911,8 +911,10 @@ bool BufferCache::GpuWritesFinished(uint64_t vaddr) {
 }
 
 void BufferCache::CopyHostStores() {
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
+	auto&                       copies     = m_host_store_copies;
+	auto&                       uploads    = m_host_store_uploads;
+	copies.clear();
+	uploads.clear();
 	uint64_t                    total_size = 0;
 	const auto                  stores     = m_host_stores.Take();
 	stores.ForEach([&](uint64_t begin, uint64_t end) {

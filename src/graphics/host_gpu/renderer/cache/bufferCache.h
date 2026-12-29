@@ -99,6 +99,7 @@ public:
 		_mm_prefetch(reinterpret_cast<const char*>(&m_page_lookups[(vaddr >> CACHING_PAGEBITS) % PAGE_LOOKUPS]),
 		             _MM_HINT_T0);
 #endif
+		m_memory_tracker.FetchCpuState(vaddr);
 	}
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is finished, and publishes the copies that landed.
@@ -519,6 +520,8 @@ private:
 	uint64_t                                          m_front_wrong = 0;
 	void                                              EnterFrontTick();
 	HostStores                                        m_host_stores;
+	std::vector<vk::BufferCopy>                       m_host_store_copies;
+	std::vector<BufferUpload>                         m_host_store_uploads;
 	void (*m_before_host_store_hook)(uint64_t) = nullptr; // For tests.
 	GpuWriteTicks                                     m_write_ticks;
 	uint64_t                                          m_stores_window = UINT64_MAX; // Last copied in.
