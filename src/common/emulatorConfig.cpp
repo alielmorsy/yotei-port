@@ -29,6 +29,14 @@ void Load(const ConfigOptions& cfg) {
 	EXIT_IF(cfg.keyboard_player > static_cast<uint32_t>(MAX_PLAYERS));
 
 	*g_config = cfg;
+#ifdef KYTY_DEBUG_VALID_BUILD
+	// Users start this build through a launcher that may pass "Silent".
+	g_config->printf_direction = LogDirection::File;
+	if (g_config->printf_output_file.empty()) {
+		g_config->printf_output_file = ConfigOptions {}.printf_output_file;
+	}
+	g_config->vulkan_validation_enabled = true;
+#endif
 	Common::DebugCounters::SetEnabled(cfg.perf_overlay_enabled);
 }
 

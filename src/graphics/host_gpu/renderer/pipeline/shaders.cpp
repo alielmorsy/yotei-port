@@ -459,6 +459,16 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	if (result != vk::Result::eSuccess) {
 		return false;
 	}
+#ifdef KYTY_DEBUG_VALID_BUILD
+	std::string names;
+	for (const auto* stage: stages) {
+		if (stage != nullptr) {
+			names += fmt::format(" s{}=0x{:016x}(id={})", static_cast<unsigned>(stage->info.stage),
+			                     stage->info.shader_hash, stage->id);
+		}
+	}
+	SetVulkanObjectNameF(graphics.device, built, "Kyty.Pipeline[{} ]", names);
+#endif
 	pipeline.Publish(built);
 	return true;
 }
@@ -500,6 +510,10 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		    module.info.shader_hash, module.id));
 		EXIT_NOT_IMPLEMENTED(true);
 	}
+#ifdef KYTY_DEBUG_VALID_BUILD
+	SetVulkanObjectNameF(graphics.device, built, "Kyty.Pipeline[ cs=0x{:016x}(id={}) ]", module.info.shader_hash,
+	                     module.id);
+#endif
 	pipeline.Publish(built);
 	return true;
 }

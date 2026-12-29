@@ -1,0 +1,39 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Whether the lanes of a wave get the results of shared atomics in ascending order, as they do on the
+// console. Counts as the game's radix sort does once it is translated: each invocation stands for lanes n
+// and n + 32 of a wave of 64, whose first halves count first. See TreeCheck.
+layout(local_size_x = 512) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Places {
+	uint place[]; // Of 1024 lanes per group: the digit above bit 8, the place among the equal ones below.
+};
+layout(push_constant) uniform Push {
+	Places places;
+};
+
+shared uint counters[2048];
+
+uint Digit(uint lane) {
+	const uint group = gl_WorkGroupID.x;
+	uint       mixed = (lane + group * 1024u) * 2654435761u;
+	mixed ^= mixed >> 15u;
+	return mixed & (0xffu >> (group & 7u)); // Few to many lanes with the same digit.
+}
+
+void main() {
+	const uint index = gl_LocalInvocationIndex;
+	for (uint i = 0; i < 4; ++i) {
+		counters[index * 4 + i] = 0;
+	}
+	memoryBarrierShared();
+	barrier();
+	const uint low    = index + (index & ~31u);
+	const uint high   = low + 32u;
+	const uint shift  = (low >> 6u & 3u) * 8u;
+	const uint first  = atomicAdd(counters[Digit(low) * 8u + (low >> 8u)], 1u << shift);
+	const uint second = atomicAdd(counters[Digit(high) * 8u + (high >> 8u)], 1u << shift);
+	places.place[gl_WorkGroupID.x * 1024u + low]  = Digit(low) << 8u | (first >> shift & 0xffu);
+	places.place[gl_WorkGroupID.x * 1024u + high] = Digit(high) << 8u | (second >> shift & 0xffu);
+}

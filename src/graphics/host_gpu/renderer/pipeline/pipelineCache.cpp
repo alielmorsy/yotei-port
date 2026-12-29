@@ -2220,7 +2220,7 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 	return true;
 }
 
-bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions,
+bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, uint8_t thread_dimensions,
                                     uint64_t window, uint64_t work) const {
 	const auto& recent   = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
 	const auto  readable = [&] {
@@ -2229,7 +2229,7 @@ bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thre
 		        m_readable.window == window && m_readable.work == work);
 	};
 	return recent.program != nullptr && recent.shader_map == ShaderMapVersion() &&
-	       recent.thread_dimensions == uint8_t {thread_dimensions} &&
+	       recent.thread_dimensions == thread_dimensions &&
 	       SameBytes(recent.registers, regs.cs_regs) &&
 	       (!recent.program->second.needs_readbacks || readable()) &&
 	       !recent.program->second.skip_dispatch && recent.program->second.call_source == nullptr;
@@ -2276,14 +2276,14 @@ void PipelineCache::DispatchWaited(const HW::ComputeShaderInfo& regs) {
 }
 
 DispatchRepeats::NotNoted PipelineCache::WhyNotNoted(const HW::ComputeShaderInfo& regs,
-                                                     bool thread_dimensions) const {
+                                                     uint8_t thread_dimensions) const {
 	using DispatchRepeats::NotNoted;
 	if (CanNoteDispatch(regs, thread_dimensions)) {
 		return NotNoted::Off;
 	}
 	const auto& recent = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)];
 	if (recent.program == nullptr || recent.shader_map != ShaderMapVersion() ||
-	    recent.thread_dimensions != uint8_t {thread_dimensions} ||
+	    recent.thread_dimensions != thread_dimensions ||
 	    !SameBytes(recent.registers, regs.cs_regs)) {
 		return NotNoted::Unknown;
 	}
@@ -2553,13 +2553,13 @@ bool PipelineCache::PrepareGraphicsStages(const DrawRegisters& registers, DrawRe
 
 PipelineCache::ProgramEntry** PipelineCache::KnownProgram(RecentPrograms& recents, uint64_t shader_map,
                                                           const HW::ComputeShaderInfo& regs,
-                                                          bool thread_dimensions) const {
+                                                          uint8_t thread_dimensions) const {
 	if (!g_dispatch_fast) [[unlikely]] {
 		return nullptr;
 	}
 	// The program follows from these and the mapped shaders alone.
 	auto& recent = recents[RecentProgramSlot(regs.cs_regs.data_addr)];
-	if (recent.shader_map != shader_map || recent.thread_dimensions != uint8_t {thread_dimensions} ||
+	if (recent.shader_map != shader_map || recent.thread_dimensions != thread_dimensions ||
 	    !SameBytes(recent.registers, regs.cs_regs)) {
 		recent.shader_map        = shader_map;
 		recent.thread_dimensions = thread_dimensions;

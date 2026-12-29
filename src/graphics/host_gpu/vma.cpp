@@ -19,6 +19,7 @@
 #include "common/compileLimit.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "graphics/host_gpu/deviceLostDebug.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -83,6 +84,7 @@ bool GraphicContext::CreateAllocator() {
 		}
 		functions.vkAllocateMemory = AllocateWithPriority;
 	}
+	DeviceLostDebug::HookAllocator(functions);
 
 	VmaAllocatorCreateInfo info {};
 	info.instance         = instance;

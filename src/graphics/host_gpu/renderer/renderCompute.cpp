@@ -842,6 +842,11 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	RebindImages(bindings);
 	Enter(Part::Buffers);
 	BindSharedMemory(m_context, input_info, bindings);
+#ifdef KYTY_DEBUG_VALID_BUILD
+	if (!async && TreeCheck::Watches(program.shader_hash)) [[unlikely]] {
+		m_tree_check.Examine(input_info);
+	}
+#endif
 	RebindBuffers(bindings);
 	if (PassProbe::s_active) [[unlikely]] {
 		if (async) {
@@ -1134,6 +1139,11 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	RebindImages(bindings);
+#ifdef KYTY_DEBUG_VALID_BUILD
+	if (TreeCheck::Watches(program.shader_hash)) [[unlikely]] {
+		m_tree_check.Examine(input_info);
+	}
+#endif
 	// Acquiring arguments can merge cache buffers; finalize shader bindings afterward.
 	const auto [args_buffer, args_offset] = m_context.GetBufferCache().ObtainBuffer(
 	    args_addr, sizeof(vk::DispatchIndirectCommand), false);

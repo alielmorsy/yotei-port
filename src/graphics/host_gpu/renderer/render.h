@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/leaveOut.h"
 #include "graphics/host_gpu/renderer/passProbe.h"
+#include "graphics/host_gpu/renderer/treeCheck.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -614,6 +615,9 @@ private:
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	UpscaleGuard                          m_upscale_guard;
 	PassProbe                             m_pass_probe {m_context};
+#ifdef KYTY_DEBUG_VALID_BUILD
+	TreeCheck                             m_tree_check {m_context};
+#endif
 	// Of the FSR3 frame being recorded; its images are what the game passed in.
 	std::optional<Pssr::Request>          m_fsr3_request;
 	float                                 m_fsr3_pre_exposure = 1.0f;

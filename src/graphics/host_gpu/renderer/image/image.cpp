@@ -733,6 +733,16 @@ void Validate(const ImageInfo& info) {
 	    info.bytes_per_block == 0 || (info.data.address != 0 && info.pitch == 0)) {
 		EXIT("invalid image geometry or format\n");
 	}
+	// Uploads of levels past them would write past the host image's memory.
+	if (info.resources.levels > info.HostLevels()) {
+#ifdef KYTY_DEBUG_VALID_BUILD
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Image at 0x{:x}, {}x{}x{} {}: {} levels, but a host image has {}\n", info.data.address,
+		    info.extent.width, info.extent.height, info.extent.depth, vk::to_string(info.pixel_format),
+		    info.resources.levels, info.HostLevels()));
+#endif
+		EXIT("mip chain longer than a host image of its extent holds\n");
+	}
 
 	switch (info.type) {
 		case Prospero::ImageType::kColor3D:

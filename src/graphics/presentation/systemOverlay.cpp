@@ -8,6 +8,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
+#include "graphics/host_gpu/deviceLostDebug.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -677,6 +678,7 @@ void CheckVulkanResult(VkResult result) {
 	if (result == VK_ERROR_OUT_OF_DATE_KHR) {
 		return;
 	}
+	DeviceLostDebug::Check(static_cast<vk::Result>(result), "a call of ImGui");
 	EXIT_IF(result != VK_SUCCESS);
 }
 

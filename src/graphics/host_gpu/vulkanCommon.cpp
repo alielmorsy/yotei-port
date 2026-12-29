@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "graphics/guest_gpu/gpu_defs.h"
+#include "graphics/host_gpu/deviceLostDebug.h"
 
 #include <array>
 
@@ -118,6 +119,7 @@ vk::Format VulkanFormat(Prospero::BufferFormat guest_format) {
 
 void RequireVulkanSuccess(vk::Result result, const char* operation) {
 	if (result != vk::Result::eSuccess) {
+		DeviceLostDebug::Check(result, operation);
 		EXIT("%s failed: %s (%d)\n", operation, vk::to_string(result).c_str(),
 		     static_cast<int>(result));
 	}
@@ -145,6 +147,9 @@ vk::Pipeline CreateComputePipeline(vk::Device device, std::span<const uint32_t> 
 	const auto   result   = device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
 	device.destroyShaderModule(shader, nullptr);
 	RequireVulkanSuccess(result, operation);
+#ifdef KYTY_DEBUG_VALID_BUILD
+	SetVulkanObjectNameF(device, pipeline, "Kyty.Pipeline[{}]", operation);
+#endif
 	return pipeline;
 }
 

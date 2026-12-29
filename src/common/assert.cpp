@@ -1,5 +1,6 @@
 #include "common/assert.h"
 
+#include "common/debugBuild.h"
 #include "common/subsystems.h"
 #include "kytyGitVersion.h"
 
@@ -27,6 +28,9 @@ std::string CheckNote::All() {
 	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL,
 	                                      title, text, CheckNote::All(), file, line));
+#ifdef KYTY_DEBUG_VALID_BUILD
+	DebugBuild::BeforeExit();
+#endif
 	Subsystems::EmergencyShutdownActive();
 	std::fflush(nullptr);
 	std::_Exit(321);

@@ -41,7 +41,12 @@ vk::Pipeline     CreateComputePipeline(vk::Device device, std::span<const uint32
 template <typename Handle, typename... Args>
 void SetVulkanObjectNameF(vk::Device device, Handle handle, fmt::format_string<Args...> format,
                           Args&&... args) {
-	if (!Config::GraphicsDebugDumpEnabled() || device == nullptr || handle == nullptr ||
+#ifdef KYTY_DEBUG_VALID_BUILD
+	constexpr bool names = true; // The report and the validation layer tell objects by them.
+#else
+	const bool names = Config::GraphicsDebugDumpEnabled();
+#endif
+	if (!names || device == nullptr || handle == nullptr ||
 	    VULKAN_HPP_DEFAULT_DISPATCHER.vkSetDebugUtilsObjectNameEXT == nullptr) {
 		return;
 	}

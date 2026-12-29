@@ -54,6 +54,8 @@ include("${KYTY_SOURCE_DIR}/utils.cmake")
 include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
+set(KYTY_DEBUG_VALID_BUILD OFF CACHE STRING "ON: an emulator for users that always logs to a file, runs Vulkan validation and explains a lost device. PRETEND: the same, and after 60 s it says that the device is lost, to test its report without harm")
+set_property(CACHE KYTY_DEBUG_VALID_BUILD PROPERTY STRINGS OFF ON PRETEND)
 
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
@@ -138,7 +140,7 @@ if (KYTY_LINKER STREQUAL LD AND NOT LINUX)
 	set(KYTY_LD_OPTIONS "-Wl,--image-base=0x100000000000")
 endif()
 
-project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.5.0)
+project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.5.1)
 
 include_directories(
 	${KYTY_THIRD_PARTY_DIR}/gtest/include
@@ -208,6 +210,12 @@ set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata to optimize the emulato
 config_compiler_and_linker()
 
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
+# Not for the third-party libraries above.
+if(KYTY_DEBUG_VALID_BUILD STREQUAL "PRETEND")
+	add_compile_definitions(KYTY_DEBUG_VALID_BUILD=2)
+elseif(KYTY_DEBUG_VALID_BUILD)
+	add_compile_definitions(KYTY_DEBUG_VALID_BUILD=1)
+endif()
 if(TARGET OpenAL AND CLANG)
 	function(kyty_patch_openal_source rel_path out_name search_str replace_str)
 		set(_orig "${KYTY_THIRD_PARTY_DIR}/openal-soft/${rel_path}")
@@ -433,6 +441,7 @@ add_gpu_blit_shader(gpu_pass_probe gpu_pass_probe.comp)
 add_gpu_blit_shader(gpu_pass_probe_volume gpu_pass_probe.comp -DVOLUME=1)
 add_gpu_blit_shader(gpu_thread_counts gpu_thread_counts.comp)
 add_gpu_blit_shader(gpu_card_burn gpu_card_burn.comp)
+add_gpu_blit_shader(gpu_lane_order gpu_lane_order.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
