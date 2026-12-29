@@ -10,6 +10,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -76,7 +77,8 @@ RenderContext::~RenderContext() {
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	EXIT_IF(m_gpu != nullptr);
 	m_video_out = video_out;
-	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr) {
+	if (const auto threads = DrawThreads();
+	    threads != 0 && !DrawPipe::Wanted() && m_pipeline_cache.GetReadAhead() != nullptr) {
 		m_draw_runs = std::make_unique<DrawRuns>(*this, threads);
 	}
 	m_page_manager.StartLateCloses();
@@ -893,6 +895,9 @@ void RenderContext::RunGarbageCollector() {
 			m_command_scheduler.GetTrial().Print(out);
 		}
 		CommandRecorder::Print(out, diag_sec, diag_frames);
+		if (m_gpu != nullptr && m_gpu->HasDrawPipe()) {
+			m_gpu->PrintDrawPipe(out, diag_sec, diag_frames);
+		}
 		PerfDiag::PrintWaitAndDownloadStats(out, diag_sec);
 		if (Common::GuestPause::Automatic()) {
 			LeaveOut::Print(out, m_render_executor.GetLeaveOutStats());

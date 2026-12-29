@@ -11,6 +11,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -22,6 +23,7 @@
 
 namespace Libs::Graphics {
 
+class DrawPipe;
 class RenderContext;
 
 class GuestGpu final {
@@ -55,7 +57,9 @@ public:
 	// Wait for guest command processing, including all compute queues and the signals held back for them
 	// (not native GPU completion).
 	void              WaitForIdle();
-	[[nodiscard]] int GetFrameNum() const;
+	[[nodiscard]] int  GetFrameNum() const;
+	[[nodiscard]] bool HasDrawPipe() const noexcept { return m_draw_pipe != nullptr; }
+	void               PrintDrawPipe(std::FILE* out, double seconds, uint64_t frames);
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
@@ -106,6 +110,13 @@ private:
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
+	[[nodiscard]] bool HasPendingCommands() const noexcept {
+		return m_pending_commands.load(std::memory_order_acquire) != 0;
+	}
+	static void       OnDrawPipeStart(void* data);
+	static void       OnDrawPipeStop(void* data);
+	static void       RunDrawPipePacket(void* data, const uint8_t* packet, uint32_t size);
+	void              ExecuteDrawPipePacket(const uint8_t* packet, uint32_t size);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
@@ -134,6 +145,12 @@ private:
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
+
+	// Stage A -> Stage B draw/dispatch pipeline (null when KYTY_DRAW_PIPE=0).
+	std::unique_ptr<DrawPipe> m_draw_pipe;
+	HW::Context               m_pipe_ctx;
+	HW::UserConfig            m_pipe_ucfg;
+	HW::Shader                m_pipe_sh;
 
 	std::atomic_int m_done_num = 0;
 	std::jthread    m_thread;

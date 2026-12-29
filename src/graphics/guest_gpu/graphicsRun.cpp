@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -36,12 +37,14 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <ranges>
 #include <semaphore>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -57,9 +60,80 @@ static thread_local bool          g_yielded_to_compute = false;
 static thread_local GuestRange    g_stopped_store;
 static thread_local bool          g_store_released = false;
 
+namespace {
+
+enum class DrawPipeKind : uint8_t { DrawIndex = 0, DrawAuto = 1, DispatchDirect = 2 };
+
+struct DrawPipePacket {
+	DrawPipeKind      kind          = DrawPipeKind::DrawIndex;
+	uint8_t           dirty_mask    = 0;
+	uint8_t           async_compute = 0;
+	uint8_t           pad0          = 0;
+	uint32_t          opcode        = 0;
+	CommandProcessor* cp            = nullptr;
+	const uint32_t*   pm4_packet    = nullptr;
+	union Payload {
+		DrawIndexArgs draw_index;
+		DrawAutoArgs  draw_auto;
+		DispatchArgs  dispatch;
+		Payload() noexcept {}
+	} payload;
+};
+
+static_assert(std::is_trivially_copyable_v<HW::Context>);
+static_assert(std::is_trivially_copyable_v<HW::UserConfig>);
+static_assert(std::is_trivially_copyable_v<HW::Shader>);
+static_assert(std::is_trivially_copyable_v<HW::ComputeShaderInfo>);
+
+constexpr uint32_t Align8(uint32_t size) noexcept {
+	return (size + 7u) & ~7u;
+}
+
+bool KeepsDrawPipe(const uint32_t* packet, uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_NOP: {
+			const auto code = KYTY_PM4_R(packet[0]);
+			return code == Pm4::R_ZERO ||
+			       (!g_guest_markers &&
+			        (code == Pm4::R_PUSH_MARKER || code == Pm4::R_POP_MARKER ||
+			         code == Pm4::R_SET_MARKER));
+		}
+		case Pm4::IT_INDIRECT_BUFFER: return KYTY_PM4_LEN(packet[0]) == 4u;
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX:
+			return packet[1] != Pm4::SQ_THREAD_TRACE_USERDATA_2;
+		case Pm4::IT_CLEAR_STATE:
+		case Pm4::IT_SET_BASE:
+		case Pm4::IT_INDEX_BASE:
+		case Pm4::IT_INDEX_BUFFER_SIZE:
+		case Pm4::IT_INDEX_TYPE:
+		case Pm4::IT_NUM_INSTANCES:
+		case Pm4::IT_PRIME_UTCL2:
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_SH_REG:
+		case Pm4::IT_DRAW_INDEX_2:
+		case Pm4::IT_DRAW_INDEX_OFFSET_2:
+		case Pm4::IT_DRAW_INDEX_MULTI_INST:
+		case Pm4::IT_DRAW_INDEX_AUTO:
+		case Pm4::IT_DRAW_INDIRECT:
+		case Pm4::IT_DRAW_INDEX_INDIRECT:
+		case Pm4::IT_DRAW_INDIRECT_MULTI:
+		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI:
+		case Pm4::IT_DISPATCH_DIRECT: return true;
+		default: return false;
+	}
+}
+
+} // namespace
+
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	m_gfx_cp = std::make_unique<CommandProcessor>(renderer, 0);
+	if (DrawPipe::Wanted()) {
+		m_draw_pipe = std::make_unique<DrawPipe>(&RunDrawPipePacket, this, &OnDrawPipeStart,
+		                                         &OnDrawPipeStop);
+		Log::WriteToConsoleAndLog("GPU: DrawPipe enabled (KYTY_DRAW_PIPE=1).\n");
+	}
 	m_thread = std::jthread(ThreadRun, this);
 }
 
@@ -80,6 +154,9 @@ void GuestGpu::Shutdown() {
 	}
 	if (m_thread.joinable()) {
 		m_thread.join();
+	}
+	if (m_draw_pipe != nullptr) {
+		m_draw_pipe->Stop();
 	}
 	if (BurnProbe::Enabled()) [[unlikely]] {
 		BurnProbe::Flush();
@@ -122,6 +199,9 @@ void GuestGpu::PushCommand(Common::UniqueFunction<void>&& command) {
 }
 
 void GuestGpu::ProcessCommands() {
+	if (m_draw_pipe != nullptr && !m_draw_pipe->Idle()) {
+		m_draw_pipe->Drain(DrawPipe::ReasonGuestRequest);
+	}
 	while (m_pending_commands.load(std::memory_order_acquire) != 0) {
 		Common::UniqueFunction<void> command;
 		{
@@ -376,6 +456,97 @@ int GuestGpu::GetFrameNum() const {
 	return m_done_num;
 }
 
+void GuestGpu::PrintDrawPipe(std::FILE* out, double seconds, uint64_t frames) {
+	if (m_draw_pipe != nullptr) {
+		m_draw_pipe->Print(out, seconds, frames);
+	}
+}
+
+void GuestGpu::OnDrawPipeStart(void* data) {
+	auto* gpu = static_cast<GuestGpu*>(data);
+	KYTY_PROFILER_THREAD("Thread_DrawPipeB");
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	(void)Common::Thread::SetCurrentPriorityHighest();
+#endif
+	gpu->m_renderer.GetPageManager().CloseLateHere(true);
+	PerfDiag::t_counts_gpu_thread = PerfDiag::g_enabled;
+}
+
+void GuestGpu::OnDrawPipeStop(void* data) {
+	auto* gpu = static_cast<GuestGpu*>(data);
+	gpu->m_renderer.GetPageManager().CloseLateHere(false);
+	PerfDiag::t_counts_gpu_thread = false;
+}
+
+void GuestGpu::RunDrawPipePacket(void* data, const uint8_t* packet, uint32_t size) {
+	static_cast<GuestGpu*>(data)->ExecuteDrawPipePacket(packet, size);
+}
+
+void GuestGpu::ExecuteDrawPipePacket(const uint8_t* data, uint32_t size) {
+	EXIT_IF(size < sizeof(DrawPipePacket));
+	const auto&    packet = *reinterpret_cast<const DrawPipePacket*>(data);
+	const uint8_t* cursor = data + Align8(static_cast<uint32_t>(sizeof(DrawPipePacket)));
+	if ((packet.dirty_mask & CommandProcessor::PipeDirtyContext) != 0) {
+		std::memcpy(&m_pipe_ctx, cursor, sizeof(HW::Context));
+		cursor += Align8(static_cast<uint32_t>(sizeof(HW::Context)));
+	}
+	if ((packet.dirty_mask & CommandProcessor::PipeDirtyUserConfig) != 0) {
+		std::memcpy(&m_pipe_ucfg, cursor, sizeof(HW::UserConfig));
+		cursor += Align8(static_cast<uint32_t>(sizeof(HW::UserConfig)));
+	}
+	if ((packet.dirty_mask & CommandProcessor::PipeDirtyGraphicsShader) != 0) {
+		std::memcpy(&m_pipe_sh, cursor, sizeof(HW::Shader));
+		cursor += Align8(static_cast<uint32_t>(sizeof(HW::Shader)));
+	} else if ((packet.dirty_mask & CommandProcessor::PipeDirtyComputeShader) != 0) {
+		HW::ComputeShaderInfo cs {};
+		std::memcpy(&cs, cursor, sizeof(HW::ComputeShaderInfo));
+		m_pipe_sh.SetCs(cs);
+		cursor += Align8(static_cast<uint32_t>(sizeof(HW::ComputeShaderInfo)));
+	}
+	EXIT_IF(static_cast<uint32_t>(cursor - data) != size);
+
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	auto& buffers   = m_renderer.GetBufferCache();
+	if (buffers.StampGpuWrites()) {
+		scheduler.SubmitRecorded();
+	}
+	buffers.CopyHotPages();
+	buffers.ApplyHostStores();
+
+	if (auto* read_ahead = m_renderer.GetPipelineCache().GetReadAhead();
+	    read_ahead != nullptr && packet.pm4_packet != nullptr) {
+		(void)read_ahead->NextPacket(packet.pm4_packet, packet.opcode);
+	}
+	PerfDiag::g_cp_opcode = packet.opcode;
+	scheduler.BindRegisters(m_pipe_ctx, m_pipe_ucfg, m_pipe_sh);
+
+	auto& executor = m_renderer.GetRenderExecutor();
+	switch (packet.kind) {
+		case DrawPipeKind::DrawIndex: {
+			packet.cp->CountDraw();
+			const bool drawn = executor.DrawIndex(scheduler.Current(), packet.payload.draw_index);
+			EXIT_IF(!drawn);
+			break;
+		}
+		case DrawPipeKind::DrawAuto: {
+			packet.cp->CountDraw();
+			const bool drawn = executor.DrawAuto(scheduler.Current(), packet.payload.draw_auto);
+			EXIT_IF(!drawn);
+			break;
+		}
+		case DrawPipeKind::DispatchDirect: {
+			if (ComputeOverlapLevel() < 2) {
+				buffers.EndDrawWindow();
+			}
+			scheduler.CountWork();
+			const auto& d = packet.payload.dispatch;
+			executor.DispatchDirect(scheduler.Buffer(), d.groups[0], d.groups[1], d.groups[2],
+			                        d.mode, packet.async_compute != 0, nullptr, nullptr);
+			break;
+		}
+	}
+}
+
 CommandProcessor& GuestGpu::GetProcessor(uint32_t queue_id) {
 	if (queue_id == 0) {
 		return *m_gfx_cp;
@@ -401,6 +572,7 @@ void CommandProcessor::Reset() {
 	m_predicate_skip                   = false;
 	m_draw_indirect_args_base_addr     = 0;
 	m_dispatch_indirect_args_base_addr = 0;
+	m_pipe_dirty                       = PipeDirtyAll;
 }
 
 // Pops a pushed context, then resets the register state the operation bits name.
@@ -411,17 +583,21 @@ void CommandProcessor::ResetQueue(uint32_t op) {
 	if ((op & Pm4::ResetQueueOp::CxState) != 0) {
 		m_ctx.Reset();
 		m_context_changed = true;
+		m_pipe_dirty |= PipeDirtyContext;
 	}
 	if ((op & Pm4::ResetQueueOp::ShState) != 0) {
 		m_sh_ctx.Reset();
+		m_pipe_dirty |= PipeDirtyGraphicsShader | PipeDirtyComputeShader;
 	}
 	if ((op & Pm4::ResetQueueOp::UcState) != 0) {
 		m_ucfg.Reset();
+		m_pipe_dirty |= PipeDirtyUserConfig;
 	}
 }
 
 void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operation) {
 	m_context_changed = true;
+	m_pipe_dirty |= PipeDirtyContext;
 	switch (operation) {
 		case ContextStateOperation::Clear: m_ctx.Reset(); break;
 		case ContextStateOperation::Push:
@@ -837,6 +1013,9 @@ void GuestGpu::ThreadRun(void* data) {
 			continue;
 		}
 		if (should_stop) {
+			if (gpu->m_draw_pipe != nullptr) {
+				gpu->m_draw_pipe->Drain(DrawPipe::ReasonShutdown);
+			}
 			gpu->m_gfx_cp->BufferWait();
 			gpu->m_renderer.GetPageManager().FinishCloses();
 			gpu->m_renderer.GetPageManager().CloseLateHere(false);
@@ -1215,11 +1394,17 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	const bool         debug_dump                = graphics_debug_dump_enabled();
 	auto*              read_ahead                = m_renderer.GetPipelineCache().GetReadAhead();
 	const auto*        draw_runs                 = m_renderer.GetDrawRuns();
+	const bool         use_pipe                  = g_gpu_state != nullptr && g_gpu_state->HasDrawPipe();
 	uint32_t           packets_since_yield_check = 0;
 	while (!execution.m_buffer_stack.empty()) {
-		// With draws noted, this waits for them: it may submit, or serve another thread's request.
+		// With draws noted or Stage B active, Stage A does not touch caches directly.
 		const bool noted = draw_runs != nullptr && !draw_runs->Empty();
-		if (!noted) {
+		if (m_pipe_active) {
+			if (g_gpu_state->HasPendingCommands()) [[unlikely]] {
+				DrainDrawPipe(DrawPipe::ReasonGuestRequest);
+				ProcessBetweenPackets();
+			}
+		} else if (!noted) {
 			ProcessBetweenPackets();
 		}
 		if (execution.m_buffer_stack.back().offset_dw ==
@@ -1232,7 +1417,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		if (packets_since_yield_check >= YieldCheckInterval && execution.m_made_progress &&
 		    execution.m_awaiting_since == std::chrono::steady_clock::time_point {} &&
-		    !IsAsyncComputeQueue() && g_gpu_state != nullptr && !noted &&
+		    !IsAsyncComputeQueue() && g_gpu_state != nullptr && !noted && !m_pipe_active &&
 		    GetScheduler().Buffer().OpenPass() == 0) {
 			packets_since_yield_check = 0;
 			if (FindsReadyCompute()) {
@@ -1303,6 +1488,11 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			RecordNotedDraws();
 			ProcessBetweenPackets();
 		}
+		const bool keeps_pipe = use_pipe && KeepsDrawPipe(packet, opcode);
+		if (m_pipe_active && !keeps_pipe) {
+			DrainDrawPipe(opcode);
+			ProcessBetweenPackets();
+		}
 		if (m_stops_for_compute && StoresFromProcessor(opcode)) [[unlikely]] {
 			// Released: a queue waits for this very store, and the graphics queue for the dispatches.
 			const bool released = std::exchange(g_store_released, false);
@@ -1326,39 +1516,61 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			}
 			m_stops_for_compute = released; // The next store may be one that no queue waits for.
 		}
-		FinishCloses(packet, opcode);
-		// A conditional branch reads memory, so the guest can signal with it that it stored something.
-		if (!g_cp_op_keeps_draw_window[opcode] ||
-		    (opcode == Pm4::IT_INDIRECT_BUFFER && KYTY_PM4_LEN(packet[0]) != 4u)) {
-			m_renderer.GetBufferCache().EndDrawWindow();
-			PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
-			if (ChunkTrace::g_enabled) [[unlikely]] {
-				ChunkTrace::Packet(opcode);
+		if (!m_pipe_active) {
+			FinishCloses(packet, opcode);
+			// A conditional branch reads memory, so the guest can signal with it that it stored something.
+			if (!g_cp_op_keeps_draw_window[opcode] ||
+			    (opcode == Pm4::IT_INDIRECT_BUFFER && KYTY_PM4_LEN(packet[0]) != 4u)) {
+				m_renderer.GetBufferCache().EndDrawWindow();
+				PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
+				if (ChunkTrace::g_enabled) [[unlikely]] {
+					ChunkTrace::Packet(opcode);
+				}
 			}
 		}
 		PerfDiag::g_cp_opcode = opcode;
-		if (read_ahead != nullptr) {
+		if (read_ahead != nullptr && !keeps_pipe) {
 			if (read_ahead->NextPacket(packet, opcode)) [[unlikely]] {
 				ResumeReadAhead(execution);
 			}
 		}
-		const bool signals = StoresOrSignals(packet, opcode);
+		const bool signals = !m_pipe_active && StoresOrSignals(packet, opcode);
 		if (signals) {
 			GetScheduler().NoteGuestSignal();
 		}
+		m_current_packet = packet;
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		m_current_packet = nullptr;
 		if (signals) {
 			GetScheduler().NoteGuestSignal(); // The packet may have submitted before.
 		}
-		if (!g_cp_op_keeps_draw_window[opcode]) {
+		if (!m_pipe_active && !g_cp_op_keeps_draw_window[opcode]) {
 			// The copies and fills of the command processor itself are done for the next packet.
 			m_renderer.GetPageManager().FinishCloses();
 		}
 		m_context_changed |= opcode == Pm4::IT_SET_CONTEXT_REG ||
 		                     opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT;
+		if (use_pipe) {
+			switch (opcode) {
+				case Pm4::IT_SET_CONTEXT_REG:
+				case Pm4::IT_SET_CONTEXT_REG_INDIRECT: m_pipe_dirty |= PipeDirtyContext; break;
+				case Pm4::IT_SET_UCONFIG_REG:
+				case Pm4::IT_SET_UCONFIG_REG_INDEX:
+				case Pm4::IT_SET_UCONFIG_REG_INDIRECT: m_pipe_dirty |= PipeDirtyUserConfig; break;
+				case Pm4::IT_SET_SH_REG:
+				case Pm4::IT_SET_SH_REG_INDIRECT:
+					m_pipe_dirty |= PipeDirtyGraphicsShader | PipeDirtyComputeShader;
+					break;
+				case Pm4::IT_CLEAR_STATE: m_pipe_dirty |= PipeDirtyAll; break;
+				default: break;
+			}
+		}
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
+			if (m_pipe_active) {
+				DrainDrawPipe(DrawPipe::ReasonSubmissionEnd);
+			}
 			return;
 		}
 		if (BurnProbe::Enabled()) [[unlikely]] {
@@ -1389,6 +1601,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			}
 			execution.m_next_buffer = {};
 		}
+	}
+	if (m_pipe_active) {
+		DrainDrawPipe(DrawPipe::ReasonSubmissionEnd);
+		ProcessBetweenPackets();
 	}
 	if (draw_runs != nullptr && !draw_runs->Empty()) {
 		RecordNotedDraws();
@@ -1433,7 +1649,125 @@ void CommandProcessor::ResumeReadAhead(const Pm4Execution& execution) {
 	                                                     GetDispatchIndirectArgsBaseAddress());
 }
 
+bool CommandProcessor::PipeDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args) {
+	if (g_gpu_state == nullptr || !g_gpu_state->HasDrawPipe() || g_current_execution == nullptr ||
+	    graphics_debug_dump_enabled()) {
+		return false;
+	}
+	auto&         pipe  = *g_gpu_state->m_draw_pipe;
+	const uint8_t dirty = m_pipe_dirty & (PipeDirtyContext | PipeDirtyUserConfig |
+	                                      PipeDirtyGraphicsShader);
+	uint32_t      size  = Align8(static_cast<uint32_t>(sizeof(DrawPipePacket)));
+	if ((dirty & PipeDirtyContext) != 0) {
+		size += Align8(static_cast<uint32_t>(sizeof(HW::Context)));
+	}
+	if ((dirty & PipeDirtyUserConfig) != 0) {
+		size += Align8(static_cast<uint32_t>(sizeof(HW::UserConfig)));
+	}
+	if ((dirty & PipeDirtyGraphicsShader) != 0) {
+		size += Align8(static_cast<uint32_t>(sizeof(HW::Shader)));
+	}
+	uint8_t*       out    = pipe.Begin(size);
+	uint8_t* const start  = out;
+	auto&          packet = *reinterpret_cast<DrawPipePacket*>(out);
+	packet.dirty_mask     = dirty;
+	packet.async_compute  = 0;
+	packet.pad0           = 0;
+	packet.opcode         = PerfDiag::g_cp_opcode;
+	packet.cp             = this;
+	packet.pm4_packet     = m_current_packet;
+	if (const auto* indexed = std::get_if<DrawIndexArgs>(&args)) {
+		packet.kind               = DrawPipeKind::DrawIndex;
+		packet.payload.draw_index = *indexed;
+	} else {
+		packet.kind              = DrawPipeKind::DrawAuto;
+		packet.payload.draw_auto = std::get<DrawAutoArgs>(args);
+	}
+	out += Align8(static_cast<uint32_t>(sizeof(DrawPipePacket)));
+	if ((dirty & PipeDirtyContext) != 0) {
+		std::memcpy(out, &m_ctx, sizeof(HW::Context));
+		out += Align8(static_cast<uint32_t>(sizeof(HW::Context)));
+	}
+	if ((dirty & PipeDirtyUserConfig) != 0) {
+		std::memcpy(out, &m_ucfg, sizeof(HW::UserConfig));
+		out += Align8(static_cast<uint32_t>(sizeof(HW::UserConfig)));
+	}
+	if ((dirty & PipeDirtyGraphicsShader) != 0) {
+		std::memcpy(out, &m_sh_ctx, sizeof(HW::Shader));
+		out += Align8(static_cast<uint32_t>(sizeof(HW::Shader)));
+	}
+	m_pipe_dirty &= ~dirty;
+	m_pipe_active = true;
+	pipe.Commit(static_cast<uint32_t>(out - start));
+	return true;
+}
+
+bool CommandProcessor::PipeDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
+	if (g_gpu_state == nullptr || !g_gpu_state->HasDrawPipe() ||
+	    !DrawPipe::PipelinedDispatchesWanted() || g_current_execution == nullptr ||
+	    !g_current_execution->m_missing_inputs.empty() || x == 0 || y == 0 || z == 0 ||
+	    graphics_debug_dump_enabled()) {
+		return false;
+	}
+	auto&         pipe  = *g_gpu_state->m_draw_pipe;
+	const uint8_t dirty = m_pipe_dirty & PipeDirtyComputeShader;
+	uint32_t      size  = Align8(static_cast<uint32_t>(sizeof(DrawPipePacket)));
+	if ((dirty & PipeDirtyComputeShader) != 0) {
+		size += Align8(static_cast<uint32_t>(sizeof(HW::ComputeShaderInfo)));
+	}
+	uint8_t*       out      = pipe.Begin(size);
+	uint8_t* const start    = out;
+	auto&          packet   = *reinterpret_cast<DrawPipePacket*>(out);
+	packet.kind             = DrawPipeKind::DispatchDirect;
+	packet.dirty_mask       = dirty;
+	packet.async_compute    = IsAsyncComputeQueue() ? 1u : 0u;
+	packet.pad0             = 0;
+	packet.opcode           = PerfDiag::g_cp_opcode;
+	packet.cp               = this;
+	packet.pm4_packet       = m_current_packet;
+	packet.payload.dispatch = DispatchArgs {{x, y, z}, mode, IsAsyncComputeQueue()};
+	out += Align8(static_cast<uint32_t>(sizeof(DrawPipePacket)));
+	if ((dirty & PipeDirtyComputeShader) != 0) {
+		std::memcpy(out, &m_sh_ctx.GetCs(), sizeof(HW::ComputeShaderInfo));
+		out += Align8(static_cast<uint32_t>(sizeof(HW::ComputeShaderInfo)));
+	}
+	m_pipe_dirty &= ~dirty;
+	m_pipe_active = true;
+	pipe.Commit(static_cast<uint32_t>(out - start));
+	return true;
+}
+
+void CommandProcessor::DrainDrawPipe(uint32_t reason) {
+	if (!m_pipe_active || g_gpu_state == nullptr || !g_gpu_state->HasDrawPipe()) {
+		return;
+	}
+	g_gpu_state->m_draw_pipe->Drain(reason);
+	if (m_renderer.GetBufferCache().StampGpuWrites()) {
+		GetScheduler().SubmitRecorded();
+	}
+	if (GetScheduler().Active()) {
+		GetScheduler().BindRegisters(m_ctx, m_ucfg, m_sh_ctx);
+	}
+	m_pipe_dirty  = PipeDirtyAll;
+	m_pipe_active = false;
+}
+
+void CommandProcessor::SyncReadAheadCurrentPacket() {
+	if (g_gpu_state == nullptr || !g_gpu_state->HasDrawPipe() || m_current_packet == nullptr) {
+		return;
+	}
+	if (auto* read_ahead = m_renderer.GetPipelineCache().GetReadAhead(); read_ahead != nullptr) {
+		if (read_ahead->NextPacket(m_current_packet, PerfDiag::g_cp_opcode) &&
+		    g_current_execution != nullptr) [[unlikely]] {
+			ResumeReadAhead(*g_current_execution);
+		}
+	}
+}
+
 bool CommandProcessor::NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args) {
+	if (PipeDraw(args)) {
+		return true;
+	}
 	auto* runs = m_renderer.GetDrawRuns();
 	if (runs == nullptr || g_current_execution == nullptr || graphics_debug_dump_enabled())
 	    [[unlikely]] {
@@ -1449,6 +1783,9 @@ bool CommandProcessor::NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>&
 }
 
 bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
+	if (PipeDispatch(x, y, z, mode)) {
+		return true;
+	}
 	auto*       runs      = m_renderer.GetDrawRuns();
 	auto&       pipelines = m_renderer.GetPipelineCache();
 	const auto* execution = g_current_execution;
@@ -1683,6 +2020,8 @@ void CommandProcessor::DrawIndex(DrawIndexArgs args) {
 	if (args.instance_count != 0 && NoteDraw(args)) [[likely]] {
 		return;
 	}
+	DrainDrawPipe(PerfDiag::g_cp_opcode);
+	SyncReadAheadCurrentPacket();
 	RecordNotedDraws();
 	CountDraw();
 	if (args.instance_count == 0) {
@@ -1806,6 +2145,11 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 		return;
 	}
 	PerfDiag::GetStats().indirect_at_once.fetch_add(1, std::memory_order_relaxed);
+	if (m_pipe_active) {
+		DrainDrawPipe(DrawPipe::ReasonIndirectDraw);
+		m_renderer.GetPageManager().FinishCloses();
+	}
+	SyncReadAheadCurrentPacket();
 	if (const auto* runs = m_renderer.GetDrawRuns(); runs != nullptr && !runs->Empty()) {
 		RecordNotedDraws();
 		// The plain loads below get what those draws wrote only from closed pages.
@@ -1947,9 +2291,12 @@ void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+	m_pipe_dirty |= PipeDirtyComputeShader;
 	if (NoteDispatch(thread_group_x, thread_group_y, thread_group_z, mode)) {
 		return;
 	}
+	DrainDrawPipe(Pm4::IT_DISPATCH_DIRECT);
+	SyncReadAheadCurrentPacket();
 	RecordNotedDraws();
 	DispatchWithInputs([&](std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 		m_renderer.GetRenderExecutor().DispatchDirect(GetScheduler().Buffer(), thread_group_x,
@@ -2001,6 +2348,8 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	if (args.instance_count != 0 && NoteDraw(args)) [[likely]] {
 		return;
 	}
+	DrainDrawPipe(PerfDiag::g_cp_opcode);
+	SyncReadAheadCurrentPacket();
 	RecordNotedDraws();
 	CountDraw();
 	if (args.instance_count == 0) {
@@ -2266,7 +2615,7 @@ void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
 }
 
 bool GuestGpu::IsGpuThread() noexcept {
-	return g_gpu_state != nullptr;
+	return g_gpu_state != nullptr || DrawPipe::OnStageB();
 }
 
 } // namespace Libs::Graphics

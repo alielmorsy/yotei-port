@@ -466,11 +466,12 @@ public:
 	                       const ShaderRecompiler::IR::DescriptorValue& value,
 	                       const TextureBinding&                        binding) const;
 
-private:
 	// False, with nothing drawn, when the draw's indirect records or instance count need the CPU.
 	// noted is what other threads may have prepared of the draw.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args, NotedDraw* noted = nullptr);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args, NotedDraw* noted = nullptr);
+
+private:
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
