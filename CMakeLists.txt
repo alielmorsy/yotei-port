@@ -57,6 +57,12 @@ option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
 set(KYTY_DEBUG_VALID_BUILD OFF CACHE STRING "ON: an emulator for users that always logs to a file, runs Vulkan validation and explains a lost device. PRETEND: the same, and after 60 s it says that the device is lost, to test its report without harm")
 set_property(CACHE KYTY_DEBUG_VALID_BUILD PROPERTY STRINGS OFF ON PRETEND)
 
+set(KYTY_GPU_BACKEND "LEGACY" CACHE STRING "GPU renderer backend: LEGACY or V2")
+set_property(CACHE KYTY_GPU_BACKEND PROPERTY STRINGS LEGACY V2)
+if(NOT KYTY_GPU_BACKEND STREQUAL "LEGACY" AND NOT KYTY_GPU_BACKEND STREQUAL "V2")
+	message(FATAL_ERROR "KYTY_GPU_BACKEND must be LEGACY or V2")
+endif()
+
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
 if(NOT KYTY_BUILD_ORIGIN STREQUAL "Source" AND NOT KYTY_BUILD_ORIGIN STREQUAL "Official" AND
@@ -961,6 +967,38 @@ add_executable(gpu_blit_shader_tests EXCLUDE_FROM_ALL
 	"${gpu_blit_generated_dir}/gpu_mesh_indirect_spv.h")
 target_link_libraries(gpu_blit_shader_tests kyty_test_gtest Vulkan::Headers)
 target_include_directories(gpu_blit_shader_tests PRIVATE ${inc_headers})
+
+# The V2 renderer stands alone: it links nothing of the emulator and loads Vulkan at run time.
+set(gpu_v2_dir "${KYTY_SOURCE_DIR}/graphics/gpu_v2")
+file(GLOB kyty_gpu_v2_src CONFIGURE_DEPENDS
+	"${gpu_v2_dir}/public/*.cpp"
+	"${gpu_v2_dir}/pipe/*.cpp"
+	"${gpu_v2_dir}/device/*.cpp"
+	"${gpu_v2_dir}/allocator/*.cpp"
+	"${gpu_v2_dir}/telemetry/*.cpp"
+	"${gpu_v2_dir}/memory/*.cpp"
+	"${gpu_v2_dir}/exec/*.cpp"
+)
+add_library(kyty_gpu_v2 STATIC EXCLUDE_FROM_ALL ${kyty_gpu_v2_src})
+target_link_libraries(kyty_gpu_v2 PUBLIC Vulkan::Headers fmt::fmt)
+target_include_directories(kyty_gpu_v2 PUBLIC ${KYTY_SOURCE_DIR})
+if(KYTY_CLANG_CL)
+	target_compile_options(kyty_gpu_v2 PRIVATE /EHs-c-)
+else()
+	target_compile_options(kyty_gpu_v2 PRIVATE -fno-exceptions)
+endif()
+
+# Globs, so each target appears by itself once its file is there.
+file(GLOB kyty_gpu_v2_tests_src CONFIGURE_DEPENDS "${KYTY_TESTS_DIR}/GpuV2Tests.cpp")
+if(kyty_gpu_v2_tests_src)
+	add_executable(kyty_gpu_v2_tests EXCLUDE_FROM_ALL ${kyty_gpu_v2_tests_src})
+	target_link_libraries(kyty_gpu_v2_tests kyty_gpu_v2 kyty_test_gtest Vulkan::Headers)
+endif()
+file(GLOB kyty_gpu_v2_demo_src CONFIGURE_DEPENDS "${gpu_v2_dir}/demo/main.cpp")
+if(kyty_gpu_v2_demo_src)
+	add_executable(kyty_gpu_v2_demo EXCLUDE_FROM_ALL ${kyty_gpu_v2_demo_src})
+	target_link_libraries(kyty_gpu_v2_demo kyty_gpu_v2 Vulkan::Headers fmt::fmt)
+endif()
 
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)

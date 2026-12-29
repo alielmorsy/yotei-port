@@ -58,6 +58,23 @@ static void PrintUsage() {
 	    "  --present-mode <value>               Fifo, Mailbox, or Immediate. Default: Mailbox.\n");
 	::printf(
 	    "  --gpu <index>                        Vulkan physical device index. Default: -1, auto.\n");
+	::printf("  The next ones, up to --gpu-cpu-sample-stride, need a build with KYTY_GPU_BACKEND=V2:\n");
+	::printf("  --gpu-device-block-mb <4-64>         Size of a video memory block. Default: 16.\n");
+	::printf("  --no-gpu-strict-budget-gc            Do not free memory strictly by the budget.\n");
+	::printf("  --no-gpu-allow-full-kept-cut         Always keep some empty memory blocks.\n");
+	::printf("  --gpu-vram-budget-mb <num>           Video memory to use; 0 asks the card. Default: 0.\n");
+	::printf("  --gpu-pipe-capacity-mb <num>         Size of the command ring, rounded up to a power\n"
+	         "                                       of two. Default: 16.\n");
+	::printf("  --gpu-pipe-spin-us <0-10000>         Time its thread stays awake idle. Default: 100.\n");
+	::printf("  --no-gpu-async-compute               Do not use the separate compute queue.\n");
+	::printf("  --gpu-push-descriptor-mode <value>   Off, Incremental, or Verify. Default: Incremental.\n");
+	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
+	::printf("  --no-gpu-scalar-publish-ring         Read back single values like everything else.\n");
+	::printf("  --gpu-scalar-ring-slots <num>        Values that ring holds. Default: 256.\n");
+	::printf("  --no-gpu-profile-groups              Do not time the passes on the card.\n");
+	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
+	::printf("  --gpu-cpu-sample-stride <num>        Time 1 in <num> draws and dispatches on the\n"
+	         "                                       processor; 0 is off. Default: 64.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
 	::printf(
@@ -225,11 +242,17 @@ static bool ParseUserId(const std::string& value, int32_t& out) {
 }
 
 using Config::ConfigOptions;
+using Kyty::GpuV2::GpuV2Config;
 
 struct Flag {
 	std::string_view name;
-	bool ConfigOptions::* field;
-	bool                  value = true;
+	bool ConfigOptions::* field; // Or gpu_field, for one in ConfigOptions::gpu_backend.
+	bool                  value     = true;
+	bool GpuV2Config::*   gpu_field = nullptr;
+
+	[[nodiscard]] bool& In(ConfigOptions& config) const {
+		return gpu_field != nullptr ? config.gpu_backend.*gpu_field : config.*field;
+	}
 };
 
 static constexpr Flag FLAGS[] = {
@@ -274,9 +297,30 @@ static constexpr Flag FLAGS[] = {
     {"--perf-overlay", &ConfigOptions::perf_overlay_enabled},
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
+    {"--gpu-strict-budget-gc", nullptr, true, &GpuV2Config::strict_budget_gc},
+    {"--gpu-allow-full-kept-cut", nullptr, true, &GpuV2Config::allow_full_kept_cut},
+    {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
+    {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
+    {"--gpu-scalar-publish-ring", nullptr, true, &GpuV2Config::scalar_publish_ring},
+    {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
+    {"--gpu-debug-labels", nullptr, true, &GpuV2Config::gpu_debug_labels},
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
     {"--redzone", &ConfigOptions::red_zone_protection_enabled},
 #endif
+};
+
+struct GpuNumber {
+	std::string_view         name;
+	uint32_t GpuV2Config::* field;
+};
+
+static constexpr GpuNumber GPU_NUMBERS[] = {
+    {"--gpu-device-block-mb", &GpuV2Config::device_block_mb},
+    {"--gpu-vram-budget-mb", &GpuV2Config::vram_budget_mb},
+    {"--gpu-pipe-capacity-mb", &GpuV2Config::pipe_capacity_mb},
+    {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
+    {"--gpu-scalar-ring-slots", &GpuV2Config::scalar_ring_slots},
+    {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},
 };
 
 static const Flag* FindFlag(std::string_view name) {
@@ -297,7 +341,7 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		}
 
 		if (const auto* flag = FindFlag(arg); flag != nullptr) {
-			options.config.*flag->field = flag->value;
+			flag->In(options.config) = flag->value;
 			continue;
 		}
 		// The opposite: --no-fullscreen for --fullscreen, --splash for --no-splash.
@@ -305,7 +349,7 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		                                : arg.starts_with("--") ? "--no-" + arg.substr(2)
 		                                                        : arg);
 		    flag != nullptr) {
-			options.config.*flag->field = !flag->value;
+			flag->In(options.config) = !flag->value;
 			if (flag->field == &ConfigOptions::pause_on_compile_enabled) {
 				options.config.auto_pause_on_compile = false;
 			}
@@ -505,6 +549,18 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		} else if (arg == "--gpu") {
 			if (!ParseInt32(value, options.config.gpu_index)) {
 				::printf("invalid gpu index: %s\n", value.c_str());
+				return false;
+			}
+		} else if (const auto* number = std::ranges::find(GPU_NUMBERS, arg, &GpuNumber::name);
+		           number != std::end(GPU_NUMBERS)) {
+			// Config::Load brings it within its limits.
+			if (!ParseUint32(value, options.config.gpu_backend.*number->field)) {
+				::printf("invalid number for %s: %s\n", arg.c_str(), value.c_str());
+				return false;
+			}
+		} else if (arg == "--gpu-push-descriptor-mode") {
+			if (!ParseEnum(value, options.config.gpu_backend.push_descriptor_mode)) {
+				::printf("invalid push descriptor mode: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--vblank-frequency") {

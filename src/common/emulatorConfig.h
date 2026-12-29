@@ -2,6 +2,7 @@
 #define KYTY_COMMON_EMULATOR_CONFIG_H_
 
 #include "common/common.h"
+#include "graphics/gpu_v2/public/config.h"
 
 #include <cstddef>
 #include <cstdlib>
@@ -139,6 +140,7 @@ struct ConfigOptions {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	bool red_zone_protection_enabled = false;
 #endif
+	Kyty::GpuV2::GpuV2Config gpu_backend; // Only for KYTY_GPU_BACKEND=V2.
 	Keymap keymap;
 	// Ordinary boots need a non-null argv[0]; --guest-exec supplies the caller's arguments.
 	std::vector<std::string> guest_arguments {""};
@@ -232,6 +234,9 @@ const std::string& GetLaunchActivity();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 bool RedZoneProtectionEnabled();
 #endif
+
+// Its numbers are within their limits.
+const Kyty::GpuV2::GpuV2Config& GetGpuBackendConfig();
 
 const Keymap& GetKeymap();
 const std::vector<std::string>& GetGuestArguments();

@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <bit>
 #include <memory>
 
 namespace Config {
@@ -21,6 +22,13 @@ void Shutdown() {
 	g_config.reset();
 }
 
+static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
+	gpu.device_block_mb   = std::clamp(gpu.device_block_mb, 4u, 64u);
+	gpu.pipe_capacity_mb  = std::bit_ceil(std::clamp(gpu.pipe_capacity_mb, 1u, 1024u));
+	gpu.pipe_spin_us      = std::min(gpu.pipe_spin_us, 10000u);
+	gpu.scalar_ring_slots = std::clamp(gpu.scalar_ring_slots, 1u, 65536u);
+}
+
 void Load(const ConfigOptions& cfg) {
 	EXIT_IF(g_config == nullptr);
 	EXIT_IF(cfg.user_name.empty() || cfg.user_name.size() > MAX_USER_NAME_LENGTH);
@@ -29,6 +37,7 @@ void Load(const ConfigOptions& cfg) {
 	EXIT_IF(cfg.keyboard_player > static_cast<uint32_t>(MAX_PLAYERS));
 
 	*g_config = cfg;
+	ClampGpuBackend(g_config->gpu_backend);
 #ifdef KYTY_DEBUG_VALID_BUILD
 	// Users start this build through a launcher that may pass "Silent".
 	g_config->printf_direction = LogDirection::File;
@@ -336,6 +345,10 @@ bool RedZoneProtectionEnabled() {
 	return g_config->red_zone_protection_enabled;
 }
 #endif
+
+const Kyty::GpuV2::GpuV2Config& GetGpuBackendConfig() {
+	return g_config->gpu_backend;
+}
 
 const Keymap& GetKeymap() {
 	return g_config->keymap;

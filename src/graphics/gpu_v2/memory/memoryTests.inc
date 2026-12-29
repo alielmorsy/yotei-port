@@ -1,0 +1,278 @@
+// Tests of gpu_v2/memory. tests/GpuV2Tests.cpp includes this after gtest.
+
+#include "graphics/gpu_v2/memory/coherenceTracker.h"
+#include "graphics/gpu_v2/memory/readbackManager.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <thread>
+#include <vector>
+
+namespace Kyty::GpuV2::MemoryTests {
+
+constexpr uint64_t BASE = 0x201d590000;
+
+inline uint64_t Commit(CoherenceTracker& tracker, GuestRange range, uint64_t gen = 1) {
+	const auto seq = tracker.RegisterPreparedWrite(range, gen, 1);
+	EXPECT_TRUE(tracker.CommitWrite(seq));
+	return seq;
+}
+
+TEST(GpuV2Coherence, WalksThroughEveryState) {
+	CoherenceTracker tracker;
+	const GuestRange range {BASE, 64};
+	const auto       seq = tracker.RegisterPreparedWrite(range, 1, 7);
+	EXPECT_FALSE(tracker.LatestWriteCovering(range, 1));
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+	EXPECT_FALSE(tracker.MarkSubmitted(seq, QueueKind::Graphics, 5));
+	EXPECT_TRUE(tracker.CommitWrite(seq));
+	EXPECT_FALSE(tracker.CommitWrite(seq));
+	EXPECT_TRUE(tracker.HasPendingGpuWrite(range, 1));
+	EXPECT_FALSE(tracker.HasPendingGpuWrite(range, 2));
+	EXPECT_TRUE(tracker.MarkSubmitted(seq, QueueKind::AsyncCompute, 5));
+	EXPECT_FALSE(tracker.MarkCpuVisible(seq));
+	tracker.AdvanceCompleted(QueueKind::Graphics,
+	                         9);                    // The other queue says nothing about this one.
+	tracker.RetireUpTo(QueueKind::AsyncCompute, 9); // Not completed, so it stays.
+	EXPECT_EQ(tracker.LatestWriteCovering(range, 1)->state, WriteState::Submitted);
+	tracker.AdvanceCompleted(QueueKind::AsyncCompute, 5);
+	EXPECT_FALSE(tracker.HasPendingGpuWrite(range, 1));
+	EXPECT_FALSE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+	EXPECT_EQ(tracker.LatestWriteCovering(range, 1)->state, WriteState::Completed);
+	EXPECT_TRUE(tracker.MarkCpuVisible(seq));
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+	tracker.RetireUpTo(QueueKind::AsyncCompute, 5);
+	EXPECT_FALSE(tracker.LatestWriteCovering(range, 1));
+	// Submitted after its tick was seen.
+	const auto late = Commit(tracker, range);
+	EXPECT_TRUE(tracker.MarkSubmitted(late, QueueKind::Graphics, 9));
+	EXPECT_EQ(tracker.LatestWriteCovering(range, 1)->state, WriteState::Completed);
+}
+
+TEST(GpuV2Coherence, RetiredBytesThatOnlyTheDeviceHasStayUnsafe) {
+	CoherenceTracker tracker;
+	const auto       seq = Commit(tracker, {BASE, 64});
+	EXPECT_TRUE(tracker.MarkSubmitted(seq, QueueKind::Graphics, 1));
+	tracker.AdvanceCompleted(QueueKind::Graphics, 1);
+	tracker.RetireUpTo(QueueKind::Graphics, 1);
+	EXPECT_EQ(tracker.LatestWriteCovering({BASE, 4}, 1)->state, WriteState::Retired);
+	EXPECT_FALSE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+	EXPECT_TRUE(tracker.MarkCpuVisible(seq));
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+}
+
+TEST(GpuV2Coherence, CpuStoreSplitsAWriteAndKeepsItsNeighbors) {
+	CoherenceTracker tracker;
+	const auto       seq = Commit(tracker, {BASE, 64});
+	tracker.HandleCpuWrite({BASE + 16, 4}, 1);
+	EXPECT_FALSE(tracker.LatestWriteCovering({BASE + 16, 4}, 1));
+	EXPECT_FALSE(tracker.LatestWriteCovering({BASE, 64}, 1));
+	EXPECT_EQ(tracker.LatestWriteCovering({BASE + 12, 4}, 1)->range, (GuestRange {BASE, 16}));
+	EXPECT_EQ(tracker.LatestWriteCovering({BASE + 20, 4}, 1)->range, (GuestRange {BASE + 20, 44}));
+	EXPECT_FALSE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE + 16, 4, 1));
+	const auto newer = Commit(tracker, {BASE + 32, 8});
+	EXPECT_EQ(tracker.OwnedRanges(seq),
+	          (std::vector<GuestRange> {{BASE, 16}, {BASE + 20, 12}, {BASE + 40, 24}}));
+	EXPECT_EQ(tracker.LatestWriteCovering({BASE + 32, 4}, 1)->writer_seq, newer);
+	tracker.HandleCpuWrite({BASE, 64}, 1);
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE, 4096, 1));
+	EXPECT_FALSE(tracker.MarkSubmitted(seq, QueueKind::Graphics, 1));
+}
+
+TEST(GpuV2Coherence, NewerVisibleWriteReplacesOlderOnesAndUnmapCutsAll) {
+	CoherenceTracker tracker;
+	const auto       older = Commit(tracker, {BASE, 32});
+	const auto       newer = Commit(tracker, {BASE + 16, 32});
+	EXPECT_FALSE(tracker.LatestWriteCovering({BASE, 32}, 1)); // Two writes have to be put together.
+	EXPECT_TRUE(tracker.MarkSubmitted(older, QueueKind::Graphics, 1));
+	EXPECT_TRUE(tracker.MarkSubmitted(newer, QueueKind::Graphics, 2));
+	tracker.AdvanceCompleted(QueueKind::Graphics, 2);
+	EXPECT_TRUE(tracker.MarkCpuVisible(newer));
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE + 16, 32, 1));
+	EXPECT_FALSE(tracker.IsPageSafeToExpose(BASE, 16, 1));
+	tracker.HandleUnmap({BASE, 8});
+	EXPECT_TRUE(tracker.IsPageSafeToExpose(BASE, 8, 1));
+	EXPECT_FALSE(tracker.IsPageSafeToExpose(BASE + 8, 8, 1));
+}
+
+inline LazyImageEntry Image(uint64_t address, uint64_t size, uint64_t seq, uint64_t gen = 1) {
+	LazyImageEntry entry;
+	entry.image_id    = seq;
+	entry.range       = {address, size};
+	entry.mapping_gen = gen;
+	entry.writer_seq  = seq;
+	return entry;
+}
+
+inline bool Fill(const LazyImageEntry& entry, void* dst, uint64_t size) {
+	std::memset(dst, static_cast<int>(entry.writer_seq), size);
+	return true;
+}
+
+TEST(GpuV2Lazy, LoadBesideAnImageCopiesItBackAndPromotesIt) {
+	ReadbackManager manager;
+	manager.Configure({});
+	bool promoted = false;
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE + 0x400, 0x400, 1)));
+	EXPECT_FALSE(manager.HasLazyCovering({BASE + 0xc80, 16}));
+	std::vector<uint8_t> guest(0x400);
+	EXPECT_TRUE(manager.HandleCpuReadFault(
+	    {BASE + 0xc80, 16}, 1,
+	    [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+		    // Another thread gets in, so the mutex is free.
+		    std::thread([&] { EXPECT_TRUE(manager.HasLazyCovering(entry.range)); }).join();
+		    return Fill(entry, dst, size);
+	    },
+	    promoted,
+	    [&](const LazyImageEntry&, const void* src, uint64_t size) {
+		    std::memcpy(guest.data(), src, size);
+	    }));
+	EXPECT_TRUE(promoted);
+	EXPECT_EQ(guest, std::vector<uint8_t>(0x400, 1));
+	EXPECT_FALSE(manager.HasLazyCovering({BASE, 4096}));
+	EXPECT_FALSE(manager.ArmLazyImage(Image(BASE + 0x400, 0x400, 2)));
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE + 0x400, 0x400, 3, 2))); // Mapped again.
+	EXPECT_EQ(manager.GetStats().lazy_promotions, 1u);
+	EXPECT_EQ(manager.GetStats().active_lazy_entries, 1u);
+}
+
+TEST(GpuV2Lazy, RemapDuringADownloadPublishesNothing) {
+	ReadbackManager manager;
+	manager.Configure({});
+	bool promoted  = false;
+	bool published = false;
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 1)));
+	EXPECT_FALSE(manager.HandleCpuReadFault(
+	    {BASE, 4}, 1,
+	    [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+		    manager.HandleUnmap({BASE, 0x1000});
+		    return Fill(entry, dst, size);
+	    },
+	    promoted, [&](const LazyImageEntry&, const void*, uint64_t) { published = true; }));
+	EXPECT_FALSE(promoted || published || manager.IsEagerPromoted(BASE, 1));
+	EXPECT_EQ(manager.GetStats().active_lazy_entries, 0u);
+}
+
+TEST(GpuV2Lazy, RewriteDuringADownloadLandsTheNewBytes) {
+	ReadbackManager manager;
+	manager.Configure({});
+	bool                 promoted = false;
+	std::vector<uint8_t> landed;
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 1)));
+	EXPECT_TRUE(manager.HandleCpuReadFault(
+	    {BASE, 4}, 1,
+	    [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+		    if (entry.writer_seq == 1) {
+			    EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 2)));
+		    }
+		    return Fill(entry, dst, size);
+	    },
+	    promoted,
+	    [&](const LazyImageEntry&, const void* src, uint64_t) {
+		    landed.push_back(*static_cast<const uint8_t*>(src));
+	    }));
+	EXPECT_EQ(landed, std::vector<uint8_t> {2});
+}
+
+TEST(GpuV2Lazy, FailedDownloadKeepsTheImage) {
+	ReadbackManager manager;
+	manager.Configure({});
+	bool promoted = false;
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 1)));
+	EXPECT_FALSE(manager.HandleCpuReadFault(
+	    {BASE, 4}, 1, [](const LazyImageEntry&, void*, uint64_t) { return false; }, promoted));
+	EXPECT_FALSE(promoted);
+	EXPECT_TRUE(manager.HasLazyCovering({BASE, 4}));
+	EXPECT_TRUE(manager.HandleCpuReadFault({BASE, 4}, 1, Fill, promoted));
+}
+
+TEST(GpuV2Lazy, SecondReaderWaitsForTheFirst) {
+	ReadbackManager manager;
+	manager.Configure({});
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 1)));
+	std::atomic<bool> started {false};
+	std::atomic<bool> landed {false};
+	std::thread       first([&] {
+		bool promoted = false;
+		EXPECT_TRUE(manager.HandleCpuReadFault(
+		    {BASE, 4}, 1,
+		    [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+			    started = true;
+			    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+			    return Fill(entry, dst, size);
+		    },
+		    promoted, [&](const LazyImageEntry&, const void*, uint64_t) { landed = true; }));
+	});
+	while (!started) {
+		std::this_thread::yield();
+	}
+	bool promoted = false;
+	EXPECT_TRUE(manager.HandleCpuReadFault({BASE + 0x800, 4}, 1, Fill, promoted));
+	EXPECT_TRUE(landed);
+	first.join();
+}
+
+TEST(GpuV2Lazy, AsyncLabelNeverWaits) {
+	ReadbackManager manager;
+	manager.Configure({});
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE + 0xf00, 0x800, 1)));
+	EXPECT_TRUE(manager.ReleaseForAsyncStore({BASE + 0x1f80, 4}));
+	EXPECT_FALSE(manager.HasLazyCovering({BASE, 0x2000}));
+	EXPECT_FALSE(manager.IsEagerPromoted(BASE + 0xf00, 1));
+	EXPECT_EQ(manager.TakeDeferredCopies().size(), 1u);
+	EXPECT_TRUE(manager.TakeDeferredCopies().empty());
+}
+
+TEST(GpuV2ScalarRing, ReturnsExactlyTheWriteThatWasAskedFor) {
+	alignas(256) uint8_t memory[256 * 2] {};
+	ReadbackManager      manager;
+	manager.Configure({});
+	ASSERT_TRUE(manager.ConfigureScalarRing(memory, sizeof(memory), 256, 16));
+	EXPECT_EQ(manager.ScalarSlotCount(), 2u);
+	uint64_t offset = 0;
+	uint32_t value  = 0;
+	ASSERT_TRUE(manager.AllocateSlot(BASE, 4, 1, 10, QueueKind::AsyncCompute, 5, offset));
+	const uint32_t written = 0xabcd1234;
+	std::memcpy(memory + offset, &written, 4);
+	const auto read = [&](uint64_t gen, uint64_t seq, uint64_t gfx, uint64_t compute) {
+		return manager.TryReadExact(BASE, 4, gen, seq, gfx, compute, &value,
+		                            [&](uint64_t at, uint64_t size) {
+			                            EXPECT_EQ(at, offset);
+			                            EXPECT_EQ(size, 256u);
+		                            });
+	};
+	EXPECT_FALSE(read(1, 10, 99, 4)); // Not done on its own queue.
+	EXPECT_EQ(manager.GetStats().stale_rejections, 0u);
+	EXPECT_FALSE(read(1, 11, 99, 5)); // A newer write is wanted.
+	EXPECT_FALSE(read(2, 10, 99, 5)); // Mapped again.
+	EXPECT_EQ(value, 0u);
+	EXPECT_TRUE(read(1, 10, 0, 5));
+	EXPECT_EQ(value, written);
+	manager.InvalidateRange({BASE + 3, 1});
+	EXPECT_FALSE(read(1, 10, 0, 5));
+	const auto stats = manager.GetStats();
+	EXPECT_EQ(stats.ring_hits, 1u);
+	EXPECT_EQ(stats.stale_rejections, 3u);
+	EXPECT_EQ(stats.demand_fallbacks, 4u);
+}
+
+TEST(GpuV2ScalarRing, FullRingRefusesUntilRetired) {
+	alignas(64) uint8_t memory[64 * 2] {};
+	ReadbackManager     manager;
+	manager.Configure({});
+	ASSERT_TRUE(manager.ConfigureScalarRing(memory, sizeof(memory), 1, 16));
+	uint64_t offset = 0;
+	EXPECT_FALSE(manager.AllocateSlot(BASE, 4, 1, 1, QueueKind::Graphics, 0, offset));
+	EXPECT_EQ(manager.AllocateSlot(BASE, 4, 1, 1, QueueKind::Graphics, 1, offset), 0u);
+	EXPECT_EQ(manager.AllocateSlot(BASE, 8, 1, 2, QueueKind::Graphics, 2, offset), 1u);
+	EXPECT_EQ(offset, 64u);
+	manager.InvalidateRange({BASE, 8}); // The GPU may still write there.
+	EXPECT_FALSE(manager.AllocateSlot(BASE, 4, 1, 3, QueueKind::Graphics, 3, offset));
+	manager.RetireCompleted(1, 99);
+	EXPECT_EQ(manager.AllocateSlot(BASE, 4, 1, 3, QueueKind::Graphics, 3, offset), 0u);
+	EXPECT_FALSE(manager.AllocateSlot(BASE, 4, 1, 4, QueueKind::Graphics, 4, offset));
+}
+
+} // namespace Kyty::GpuV2::MemoryTests

@@ -116,6 +116,11 @@ TEST_F(ConfigFile, FullExample) {
     "asyncEarlyLabels": false, "upscaleGuard": 2, "fastImageClears": false, "narrowImageStages": true, "skipEmptySubmits": false, "loadInPlace": true, "emitterLoads": 3,
     "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
   },
+  "gpuBackend": {
+    "deviceBlockMb": 32, "strictBudgetGc": false, "allowFullKeptCut": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
+    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "scalarPublishRing": false, "scalarRingSlots": 128,
+    "gpuProfileGroups": false, "gpuDebugLabels": true, "cpuSampleStride": 0
+  },
   "shaders": {
     "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
@@ -143,6 +148,21 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_TRUE(config.skip_notice_screen && !config.splash_enabled && config.trophy_enabled);
 	EXPECT_TRUE(config.auto_pause_on_compile && !config.hdr_enabled);
 	EXPECT_EQ(config.keymap, (Config::Keymap {"Square=Mouse:Left", "Pad:Square=West", "MouseLook=On"}));
+	const auto& gpu = config.gpu_backend;
+	EXPECT_EQ(gpu.device_block_mb, 32u);
+	EXPECT_EQ(gpu.vram_budget_mb, 6000u);
+	EXPECT_EQ(gpu.pipe_capacity_mb, 8u);
+	EXPECT_EQ(gpu.pipe_spin_us, 50u);
+	EXPECT_EQ(gpu.scalar_ring_slots, 128u);
+	EXPECT_EQ(gpu.cpu_sample_stride, 0u);
+	EXPECT_EQ(gpu.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Verify);
+	EXPECT_FALSE(gpu.strict_budget_gc);
+	EXPECT_FALSE(gpu.allow_full_kept_cut);
+	EXPECT_FALSE(gpu.async_compute);
+	EXPECT_FALSE(gpu.lazy_linear_readback);
+	EXPECT_FALSE(gpu.scalar_publish_ring);
+	EXPECT_FALSE(gpu.gpu_profile_groups);
+	EXPECT_TRUE(gpu.gpu_debug_labels);
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
@@ -224,9 +244,27 @@ TEST_F(ConfigFile, EveryFlagCanBeUndone) {
 		const std::string name(flag.name);
 		const auto opposite = flag.value ? "--no-" + name.substr(2) : "--" + name.substr(5);
 		ASSERT_EQ(Launch({name, opposite}), 0) << name;
-		EXPECT_EQ(g_run->config.*flag.field, !flag.value) << name;
+		EXPECT_EQ(flag.In(g_run->config), !flag.value) << name;
 	}
 	EXPECT_EQ(Launch({"--no-screen-width"}), 1);
+}
+
+TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
+	ASSERT_EQ(LaunchWith(R"({ "gpuBackend": { "deviceBlockMb": 1000, "pipeSpinUs": 7 } })",
+	                     {"--gpu-pipe-spin-us", "99999", "--gpu-pipe-capacity-mb", "9",
+	                      "--gpu-scalar-ring-slots", "0", "--gpu-push-descriptor-mode", "Off"}),
+	          0);
+	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
+	EXPECT_TRUE(g_run->config.gpu_backend.async_compute && !g_run->config.gpu_backend.gpu_debug_labels);
+	Config::Initialize();
+	Config::Load(g_run->config);
+	const auto gpu = Config::GetGpuBackendConfig();
+	Config::Shutdown();
+	EXPECT_EQ(gpu.device_block_mb, 64u);
+	EXPECT_EQ(gpu.pipe_spin_us, 10000u);
+	EXPECT_EQ(gpu.pipe_capacity_mb, 16u);
+	EXPECT_EQ(gpu.scalar_ring_slots, 1u);
+	EXPECT_EQ(gpu.vram_budget_mb, 0u);
 }
 
 TEST_F(ConfigFile, RelativePathsCountFromTheFile) {
@@ -320,6 +358,9 @@ TEST_F(ConfigFile, WrongValuesNameTheKey) {
 	    {R"({ "game": { "patch": "gone.json" } })", "game.patch"},
 	    {R"({ "upscaling": { "dlss": { "preset": "Z" } } })", "upscaling.dlss.preset"},
 	    {R"({ "shaders": { "threads": -1 } })", "shaders.threads"},
+	    {R"({ "gpuBackend": { "deviceBlockMb": -1 } })", "gpuBackend.deviceBlockMb"},
+	    {R"({ "gpuBackend": { "pushDescriptorMode": "on" } })", "gpuBackend.pushDescriptorMode"},
+	    {R"({ "gpuBackend": { "asyncCompute": 1 } })", "gpuBackend.asyncCompute"},
 	    {R"({ "shaders": { "pauseOnCompile": { "mode": "on" } } })", "shaders.pauseOnCompile.mode"},
 	    {R"({ "controller": { "keymap": { "Cross": 3 } } })", "controller.keymap.Cross"},
 	    {R"({ "environment": { "PATH": "x" } })", "environment.PATH"},
