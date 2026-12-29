@@ -30,6 +30,10 @@ static uint64_t CounterValue(vk::Device device, vk::Semaphore semaphore) {
 	uint64_t   counter = 0;
 	const auto result  = device.getSemaphoreCounterValue(semaphore, &counter);
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
+	// AMD's driver says so with success once the device is lost. All work would seem finished.
+	if (counter == UINT64_MAX) [[unlikely]] {
+		EXIT("The graphics card was lost: ErrorDeviceLost, seen in a semaphore\n");
+	}
 	return counter;
 }
 

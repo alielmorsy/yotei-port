@@ -907,6 +907,9 @@ VkResult VKAPI_PTR Hook_vkWaitSemaphores(VkDevice device, const VkSemaphoreWaitI
 
 VkResult VKAPI_PTR Hook_vkGetSemaphoreCounterValue(VkDevice device, VkSemaphore semaphore, uint64_t* value) {
 	const auto result = g_real.vkGetSemaphoreCounterValue(device, semaphore, value);
+	if (result == VK_SUCCESS && *value == UINT64_MAX) [[unlikely]] { // How AMD's driver says it.
+		return Seen("vkGetSemaphoreCounterValue (all values reached at once)", VK_ERROR_DEVICE_LOST);
+	}
 	if (result == VK_SUCCESS) {
 		NoteReached(&semaphore, value, 1);
 	}
