@@ -47540,6 +47540,58 @@ TestCase ParentWalkCase(uint64_t hash, u32 nodes) {
   return test;
 }
 
+// The list of nodes of the shaders of ListedNodesPc, with its reads at the pcs they have there. The lanes
+// from 126 on put their node in it. A lane that gets one marks it, the others store what they hold.
+TestCase ListedNodesCase(uint64_t hash) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 256u, first_listed = 126u, listed = threads - first_listed;
+  const bool first = hash == 0xcbe672c242463bc8ull; // The first pass of rotations.
+  TestCase test;
+  test.name = first ? "ListedNodesRotatesFirst" : "ListedNodesRotates";
+  test.shader_hash = hash;
+  auto &code = test.code;
+  const auto restore = EncodeSop1(0x03, 126, 20), barrier = EncodeSopp(0x0a);
+  code.push_back(EncodeSop1(0x03, 20, 126));
+  AppendVMovU32(&code, 1, threads);
+  code.push_back(EncodeVop2(0x25, 68, Vgpr(0), 1)); // The node of the lane.
+  AppendVMovU32(&code, 1, 0);
+  AppendVMovU32(&code, 2, 1);
+  code.insert(code.end(), {EncodeVopc(0xd2, InlineU32(0), 0), EncodeDs0(0x0d), EncodeDs1(0, 1, 1),
+                           restore, barrier});
+  code.push_back(EncodeVop2(0x16, 3, InlineU32(1), 0));
+  code.push_back(EncodeVopc(0x91, InlineU32(first_listed / 2u - 1u), 3));
+  code.insert(code.end(), {EncodeDs0(0x20), EncodeDs1(3, 2, 1)});
+  code.push_back(EncodeVop2(0x1a, 3, InlineU32(2), 3));
+  code.insert(code.end(), {EncodeDs0(0x0d, 4), EncodeDs1(0, 68, 3), restore, barrier});
+  code.resize((first ? 260u : 524u) / 4u, EncodeSopp(0x00));
+  AppendVMovU32(&code, 1, 0);
+  code.insert(code.end(), {EncodeDs0(0x36), EncodeDs1(2, 0, 1), EncodeSopp(0x00)});
+  code.insert(code.end(), {EncodeVopc(0x91, Vgpr(0), 2), EncodeSopp(0x08, 4)});
+  code.push_back(EncodeVop2(0x1a, 0, InlineU32(2), 0));
+  AppendVMovU32(&code, 1, 1);
+  code.insert(code.end(), {EncodeDs0(0x36, 4), EncodeDs1(68, 0, 0), restore});
+  code.push_back(EncodeVopc(0xd5, InlineU32(0), 1));
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 68, 0);
+  code.insert(code.end(), {restore, EncodeVopc(0xd2, InlineU32(0), 1)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 68, 0, 0);
+  AppendEnd(&code);
+  test.initial.assign(threads * 2u, 0xcdcdcdcdu);
+  test.expected = test.initial;
+  std::fill_n(test.expected.begin() + listed, threads - listed, 0x00ffffffu);
+  std::fill_n(test.expected.begin() + threads + first_listed, listed, 1u);
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 32;
+  test.compute_info.lds_size_dwords = threads + 1u;
+  test.has_compute_info = true;
+  test.opcodes = {O::S_MOV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_CMPX_EQ_U32, O::DS_WRITE_B32,
+                  O::S_BARRIER, O::V_LSHRREV_B32, O::V_CMPX_LT_I32, O::DS_ADD_RTN_U32,
+                  O::V_LSHLREV_B32, O::S_NOP, O::DS_READ_B32, O::S_CBRANCH_EXECZ, O::V_CMPX_NE_U32,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 void CheckGuestTreeShaders(VulkanHarness &vulkan) {
   const auto ballots = [&](uint64_t hash) {
     const auto spirv = CompileCase(DsAddRanksLanes(hash), vulkan.SubgroupSize()).spirv;
@@ -47557,6 +47609,8 @@ void CheckGuestTreeShaders(VulkanHarness &vulkan) {
   }
   for (const uint64_t hash : {0xcbe672c242463bc8ull, 0xf0e29b98215b1f52ull, 0xd43528010570ce1bull})
     for (const u32 nodes : {64u, 5u, UINT32_MAX}) RunCase(&vulkan, ParentWalkCase(hash, nodes));
+  for (const uint64_t hash : {0xcbe672c242463bc8ull, 0xf0e29b98215b1f52ull})
+    RunCase(&vulkan, ListedNodesCase(hash));
 }
 
 // Every lane looks for its first triangle in two meshes, `walks` times, as the shaders of
