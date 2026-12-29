@@ -61773,7 +61773,7 @@ void CheckComputeQueueModules(VulkanHarness &vulkan) {
         {.type = Prospero::ShaderBinaryType::kCs,
          .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
   PipelineCache cache(vulkan.RuntimeContext(), nullptr);
-  const auto compile = [&](const std::vector<u32> &code, bool async) {
+  const auto compile = [&](const std::vector<u32> &code, bool async, uint8_t thread_dimensions = 0) {
     HW::ComputeShaderInfo regs{};
     regs.cs_regs.data_addr = reinterpret_cast<uint64_t>(code.data());
     regs.cs_regs.num_thread_x = 1;
@@ -61782,9 +61782,18 @@ void CheckComputeQueueModules(VulkanHarness &vulkan) {
     regs.cs_regs.wave_size = 32;
     ShaderComputeInputInfo input{};
     input.async_compute = async;
+    input.dispatch_thread_dimensions = thread_dimensions;
     return cache.GetComputeProgram(regs, input);
   };
   const auto *graphics = compile(plain, false);
+  // The shader data of an indirect dispatch holds the address of its thread counts. A direct dispatch
+  // with that module would read at its counts.
+  const auto *by_address = compile(plain, false, ThreadCountsByAddress);
+  const auto *by_value = compile(plain, false, 1);
+  Require(name, "thread counts by address",
+          by_address != by_value && compile(plain, false, ThreadCountsByAddress) == by_address &&
+              compile(plain, false) == graphics,
+          "a direct dispatch got the module that loads its thread counts from an address");
   Require(name, "shared module", compile(plain, true) == graphics,
           "async compute recompiled a shader that does not read its queue");
   Require(name, "queue read", compile(queue_read, false)->info.info.reads_queue_id,
@@ -69832,6 +69841,7 @@ int main(int argc, char **argv) {
     CheckShaderStore(vulkan);
     CheckShaderManifest(vulkan);
     CheckOtherPlans(vulkan);
+    CheckComputeQueueModules(vulkan);
     CheckGraphicsPushDataModules(vulkan);
     CheckSharedGraphicsModules(vulkan);
     return 0;

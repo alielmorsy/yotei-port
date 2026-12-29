@@ -463,7 +463,7 @@ public:
 	                                        const ShaderComputeInputInfo& input_info);
 	// Whether the dispatch's program was used lately and never waited for GPU-written words, or as
 	// g_note_readbacks allows. window and work: the draw window and CommandScheduler::WorkCount.
-	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, bool thread_dimensions,
+	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, uint8_t thread_dimensions,
 	                                   uint64_t window = 0, uint64_t work = 0) const;
 	// GPU thread, for programs that wait for GPU-written words: after a direct dispatch that was not noted,
 	// after one was noted, and after a noted one had to wait for unfinished work.
@@ -472,7 +472,7 @@ public:
 	void DispatchWaited(const HW::ComputeShaderInfo& regs);
 	// Statistics: why such a dispatch was not noted.
 	[[nodiscard]] DispatchRepeats::NotNoted WhyNotNoted(const HW::ComputeShaderInfo& regs,
-	                                                    bool thread_dimensions) const;
+	                                                    uint8_t thread_dimensions) const;
 
 	// Null unless KYTY_READ_AHEAD is set.
 	[[nodiscard]] TableReadAhead* GetReadAhead() const { return m_read_ahead.get(); }
@@ -826,7 +826,7 @@ private:
 	// is ShaderMapVersion() from before the shader was looked up. Null without KYTY_DISPATCH_FAST.
 	[[nodiscard]] ProgramEntry** KnownProgram(RecentPrograms& recents, uint64_t shader_map,
 	                                          const HW::ComputeShaderInfo& regs,
-	                                          bool                         thread_dimensions) const;
+	                                          uint8_t                      thread_dimensions) const;
 	// Entries of m_compute_pipelines by the module's id.
 	std::array<std::pair<const uint64_t, Pipeline>*, 1024>                     m_recent_compute {};
 	struct TessLayoutEntry {
