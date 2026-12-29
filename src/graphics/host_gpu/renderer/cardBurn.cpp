@@ -20,7 +20,7 @@ struct Parameters {
 };
 
 constexpr uint32_t Groups        = 256; // Of 64 invocations, more than the card has lanes.
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 constexpr uint32_t MaxIterations = ~0u; // Long enough to lose the device, which tests its report.
 #else
 constexpr uint32_t MaxIterations = 1u << 20u;

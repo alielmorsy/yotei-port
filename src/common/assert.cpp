@@ -28,7 +28,7 @@ std::string CheckNote::All() {
 	}
 	Log::WriteToConsoleAndLog(fmt::format("--- Build ---\n{}\n{}\n{}\n{} in {}:{}\n", KYTY_BUILD_LABEL,
 	                                      title, text, CheckNote::All(), file, line));
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	DebugBuild::BeforeExit();
 #endif
 	Subsystems::EmergencyShutdownActive();

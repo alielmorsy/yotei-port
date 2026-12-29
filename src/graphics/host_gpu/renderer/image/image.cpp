@@ -735,7 +735,7 @@ void Validate(const ImageInfo& info) {
 	}
 	// Uploads of levels past them would write past the host image's memory.
 	if (info.resources.levels > info.HostLevels()) {
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "Image at 0x{:x}, {}x{}x{} {}: {} levels, but a host image has {}\n", info.data.address,
 		    info.extent.width, info.extent.height, info.extent.depth, vk::to_string(info.pixel_format),

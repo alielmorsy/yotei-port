@@ -9,7 +9,7 @@
 struct VmaVulkanFunctions;
 
 // Explains VK_ERROR_DEVICE_LOST on the PCs of users, in the build with the CMake option
-// KYTY_DEVICE_LOST_DEBUG. Without it nothing here exists but empty functions.
+// KYTY_DEBUG_VALID_BUILD. Without it nothing here exists but empty functions.
 //
 // Install() puts functions of its own in front of the driver's in the default Vulkan-Hpp dispatcher, below
 // those of the CommandRecorder. So they run on the thread that calls the driver, in the order of the commands,
@@ -20,15 +20,14 @@ struct VmaVulkanFunctions;
 // - log copies outside their image or buffer, images with too many levels, and calls that fail,
 // - write a report, once, when a call says that the device is lost, before that call returns.
 //
-// KYTY_DEBUG_MARKERS=0 leaves out the markers, KYTY_DEBUG_LAYER=0 the validation layer.
-// KYTY_DEBUG_PRETEND_LOST=<seconds> tests the report on a card that is fine.
+// KYTY_DEBUG_VALID_BUILD=PRETEND instead of ON tests the report on a card that is fine.
 namespace Libs::Graphics {
 
 struct GraphicContext;
 
 namespace DeviceLostDebug {
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 
 // The layer stops after so many messages of one kind, which would else slow every draw down. OnValidation says
 // so when it happens.

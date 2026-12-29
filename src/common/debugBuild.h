@@ -1,10 +1,10 @@
 #ifndef KYTY_COMMON_DEBUG_BUILD_H_
 #define KYTY_COMMON_DEBUG_BUILD_H_
 
-// The device-lost debug build (CMake option KYTY_DEVICE_LOST_DEBUG): what of it needs no Vulkan. Users
+// The device-lost debug build (CMake option KYTY_DEBUG_VALID_BUILD): what of it needs no Vulkan. Users
 // run it once, so it logs everything about a lost device in one go. See also
 // graphics/host_gpu/deviceLostDebug.h.
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 
 #include "common/emulatorConfig.h"
 

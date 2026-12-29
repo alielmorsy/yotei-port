@@ -1,6 +1,6 @@
 #include "graphics/host_gpu/deviceLostDebug.h"
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 
 #include "common/debugBuild.h"
 #include "common/logging/log.h"
@@ -51,11 +51,6 @@ const Clock::time_point g_start = Clock::now();
 template <typename... Args>
 void Line(fmt::format_string<Args...> format, Args&&... args) {
 	Log::Write({}, fmt::format("GPU {:.3f} | {}\n", Now(), fmt::format(format, std::forward<Args>(args)...)));
-}
-
-[[nodiscard]] bool TurnedOff(const char* variable) {
-	const auto* value = std::getenv(variable);
-	return value != nullptr && value[0] == '0';
 }
 
 // Handles are pointers in a 64-bit program.
@@ -682,12 +677,9 @@ void WaitForReport() {
 	}
 }
 
-// KYTY_DEBUG_PRETEND_LOST=<seconds>: from then on every call says that the device is lost, while the card
-// goes on. It tests the report and the end of the process without harm.
-const double     g_pretend_after = [] {
-	const auto* value = std::getenv("KYTY_DEBUG_PRETEND_LOST");
-	return value != nullptr ? std::atof(value) : 0.0;
-}();
+// KYTY_DEBUG_VALID_BUILD=PRETEND in CMake: after a minute every call says that the device is lost, while the
+// card goes on. It tests the report and the end of the process without harm.
+constexpr double g_pretend_after = KYTY_DEBUG_VALID_BUILD == 2 ? 60.0 : 0.0;
 std::atomic_bool g_pretended {false};
 
 [[nodiscard]] VkResult Seen(const char* call, VkResult result) {
@@ -2112,8 +2104,8 @@ uint64_t ReportFault() {
 	Line("---- What the driver says (VK_EXT_device_fault) ----");
 	if (g_pretended.load(std::memory_order_relaxed)) {
 		// The driver may only be asked after a real loss. Addresses we know test the search instead.
-		Line("  not asked: THIS LOSS IS PRETENDED (KYTY_DEBUG_PRETEND_LOST), the addresses are examples");
-		Conclude("THIS LOSS IS PRETENDED (KYTY_DEBUG_PRETEND_LOST), the card is fine");
+		Line("  not asked: THIS LOSS IS PRETENDED (KYTY_DEBUG_VALID_BUILD=PRETEND), the addresses are examples");
+		Conclude("THIS LOSS IS PRETENDED (KYTY_DEBUG_VALID_BUILD=PRETEND), the card is fine");
 		std::vector<uint64_t> examples {0xdead00000000ull};
 		if (const PatientLock lock(g_ranges_mutex); lock) {
 			if (!g_ranges.empty()) {
@@ -2523,14 +2515,12 @@ void AddExtensions(vk::PhysicalDevice device, const std::vector<vk::ExtensionPro
 	if (g_binding_features.reportAddressBinding == VK_TRUE) {
 		add(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
 	}
-	if (!TurnedOff("KYTY_DEBUG_MARKERS")) {
-		if (has(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
-			add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
-		} else if (has(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
-			add(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
-			if (g_coherent_features.deviceCoherentMemory == VK_TRUE) {
-				add(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
-			}
+	if (has(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME)) {
+		add(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+	} else if (has(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+		add(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+		if (g_coherent_features.deviceCoherentMemory == VK_TRUE) {
+			add(VK_AMD_DEVICE_COHERENT_MEMORY_EXTENSION_NAME);
 		}
 	}
 }

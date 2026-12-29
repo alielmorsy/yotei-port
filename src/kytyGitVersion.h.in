@@ -6,7 +6,7 @@
 // Full commit identity used for compatibility checks.
 #define KYTY_GIT_REVISION "@KYTY_GIT_REVISION@"
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 #define KYTY_BUILD_KIND "DEVICE-LOST DEBUG "
 #else
 #define KYTY_BUILD_KIND ""

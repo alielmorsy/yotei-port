@@ -54,7 +54,8 @@ include("${KYTY_SOURCE_DIR}/utils.cmake")
 include(CTest)
 
 option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
-option(KYTY_DEVICE_LOST_DEBUG "Build an emulator for users that always logs to a file, runs Vulkan validation and explains a lost device" OFF)
+set(KYTY_DEBUG_VALID_BUILD OFF CACHE STRING "ON: an emulator for users that always logs to a file, runs Vulkan validation and explains a lost device. PRETEND: the same, and after 60 s it says that the device is lost, to test its report without harm")
+set_property(CACHE KYTY_DEBUG_VALID_BUILD PROPERTY STRINGS OFF ON PRETEND)
 
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
@@ -209,8 +210,11 @@ set(KYTY_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata to optimize the emulato
 config_compiler_and_linker()
 
 add_subdirectory("${KYTY_THIRD_PARTY_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/3rdparty")
-if(KYTY_DEVICE_LOST_DEBUG)
-	add_compile_definitions(KYTY_DEVICE_LOST_DEBUG) # Not for the third-party libraries above.
+# Not for the third-party libraries above.
+if(KYTY_DEBUG_VALID_BUILD STREQUAL "PRETEND")
+	add_compile_definitions(KYTY_DEBUG_VALID_BUILD=2)
+elseif(KYTY_DEBUG_VALID_BUILD)
+	add_compile_definitions(KYTY_DEBUG_VALID_BUILD=1)
 endif()
 if(TARGET OpenAL AND CLANG)
 	function(kyty_patch_openal_source rel_path out_name search_str replace_str)

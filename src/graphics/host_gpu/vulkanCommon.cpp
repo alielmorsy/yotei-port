@@ -147,7 +147,7 @@ vk::Pipeline CreateComputePipeline(vk::Device device, std::span<const uint32_t> 
 	const auto   result   = device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
 	device.destroyShaderModule(shader, nullptr);
 	RequireVulkanSuccess(result, operation);
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	SetVulkanObjectNameF(device, pipeline, "Kyty.Pipeline[{}]", operation);
 #endif
 	return pipeline;

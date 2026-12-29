@@ -41,7 +41,7 @@ vk::Pipeline     CreateComputePipeline(vk::Device device, std::span<const uint32
 template <typename Handle, typename... Args>
 void SetVulkanObjectNameF(vk::Device device, Handle handle, fmt::format_string<Args...> format,
                           Args&&... args) {
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	constexpr bool names = true; // The report and the validation layer tell objects by them.
 #else
 	const bool names = Config::GraphicsDebugDumpEnabled();

@@ -421,7 +421,7 @@ static void VulkanFindPhysicalDevice(vk::Instance instance, vk::SurfaceKHR surfa
 	out_queue_family = best_queue_family;
 }
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 static vk::Device VulkanCreateDevice(GraphicContext& graphics, std::vector<const char*> device_extensions,
                                      std::vector<const char*>& used_extensions) {
 #else
@@ -545,7 +545,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		supported.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
 	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	DeviceLostDebug::AddExtensions(physical_device, available_extensions, device_extensions);
 #endif
 	const auto extensions_before_dlss = static_cast<uint32_t>(device_extensions.size());
@@ -872,7 +872,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
 	}
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	const auto* features = std::exchange(create.get<vk::DeviceCreateInfo>().pNext, nullptr);
 	create.get<vk::DeviceCreateInfo>().pNext = DeviceLostDebug::ChainFeatures(features);
 #endif
@@ -887,7 +887,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.get<vk::DeviceCreateInfo>().enabledExtensionCount = extensions_before_dlss;
 		result = physical_device.createDevice(&create.get(), nullptr, &device);
 	}
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	device_extensions.resize(create.get<vk::DeviceCreateInfo>().enabledExtensionCount);
 	if (result != vk::Result::eSuccess) {
 		DeviceLostDebug::WithdrawExtensions(device_extensions);
@@ -903,7 +903,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	return device;
 }
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 static void WarnNoValidation(const char* reason) {
 	Log::WriteToConsoleAndLog(fmt::format(
 	    "**** DEBUG BUILD WITHOUT VULKAN VALIDATION: {}. The folder vulkan_layers must lie next to the program{}. "
@@ -962,7 +962,7 @@ static void VulkanGetExtensions(VulkanExtensions& r) {
 		     l.layerName.data(), l.specVersion, l.implementationVersion, l.description.data());
 	}
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	if (r.enable_validation_layers && !HasLayer(r.available_layers, kValidationLayer)) {
 		// A loader too old for VK_ADD_LAYER_PATH, or one that a variable of the user keeps from it.
 		Common::DebugBuild::UseShippedLayers(true);
@@ -992,20 +992,18 @@ static void VulkanGetExtensions(VulkanExtensions& r) {
 		if (HasExtension(available_extensions, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME)) {
 			r.required_extensions.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
 		} else {
-#ifndef KYTY_DEVICE_LOST_DEBUG
+#ifndef KYTY_DEBUG_VALID_BUILD
 			r.enable_validation_layers = false;
 #endif
 		}
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 		if (HasExtension(available_extensions, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) {
 			r.required_extensions.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
 		}
 #endif
 	}
-#ifdef KYTY_DEVICE_LOST_DEBUG
-	if (!Config::VulkanValidationEnabled()) {
-		LOGF("Vulkan validation is turned off by KYTY_DEBUG_LAYER\n");
-	} else if (!r.enable_validation_layers) {
+#ifdef KYTY_DEBUG_VALID_BUILD
+	if (!r.enable_validation_layers) {
 		WarnNoValidation("the Vulkan loader does not find it");
 	}
 #endif
@@ -1015,7 +1013,7 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
     vk::DebugUtilsMessageSeverityFlagBitsEXT      message_severity,
     vk::DebugUtilsMessageTypeFlagsEXT             message_types,
     const vk::DebugUtilsMessengerCallbackDataEXT* callback_data, void* /*user_data*/) {
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	// Here nothing may end the emulator before the device is lost.
 	if (callback_data == nullptr || callback_data->pMessage == nullptr) {
 		return VK_FALSE;
@@ -1173,7 +1171,7 @@ void WindowContext::CreateVulkan() {
 	                                  vk::DebugUtilsMessageTypeFlagBitsEXT::ePerformance;
 	dbg_create_info.pfnUserCallback = VulkanDebugMessengerCallback;
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	// The layer would stop after ten messages of a kind, which hides what else has the same problem later.
 	// OnValidation leaves out repeats itself.
 	const uint32_t              message_limit = DeviceLostDebug::LayerMessageLimit;
@@ -1209,7 +1207,7 @@ void WindowContext::CreateVulkan() {
 	inst_info.enabledLayerCount       = r.enable_validation_layers ? 1u : 0u;
 	inst_info.ppEnabledLayerNames     = &kValidationLayer;
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	vk::Result result = vk::createInstance(&inst_info, nullptr, &graphic_ctx.instance);
 	if (result != vk::Result::eSuccess && r.enable_validation_layers) {
 		WarnNoValidation("no Vulkan instance could be made with it");
@@ -1239,7 +1237,7 @@ void WindowContext::CreateVulkan() {
 		dbg_create_info.pNext = nullptr;
 		if (graphic_ctx.instance.createDebugUtilsMessengerEXT(
 		        &dbg_create_info, nullptr, &graphic_ctx.debug_messenger) != vk::Result::eSuccess) {
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 			WarnNoValidation("its messages cannot be received");
 			r.enable_validation_layers = false;
 #else
@@ -1289,7 +1287,7 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.supports_block_texel_view = block_texel_view_props.result == vk::Result::eSuccess;
 	LOGF("Block Texel View support: %s\n", graphic_ctx.supports_block_texel_view ? "Yes" : "No");
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	std::vector<const char*> used_extensions;
 	graphic_ctx.device =
 	    VulkanCreateDevice(graphic_ctx, std::move(device_extensions), used_extensions);

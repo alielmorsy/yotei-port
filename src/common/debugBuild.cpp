@@ -1,6 +1,6 @@
 #include "common/debugBuild.h"
 
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 
 #include "common/common.h"
 #include "common/logging/log.h"

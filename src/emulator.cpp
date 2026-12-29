@@ -106,7 +106,7 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Config::Lifecycle>();
 	Config::Load(cfg);
 	subsystems.Initialize<Log::Lifecycle>();
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	Common::DebugBuild::LogStart(cfg);
 	Common::DebugBuild::UseShippedLayers(false);
 #endif
@@ -173,7 +173,7 @@ static void Execute(const std::vector<std::filesystem::path>& game_patches) {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patches);
 	}).detach();
 	Libs::Graphics::WindowRun();
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	Common::DebugBuild::BeforeExit(); // A summary, or the rest of a report.
 #endif
 	std::quick_exit(0);

@@ -240,7 +240,7 @@ vk::Pipeline TileManager::CreatePipeline(std::span<const uint32_t>     code,
 	    m_graphics.device.createComputePipelines(nullptr, 1, &create, nullptr, &pipeline);
 	m_graphics.device.destroyShaderModule(module, nullptr);
 	RequireVulkanSuccess(result, "create TileManager pipeline");
-#ifdef KYTY_DEVICE_LOST_DEBUG
+#ifdef KYTY_DEBUG_VALID_BUILD
 	SetVulkanObjectNameF(m_graphics.device, pipeline, "Kyty.Pipeline[tiler, {} bytes of SPIR-V]", code.size_bytes());
 #endif
 	return pipeline;
