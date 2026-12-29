@@ -1,5 +1,6 @@
 #version 450
-// Writes `value` to dst[dst_index] after `work_iters` rounds of ALU work.
+// Writes `value` to dst[dst_index] after `work_iters` rounds of ALU work. With a group_step the groups write to
+// words that far apart, x first, then 16 y and 256 z, so that the host can count them.
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) buffer Dst { uint dst[]; };
 layout(set = 0, binding = 1, std430) readonly buffer Src { uint src[]; };
@@ -9,6 +10,7 @@ layout(push_constant) uniform Push {
 	uint work_iters;
 	uint dst_index;
 	uint keep_mask; // The host always pushes 0. The driver cannot know that, so it keeps the loop.
+	uint group_step;
 } pc;
 void main() {
 	uint x = src[0] ^ (gl_GlobalInvocationID.x * 0x9E3779B9u) ^ uint(textureLod(tex, vec2(0.5), 0.0).r * 255.0);
@@ -18,5 +20,6 @@ void main() {
 		x ^= x << 5;
 		x += i;
 	}
-	dst[pc.dst_index] = pc.value + (x & pc.keep_mask);
+	uvec3 group = gl_WorkGroupID;
+	dst[pc.dst_index + (group.x + group.y * 16u + group.z * 256u) * pc.group_step] = pc.value + (x & pc.keep_mask);
 }

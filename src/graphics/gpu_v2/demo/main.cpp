@@ -3,8 +3,10 @@
 
 #include "graphics/gpu_v2/exec/gpuV2Backend.h"
 #include "graphics/gpu_v2/public/guestMemory.h"
+#include "graphics/gpu_v2/trace/traceReplay.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -35,6 +37,9 @@ struct Options {
 	std::optional<PushDescriptorMode> push;
 	std::optional<bool>               async;
 	std::optional<bool>               ring;
+	bool                              pool = false; // Descriptor pools instead of push descriptors.
+	std::string                       trace;
+	uint32_t                          trace_skip = 1;
 	uint32_t                          block_mb   = 16;
 	bool                              validation = false;
 };
@@ -145,6 +150,7 @@ GpuV2Config MakeConfig(const Options& options) {
 	config.push_descriptor_mode = options.push.value_or(PushDescriptorMode::Incremental);
 	config.async_compute        = options.async.value_or(true);
 	config.scalar_publish_ring  = options.ring.value_or(true);
+	config.force_descriptor_pool = options.pool;
 	return config;
 }
 
@@ -197,6 +203,16 @@ BackendStats Since(const BackendStats& from, const BackendStats& to) {
 	diff(&BackendStats::push_full_count);
 	diff(&BackendStats::push_incremental_count);
 	diff(&BackendStats::push_skipped_bindings);
+	diff(&BackendStats::descriptor_pool_binds);
+	for (size_t i = 0; i < stats.cpu_stages.size(); ++i) {
+		const auto& a     = from.cpu_stages[i];
+		const auto& b     = to.cpu_stages[i];
+		auto&       stage = stats.cpu_stages[i]; // The maximum stays that of all frames.
+		stage.samples     = b.samples - a.samples;
+		stage.avg_ns      = (b.avg_ns * static_cast<double>(b.samples) - a.avg_ns * static_cast<double>(a.samples)) /
+		               static_cast<double>(std::max<uint64_t>(stage.samples, 1));
+		stage.est_ms_per_frame = std::max((b.est_ms_per_frame * f1 - a.est_ms_per_frame * f0) / n, 0.0);
+	}
 	return stats;
 }
 
@@ -213,15 +229,6 @@ void CheckHealth(Guest& guest, const BackendStats& stats, const std::string& nam
 	}
 }
 
-const char* Name(PushDescriptorMode mode) {
-	switch (mode) {
-		case PushDescriptorMode::Off: return "off";
-		case PushDescriptorMode::Incremental: return "incremental";
-		case PushDescriptorMode::Verify: return "verify";
-	}
-	return "?";
-}
-
 // ---------------------------------------------------------------------------------------------------------
 // heavy: the number of commands of a real frame, to measure what one costs on the CPU
 
@@ -231,12 +238,19 @@ constexpr uint32_t HEAVY_DISPATCHES = 700; // 3,500 in a frame.
 constexpr uint32_t HEAVY_OPS        = HEAVY_BATCHES * (HEAVY_DRAWS + HEAVY_DISPATCHES);
 constexpr uint32_t HEAVY_IMAGES     = 64;
 
+struct HeavyMode {
+	const char*        name = "";
+	PushDescriptorMode push = PushDescriptorMode::Off;
+	bool               pool = false;
+};
+
 struct HeavyRun {
 	BackendStats stats;
+	double       wait_ms = 0.0; // Of Stage B for the card, in a frame.
 	bool         right = false;
 };
 
-std::optional<HeavyRun> RunHeavy(const Options& options, PushDescriptorMode mode) {
+std::optional<HeavyRun> RunHeavy(const Options& options, const HeavyMode& mode) {
 	constexpr uint64_t SLICE    = 256; // Constants of one command.
 	constexpr uint64_t DATA     = (HEAVY_OPS * SLICE + 64 * KIB - 1) / (64 * KIB) * (64 * KIB);
 	constexpr uint32_t COPIES   = 4;   // Of the constants, as the card still reads those of earlier frames.
@@ -246,7 +260,8 @@ std::optional<HeavyRun> RunHeavy(const Options& options, PushDescriptorMode mode
 	constexpr uint64_t OUT_STEP = 16;
 
 	auto config                 = MakeConfig(options);
-	config.push_descriptor_mode = mode;
+	config.push_descriptor_mode = mode.push;
+	config.force_descriptor_pool = mode.pool;
 	Guest guest;
 	guest.Memory().MapRegion(DATA_AT, DATA * COPIES);
 	guest.Memory().MapRegion(OUT_AT, OUTPUTS * OUT_STEP);
@@ -256,6 +271,7 @@ std::optional<HeavyRun> RunHeavy(const Options& options, PushDescriptorMode mode
 	auto&                 backend = guest.Backend();
 	std::vector<uint32_t> data(DATA / 4);
 	BackendStats          before;
+	double                waited = 0.0;
 	const uint32_t        frames = WARMUP_FRAME + options.frames;
 	const auto            value  = [](uint32_t frame, uint32_t index) { return frame * 100'000u + index; };
 	bool                  taken  = true;
@@ -264,6 +280,7 @@ std::optional<HeavyRun> RunHeavy(const Options& options, PushDescriptorMode mode
 		if (frame == WARMUP_FRAME) {
 			backend.WaitIdle(); // So that the card's times are of the same frames.
 			before = backend.GetStats();
+			waited = backend.GpuWaitMs();
 		}
 		const uint64_t base = DATA_AT + frame % COPIES * DATA;
 		for (uint32_t op = 0; op < HEAVY_OPS; ++op) {
@@ -307,47 +324,85 @@ std::optional<HeavyRun> RunHeavy(const Options& options, PushDescriptorMode mode
 	}
 	backend.WaitIdle();
 	HeavyRun run {.stats = Since(before, backend.GetStats()), .right = taken};
+	run.wait_ms = (backend.GpuWaitMs() - waited) / options.frames;
+	Check(backend.UsesDescriptorPools() == mode.pool,
+	      fmt::format("heavy {}: the descriptors come from {}", mode.name, mode.pool ? "pools" : "pushes"));
 	for (uint32_t output = 0; output < OUTPUTS; output += 97) {
 		run.right &= guest.Load32(OUT_AT + output * OUT_STEP) == value(frames - 1, output);
 	}
-	Check(run.right, fmt::format("heavy {}: every command was taken and the results are right", Name(mode)));
-	CheckHealth(guest, run.stats, fmt::format("heavy {}", Name(mode)));
+	Check(run.right, fmt::format("heavy {}: every command was taken and the results are right", mode.name));
+	CheckHealth(guest, run.stats, fmt::format("heavy {}", mode.name));
 	return run;
+}
+
+// Of the sampled commands, as if all had cost the same. The rest of Stage B is work once in a frame.
+void PrintStages(const std::vector<std::pair<HeavyMode, HeavyRun>>& rows) {
+	constexpr std::array<const char*, CPU_STAGE_COUNT> STAGES {"clean lookup", "upload",      "barriers",
+	                                                           "descriptors",  "constants", "record"};
+	fmt::print("\n  {:<22}", "stage B, ms in a frame");
+	for (const char* stage: STAGES) {
+		fmt::print(" {:>18}", stage);
+	}
+	fmt::print(" {:>8}\n", "sum");
+	for (const auto& [mode, run]: rows) {
+		double sum = 0.0;
+		fmt::print("  {:<22}", mode.name);
+		for (const auto& stage: run.stats.cpu_stages) {
+			fmt::print(" {:>18}", fmt::format("{:.3f} ({:.0f} ns)", stage.est_ms_per_frame, stage.avg_ns));
+			sum += stage.est_ms_per_frame;
+		}
+		fmt::print(" {:>8.3f}\n", sum);
+	}
+	fmt::print("\n");
 }
 
 void Heavy(const Options& options) {
 	fmt::print("\nheavy: {} draws and {} dispatches in a frame, 48% with the images of the one before\n",
 	           HEAVY_BATCHES * HEAVY_DRAWS, HEAVY_BATCHES * HEAVY_DISPATCHES);
-	std::vector<PushDescriptorMode> modes {PushDescriptorMode::Off, PushDescriptorMode::Incremental,
-	                                       PushDescriptorMode::Verify};
-	if (options.push) {
-		modes = {*options.push};
+	std::vector<HeavyMode> modes {{"off", PushDescriptorMode::Off},
+	                              {"incremental", PushDescriptorMode::Incremental},
+	                              {"verify", PushDescriptorMode::Verify},
+	                              {"pool", PushDescriptorMode::Off, true}};
+	if (options.pool) {
+		modes = {modes.back()};
+	} else if (options.push) {
+		std::erase_if(modes, [&](const HeavyMode& mode) { return mode.pool || mode.push != *options.push; });
 	}
-	std::vector<std::pair<PushDescriptorMode, BackendStats>> rows;
-	for (const auto mode: modes) {
-		const auto run = RunHeavy(options, mode);
+	std::vector<std::pair<HeavyMode, HeavyRun>> rows;
+	for (const auto& mode: modes) {
+		auto run = RunHeavy(options, mode);
 		if (!run) {
 			Check(false, "heavy: the backend starts");
 			return;
 		}
-		rows.emplace_back(mode, run->stats);
+		rows.emplace_back(mode, std::move(*run));
 	}
-	fmt::print("  {:<12} {:>9} {:>9} {:>12} {:>11} {:>10} {:>14} {:>10}\n", "push", "stage A", "stage B",
-	           "handover us", "GPU busy", "frame ms", "skipped/frame", "mismatches");
-	for (const auto& [mode, stats]: rows) {
-		fmt::print("  {:<12} {:>9.3f} {:>9.3f} {:>12.1f} {:>11.3f} {:>10.3f} {:>14} {:>10}\n", Name(mode),
-		           stats.stage_a_ms, stats.stage_b_ms, stats.handover_avg_us, stats.gpu_union_busy_ms,
+	fmt::print("  {:<12} {:>9} {:>9} {:>9} {:>12} {:>9} {:>9} {:>14} {:>11}\n", "descriptors", "stage A", "stage B",
+	           "B waits", "handover us", "GPU busy", "frame ms", "skipped/frame", "mismatches");
+	for (const auto& [mode, run]: rows) {
+		const auto& stats = run.stats;
+		fmt::print("  {:<12} {:>9.3f} {:>9.3f} {:>9.3f} {:>12.1f} {:>9.3f} {:>9.3f} {:>14} {:>11}\n", mode.name,
+		           stats.stage_a_ms, stats.stage_b_ms, run.wait_ms, stats.handover_avg_us, stats.gpu_union_busy_ms,
 		           stats.avg_frame_ms, stats.push_skipped_bindings / std::max<uint64_t>(stats.frames, 1),
 		           stats.push_verify_mismatches);
 	}
-	for (const auto& [mode, stats]: rows) {
-		if (mode == PushDescriptorMode::Off) {
+	PrintStages(rows);
+	for (const auto& [mode, run]: rows) {
+		const auto&    stats    = run.stats;
+		const uint64_t commands = uint64_t {HEAVY_OPS} * options.frames;
+		if (mode.pool) {
+			Check(stats.descriptor_pool_binds == commands,
+			      fmt::format("heavy pool: a set for every command ({})", stats.descriptor_pool_binds));
+			continue;
+		}
+		Check(stats.descriptor_pool_binds == 0, fmt::format("heavy {}: no set from a pool", mode.name));
+		if (mode.push == PushDescriptorMode::Off) {
 			Check(stats.push_skipped_bindings == 0, "heavy off: nothing was left out");
 		} else {
 			Check(stats.push_skipped_bindings != 0,
-			      fmt::format("heavy {}: bindings were left out", Name(mode)));
+			      fmt::format("heavy {}: bindings were left out", mode.name));
 		}
-		if (mode == PushDescriptorMode::Verify) {
+		if (mode.push == PushDescriptorMode::Verify) {
 			Check(stats.push_verify_mismatches == 0,
 			      fmt::format("heavy verify: 0 mismatches in {} pushes",
 			                  stats.push_full_count + stats.push_incremental_count));
@@ -749,11 +804,384 @@ void Vram(const Options& options) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// indirect: arguments from memory, the image heap, a large upload and labels of the compute queue
+
+struct IndirectRun {
+	BackendStats stats;
+	uint64_t     untaken   = 0;
+	uint64_t     groups    = 0; // Words that a wrong number of groups wrote, or did not write.
+	uint64_t     draws     = 0; // Wrong texels.
+	uint64_t     labels    = 0; // Results that were not there when their label was.
+	uint64_t     beside    = 0; // Wrong texels of the image in the page of the label.
+	uint64_t     lost      = 0; // Labels that never came.
+	uint64_t     uploads   = 0; // Wrong bytes after the large upload.
+	double       label_us  = 0.0;
+	uint64_t     label_num = 0;
+};
+
+constexpr uint32_t INDIRECT_DISPATCHES = 256; // In a frame, as many with thread counts as with group counts.
+constexpr uint32_t INDIRECT_DRAWS      = 64;
+constexpr uint32_t INDIRECT_LABELS     = 8;
+constexpr uint32_t INDIRECT_UPLOADS    = 20; // Of 1 MiB, in buffers of their own.
+
+std::optional<IndirectRun> RunIndirect(const Options& options, bool pool) {
+	constexpr uint64_t ARGS    = 0x6000'0000; // Each frame in flight has its own part of these.
+	constexpr uint64_t OUT     = 0x6100'0000;
+	constexpr uint64_t IMAGES  = 0x6200'0000;
+	constexpr uint64_t COLORS  = 0x6300'0000;
+	constexpr uint64_t LABELS  = 0x6400'0000;
+	constexpr uint64_t BESIDE  = LABELS + 0x400; // An image in the page of the labels.
+	constexpr uint64_t RESULTS = 0x6500'0000;
+	constexpr uint64_t UPLOAD  = 0x6800'0000;
+	constexpr uint32_t WORDS   = 16; // Groups in x that a dispatch can show.
+	constexpr uint32_t LOCAL   = 8;
+	constexpr uint32_t PARTS   = 8;  // Of ARGS.
+	const auto image = [](uint32_t i) { return IMAGES + i * VkExecutor::IMAGE_BYTES; };
+	const auto out   = [](uint32_t i) { return OUT + i * uint64_t {WORDS} * 4; };
+
+	auto config                  = MakeConfig(options);
+	config.force_descriptor_pool = pool;
+	Guest guest;
+	auto& memory = guest.Memory();
+	memory.MapRegion(ARGS, 64 * KIB);
+	memory.MapRegion(OUT, 64 * KIB);
+	memory.MapRegion(IMAGES, 8 * VkExecutor::IMAGE_BYTES);
+	memory.MapRegion(COLORS, PAGE);
+	memory.MapRegion(LABELS, 64 * KIB);
+	memory.MapRegion(RESULTS, PAGE);
+	const auto upload = [](uint32_t i) { return UPLOAD + i * 2 * MIB; };
+	for (uint32_t i = 0; i < INDIRECT_UPLOADS; ++i) {
+		memory.MapRegion(upload(i), MIB);
+	}
+	if (!guest.Start(config)) {
+		return std::nullopt;
+	}
+	auto&                 backend = guest.Backend();
+	IndirectRun           run;
+	const auto            taken = [&](bool ok) { run.untaken += ok ? 0 : 1; };
+	std::vector<uint32_t> bulk(MIB / 4);
+	std::vector<uint32_t> texels(VkExecutor::IMAGE_BYTES / 4);
+	const auto            wrong_texels = [&](uint64_t address, uint32_t color) {
+		taken(guest.Load(address, texels.data(), VkExecutor::IMAGE_BYTES));
+		return static_cast<uint64_t>(std::ranges::count_if(texels, [&](uint32_t texel) { return texel != color; }));
+	};
+	const auto target = [](DrawDesc draw, uint64_t at) {
+		draw.image_count = 1;
+		draw.images[0]   = {.image_id = at, .guest_address = at, .writable = true};
+		return draw;
+	};
+
+	// The images 0..3 hold a colour each, and go to the slots of the heap that the draws sample.
+	constexpr std::array<uint32_t, 4> TINTS {0x04030201u, 0x10203040u, 0x08080808u, 0x40302010u};
+	taken(guest.Store(COLORS, TINTS.data(), sizeof(TINTS)));
+	backend.BeginFrame(0);
+	for (uint32_t i = 0; i < TINTS.size(); ++i) {
+		taken(backend.SubmitDraw(target(MakeDraw(1, {COLORS, 32}, i, 1.0f), image(i))));
+		taken(backend.RegisterImageHeapSlot(100 + i * 7, image(i), image(i)));
+	}
+	backend.EndFrame();
+	const uint32_t tinted = TINTS[0] + TINTS[1] + TINTS[2] + TINTS[3]; // No channel overflows.
+
+	for (uint32_t frame = 1; frame <= WARMUP_FRAME + options.frames; ++frame) {
+		const uint64_t args = ARGS + frame % PARTS * 8 * KIB;
+		const auto     threads = [&](uint32_t i) { return (i * 5 + frame) % (WORDS * LOCAL + 1); };
+		// Stored before the frame, as the game does.
+		std::array<uint32_t, INDIRECT_DISPATCHES * 3> counts;
+		for (uint32_t i = 0; i < INDIRECT_DISPATCHES; ++i) {
+			counts[i * 3]     = i % 2 == 0 ? threads(i) : (threads(i) + LOCAL - 1) / LOCAL;
+			counts[i * 3 + 1] = i % 2 == 0 ? 3 : 1; // Three threads are one group too.
+			counts[i * 3 + 2] = 1;
+		}
+		taken(guest.Store(args, counts.data(), sizeof(counts)));
+		std::ranges::fill(bulk, frame);
+		for (uint32_t i = 0; i < INDIRECT_UPLOADS; ++i) {
+			taken(guest.Store(upload(i), bulk.data(), MIB));
+		}
+
+		backend.BeginFrame(frame);
+		for (uint32_t i = 0; i < INDIRECT_UPLOADS; ++i) {
+			taken(backend.SubmitUpload({.range = {upload(i), MIB}}));
+		}
+
+		for (uint32_t i = 0; i < INDIRECT_DISPATCHES; ++i) {
+			auto fill    = MakeDispatch(1, {out(i), WORDS * 4}, 0, 0, WORDS);
+			SetConstants(fill, ComputeConstants {.group_step = 1});
+			taken(backend.SubmitDispatch(fill));
+		}
+		for (uint32_t i = 0; i < INDIRECT_DISPATCHES; ++i) {
+			IndirectDispatchDesc desc;
+			desc.pass_id               = 2;
+			desc.args_addr             = args + i * 12;
+			desc.convert_thread_counts = i % 2 == 0;
+			desc.local_x               = LOCAL;
+			desc.local_y               = 4;
+			desc.async_eligible        = i % 4 >= 2;
+			desc.buffer_count          = 1;
+			desc.buffers[0] = {.guest_address = out(i), .size = WORDS * 4, .binding = 0, .writable = true};
+			SetConstants(desc, ComputeConstants {.value = frame, .group_step = 1});
+			taken(backend.SubmitDispatchIndirect(desc));
+		}
+
+		// The card itself writes the number of vertices, and with it whether there is anything to see.
+		const uint64_t draw_args = args + 4 * KIB;
+		for (uint32_t i = 0; i < 2; ++i) {
+			taken(guest.Store(draw_args + i * 16, std::array<uint32_t, 4> {0, 1, 0, 0}.data(), 16));
+			taken(backend.SubmitDispatch(MakeDispatch(3, {draw_args + i * 16, 4}, 3, 0)));
+		}
+		for (uint32_t i = 0; i < INDIRECT_DRAWS; ++i) {
+			const bool heap = i % 2 == 1;
+			auto       base = target(MakeDraw(4, {COLORS, 32}, heap ? 7 : i / 2 % 4, 1.0f), image(heap ? 5 : 4));
+			if (heap) {
+				SetConstants(base, DrawConstants {.color_index = 7, .tex_weight = 1.0f}); // Word 7 is 0.
+			}
+			IndirectDrawDesc desc;
+			desc.pass_id      = base.pass_id;
+			desc.args_addr    = draw_args;
+			desc.draw_count   = 2;
+			desc.buffer_count = base.buffer_count;
+			desc.buffers      = base.buffers;
+			desc.image_count  = base.image_count;
+			desc.images       = base.images;
+			std::ranges::copy(base.push_constants, desc.push_constants);
+			desc.use_image_heap = heap;
+			for (uint32_t slot = 0; slot < HEAP_IMAGE_COUNT; ++slot) {
+				desc.heap_image_indices[slot] = 100 + slot * 7;
+			}
+			taken(backend.SubmitDrawIndirect(desc));
+		}
+		for (const uint32_t i: {4u, 5u}) {
+			backend.ArmLazyLinearImage(image(i), {image(i), VkExecutor::IMAGE_BYTES});
+		}
+
+		// Labels in the page of an image that the guest has not read, each after a pass on the compute queue.
+		taken(backend.SubmitDraw(target(MakeDraw(5, {COLORS, 32}, frame % 4, 1.0f), BESIDE)));
+		backend.ArmLazyLinearImage(BESIDE, {BESIDE, VkExecutor::IMAGE_BYTES});
+		for (uint32_t i = 0; i < INDIRECT_LABELS; ++i) {
+			auto dispatch = MakeDispatch(6, {RESULTS + i * 64, 4}, frame * 100 + i, 20'000, 8);
+			dispatch.async_eligible = true;
+			taken(backend.SubmitDispatch(dispatch));
+			taken(backend.SubmitAsyncLabel(
+			    {.guest_addr = LABELS + i * 8, .value = frame, .width = 8, .after_compute = true}));
+		}
+		backend.EndFrame();
+
+		const auto start = std::chrono::steady_clock::now();
+		for (uint32_t i = 0; i < INDIRECT_LABELS; ++i) {
+			uint64_t label = 0;
+			// Straight from memory, as a guest that looks at the label again and again.
+			while (memory.Read(LABELS + i * 8, &label, sizeof(label)) && label != frame &&
+			       std::chrono::steady_clock::now() - start < std::chrono::seconds(5)) {
+				std::this_thread::yield();
+			}
+			run.lost += label == frame ? 0 : 1;
+			run.labels += guest.Load32(RESULTS + i * 64) == frame * 100 + i ? 0 : 1;
+		}
+		if (frame > WARMUP_FRAME) {
+			run.label_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+			run.label_num++;
+		}
+		run.beside += wrong_texels(BESIDE, TINTS[frame % 4]);
+		run.draws += wrong_texels(image(4), TINTS[(INDIRECT_DRAWS / 2 - 1) % 4]);
+		run.draws += wrong_texels(image(5), tinted);
+		std::array<uint32_t, INDIRECT_DISPATCHES * WORDS> words;
+		taken(guest.Load(OUT, words.data(), sizeof(words)));
+		for (uint32_t i = 0; i < INDIRECT_DISPATCHES; ++i) {
+			const uint32_t groups = (threads(i) + LOCAL - 1) / LOCAL;
+			for (uint32_t word = 0; word < WORDS; ++word) {
+				run.groups += words[i * WORDS + word] == (word < groups ? frame : 0) ? 0 : 1;
+			}
+		}
+		++g_progress;
+	}
+	// The card's copies: what a dispatch owns comes back from there, also the words that it did not write.
+	for (uint32_t i = 0; i < INDIRECT_UPLOADS; ++i) {
+		const uint64_t end = upload(i) + MIB;
+		taken(backend.SubmitDispatch(MakeDispatch(7, {end - 64, 64}, 1, 0)));
+		for (uint64_t at = end - 60; at < end; at += 4) {
+			run.uploads += guest.Load32(at) == WARMUP_FRAME + options.frames ? 0 : 1;
+		}
+	}
+	backend.WaitIdle();
+	run.stats              = backend.GetStats();
+	const std::string name = pool ? "indirect pool" : "indirect push";
+	const uint64_t    frames = WARMUP_FRAME + options.frames;
+	const auto&       stats  = run.stats;
+	Check(run.untaken == 0, fmt::format("{}: every command and access was taken ({} not)", name, run.untaken));
+	Check(run.groups == 0 && stats.indirect_dispatches == frames * INDIRECT_DISPATCHES,
+	      fmt::format("{}: {} indirect dispatches ran the right groups ({} wrong words)", name,
+	                  stats.indirect_dispatches, run.groups));
+	Check(run.draws == 0 && stats.indirect_draws == frames * INDIRECT_DRAWS,
+	      fmt::format("{}: {} indirect draws, {} with the image heap ({} wrong texels)", name, stats.indirect_draws,
+	                  stats.image_heap_draws, run.draws));
+	Check(stats.image_heap_draws == frames * INDIRECT_DRAWS / 2, name + ": half of the draws used the image heap");
+	Check(run.lost == 0 && run.labels == 0 && stats.async_labels_completed == frames * INDIRECT_LABELS,
+	      fmt::format("{}: {} labels, each after its result ({} lost, {} too early)", name,
+	                  stats.async_labels_completed, run.lost, run.labels));
+	Check(run.beside == 0, fmt::format("{}: the image beside the labels is whole ({} wrong texels)", name, run.beside));
+	Check(run.uploads == 0 && stats.upload_ring_bytes >= frames * INDIRECT_UPLOADS * MIB && stats.upload_ring_waits == 0,
+	      fmt::format("{}: {} MiB uploaded in a frame, {} waits for room, {} wrong words", name,
+	                  stats.upload_ring_bytes / frames / MIB, stats.upload_ring_waits, run.uploads));
+	Check((stats.descriptor_pool_binds != 0) == pool, name + ": sets come from where they should");
+	CheckHealth(guest, stats, name);
+	return run;
+}
+
+void Indirect(const Options& options) {
+	fmt::print("\nindirect: {} dispatches and {} draws with arguments from memory, {} MiB of uploads and {} labels "
+	           "in a frame\n",
+	           INDIRECT_DISPATCHES, INDIRECT_DRAWS, INDIRECT_UPLOADS, INDIRECT_LABELS);
+	std::vector<std::pair<const char*, IndirectRun>> rows;
+	for (const bool pool: options.pool ? std::vector<bool> {true} : std::vector<bool> {false, true}) {
+		auto run = RunIndirect(options, pool);
+		if (!run) {
+			Check(false, "indirect: the backend starts");
+			return;
+		}
+		rows.emplace_back(pool ? "pool" : "push", std::move(*run));
+	}
+	fmt::print("  {:<12} {:>9} {:>10} {:>14}\n", "descriptors", "stage B", "GPU busy", "labels done us");
+	for (const auto& [name, run]: rows) {
+		fmt::print("  {:<12} {:>9.3f} {:>10.3f} {:>14.1f}\n", name, run.stats.stage_b_ms, run.stats.gpu_union_busy_ms,
+		           run.label_us / static_cast<double>(std::max<uint64_t>(run.label_num, 1)));
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// trace: the frames of the game itself, as far as the built-in shaders can take their bindings
+
+void Trace(const Options& options) {
+	constexpr uint32_t MOST_FRAMES = 16; // Read from the file. More frames play them again.
+	constexpr uint64_t ARGS_AT     = 0x7000'0000;
+	TraceReplay        replay;
+	std::string        err;
+	const TraceOptions wanted {.max_frames = std::min(options.frames, MOST_FRAMES), .skip_frames = options.trace_skip};
+	if (!LoadTrace(options.trace, wanted, replay, &err)) {
+		Check(false, "trace: " + err);
+		return;
+	}
+	Guest guest;
+	guest.Memory().MapRegion(replay.arena.address, replay.arena.size);
+	guest.Memory().MapRegion(ARGS_AT, PAGE);
+	if (!guest.Start(MakeConfig(options))) {
+		Check(false, "trace: the backend starts");
+		return;
+	}
+	auto&          backend = guest.Backend();
+	const uint32_t count   = static_cast<uint32_t>(replay.frames.size());
+	fmt::print("\ntrace: {} frames of {}, {} images, {:.1f} MiB of memory\n", count, options.trace,
+	           replay.image_count, static_cast<double>(replay.arena.size) / static_cast<double>(MIB));
+	TraceFrameStats game;
+	for (const auto& frame: replay.frames) {
+		game.draws += frame.stats.draws;
+		game.dispatches += frame.stats.dispatches;
+		game.indirect += frame.stats.indirect;
+		game.async += frame.stats.async;
+		game.left_out_buffers += frame.stats.left_out_buffers;
+		game.left_out_images += frame.stats.left_out_images;
+	}
+	fmt::print("  a frame of the game: {} draws, {} dispatches ({} indirect, {} async). Left out: {} buffer and {} "
+	           "image bindings\n",
+	           game.draws / count, game.dispatches / count, game.indirect / count, game.async / count,
+	           game.left_out_buffers / count, game.left_out_images / count);
+
+	guest.Store(ARGS_AT, std::array<uint32_t, 3> {1, 1, 1}.data(), 12);
+	std::vector<uint8_t> bytes;
+	uint64_t             untaken = 0;
+	uint64_t             given   = 0;
+	const auto           taken   = [&](bool ok) {
+		given++;
+		untaken += ok ? 0 : 1;
+	};
+	BackendStats             before;
+	double                   waited = 0.0;
+	std::chrono::nanoseconds stores {};
+	for (uint32_t frame = 0; frame < WARMUP_FRAME + options.frames; ++frame) {
+		if (frame == WARMUP_FRAME) {
+			stores = {};
+			backend.WaitIdle();
+			before = backend.GetStats();
+			waited = backend.GpuWaitMs();
+		}
+		const auto& work = replay.frames[frame % count];
+		backend.BeginFrame(frame);
+		for (const auto& command: work.commands) {
+			switch (command.op) {
+				case TraceOp::Upload: {
+					const auto& upload = work.uploads[command.index];
+					bytes.assign(upload.range.size, static_cast<uint8_t>(frame));
+					const auto start = std::chrono::steady_clock::now();
+					taken(guest.Store(upload.range.address, bytes.data(), bytes.size()));
+					stores += std::chrono::steady_clock::now() - start;
+					taken(backend.SubmitUpload(upload));
+					break;
+				}
+				case TraceOp::Draw: {
+					auto draw = work.draws[command.index];
+					SetConstants(draw, DrawConstants {.extent = 0.04f});
+					taken(backend.SubmitDraw(draw));
+					break;
+				}
+				case TraceOp::Dispatch: {
+					const auto& dispatch = work.dispatches[command.index];
+					auto        desc     = dispatch.desc;
+					SetConstants(desc, ComputeConstants {.value = frame});
+					if (!dispatch.indirect) {
+						taken(backend.SubmitDispatch(desc));
+						break;
+					}
+					IndirectDispatchDesc indirect;
+					indirect.pass_id               = desc.pass_id;
+					indirect.shader_hash           = desc.shader_hash;
+					indirect.args_addr             = ARGS_AT;
+					indirect.convert_thread_counts = true;
+					indirect.async_eligible        = desc.async_eligible;
+					indirect.buffer_count          = desc.buffer_count;
+					indirect.image_count           = desc.image_count;
+					indirect.buffers               = desc.buffers;
+					indirect.images                = desc.images;
+					std::ranges::copy(desc.push_constants, indirect.push_constants);
+					taken(backend.SubmitDispatchIndirect(indirect));
+					break;
+				}
+			}
+		}
+		backend.EndFrame();
+		++g_progress;
+	}
+	backend.WaitIdle();
+	const auto   last  = backend.GetStats();
+	const auto   stats = Since(before, last);
+	const double wait  = (backend.GpuWaitMs() - waited) / options.frames;
+	const auto   each  = [&](uint64_t now, uint64_t then) { return (now - then) / options.frames; };
+	fmt::print("  replayed in a frame: {} draws, {} dispatches ({} indirect, {} async), {} KiB of uploads\n",
+	           stats.draws / options.frames, stats.dispatches / options.frames,
+	           each(last.indirect_dispatches, before.indirect_dispatches), stats.async_dispatches / options.frames,
+	           each(last.upload_ring_bytes, before.upload_ring_bytes) / KIB);
+	// Ranges are shrunk to fit the arena, so many more stores than in the game hit a page with results of the card.
+	const double guest_ms = std::chrono::duration<double, std::milli>(stores).count() / options.frames;
+	fmt::print("  stage A {:.3f} ms without the stores of the guest, which take {:.3f} ms with their faults and {} "
+	           "copies back\n",
+	           stats.stage_a_ms - guest_ms, guest_ms, each(last.readback_demand_count, before.readback_demand_count));
+	fmt::print("  stage B {:.3f} ms ({:.3f} of it waits for the card), GPU busy {:.3f} ms, frame {:.3f} ms\n",
+	           stats.stage_b_ms, wait, stats.gpu_union_busy_ms, stats.avg_frame_ms);
+	PrintStages({{{.name = "trace"}, {.stats = stats}}});
+	Check(untaken == 0, fmt::format("trace: every command was taken ({} of {} not)", untaken, given));
+	Check(backend.FailedOps() == 0, fmt::format("trace: no failed command ({})", backend.FailedOps()));
+	Check(last.push_verify_mismatches == 0, "trace: no mismatch of push descriptors");
+	if (backend.ValidationActive()) {
+		Check(backend.ValidationErrors() == 0, fmt::format("trace: no validation error ({})", backend.ValidationErrors()));
+	}
+}
+
+// ---------------------------------------------------------------------------------------------------------
 
 constexpr std::string_view USAGE = R"(kyty_gpu_v2_demo [options]
   --frames N                      frames to measure (30)
-  --workload all|heavy|async|coherence|vram
+  --workload all|heavy|async|coherence|vram|indirect
+  --trace FILE                    replay the frames of a chunk.trace instead
+  --trace-skip N                  leave out its first frames, which are often from loading (1)
   --push off|incremental|verify   only this mode, instead of comparing all
+  --pool                          descriptor pools instead of push descriptors
   --async on|off                  likewise
   --scalar-ring on|off            likewise
   --block-mb N                    slab size, 4 to 64 (16)
@@ -780,6 +1208,10 @@ bool Parse(int argc, char** argv, Options& options) {
 			options.validation = true;
 			continue;
 		}
+		if (name == "--pool") {
+			options.pool = true;
+			continue;
+		}
 		if (i + 1 >= argc) {
 			return false;
 		}
@@ -794,7 +1226,14 @@ bool Parse(int argc, char** argv, Options& options) {
 			}
 		} else if (name == "--workload") {
 			options.workload = value;
-			if (value != "all" && value != "heavy" && value != "async" && value != "coherence" && value != "vram") {
+			if (value != "all" && value != "heavy" && value != "async" && value != "coherence" && value != "vram" &&
+			    value != "indirect") {
+				return false;
+			}
+		} else if (name == "--trace") {
+			options.trace = value;
+		} else if (name == "--trace-skip") {
+			if (!ParseNumber(value, 0, 100'000, options.trace_skip)) {
 				return false;
 			}
 		} else if (name == "--push") {
@@ -843,7 +1282,12 @@ int main(int argc, char** argv) {
 		}
 	}
 	const Watchdog watchdog;
-	const auto     wanted = [&](std::string_view name) { return options.workload == "all" || options.workload == name; };
+	const auto     wanted = [&](std::string_view name) {
+		return options.trace.empty() && (options.workload == "all" || options.workload == name);
+	};
+	if (!options.trace.empty()) {
+		Trace(options);
+	}
 	if (wanted("heavy")) {
 		Heavy(options);
 	}
@@ -855,6 +1299,9 @@ int main(int argc, char** argv) {
 	}
 	if (wanted("vram")) {
 		Vram(options);
+	}
+	if (wanted("indirect")) {
+		Indirect(options);
 	}
 	fmt::print("\n{}\n", g_failed == 0 ? "All checks passed." : fmt::format("{} checks failed.", g_failed));
 	return g_failed == 0 ? 0 : 1;

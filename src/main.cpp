@@ -63,11 +63,15 @@ static void PrintUsage() {
 	::printf("  --no-gpu-strict-budget-gc            Do not free memory strictly by the budget.\n");
 	::printf("  --no-gpu-allow-full-kept-cut         Always keep some empty memory blocks.\n");
 	::printf("  --gpu-vram-budget-mb <num>           Video memory to use; 0 asks the card. Default: 0.\n");
+	::printf("  --no-gpu-memory-priority             Do not tell the driver which memory matters most.\n");
+	::printf("  --gpu-upload-ring-mb <4-256>         Size of the ring for uploads. Default: 32.\n");
 	::printf("  --gpu-pipe-capacity-mb <num>         Size of the command ring, rounded up to a power\n"
 	         "                                       of two. Default: 16.\n");
 	::printf("  --gpu-pipe-spin-us <0-10000>         Time its thread stays awake idle. Default: 100.\n");
 	::printf("  --no-gpu-async-compute               Do not use the separate compute queue.\n");
 	::printf("  --gpu-push-descriptor-mode <value>   Off, Incremental, or Verify. Default: Incremental.\n");
+	::printf("  --gpu-force-descriptor-pool          Do not use push descriptors.\n");
+	::printf("  --gpu-image-heap-slots <64-65536>    Images the shaders can pick from. Default: 1024.\n");
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
 	::printf("  --no-gpu-scalar-publish-ring         Read back single values like everything else.\n");
 	::printf("  --gpu-scalar-ring-slots <num>        Values that ring holds. Default: 256.\n");
@@ -299,6 +303,8 @@ static constexpr Flag FLAGS[] = {
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
     {"--gpu-strict-budget-gc", nullptr, true, &GpuV2Config::strict_budget_gc},
     {"--gpu-allow-full-kept-cut", nullptr, true, &GpuV2Config::allow_full_kept_cut},
+    {"--gpu-memory-priority", nullptr, true, &GpuV2Config::enable_memory_priority},
+    {"--gpu-force-descriptor-pool", nullptr, true, &GpuV2Config::force_descriptor_pool},
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
     {"--gpu-scalar-publish-ring", nullptr, true, &GpuV2Config::scalar_publish_ring},
@@ -317,6 +323,8 @@ struct GpuNumber {
 static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-device-block-mb", &GpuV2Config::device_block_mb},
     {"--gpu-vram-budget-mb", &GpuV2Config::vram_budget_mb},
+    {"--gpu-upload-ring-mb", &GpuV2Config::upload_ring_mb},
+    {"--gpu-image-heap-slots", &GpuV2Config::image_heap_slots},
     {"--gpu-pipe-capacity-mb", &GpuV2Config::pipe_capacity_mb},
     {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
     {"--gpu-scalar-ring-slots", &GpuV2Config::scalar_ring_slots},

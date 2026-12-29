@@ -25,6 +25,7 @@ namespace Kyty::GpuV2 {
 
 #define KYTY_GPU_V2_VK_INSTANCE_FUNCTIONS(X) \
 	X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
+	X(vkGetPhysicalDeviceProperties2) \
 	X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceMemoryProperties) \
 	X(vkGetPhysicalDeviceMemoryProperties2) X(vkGetPhysicalDeviceQueueFamilyProperties) \
 	X(vkGetPhysicalDeviceFormatProperties) X(vkEnumerateDeviceExtensionProperties) \
@@ -55,6 +56,7 @@ namespace Kyty::GpuV2 {
 	X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdSetViewport) X(vkCmdSetScissor) \
 	X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) X(vkCmdBindVertexBuffers) \
 	X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) \
+	X(vkCmdDrawIndirect) \
 	X(vkCmdDispatch) X(vkCmdDispatchIndirect) X(vkCmdCopyBuffer) X(vkCmdCopyImage) \
 	X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdFillBuffer) X(vkCmdUpdateBuffer) \
 	X(vkCmdClearColorImage) X(vkCmdPipelineBarrier) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp)
@@ -64,7 +66,8 @@ namespace Kyty::GpuV2 {
 	X(vkCreateDebugUtilsMessengerEXT) X(vkDestroyDebugUtilsMessengerEXT) \
 	X(vkCmdBeginDebugUtilsLabelEXT) X(vkCmdEndDebugUtilsLabelEXT) X(vkSetDebugUtilsObjectNameEXT)
 
-#define KYTY_GPU_V2_VK_OPTIONAL_DEVICE_FUNCTIONS(X) X(vkCmdPushDescriptorSetKHR)
+#define KYTY_GPU_V2_VK_OPTIONAL_DEVICE_FUNCTIONS(X) \
+	X(vkCmdPushDescriptorSetKHR) X(vkCmdDrawIndirectCount)
 // clang-format on
 
 struct VkFnTable {
@@ -114,6 +117,19 @@ public:
 	VkSemaphore ComputeTimeline() const { return m_timelines[1].semaphore; }
 
 	bool   SupportsPushDescriptors() const { return m_fn.vkCmdPushDescriptorSetKHR != nullptr; }
+	// 0 without push descriptors.
+	uint32_t MaxPushDescriptors() const { return m_max_push_descriptors; }
+	// Also off by the config.
+	bool SupportsMemoryPriority() const { return m_memory_priority; }
+	// Sampled images in arrays without a size in the shader and with any index, in bindings that are partially
+	// bound, updated after the bind, and updated while the GPU uses other descriptors of them.
+	bool SupportsDescriptorIndexing() const { return m_descriptor_indexing; }
+	// The most combined image samplers of one array: updated after the bind with SupportsDescriptorIndexing,
+	// else plain. Those of other sets count too. 0 if shaders cannot pick from an array.
+	uint32_t MaxImageHeapSlots() const { return m_max_image_heap_slots; }
+	// For a draw_count above 1.
+	bool   SupportsMultiDrawIndirect() const { return m_multi_draw_indirect; }
+	bool   SupportsDrawIndirectCount() const { return m_fn.vkCmdDrawIndirectCount != nullptr; }
 	bool   SupportsDebugUtils() const { return m_fn.vkCmdBeginDebugUtilsLabelEXT != nullptr; }
 	double TimestampPeriodNs() const { return m_properties.limits.timestampPeriod; }
 	VkDeviceSize NonCoherentAtomSize() const { return m_properties.limits.nonCoherentAtomSize; }
@@ -170,6 +186,7 @@ private:
 	bool     PickPhysicalDevice(std::string* err);
 	bool     CreateDevice(const GpuV2Config& cfg, std::string* err);
 	bool     PickMemoryTypes(std::string* err);
+	void     QueryOptional(const GpuV2Config& cfg, bool push, bool priority);
 	bool     Submit(QueueKind kind, VkCommandBuffer cmd, uint64_t wait_gfx, uint64_t wait_compute,
 	                VkSemaphore signal, uint64_t signal_tick, VkFence fence);
 	uint64_t SubmitTicked(QueueKind kind, VkCommandBuffer cmd, uint64_t wait_gfx, uint64_t wait_compute);
@@ -194,13 +211,21 @@ private:
 	std::array<Timeline, 2>           m_timelines;
 	std::vector<uint32_t>             m_unique_families;
 
-	uint32_t              m_device_local_type  = UINT32_MAX;
-	uint32_t              m_host_cached_type   = UINT32_MAX;
-	uint64_t              m_budget_override    = 0;
-	bool                  m_memory_budget      = false;
-	bool                  m_validation         = false;
-	std::atomic<uint32_t> m_validation_errors  = 0;
-	std::atomic<bool>     m_device_lost        = false;
+	uint32_t              m_device_local_type    = UINT32_MAX;
+	uint32_t              m_host_cached_type     = UINT32_MAX;
+	uint64_t              m_budget_override      = 0;
+	bool                  m_memory_budget        = false;
+	bool                  m_memory_priority      = false;
+	bool                  m_descriptor_indexing  = false;
+	bool                  m_multi_draw_indirect  = false;
+	bool                  m_draw_indirect_count  = false;
+	uint32_t              m_max_push_descriptors = 0;
+	uint32_t              m_max_image_heap_slots = 0;
+	bool                  m_validation           = false;
+	std::atomic<uint32_t> m_validation_errors    = 0;
+	std::atomic<bool>     m_device_lost          = false;
+	bool                  m_draw_first_instance  = false;
+	bool                  m_dynamic_indexing     = false;
 };
 
 } // namespace Kyty::GpuV2

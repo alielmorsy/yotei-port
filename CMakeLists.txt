@@ -977,6 +977,7 @@ file(GLOB kyty_gpu_v2_src CONFIGURE_DEPENDS
 	"${gpu_v2_dir}/allocator/*.cpp"
 	"${gpu_v2_dir}/telemetry/*.cpp"
 	"${gpu_v2_dir}/memory/*.cpp"
+	"${gpu_v2_dir}/trace/*.cpp"
 	"${gpu_v2_dir}/exec/*.cpp"
 )
 add_library(kyty_gpu_v2 STATIC EXCLUDE_FROM_ALL ${kyty_gpu_v2_src})

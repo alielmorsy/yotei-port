@@ -23,9 +23,15 @@ public:
 	virtual void EndFrame()                       = 0;
 
 	// False if the work was not taken.
-	virtual bool SubmitDraw(const DrawDesc& desc)         = 0;
-	virtual bool SubmitDispatch(const DispatchDesc& desc) = 0;
-	virtual bool SubmitUpload(const UploadDesc& desc)     = 0;
+	virtual bool SubmitDraw(const DrawDesc& desc)                         = 0;
+	virtual bool SubmitDispatch(const DispatchDesc& desc)                 = 0;
+	virtual bool SubmitUpload(const UploadDesc& desc)                     = 0;
+	virtual bool SubmitDrawIndirect(const IndirectDrawDesc& desc)         = 0;
+	virtual bool SubmitDispatchIndirect(const IndirectDispatchDesc& desc) = 0;
+	virtual bool SubmitAsyncLabel(const AsyncLabelDesc& desc)             = 0;
+
+	// Puts an image in a slot of the heap for draws with use_image_heap. False if there is no such slot.
+	virtual bool RegisterImageHeapSlot(uint32_t slot, uint64_t image_id, uint64_t guest_address) = 0;
 
 	virtual void ArmLazyLinearImage(uint64_t image_id, GuestRange range) = 0;
 

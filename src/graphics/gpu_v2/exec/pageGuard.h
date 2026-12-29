@@ -36,6 +36,17 @@ public:
 		}
 	}
 
+	// At the end: nobody would open these pages any more.
+	void OpenAll() {
+		std::scoped_lock lock {m_mutex};
+		for (const auto& [page, bits]: m_bits) {
+			if (bits != Open) {
+				m_memory.UnprotectRange(page, PAGE_BYTES);
+			}
+		}
+		m_bits.clear();
+	}
+
 private:
 	void Change(GuestRange range, uint8_t bits, bool add) {
 		if (range.Empty()) {

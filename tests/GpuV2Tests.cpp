@@ -1,3 +1,5 @@
+#include "graphics/gpu_v2/exec/accessLog.h"
+#include "graphics/gpu_v2/exec/dirtyMap.h"
 #include "graphics/gpu_v2/exec/gpuV2Backend.h"
 #include "graphics/gpu_v2/exec/intervalMap.h"
 #include "graphics/gpu_v2/exec/pushDescriptorTracker.h"
@@ -14,7 +16,9 @@
 #include <cstring>
 #include <functional>
 #include <gtest/gtest.h>
+#include <map>
 #include <memory>
+#include <random>
 #include <semaphore>
 #include <string>
 #include <thread>
@@ -22,8 +26,11 @@
 #include <vector>
 
 // Tests that live beside what they test.
+#include "graphics/gpu_v2/allocator/slabAllocatorTests.inc"
+#include "graphics/gpu_v2/allocator/uploadRingTests.inc"
 #include "graphics/gpu_v2/memory/memoryTests.inc"
 #include "graphics/gpu_v2/public/guestMemoryTests.inc"
+#include "graphics/gpu_v2/trace/traceReplayTests.inc"
 
 namespace Kyty::GpuV2 {
 
@@ -204,6 +211,142 @@ TEST(GpuV2IntervalMap, SplitsAndCuts) {
 	EXPECT_EQ(pieces({0, 1000}), (Pieces {{{100, 100}, 4}}));
 	map.RemoveValues([](int value) { return value == 4; });
 	EXPECT_TRUE(map.Empty());
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// AccessLog and DirtyMap, against models that note every single word
+
+TEST(GpuV2AccessLog, AgreesWithAModelOfEveryWord) {
+	std::mt19937                 random(7);
+	AccessLog                    log;
+	std::map<uint64_t, Access>   model; // By word.
+	Access                       now {1, 1};
+	uint64_t                     hits  = 0;
+	const auto                   range = [&] {
+		// Few pages, and two regions that share the places of the tables.
+		const uint64_t base = random() % 2 == 0 ? 0x1000'0000 : 0x2000'0000;
+		const uint64_t size = random() % 8 == 0 ? random() % 20'000 + 1 : random() % 300 + 1;
+		return GuestRange {(base + random() % 60'000) & ~3ull, (size + 3) & ~3ull};
+	};
+	for (uint32_t step = 0; step < 20'000; ++step) {
+		const auto at = range();
+		if (random() % 3 != 0) {
+			log.Add(at, now);
+			for (uint64_t word = at.address; word < at.address + at.size; word += 4) {
+				model[word] = now;
+			}
+		} else {
+			const uint64_t floor = now.epoch - std::min<uint64_t>(now.epoch, random() % 4);
+			Access         latest;
+			for (auto it = model.lower_bound(at.address); it != model.end() && it->first < at.address + at.size; ++it) {
+				latest = it->second.epoch > latest.epoch ? it->second : latest;
+			}
+			latest           = latest.epoch > floor ? latest : Access {};
+			const auto found = log.Latest(at, floor);
+			ASSERT_EQ(found.epoch, latest.epoch) << "step " << step;
+			ASSERT_EQ(found.tick, latest.tick) << "step " << step;
+			hits += found.epoch != 0 ? 1 : 0;
+		}
+		if (random() % 40 == 0) {
+			now.epoch++;
+			now.tick += random() % 3 == 0 ? 1 : 0;
+		}
+		if (random() % 2000 == 0 && now.tick > 3) {
+			log.Forget(now.tick - 3);
+			std::erase_if(model, [&](const auto& entry) { return entry.second.tick <= now.tick - 3; });
+		}
+	}
+	EXPECT_GT(hits, 100u);
+}
+
+TEST(GpuV2AccessLog, FindsRangesLargerThanItsTables) {
+	AccessLog log;
+	log.Add({0x1000'0000, 64ull << 20}, {1, 1});
+	EXPECT_EQ(log.Latest({0x1200'0000, 4}, 0).epoch, 1u);
+	EXPECT_EQ(log.Latest({0x2000'0000, 4}, 0).epoch, 0u);
+	EXPECT_EQ(log.Latest({0x1200'0000, 4}, 1).epoch, 0u);
+	AccessLog small;
+	small.Add({0x1200'0000, 4}, {1, 1});
+	EXPECT_EQ(small.Latest({0x1000'0000, 64ull << 20}, 0).epoch, 1u);
+}
+
+// The guest runs ahead of the recording. This was most of the time of Stage B: each command copied again what
+// was stored for a later frame.
+TEST(GpuV2Dirty, AStoreForLaterCommandsLeavesEarlierOnesAlone) {
+	DirtyMap                map;
+	std::vector<GuestRange> pieces;
+	const GuestRange        page {0x1000'0000, PAGE};
+	map.Mark(page, 0); // The GPU never had it.
+	EXPECT_FALSE(map.IsClean(page, 1));
+	map.Mark(page, 10); // Not copied yet, so it stays due for command 1.
+	map.Collect(page, 1, pieces);
+	EXPECT_EQ(pieces, std::vector {page});
+	map.Copied(page, 1);
+	EXPECT_TRUE(map.IsClean(page, 9));
+	EXPECT_FALSE(map.IsClean(page, 10)); // Command 1 may have copied it before the store.
+	map.Copied(page, 10);
+	EXPECT_TRUE(map.IsClean(page, 1000));
+	map.Mark({page.address + 64, 8}, 1001);
+	EXPECT_TRUE(map.IsClean({page.address, 64}, 1001));
+	EXPECT_FALSE(map.IsClean({page.address, 65}, 1001));
+}
+
+TEST(GpuV2Dirty, AgreesWithAModelOfEveryWord) {
+	constexpr uint64_t WORDS = 48 * 1024; // Three chunks of the map.
+	struct Word {
+		uint64_t first = UINT64_MAX;
+		uint64_t last  = 0;
+	};
+	std::mt19937            random(11);
+	DirtyMap                map;
+	std::vector<Word>       model(WORDS);
+	std::vector<GuestRange> pieces;
+	uint64_t                recorded = 1; // The command that is recorded, and the next one that the guest sends.
+	uint64_t                next     = 1;
+	uint64_t                copies   = 0;
+	for (uint32_t step = 0; step < 20'000; ++step) {
+		const uint64_t   first = random() % (WORDS - 1);
+		const uint64_t   count = std::min<uint64_t>(random() % 4 == 0 ? random() % 20'000 + 1 : random() % 64 + 1, WORDS - first);
+		const GuestRange range {uint64_t {0x1000'0000} + first * 4, count * 4};
+		if (random() % 4 == 0) {
+			next = std::max(next + random() % 20, recorded + 1);
+			map.Mark(range, next);
+			for (uint64_t i = first; i < first + count; ++i) {
+				model[i] = {std::min(model[i].first, next), next};
+			}
+			continue;
+		}
+		recorded += recorded + 1 < next ? 1 : 0;
+		std::vector<GuestRange> due;
+		for (uint64_t i = first; i < first + count; ++i) {
+			if (model[i].first <= recorded) {
+				const uint64_t address = uint64_t {0x1000'0000} + i * 4;
+				if (!due.empty() && due.back().address + due.back().size == address) {
+					due.back().size += 4;
+				} else {
+					due.push_back({address, 4});
+				}
+				model[i] = model[i].last > recorded ? Word {model[i].last, model[i].last} : Word {};
+			}
+		}
+		ASSERT_EQ(map.IsClean(range, recorded), due.empty()) << "step " << step;
+		pieces.clear();
+		map.Collect(range, recorded, pieces);
+		std::vector<GuestRange> joined; // Pieces with other numbers may touch.
+		for (const auto& piece: pieces) {
+			if (!joined.empty() && joined.back().address + joined.back().size == piece.address) {
+				joined.back().size += piece.size;
+			} else {
+				joined.push_back(piece);
+			}
+		}
+		ASSERT_EQ(joined, due) << "step " << step;
+		if (!due.empty()) {
+			map.Copied(range, recorded);
+			copies++;
+		}
+	}
+	EXPECT_GT(copies, 100u);
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -605,7 +748,7 @@ TEST_F(GpuV2Integration, GrowingABufferKeepsWhatTheGpuWrote) {
 }
 
 // The checks of CheckLazyLinearReadback of the old renderer. The one with a label from the async queue is
-// AsyncLabelNeverWaits of the included tests, as this backend has no thread that stores labels.
+// LabelOfTheComputeQueueLeavesItsPageWhole.
 TEST_F(GpuV2Integration, LazyLinearImagesKeepTheOldInvariants) {
 	constexpr uint64_t COLOR  = BASE + 0x40000;
 	constexpr uint64_t FIRST  = BASE + 0x400; // Begin and end inside a page.
@@ -720,6 +863,383 @@ TEST_F(GpuV2Integration, RefusesWhatTheShadersCannotDo) {
 	draw.images[1].image_id = 6;
 	EXPECT_TRUE(backend->SubmitDraw(draw));
 	backend->WaitIdle();
+}
+
+// The sum of the images 1..4 or of the heap slots, texel by texel, goes to `target`.
+DrawDesc SampleInto(uint64_t target, uint64_t black_at) {
+	DrawDesc desc;
+	desc.pass_id      = 4;
+	desc.vertex_count = 3;
+	desc.buffer_count = 1;
+	desc.buffers[0]   = {.guest_address = black_at, .size = 4, .binding = 0};
+	desc.image_count  = 1;
+	desc.images[0]    = {.image_id = target, .guest_address = target, .writable = true};
+	SetConstants(desc, DrawConstants {.tex_weight = 1.0f});
+	return desc;
+}
+
+TEST_F(GpuV2Integration, DescriptorPoolsDoWhatPushesDo) {
+	constexpr uint64_t COLOR = BASE + 0x20000;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x10000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	auto config                  = Config();
+	config.force_descriptor_pool = true;
+	START_OR_SKIP(config);
+	EXPECT_TRUE(backend->UsesDescriptorPools());
+	for (uint32_t frame = 0; frame < 8; ++frame) { // Longer than the sets of a frame stay in use.
+		backend->BeginFrame(frame);
+		ASSERT_TRUE(Store(COLOR, 0xFF000000u | frame));
+		ASSERT_TRUE(WriteImage(BASE, COLOR));
+		for (uint32_t i = 0; i < 300; ++i) { // More than one pool has.
+			ASSERT_TRUE(Write(BASE + 0x8000 + i * 16, frame * 1000 + i, false, i % 2 == 0));
+		}
+		EXPECT_EQ(Load(BASE + 0x100), 0xFF000000u | frame);
+		for (uint32_t i = 0; i < 300; i += 23) {
+			EXPECT_EQ(Load(BASE + 0x8000 + i * 16), frame * 1000 + i);
+		}
+		backend->EndFrame();
+	}
+	const auto stats = backend->GetStats();
+	EXPECT_EQ(stats.descriptor_pool_binds, 8u * 301u);
+	EXPECT_EQ(stats.push_full_count + stats.push_incremental_count, 0u);
+}
+
+TEST_F(GpuV2Integration, ImageHeapSlotsCanChangeBetweenDraws) {
+	constexpr uint64_t COLOR = BASE + 0x40000;
+	constexpr uint64_t FIRST = BASE + 0x10000;
+	constexpr uint64_t OTHER = BASE + 0x20000;
+	const auto         at    = [](uint32_t i) { return BASE + i * VkExecutor::IMAGE_BYTES; };
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x30000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	auto* const self = this;
+	for (const bool static_heap: {false, true}) {
+		SCOPED_TRACE(static_heap ? "without descriptor indexing" : "with descriptor indexing");
+		backend                        = std::make_shared<GpuV2Backend>();
+		backend->static_heap_for_tests = static_heap;
+		START_OR_SKIP(Config());
+		backend->BeginFrame(0);
+		for (uint32_t i = 0; i < 4; ++i) {
+			// Each in its own place: a store may overtake the draws before it.
+			ASSERT_TRUE(Store(COLOR + i * 4, 0x01010101u << i));
+			ASSERT_TRUE(WriteImage(at(i), COLOR + i * 4));
+			ASSERT_TRUE(backend->RegisterImageHeapSlot(i, at(i), at(i)));
+		}
+		ASSERT_TRUE(Store(COLOR + 64, 0));
+		const auto draw = [&](uint64_t target, std::array<uint32_t, 4> slots) {
+			auto desc           = SampleInto(target, COLOR + 64);
+			desc.use_image_heap = true;
+			std::ranges::copy(slots, desc.heap_image_indices);
+			const bool ok = self->backend->SubmitDraw(desc);
+			self->backend->ArmLazyLinearImage(target, {target, VkExecutor::IMAGE_BYTES});
+			return ok;
+		};
+		// The second draw needs slot 1 to change after the first one used it.
+		ASSERT_TRUE(draw(FIRST, {0, 1, 2, 3}));
+		ASSERT_TRUE(backend->RegisterImageHeapSlot(1, at(3), at(3)));
+		ASSERT_TRUE(backend->RegisterImageHeapSlot(9, at(2), at(2)));
+		ASSERT_TRUE(draw(OTHER, {0, 1, 9, 9}));
+		EXPECT_EQ(Load(FIRST + 0x500), 0x0F0F0F0Fu);
+		EXPECT_EQ(Load(OTHER + 0x500), 0x01010101u * (1 + 8 + 4 + 4));
+
+		EXPECT_FALSE(draw(at(0), {0, 1, 2, 3})); // It would sample its own target.
+		EXPECT_FALSE(draw(FIRST, {0, 1, 2, 1'000'000}));
+		EXPECT_FALSE(backend->RegisterImageHeapSlot(1'000'000, 1, 0));
+		backend->EndFrame();
+		backend->WaitIdle();
+		EXPECT_EQ(backend->GetStats().image_heap_draws, 2u);
+		if (!static_heap) {
+			TearDown();
+		}
+	}
+}
+
+TEST_F(GpuV2Integration, IndirectCommandsUseTheLatestArguments) {
+	constexpr uint64_t ARGS  = BASE + 0x10000;
+	constexpr uint64_t IMAGE = BASE + 0x20000;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x40000));
+	START_OR_SKIP(Config());
+	backend->BeginFrame(0);
+	struct Case {
+		std::array<uint32_t, 3> count;
+		std::array<uint32_t, 3> local;
+		std::array<uint32_t, 3> groups;
+	};
+	constexpr std::array<Case, 6> CASES {{{{0, 1, 1}, {8, 1, 1}, {0, 1, 1}},
+	                                      {{1, 1, 1}, {8, 8, 8}, {1, 1, 1}},
+	                                      {{64, 1, 1}, {64, 1, 1}, {1, 1, 1}},
+	                                      {{65, 5, 1}, {64, 4, 1}, {2, 2, 1}},
+	                                      {{12, 3, 2}, {1, 1, 1}, {12, 3, 2}},
+	                                      {{33, 1, 9}, {8, 7, 8}, {5, 1, 2}}}};
+	for (const bool async: {false, true}) {
+		for (const bool convert: {true, false}) {
+			for (size_t n = 0; n < CASES.size(); ++n) {
+				const auto& test = CASES[n];
+				SCOPED_TRACE(testing::Message() << "case " << n << " convert " << convert << " async " << async);
+				// One count comes from the CPU, the other two from the GPU just before.
+				const auto& args = convert ? test.count : test.groups;
+				ASSERT_TRUE(Store(ARGS, args[0]));
+				ASSERT_TRUE(Write(ARGS + 4, args[1], false, false));
+				ASSERT_TRUE(Write(ARGS + 8, args[2], false, true));
+				const uint64_t     out  = BASE;
+				const uint32_t     size = 1024 * 4; // z counts in steps of 256.
+				ASSERT_TRUE(Store(out, 0));
+				std::vector<uint32_t> zero(size / 4);
+				ASSERT_TRUE(memory->GuestWrite(out, zero.data(), size));
+				IndirectDispatchDesc desc;
+				desc.args_addr             = ARGS;
+				desc.convert_thread_counts = convert;
+				desc.local_x               = test.local[0];
+				desc.local_y               = test.local[1];
+				desc.local_z               = test.local[2];
+				desc.async_eligible        = async;
+				desc.buffer_count          = 1;
+				desc.buffers[0]            = {.guest_address = out, .size = size, .binding = 0, .writable = true};
+				SetConstants(desc, ComputeConstants {.value = 9, .group_step = 1});
+				ASSERT_TRUE(backend->SubmitDispatchIndirect(desc));
+				(void)Load(out);
+				std::vector<uint32_t> got(size / 4);
+				ASSERT_TRUE(memory->GuestRead(out, got.data(), size));
+				uint32_t wrong = 0;
+				for (uint32_t i = 0; i < got.size(); ++i) {
+					const bool hit = i % 16 < test.groups[0] && i / 16 % 16 < test.groups[1] && i / 256 < test.groups[2];
+					wrong += got[i] == (hit ? 9u : 0u) ? 0 : 1;
+				}
+				EXPECT_EQ(wrong, 0u);
+			}
+		}
+	}
+
+	// Three draws with a colour each, of which the count lets two through.
+	const std::array<uint32_t, 12> draws {3, 1, 0, 0, 3, 1, 0, 0, 3, 1, 0, 0};
+	ASSERT_TRUE(Store(ARGS + 0x100, 0xFF123456u));
+	(void)Load(ARGS + 0x1000);
+	ASSERT_TRUE(Store(ARGS + 0x1000, draws[0]));
+	ASSERT_TRUE(memory->GuestWrite(ARGS + 0x1000, draws.data(), sizeof(draws)));
+	ASSERT_TRUE(Write(ARGS + 0x2000, 2)); // The count, from the GPU.
+	IndirectDrawDesc draw;
+	draw.args_addr    = ARGS + 0x1000;
+	draw.draw_count   = 3;
+	draw.count_addr   = ARGS + 0x2000;
+	draw.buffer_count = 1;
+	draw.buffers[0]   = {.guest_address = ARGS + 0x100, .size = 4, .binding = 0};
+	draw.image_count  = 1;
+	draw.images[0]    = {.image_id = IMAGE, .guest_address = IMAGE, .writable = true};
+	SetConstants(draw, DrawConstants {});
+	ASSERT_TRUE(backend->SubmitDrawIndirect(draw));
+	backend->ArmLazyLinearImage(IMAGE, {IMAGE, VkExecutor::IMAGE_BYTES});
+	EXPECT_EQ(Load(IMAGE + 0x800), 0xFF123456u);
+
+	draw.stride = 8; // Too close.
+	EXPECT_FALSE(backend->SubmitDrawIndirect(draw));
+	IndirectDispatchDesc bad;
+	bad.args_addr = 0x1000; // Not mapped.
+	EXPECT_FALSE(backend->SubmitDispatchIndirect(bad));
+	backend->EndFrame();
+	const auto stats = backend->GetStats();
+	EXPECT_EQ(stats.indirect_dispatches, 2u * 2u * CASES.size());
+	EXPECT_EQ(stats.indirect_draws, 1u);
+}
+
+// The fifth check of CheckLazyLinearReadback: a label in the page of an image that nobody read yet.
+TEST_F(GpuV2Integration, LabelOfTheComputeQueueLeavesItsPageWhole) {
+	constexpr uint64_t COLOR  = BASE + 0x40000;
+	constexpr uint64_t IMAGE  = BASE + 0x400;
+	constexpr uint64_t LABEL  = BASE + 0x100;
+	constexpr uint64_t RESULT = BASE + 0x20000;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x10000));
+	ASSERT_TRUE(memory->MapRegion(RESULT, PAGE));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	auto* const self = this;
+	ASSERT_TRUE(Store(COLOR, 0xFFAABBCCu));
+	const auto label_now = [&] {
+		uint32_t value = 0;
+		EXPECT_TRUE(memory->Read(LABEL, &value, sizeof(value)));
+		return value;
+	};
+	for (uint32_t frame = 1; frame <= 5; ++frame) {
+		backend->BeginFrame(frame);
+		ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+		ASSERT_TRUE(Write(RESULT, frame, false, true, 3'000'000)); // Some milliseconds.
+		ASSERT_TRUE(backend->SubmitAsyncLabel({.guest_addr = LABEL, .value = frame, .after_compute = true}));
+		EXPECT_EQ(label_now(), frame - 1);
+		backend->EndFrame();
+		EXPECT_TRUE(Ends([=] {
+			uint32_t value = 0;
+			while (self->memory->Read(LABEL, &value, sizeof(value)) && value != frame) {
+				std::this_thread::yield();
+			}
+		}));
+		EXPECT_EQ(Load(RESULT), frame);
+		EXPECT_EQ(Load(IMAGE), 0xFFAABBCCu);
+		EXPECT_EQ(Load(IMAGE + VkExecutor::IMAGE_BYTES - 4), 0xFFAABBCCu);
+		EXPECT_EQ(Load(LABEL), frame);
+	}
+	EXPECT_EQ(backend->GetStats().async_labels_completed, 5u);
+
+	// The GPU sees the label, a later write of the GPU wins over it, and one for unmapped memory goes nowhere.
+	backend->BeginFrame(6);
+	ASSERT_TRUE(backend->SubmitAsyncLabel({.guest_addr = COLOR, .value = 0xFF010203u, .after_compute = false}));
+	ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+	EXPECT_EQ(Load(IMAGE), 0xFF010203u);
+	ASSERT_TRUE(Write(RESULT + 64, 1, false, true, 3'000'000));
+	ASSERT_TRUE(backend->SubmitAsyncLabel({.guest_addr = RESULT + 128, .value = 5, .after_compute = true}));
+	ASSERT_TRUE(Write(RESULT + 128, 6));
+	backend->WaitIdle();
+	EXPECT_EQ(Load(RESULT + 128), 6u);
+	ASSERT_TRUE(Write(COLOR + 64, 1, false, true, 3'000'000));
+	ASSERT_TRUE(backend->SubmitAsyncLabel({.guest_addr = RESULT, .value = 7, .after_compute = true}));
+	backend->NotifyUnmap({RESULT, PAGE});
+	ASSERT_TRUE(memory->UnmapRegion(RESULT) && memory->MapRegion(RESULT, PAGE));
+	backend->WaitIdle();
+	EXPECT_EQ(Load(RESULT), 0u);
+	EXPECT_FALSE(backend->SubmitAsyncLabel({.guest_addr = BASE + 0x80000}));
+	EXPECT_FALSE(backend->SubmitAsyncLabel({.guest_addr = LABEL, .width = 2}));
+	backend->EndFrame();
+}
+
+TEST_F(GpuV2Integration, ShutdownWithLabelsInFlightEnds) {
+	ASSERT_TRUE(memory->MapRegion(BASE, 4 * PAGE));
+	START_OR_SKIP(Config());
+	backend->BeginFrame(0);
+	for (uint32_t i = 0; i < 20; ++i) {
+		ASSERT_TRUE(Write(BASE + i * 64, i, false, true, 200'000));
+		ASSERT_TRUE(backend->SubmitAsyncLabel({.guest_addr = BASE + PAGE + i * 8, .value = i + 1, .after_compute = true}));
+	}
+	auto shared = backend;
+	EXPECT_TRUE(Ends([shared] { shared->Shutdown(); }));
+	uint32_t last = 0;
+	ASSERT_TRUE(memory->Read(BASE + PAGE + 19 * 8, &last, sizeof(last)));
+	EXPECT_EQ(last, 20u); // A guest may still wait for it.
+}
+
+TEST_F(GpuV2Integration, ShutdownOpensThePages) {
+	ASSERT_TRUE(memory->MapRegion(BASE, PAGE));
+	START_OR_SKIP(Config());
+	backend->BeginFrame(0);
+	ASSERT_TRUE(Write(BASE + 0x40, 1));
+	backend->EndFrame();
+	backend->Shutdown();
+	const uint32_t value = 2;
+	EXPECT_TRUE(memory->GuestWrite(BASE + 0x40, &value, sizeof(value)));
+}
+
+TEST_F(GpuV2Integration, LargeUploadsArriveWhole) {
+	constexpr uint64_t SIZE = 20ull << 20;
+	ASSERT_TRUE(memory->MapRegion(BASE, SIZE));
+	for (const uint32_t ring_mb: {32u, 4u}) {
+		SCOPED_TRACE(ring_mb);
+		backend               = std::make_shared<GpuV2Backend>();
+		auto config           = Config();
+		config.upload_ring_mb = ring_mb;
+		START_OR_SKIP(config);
+		std::vector<uint32_t> data(SIZE / 4);
+		for (uint32_t frame = 0; frame < 3; ++frame) {
+			for (uint32_t i = 0; i < data.size(); ++i) {
+				data[i] = i * 31 + frame;
+			}
+			ASSERT_TRUE(memory->GuestWrite(BASE, data.data(), SIZE) || memory->GuestWrite(BASE, data.data(), SIZE));
+			backend->BeginFrame(frame);
+			// The dispatch owns all of it, so what comes back is the GPU's copy.
+			DispatchDesc desc;
+			desc.buffer_count = 1;
+			desc.buffers[0]   = {.guest_address = BASE, .size = SIZE, .binding = 0, .writable = true};
+			SetConstants(desc, ComputeConstants {.value = data[0]});
+			ASSERT_TRUE(backend->SubmitDispatch(desc));
+			backend->EndFrame();
+			std::vector<uint32_t> got(SIZE / 4);
+			ReadbackResult        result;
+			ASSERT_TRUE(backend->RequestReadback(BASE, got.data(), static_cast<uint32_t>(SIZE), &result));
+			EXPECT_TRUE(got == data);
+		}
+		const auto stats = backend->GetStats();
+		EXPECT_GE(stats.upload_ring_bytes, 3 * SIZE);
+		if (ring_mb == 32) {
+			EXPECT_EQ(stats.upload_ring_waits, 0u);
+			TearDown();
+		}
+	}
+}
+
+TEST_F(GpuV2Integration, StoresToALinearImageReachIt) {
+	constexpr uint64_t COLOR = BASE + 0x40000;
+	constexpr uint64_t IMAGE = BASE + 0x410; // Pages cut its rows.
+	constexpr uint64_t COPY  = BASE + 0x20000;
+	constexpr uint32_t PIXEL = 0xFF336699u;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x30000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	ASSERT_TRUE(Store(COLOR, PIXEL));
+	std::vector<uint32_t> expected(VkExecutor::IMAGE_BYTES / 4, PIXEL);
+	std::vector<uint32_t> got(expected.size());
+	const auto            read = [&](uint64_t image) {
+		(void)Load(image); // Lets the image come back, and with it all of its pages.
+		return memory->GuestRead(image, got.data(), VkExecutor::IMAGE_BYTES) ||
+		       memory->GuestRead(image, got.data(), VkExecutor::IMAGE_BYTES);
+	};
+	backend->BeginFrame(0);
+	ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+	for (uint32_t round = 0; round < 6; ++round) {
+		SCOPED_TRACE(round);
+		if (round == 3) {
+			backend->EndFrame();
+			backend->BeginFrame(1);
+		}
+		for (const uint32_t texel: {round * 7 + 5, 1300u + round, 4095u - round}) {
+			expected[texel] = 0xFF000000u | (round * 4096 + texel);
+			ASSERT_TRUE(Store(IMAGE + texel * 4, expected[texel]));
+		}
+		// Sampled one to one, with the nearest texel. The other three images are black.
+		ASSERT_TRUE(Store(COLOR + 64, 0));
+		auto sample        = SampleInto(COPY, COLOR + 64);
+		sample.image_count = 2;
+		sample.images[1]   = {.image_id = IMAGE, .guest_address = IMAGE, .binding = 1, .sampler_id = 1};
+		ASSERT_TRUE(backend->SubmitDraw(sample));
+		backend->ArmLazyLinearImage(COPY, {COPY, VkExecutor::IMAGE_BYTES});
+		ASSERT_TRUE(read(COPY));
+		EXPECT_TRUE(got == expected);
+
+		// The GPU goes on from there: it draws over the first texel only.
+		if (round % 2 == 1) {
+			DrawDesc corner;
+			corner.vertex_count = 3;
+			corner.buffer_count = 1;
+			corner.buffers[0]   = {.guest_address = COLOR, .size = 4, .binding = 0};
+			corner.image_count  = 1;
+			corner.images[0]    = {.image_id = IMAGE, .guest_address = IMAGE, .writable = true};
+			SetConstants(corner, DrawConstants {.extent = 1.2f / 64.0f});
+			ASSERT_TRUE(backend->SubmitDraw(corner));
+			backend->ArmLazyLinearImage(IMAGE, {IMAGE, VkExecutor::IMAGE_BYTES});
+			expected[0] = PIXEL;
+			ASSERT_TRUE(read(IMAGE));
+			got[1]  = expected[1]; // At the edge of the triangle.
+			got[64] = expected[64];
+			EXPECT_TRUE(got == expected);
+			expected[1]  = Load(IMAGE + 4);
+			expected[64] = Load(IMAGE + 256);
+		}
+	}
+	backend->EndFrame();
+}
+
+TEST_F(GpuV2Integration, ReportsAllStagesOfTheRecording) {
+	ASSERT_TRUE(memory->MapRegion(BASE, PAGE));
+	auto config              = Config();
+	config.cpu_sample_stride = 1;
+	START_OR_SKIP(config);
+	backend->BeginFrame(0);
+	ASSERT_TRUE(Store(BASE + 0x40, 1));
+	for (uint32_t i = 0; i < 10; ++i) {
+		ASSERT_TRUE(Write(BASE + 0x40, i));
+	}
+	backend->EndFrame();
+	const auto stats = backend->GetStats();
+	EXPECT_EQ(stats.cpu_stages[static_cast<size_t>(CpuStage::CleanLookup)].samples, 9u);
+	EXPECT_EQ(stats.cpu_stages[static_cast<size_t>(CpuStage::SlowLookupUpload)].samples, 1u);
+	for (const auto stage: {CpuStage::BarrierTransition, CpuStage::DescriptorPrep, CpuStage::PayloadFill,
+	                        CpuStage::SubmitRecord}) {
+		EXPECT_EQ(stats.cpu_stages[static_cast<size_t>(stage)].samples, 10u);
+	}
 }
 
 } // namespace

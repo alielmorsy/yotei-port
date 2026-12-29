@@ -1,23 +1,243 @@
 #include "graphics/gpu_v2/allocator/slabAllocator.h"
 
 #include <algorithm>
-#include <iterator>
+#include <bit>
 #include <utility>
 
 namespace Kyty::GpuV2 {
 
 namespace {
 
-constexpr uint64_t CutPerFrame   = 8ull << 20u;
-constexpr uint64_t MaxEmptySlabs = 3;
-constexpr uint32_t NvidiaId      = 0x10de;
+constexpr uint64_t CutPerFrame    = 8ull << 20u;
+constexpr uint64_t MaxEmptySlabs  = 3;
+constexpr uint32_t NvidiaId       = 0x10de;
+constexpr float    DevicePriority = 1.0f;
+constexpr float    HostPriority   = 0.5f; // Also the driver's default.
+
+constexpr VkDeviceSize LargeStep    = 64ull << 10u; // The driver rounds memory up to it anyway.
+constexpr uint64_t     MaxKeptBytes = 256ull << 20u;
+constexpr uint32_t     OwnListTries = 4;
+
+// Kept blocks that a frame uses again and again must not go, or every frame would wait for the driver.
+constexpr std::chrono::milliseconds KeptIdle {5000};
+constexpr std::chrono::milliseconds KeptIdleFull {250};
 
 // Of powers of two, as all of Vulkan's alignments are.
 constexpr VkDeviceSize AlignUp(VkDeviceSize value, VkDeviceSize alignment) {
 	return (value + alignment - 1) & ~(alignment - 1);
 }
 
+constexpr uint32_t AlignUp32(uint32_t value, uint32_t alignment) {
+	return (value + alignment - 1) & ~(alignment - 1);
+}
+
+// By size in units: a list for each up to 63, and from there 32 for each power of two.
+constexpr uint32_t ListOf(uint32_t size) {
+	const uint32_t units = size / TlsfHeap::UNIT;
+	const uint32_t shift = static_cast<uint32_t>(std::max(std::bit_width(units), 6)) - 6;
+	return shift * 32 + (units >> shift);
+}
+// The first list in which every block has the size.
+constexpr uint32_t ListFrom(uint32_t size) {
+	const uint32_t units = size / TlsfHeap::UNIT;
+	const uint32_t shift = static_cast<uint32_t>(std::max(std::bit_width(units), 6)) - 6;
+	return ListOf(size + ((1u << shift) - 1) * TlsfHeap::UNIT);
+}
+static_assert(ListOf(63 * 64) == 63 && ListOf(64 * 64) == 64 && ListOf(65 * 64) == 64 && ListOf(66 * 64) == 65);
+static_assert(ListFrom(64 * 64) == 64 && ListFrom(65 * 64) == 65);
+static_assert(ListFrom(2 * TlsfHeap::MAX_SIZE) < 18 * 32); // As many as there are.
+
 } // namespace
+
+void TlsfHeap::Reset(uint32_t size, uint32_t granularity) {
+	*this         = {};
+	m_granularity = std::max(granularity, UNIT);
+	m_nodes.reserve(256);
+	Link(AddNode(0, size, NONE, NONE));
+}
+
+// The first list from `first` on that is not empty.
+uint32_t TlsfHeap::FindList(uint32_t first) const {
+	uint32_t row  = first / 32;
+	uint32_t bits = m_list_bits[row] & (~0u << (first % 32));
+	if (bits == 0) {
+		const uint32_t rows = m_row_bits & (~0u << (row + 1));
+		if (rows == 0) {
+			return NONE;
+		}
+		row  = static_cast<uint32_t>(std::countr_zero(rows));
+		bits = m_list_bits[row];
+	}
+	return row * 32 + static_cast<uint32_t>(std::countr_zero(bits));
+}
+
+// Both neighbours of a hole are in use, and all else in their granules is of their kind.
+bool TlsfHeap::Fits(uint32_t hole, uint32_t size, uint32_t alignment, SlabContent content,
+                    uint32_t& offset) const {
+	const auto& node    = m_nodes[hole];
+	const auto  differs = [&](uint32_t neighbour) {
+		return neighbour != NONE && m_nodes[neighbour].content != static_cast<uint64_t>(content);
+	};
+	uint32_t begin = node.offset;
+	uint32_t end   = node.offset + node.size;
+	if (differs(node.before)) {
+		begin = AlignUp32(begin, m_granularity);
+	}
+	if (differs(node.after)) {
+		end &= ~(m_granularity - 1);
+	}
+	offset = AlignUp32(begin, alignment);
+	return offset <= end && size <= end - offset;
+}
+
+uint32_t TlsfHeap::Search(uint32_t size, uint32_t alignment, SlabContent content, bool thorough,
+                          uint32_t& offset) const {
+	if (thorough) {
+		for (uint32_t list = FindList(ListOf(size)); list != NONE; list = FindList(list + 1)) {
+			for (uint32_t i = m_lists[list]; i != NONE; i = m_nodes[i].list_next) {
+				if (Fits(i, size, alignment, content, offset)) {
+					return i;
+				}
+			}
+		}
+		return NONE;
+	}
+	// What was freed last is at the front, often with just this size.
+	const uint32_t own = ListOf(size);
+	uint32_t       i   = (m_list_bits[own / 32] >> (own % 32) & 1u) != 0 ? m_lists[own] : NONE;
+	for (uint32_t tries = 0; i != NONE && tries < OwnListTries; i = m_nodes[i].list_next, tries++) {
+		if (Fits(i, size, alignment, content, offset)) {
+			return i;
+		}
+	}
+	// Large enough, and then large enough wherever it starts and whatever is beside it.
+	const uint32_t spare = std::max(alignment, m_granularity) - UNIT + m_granularity - UNIT;
+	for (const uint32_t first: {ListFrom(size), ListFrom(size + spare)}) {
+		const uint32_t list = FindList(first);
+		if (list == NONE) {
+			return NONE;
+		}
+		if (Fits(m_lists[list], size, alignment, content, offset)) {
+			return m_lists[list];
+		}
+	}
+	return NONE;
+}
+
+uint32_t TlsfHeap::Allocate(uint32_t size, uint32_t alignment, SlabContent content, uint64_t serial,
+                            bool thorough, uint32_t& out_offset) {
+	alignment           = std::max(alignment, UNIT);
+	const uint32_t node = Search(size, alignment, content, thorough, out_offset);
+	if (node == NONE) {
+		return NONE;
+	}
+	Unlink(node);
+	const auto     hole = m_nodes[node]; // A copy: new nodes can move the others.
+	const uint32_t end  = hole.offset + hole.size;
+	if (out_offset != hole.offset) {
+		Link(AddNode(hole.offset, out_offset - hole.offset, hole.before, node));
+	}
+	if (out_offset + size != end) {
+		Link(AddNode(out_offset + size, end - out_offset - size, node, hole.after));
+	}
+	auto& taken   = m_nodes[node];
+	taken.offset  = out_offset;
+	taken.size    = size;
+	taken.serial  = serial;
+	taken.content = static_cast<uint64_t>(content);
+	m_used += size;
+	return node;
+}
+
+bool TlsfHeap::Free(uint32_t node, uint64_t serial) {
+	if (node >= m_nodes.size() || serial == 0 || m_nodes[node].serial != serial) {
+		return false;
+	}
+	m_used -= m_nodes[node].size;
+	m_nodes[node].serial  = 0;
+	m_nodes[node].content = static_cast<uint64_t>(SlabContent::Free);
+	Absorb(node, m_nodes[node].before);
+	Absorb(node, m_nodes[node].after);
+	Link(node);
+	return true;
+}
+
+// Between two neighbours, which then have it as theirs.
+uint32_t TlsfHeap::AddNode(uint32_t offset, uint32_t size, uint32_t before, uint32_t after) {
+	uint32_t node = m_spare;
+	if (node != NONE) {
+		m_spare = m_nodes[node].list_next;
+	} else {
+		node = static_cast<uint32_t>(m_nodes.size());
+		m_nodes.emplace_back();
+	}
+	m_nodes[node] = {.offset = offset, .size = size, .before = before, .after = after};
+	if (before != NONE) {
+		m_nodes[before].after = node;
+	}
+	if (after != NONE) {
+		m_nodes[after].before = node;
+	}
+	return node;
+}
+
+// Makes a free neighbour part of the node.
+void TlsfHeap::Absorb(uint32_t node, uint32_t neighbour) {
+	if (neighbour == NONE || m_nodes[neighbour].serial != 0) {
+		return;
+	}
+	Unlink(neighbour);
+	auto& into = m_nodes[node];
+	auto& from = m_nodes[neighbour];
+	if (into.before == neighbour) {
+		into.offset = from.offset;
+		into.before = from.before;
+		if (from.before != NONE) {
+			m_nodes[from.before].after = node;
+		}
+	} else {
+		into.after = from.after;
+		if (from.after != NONE) {
+			m_nodes[from.after].before = node;
+		}
+	}
+	into.size += from.size;
+	from.list_next = m_spare;
+	m_spare        = neighbour;
+}
+
+void TlsfHeap::Link(uint32_t node) {
+	const uint32_t list = ListOf(m_nodes[node].size);
+	const uint32_t bit  = 1u << (list % 32);
+	const uint32_t next = (m_list_bits[list / 32] & bit) != 0 ? m_lists[list] : NONE; // Empty lists hold rubbish.
+	m_nodes[node].list_prev = NONE;
+	m_nodes[node].list_next = next;
+	if (next != NONE) {
+		m_nodes[next].list_prev = node;
+	}
+	m_lists[list] = node;
+	m_list_bits[list / 32] |= bit;
+	m_row_bits |= 1u << (list / 32);
+}
+
+void TlsfHeap::Unlink(uint32_t node) {
+	const auto [prev, next] = std::pair {m_nodes[node].list_prev, m_nodes[node].list_next};
+	if (next != NONE) {
+		m_nodes[next].list_prev = prev;
+	}
+	if (prev != NONE) {
+		m_nodes[prev].list_next = next;
+		return;
+	}
+	const uint32_t list = ListOf(m_nodes[node].size);
+	m_lists[list]       = next;
+	if (next == NONE) {
+		m_list_bits[list / 32] &= ~(1u << (list % 32));
+		if (m_list_bits[list / 32] == 0) {
+			m_row_bits &= ~(1u << (list / 32));
+		}
+	}
+}
 
 bool SlabAllocator::Initialize(VkDeviceContext& vk, const GpuV2Config& cfg, std::string* err) {
 	if (m_vk != nullptr || vk.Device() == VK_NULL_HANDLE) {
@@ -33,9 +253,7 @@ bool SlabAllocator::Initialize(VkDeviceContext& vk, const GpuV2Config& cfg, std:
 	m_budget_override     = static_cast<uint64_t>(cfg.vram_budget_mb) << 20u;
 	m_strict              = cfg.strict_budget_gc;
 	m_allow_full_kept_cut = cfg.allow_full_kept_cut;
-	// Whole pages of it for everything, so that buffers and images can share a slab, and so that flushing one
-	// allocation leaves its neighbours alone.
-	m_granularity  = std::max({VkDeviceSize {1}, limits.bufferImageGranularity, limits.nonCoherentAtomSize});
+	m_granularity         = std::max(VkDeviceSize {1}, limits.bufferImageGranularity);
 	m_stats        = {};
 	m_warmup       = true;
 	m_warmup_slabs = 0;
@@ -52,6 +270,7 @@ void SlabAllocator::Shutdown() {
 		FreeMemory(slab.memory);
 	}
 	m_slabs.clear();
+	m_kept.clear();
 	m_vk = nullptr;
 }
 
@@ -62,17 +281,26 @@ void SlabAllocator::FreeMemory(VkDeviceMemory memory) const {
 
 bool SlabAllocator::MakeMemory(VkDeviceSize size, uint32_t type, bool host,
                                const VkMemoryDedicatedAllocateInfo* owner, Slab& out) {
-	const auto&                fn = m_vk->Fn();
+	const auto& fn = m_vk->Fn();
+	// When video memory runs short the driver moves what has the lowest priority out first.
+	const VkMemoryPriorityAllocateInfoEXT priority {
+	    .sType    = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
+	    .pNext    = owner,
+	    .priority = host ? HostPriority : DevicePriority};
+	const void* next = m_vk->SupportsMemoryPriority() ? static_cast<const void*>(&priority) : owner;
 	const VkMemoryAllocateInfo info {.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-	                                 .pNext           = owner,
+	                                 .pNext           = next,
 	                                 .allocationSize  = size,
 	                                 .memoryTypeIndex = type};
-	{
-		std::scoped_lock lock(m_mutex);
-		(m_warmup ? m_stats.warmup_vk_allocs : m_stats.runtime_vk_allocs)++; // Failed ones cost time too.
-	}
 	VkDeviceMemory memory = VK_NULL_HANDLE;
-	if (fn.vkAllocateMemory(m_vk->Device(), &info, nullptr, &memory) != VK_SUCCESS) {
+	const auto     make   = [&] {
+		{
+			std::scoped_lock lock(m_mutex);
+			(m_warmup ? m_stats.warmup_vk_allocs : m_stats.runtime_vk_allocs)++; // Failed ones cost time too.
+		}
+		return fn.vkAllocateMemory(m_vk->Device(), &info, nullptr, &memory) == VK_SUCCESS;
+	};
+	if (!make() && (host || !GiveBackUnused() || !make())) {
 		return false;
 	}
 	void* mapped = nullptr;
@@ -85,7 +313,6 @@ bool SlabAllocator::MakeMemory(VkDeviceSize size, uint32_t type, bool host,
 	out.type   = type;
 	out.host   = host;
 	out.mapped = static_cast<uint8_t*>(mapped);
-	out.free   = {{0, size}};
 	return true;
 }
 
@@ -101,32 +328,83 @@ uint32_t SlabAllocator::AddSlab(Slab&& slab) {
 	return index;
 }
 
-bool SlabAllocator::TakeFrom(Slab& slab, uint32_t index, VkDeviceSize size, VkDeviceSize alignment,
-                             VkDeviceSize asked, SlabAllocation& out) {
-	for (auto it = slab.free.begin(); it != slab.free.end(); ++it) {
-		const auto [hole, hole_size] = *it;
-		const auto offset            = AlignUp(hole, alignment);
-		const auto end               = hole + hole_size;
-		if (offset > end || size > end - offset) {
-			continue;
+void SlabAllocator::Fill(const Slab& slab, uint32_t index, VkDeviceSize offset, uint64_t serial,
+                         SlabAllocation& out) {
+	out.memory       = slab.memory;
+	out.offset       = offset;
+	out.slab_index   = index;
+	out.host_visible = slab.host;
+	out.mapped       = slab.mapped != nullptr ? slab.mapped + offset : nullptr;
+	out.serial       = serial;
+}
+
+// The mutex is held, here and for the next two.
+bool SlabAllocator::TakeFromSlabs(uint32_t type, bool host, uint32_t size, uint32_t alignment,
+                                  SlabContent content, SlabAllocation& out) {
+	// Quickly at first. The thorough search takes longer, but far less than new memory.
+	for (const bool thorough: {false, true}) {
+		for (uint32_t i = 0; i < m_slabs.size(); i++) { // In order, so that the last ones get empty.
+			auto& slab = m_slabs[i];
+			if (slab.memory == VK_NULL_HANDLE || slab.large || slab.host != host || slab.type != type) {
+				continue;
+			}
+			uint32_t offset = 0;
+			out.node        = slab.heap.Allocate(size, alignment, content, m_serial + 1, thorough, offset);
+			if (out.node != TlsfHeap::NONE) {
+				Fill(slab, i, offset, ++m_serial, out);
+				return true;
+			}
 		}
-		slab.free.erase(it);
-		if (offset != hole) {
-			slab.free.emplace(hole, offset - hole);
-		}
-		if (offset + size != end) {
-			slab.free.emplace(offset + size, end - offset - size);
-		}
-		slab.used.emplace(offset, size);
-		out = {.memory       = slab.memory,
-		       .offset       = offset,
-		       .size         = asked,
-		       .slab_index   = index,
-		       .host_visible = slab.host,
-		       .mapped       = slab.mapped != nullptr ? slab.mapped + offset : nullptr};
-		return true;
 	}
 	return false;
+}
+
+void SlabAllocator::TakeLarge(uint32_t index, VkDeviceSize size, SlabAllocation& out) {
+	auto& slab  = m_slabs[index];
+	slab.serial = ++m_serial;
+	slab.used   = size;
+	Fill(slab, index, 0, slab.serial, out);
+}
+
+// The smallest that fits and is at most an eighth larger.
+bool SlabAllocator::TakeKept(uint32_t type, VkDeviceSize size, SlabAllocation& out) {
+	auto best = m_kept.end();
+	for (auto it = m_kept.begin(); it != m_kept.end(); ++it) {
+		const auto& slab = m_slabs[*it];
+		if (slab.type == type && slab.size >= size && slab.size - size <= size / 8 &&
+		    (best == m_kept.end() || slab.size <= m_slabs[*best].size)) {
+			best = it;
+		}
+	}
+	if (best == m_kept.end()) {
+		return false;
+	}
+	const uint32_t index = *best;
+	m_kept.erase(best);
+	m_stats.recycled_large_hits++;
+	m_stats.recycled_large_bytes += m_slabs[index].size;
+	TakeLarge(index, size, out);
+	return true;
+}
+
+// For when the driver has no more memory. False if there was nothing to give.
+bool SlabAllocator::GiveBackUnused() {
+	std::vector<VkDeviceMemory> unused;
+	{
+		std::scoped_lock lock(m_mutex);
+		for (auto& slab: m_slabs) {
+			if (slab.memory != VK_NULL_HANDLE && !slab.host && slab.UsedBytes() == 0) {
+				unused.push_back(slab.memory);
+				slab = {};
+				m_stats.trimmed_slabs++;
+			}
+		}
+		m_kept.clear();
+	}
+	for (const auto memory: unused) {
+		FreeMemory(memory);
+	}
+	return !unused.empty();
 }
 
 uint32_t SlabAllocator::PickType(uint32_t bits, bool host) const {
@@ -147,34 +425,51 @@ uint32_t SlabAllocator::PickType(uint32_t bits, bool host) const {
 	return UINT32_MAX;
 }
 
-bool SlabAllocator::Allocate(const VkMemoryRequirements& requirements, bool host, bool dedicated,
+// With an owner the memory is for that image alone.
+bool SlabAllocator::Allocate(const VkMemoryRequirements& requirements, bool host, SlabContent content,
                              const VkMemoryDedicatedAllocateInfo* owner, SlabAllocation& out) {
 	out                 = {};
 	const uint32_t type = m_vk != nullptr ? PickType(requirements.memoryTypeBits, host) : UINT32_MAX;
-	if (type == UINT32_MAX || requirements.size == 0 || requirements.size > UINT64_MAX - m_granularity) {
+	if (type == UINT32_MAX || requirements.size == 0 || requirements.size > UINT64_MAX - LargeStep) {
 		return false;
 	}
-	const auto alignment = std::max(requirements.alignment, m_granularity);
-	const auto size      = AlignUp(requirements.size, m_granularity);
-	dedicated            = dedicated || size > m_slab_size / 2 || alignment > m_slab_size;
-	if (!dedicated) {
+	// Whole atoms in host memory, so that flushing one allocation leaves its neighbours alone.
+	const auto step      = std::max<VkDeviceSize>(TlsfHeap::UNIT, host ? m_vk->NonCoherentAtomSize() : 1);
+	const auto alignment = std::max(requirements.alignment, step);
+	auto       size      = AlignUp(requirements.size, step);
+	const bool large     = owner != nullptr || size > m_slab_size / 2 || alignment > m_slab_size;
+	if (large) {
+		size = AlignUp(size, LargeStep);
+	}
+	const auto take = [&] {
+		return large ? !host && owner == nullptr && TakeKept(type, size, out)
+		             : TakeFromSlabs(type, host, static_cast<uint32_t>(size), static_cast<uint32_t>(alignment),
+		                             content, out);
+	};
+	out.size = requirements.size;
+	{
 		std::scoped_lock lock(m_mutex);
-		for (uint32_t i = 0; i < m_slabs.size(); i++) { // In order, so that the last ones get empty.
-			auto& slab = m_slabs[i];
-			if (slab.memory != VK_NULL_HANDLE && !slab.dedicated && slab.host == host && slab.type == type &&
-			    TakeFrom(slab, i, size, alignment, requirements.size, out)) {
-				return true;
-			}
+		if (take()) {
+			return true;
 		}
 	}
 	Slab slab;
-	if (!MakeMemory(dedicated ? size : m_slab_size, type, host, dedicated ? owner : nullptr, slab)) {
+	if (!MakeMemory(large ? size : m_slab_size, type, host, owner, slab)) {
+		out = {};
 		return false;
 	}
-	slab.dedicated = dedicated;
+	slab.large = large;
+	slab.owned = owner != nullptr;
+	if (!large) {
+		slab.heap.Reset(static_cast<uint32_t>(m_slab_size), static_cast<uint32_t>(m_granularity));
+	}
 	std::scoped_lock lock(m_mutex);
 	const auto       index = AddSlab(std::move(slab));
-	return TakeFrom(m_slabs[index], index, size, alignment, requirements.size, out);
+	if (large) {
+		TakeLarge(index, size, out);
+		return true;
+	}
+	return take(); // Maybe from another slab, if one got room meanwhile.
 }
 
 bool SlabAllocator::WarmupSlabs(uint32_t device_slab_count, std::string* err) {
@@ -186,6 +481,7 @@ bool SlabAllocator::WarmupSlabs(uint32_t device_slab_count, std::string* err) {
 			}
 			return false;
 		}
+		slab.heap.Reset(static_cast<uint32_t>(m_slab_size), static_cast<uint32_t>(m_granularity));
 		std::scoped_lock lock(m_mutex);
 		(void)AddSlab(std::move(slab));
 		m_warmup_slabs++;
@@ -199,49 +495,51 @@ void SlabAllocator::EndWarmup() {
 }
 
 bool SlabAllocator::AllocateDevice(VkDeviceSize size, VkDeviceSize alignment, SlabAllocation& out) {
-	// An alignment of 0 means none.
-	return Allocate({.size = size, .alignment = alignment, .memoryTypeBits = UINT32_MAX}, false, false, nullptr,
-	                out);
+	// For a buffer or an image, so whole granules. An alignment of 0 means none.
+	if (m_vk == nullptr || size > UINT64_MAX - m_granularity) {
+		out = {};
+		return false;
+	}
+	if (!Allocate({.size           = AlignUp(size, m_granularity),
+	               .alignment      = std::max(alignment, m_granularity),
+	               .memoryTypeBits = UINT32_MAX},
+	              false, SlabContent::Linear, nullptr, out)) {
+		return false;
+	}
+	out.size = size;
+	return true;
 }
 
 void SlabAllocator::FreeDevice(const SlabAllocation& alloc) {
 	VkDeviceMemory unused = VK_NULL_HANDLE;
 	{
 		std::scoped_lock lock(m_mutex);
-		if (!alloc.Valid() || alloc.slab_index >= m_slabs.size() ||
-		    m_slabs[alloc.slab_index].memory != alloc.memory) {
+		if (alloc.serial == 0 || alloc.slab_index >= m_slabs.size()) {
 			return;
 		}
-		auto&      slab = m_slabs[alloc.slab_index];
-		const auto used = slab.used.find(alloc.offset);
-		if (used == slab.used.end()) {
+		auto& slab = m_slabs[alloc.slab_index];
+		if (!slab.large) {
+			(void)slab.heap.Free(alloc.node, alloc.serial);
 			return;
 		}
-		if (slab.dedicated) {
-			unused = slab.memory;
-			slab   = {};
-		} else {
-			auto offset = used->first;
-			auto size   = used->second;
-			slab.used.erase(used);
-			auto next = slab.free.lower_bound(offset);
-			if (next != slab.free.end() && next->first == offset + size) {
-				size += next->second;
-				next = slab.free.erase(next);
-			}
-			if (next != slab.free.begin()) {
-				if (const auto before = std::prev(next); before->first + before->second == offset) {
-					offset = before->first;
-					size += before->second;
-					slab.free.erase(before);
-				}
-			}
-			slab.free.emplace(offset, size);
+		if (slab.serial != alloc.serial) {
+			return;
 		}
+		slab.serial   = 0;
+		slab.used     = 0;
+		uint64_t kept = slab.size;
+		for (const uint32_t index: m_kept) {
+			kept += m_slabs[index].size;
+		}
+		if (!slab.host && !slab.owned && kept <= MaxKeptBytes) {
+			slab.idle_since = std::chrono::steady_clock::now();
+			m_kept.push_back(alloc.slab_index);
+			return;
+		}
+		unused = slab.memory;
+		slab   = {};
 	}
-	if (unused != VK_NULL_HANDLE) {
-		FreeMemory(unused);
-	}
+	FreeMemory(unused);
 }
 
 bool SlabAllocator::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bool host_cached,
@@ -267,7 +565,7 @@ bool SlabAllocator::CreateBuffer(VkDeviceSize size, VkBufferUsageFlags usage, bo
 	VkMemoryRequirements requirements {};
 	fn.vkGetBufferMemoryRequirements(m_vk->Device(), buffer, &requirements);
 	SlabAllocation alloc;
-	if (!Allocate(requirements, host_cached, false, nullptr, alloc) ||
+	if (!Allocate(requirements, host_cached, SlabContent::Linear, nullptr, alloc) ||
 	    fn.vkBindBufferMemory(m_vk->Device(), buffer, alloc.memory, alloc.offset) != VK_SUCCESS) {
 		DestroyBuffer(buffer, alloc);
 		return false;
@@ -324,7 +622,8 @@ bool SlabAllocator::CreateImage2D(uint32_t width, uint32_t height, VkFormat form
 	const VkMemoryDedicatedAllocateInfo owner {.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
 	                                           .image = image};
 	SlabAllocation                      alloc;
-	if (!Allocate(requirements.memoryRequirements, false, dedicated, &owner, alloc) ||
+	if (!Allocate(requirements.memoryRequirements, false, SlabContent::Optimal, dedicated ? &owner : nullptr,
+	              alloc) ||
 	    fn.vkBindImageMemory(m_vk->Device(), image, alloc.memory, alloc.offset) != VK_SUCCESS) {
 		DestroyImage(image, alloc);
 		return false;
@@ -348,7 +647,7 @@ bool SlabAllocator::HostRange(const SlabAllocation& alloc, VkDeviceSize offset, 
 	     VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0) {
 		return false;
 	}
-	// The end stays in the memory and off the neighbours: both are cut in whole granules.
+	// The end stays in the memory and off the neighbours: both are cut in whole atoms.
 	const auto atom  = m_vk->NonCoherentAtomSize();
 	const auto begin = (alloc.offset + offset) & ~(atom - 1);
 	const auto end   = AlignUp(alloc.offset + offset + std::min(size, alloc.size - offset), atom);
@@ -386,14 +685,15 @@ void SlabAllocator::RunBudgetGc(uint64_t current_usage_bytes) {
 		uint64_t         empty = 0;
 		Slab*            last  = nullptr;
 		for (auto& slab: m_slabs) {
-			if (slab.memory == VK_NULL_HANDLE || slab.host || slab.dedicated) {
+			if (slab.memory == VK_NULL_HANDLE || slab.host) {
+				continue;
+			}
+			slack += slab.size - slab.UsedBytes();
+			if (slab.large) {
 				continue;
 			}
 			slabs++;
-			for (const auto& [offset, size]: slab.free) {
-				slack += size;
-			}
-			if (slab.used.empty()) {
+			if (slab.UsedBytes() == 0) {
 				empty++;
 				last = &slab;
 			}
@@ -411,7 +711,13 @@ void SlabAllocator::RunBudgetGc(uint64_t current_usage_bytes) {
 		// Not the last one: the next buffer or image would make it anew.
 		const uint64_t max_empty = std::max<uint64_t>((limit + m_slab_size - 1) / m_slab_size, 1);
 		const auto     pause     = std::chrono::milliseconds(full && m_strict ? 50 : 250);
-		if (empty <= max_empty || (!full && slabs <= m_warmup_slabs) || now - m_last_trim < pause) {
+		if (now - m_last_trim < pause) {
+			return;
+		}
+		if (!m_kept.empty() && now - m_slabs[m_kept.front()].idle_since >= (full ? KeptIdleFull : KeptIdle)) {
+			last = &m_slabs[m_kept.front()];
+			m_kept.erase(m_kept.begin());
+		} else if (empty <= max_empty || (!full && slabs <= m_warmup_slabs)) {
 			return;
 		}
 		unused      = last->memory;
@@ -434,10 +740,8 @@ SlabStats SlabAllocator::GetStats() const {
 			continue;
 		}
 		stats.slab_bytes += slab.size;
-		for (const auto& [offset, size]: slab.used) {
-			stats.active_bytes += size;
-		}
-		stats.kept_slabs += slab.used.empty() ? 1 : 0;
+		stats.active_bytes += slab.UsedBytes();
+		stats.kept_slabs += slab.UsedBytes() == 0 ? 1 : 0;
 	}
 	stats.slack_bytes = stats.slab_bytes - stats.active_bytes;
 	return stats;

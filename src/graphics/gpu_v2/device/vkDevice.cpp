@@ -83,21 +83,29 @@ void VkDeviceContext::Shutdown() {
 		timeline.semaphore = VK_NULL_HANDLE;
 		timeline.submitted = 0;
 	}
-	m_library           = nullptr;
-	m_fn                = {};
-	m_instance          = VK_NULL_HANDLE;
-	m_messenger         = VK_NULL_HANDLE;
-	m_physical_device   = VK_NULL_HANDLE;
-	m_device            = VK_NULL_HANDLE;
-	m_properties        = {};
-	m_memory            = {};
-	m_queues            = {};
-	m_device_local_type = UINT32_MAX;
-	m_host_cached_type  = UINT32_MAX;
-	m_memory_budget     = false;
-	m_validation        = false;
-	m_validation_errors = 0;
-	m_device_lost       = false;
+	m_library              = nullptr;
+	m_fn                   = {};
+	m_instance             = VK_NULL_HANDLE;
+	m_messenger            = VK_NULL_HANDLE;
+	m_physical_device      = VK_NULL_HANDLE;
+	m_device               = VK_NULL_HANDLE;
+	m_properties           = {};
+	m_memory               = {};
+	m_queues               = {};
+	m_device_local_type    = UINT32_MAX;
+	m_host_cached_type     = UINT32_MAX;
+	m_memory_budget        = false;
+	m_memory_priority      = false;
+	m_descriptor_indexing  = false;
+	m_multi_draw_indirect  = false;
+	m_draw_indirect_count  = false;
+	m_draw_first_instance  = false;
+	m_dynamic_indexing     = false;
+	m_max_push_descriptors = 0;
+	m_max_image_heap_slots = 0;
+	m_validation           = false;
+	m_validation_errors    = 0;
+	m_device_lost          = false;
 	m_unique_families.clear();
 }
 
@@ -254,6 +262,47 @@ bool VkDeviceContext::PickPhysicalDevice(std::string* err) {
 	return true;
 }
 
+// What the card offers beyond the needed.
+void VkDeviceContext::QueryOptional(const GpuV2Config& cfg, bool push, bool priority) {
+	VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
+	VkPhysicalDeviceVulkan12Features features12 {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+	                                             .pNext = priority ? &memory_priority : nullptr};
+	VkPhysicalDeviceFeatures2        features {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+	                                           .pNext = &features12};
+	m_fn.vkGetPhysicalDeviceFeatures2(m_physical_device, &features);
+	m_memory_priority     = cfg.enable_memory_priority && memory_priority.memoryPriority == VK_TRUE;
+	m_multi_draw_indirect = features.features.multiDrawIndirect == VK_TRUE;
+	m_draw_indirect_count = features12.drawIndirectCount == VK_TRUE;
+	m_draw_first_instance = features.features.drawIndirectFirstInstance == VK_TRUE;
+	m_dynamic_indexing    = features.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE;
+	m_descriptor_indexing = m_dynamic_indexing && features12.runtimeDescriptorArray == VK_TRUE &&
+	                        features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE &&
+	                        features12.descriptorBindingPartiallyBound == VK_TRUE &&
+	                        features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE &&
+	                        features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE;
+
+	VkPhysicalDevicePushDescriptorPropertiesKHR push_limits {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+	VkPhysicalDeviceVulkan12Properties limits12 {
+	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, .pNext = push ? &push_limits : nullptr};
+	VkPhysicalDeviceProperties2 properties {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+	                                        .pNext = &limits12};
+	m_fn.vkGetPhysicalDeviceProperties2(m_physical_device, &properties);
+	m_max_push_descriptors = push_limits.maxPushDescriptors;
+	const auto& limits     = properties.properties.limits;
+	m_max_image_heap_slots =
+	    !m_dynamic_indexing     ? 0
+	    : m_descriptor_indexing ? std::min({limits12.maxDescriptorSetUpdateAfterBindSampledImages,
+	                                        limits12.maxDescriptorSetUpdateAfterBindSamplers,
+	                                        limits12.maxPerStageDescriptorUpdateAfterBindSampledImages,
+	                                        limits12.maxPerStageDescriptorUpdateAfterBindSamplers,
+	                                        limits12.maxPerStageUpdateAfterBindResources})
+	                            : std::min({limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetSamplers,
+	                                        limits.maxPerStageDescriptorSampledImages,
+	                                        limits.maxPerStageDescriptorSamplers, limits.maxPerStageResources});
+}
+
 bool VkDeviceContext::CreateDevice(const GpuV2Config& cfg, std::string* err) {
 	uint32_t count = 0;
 	m_fn.vkGetPhysicalDeviceQueueFamilyProperties(m_physical_device, &count, nullptr);
@@ -307,10 +356,34 @@ bool VkDeviceContext::CreateDevice(const GpuV2Config& cfg, std::string* err) {
 		extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	}
 
-	const VkPhysicalDeviceVulkan12Features features12 {
-	    .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .timelineSemaphore = VK_TRUE};
+	QueryOptional(cfg, push, HasExtension(available, VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME));
+	if (m_memory_priority) {
+		extensions.push_back(VK_EXT_MEMORY_PRIORITY_EXTENSION_NAME);
+	}
+
+	VkPhysicalDeviceMemoryPriorityFeaturesEXT memory_priority {
+	    .sType          = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT,
+	    .memoryPriority = VK_TRUE};
+	const VkBool32                   indexing = m_descriptor_indexing ? VK_TRUE : VK_FALSE;
+	VkPhysicalDeviceVulkan12Features features12 {
+	    .sType                                         = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+	    .pNext                                         = m_memory_priority ? &memory_priority : nullptr,
+	    .drawIndirectCount                             = m_draw_indirect_count ? VK_TRUE : VK_FALSE,
+	    .descriptorIndexing                            = VK_FALSE, // Would need features nobody uses.
+	    .shaderSampledImageArrayNonUniformIndexing     = indexing,
+	    .descriptorBindingSampledImageUpdateAfterBind  = indexing,
+	    .descriptorBindingUpdateUnusedWhilePending     = indexing,
+	    .descriptorBindingPartiallyBound               = indexing,
+	    .runtimeDescriptorArray                        = indexing,
+	    .timelineSemaphore                             = VK_TRUE};
+	const VkPhysicalDeviceFeatures2 features {
+	    .sType    = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+	    .pNext    = &features12,
+	    .features = {.multiDrawIndirect                      = m_multi_draw_indirect ? VK_TRUE : VK_FALSE,
+	                 .drawIndirectFirstInstance              = m_draw_first_instance ? VK_TRUE : VK_FALSE,
+	                 .shaderSampledImageArrayDynamicIndexing = m_dynamic_indexing ? VK_TRUE : VK_FALSE}};
 	const VkDeviceCreateInfo info {.sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-	                               .pNext                   = &features12,
+	                               .pNext                   = &features,
 	                               .queueCreateInfoCount    = static_cast<uint32_t>(queues.size()),
 	                               .pQueueCreateInfos       = queues.data(),
 	                               .enabledExtensionCount   = static_cast<uint32_t>(extensions.size()),
@@ -329,8 +402,12 @@ bool VkDeviceContext::CreateDevice(const GpuV2Config& cfg, std::string* err) {
 		return Fail(err, "the Vulkan device has no " #name);                                                 \
 	}
 	KYTY_GPU_V2_VK_DEVICE_FUNCTIONS(KYTY_GPU_V2_LOAD)
-	if (push) {
-		KYTY_GPU_V2_VK_OPTIONAL_DEVICE_FUNCTIONS(KYTY_GPU_V2_LOAD_OPTIONAL)
+	KYTY_GPU_V2_VK_OPTIONAL_DEVICE_FUNCTIONS(KYTY_GPU_V2_LOAD_OPTIONAL)
+	if (!push) {
+		m_fn.vkCmdPushDescriptorSetKHR = nullptr;
+	}
+	if (!m_draw_indirect_count) {
+		m_fn.vkCmdDrawIndirectCount = nullptr;
 	}
 #undef KYTY_GPU_V2_LOAD
 #undef KYTY_GPU_V2_LOAD_OPTIONAL

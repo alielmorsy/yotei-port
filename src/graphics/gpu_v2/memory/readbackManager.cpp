@@ -51,6 +51,73 @@ void ReadbackManager::ForEachLazy(GuestRange range, Fn&& fn) {
 	}
 }
 
+// Like ForEachLazy, with the address and id, and the image.
+template <typename Fn>
+void ReadbackManager::ForEachTracked(GuestRange range, Fn&& fn) {
+	const uint64_t first = range.address > m_largest_tracked ? range.address - m_largest_tracked : 0;
+	for (auto it = m_tracked.lower_bound({first, 0});
+	     it != m_tracked.end() && it->first.first < End(range);) {
+		const auto [address, image_id] = it->first;
+		if (GuestRange {address, it->second.size}.Overlaps(range) && fn(image_id, it->second)) {
+			m_tracked_at.erase(image_id);
+			it = m_tracked.erase(it);
+		} else {
+			++it;
+		}
+	}
+	if (m_tracked.empty()) {
+		m_largest_tracked = 0;
+	}
+}
+
+void ReadbackManager::TrackLocked(uint64_t image_id, GuestRange range, uint64_t mapping_gen) {
+	const auto [at, added] = m_tracked_at.try_emplace(image_id, range.address);
+	if (!added && at->second != range.address) {
+		m_tracked.erase({at->second, image_id});
+		at->second = range.address;
+	}
+	m_tracked.insert_or_assign({range.address, image_id}, LinearImage {range.size, mapping_gen});
+	m_largest_tracked = std::max(m_largest_tracked, range.size);
+}
+
+void ReadbackManager::TrackLinearImage(uint64_t image_id, GuestRange range, uint64_t mapping_gen) {
+	if (range.size == 0 || range.size > UINT64_MAX - range.address) [[unlikely]] {
+		return;
+	}
+	std::scoped_lock lock {m_lazy_mutex};
+	TrackLocked(image_id, range, mapping_gen);
+}
+
+std::vector<uint64_t> ReadbackManager::NotifyCpuStoreRange(GuestRange range, uint64_t mapping_gen) {
+	std::vector<uint64_t> images;
+	if (range.Empty()) {
+		return images;
+	}
+	{
+		std::scoped_lock lock {m_lazy_mutex};
+		// Those of an earlier mapping are gone, and a later one means that the caller is too late.
+		ForEachTracked(range, [&](uint64_t image_id, const LinearImage& image) {
+			if (image.mapping_gen == mapping_gen) {
+				images.push_back(image_id);
+			}
+			return image.mapping_gen < mapping_gen;
+		});
+		const auto old = [&](const LazyImageEntry& entry) {
+			return entry.mapping_gen < mapping_gen ||
+			       (entry.mapping_gen == mapping_gen && Contains(range, entry.range));
+		};
+		ForEachLazy(range, old);
+		std::erase_if(m_deferred, [&](const LazyImageEntry& entry) {
+			return entry.range.Overlaps(range) && old(entry);
+		});
+		for (auto* download: m_downloads) {
+			download->replaced |= download->entry.range.Overlaps(range) && old(download->entry);
+		}
+	}
+	InvalidateRange(range);
+	return images;
+}
+
 ReadbackManager::LazyMap::iterator ReadbackManager::FindOldestLazy(GuestRange range) {
 	const LazyImageEntry* oldest = nullptr;
 	ForEachLazy(range, [&](const LazyImageEntry& entry) {
@@ -84,6 +151,7 @@ bool ReadbackManager::ArmLazyImage(const LazyImageEntry& entry) {
 	for (auto* download: m_downloads) {
 		download->replaced |= replaces(download->entry);
 	}
+	TrackLocked(entry.image_id, entry.range, entry.mapping_gen);
 	if (!m_lazy_enabled || m_promoted.contains({entry.range.address, entry.mapping_gen})) {
 		return false;
 	}
@@ -203,6 +271,7 @@ void ReadbackManager::HandleUnmap(GuestRange range) {
 	{
 		std::unique_lock lock {m_lazy_mutex};
 		ForEachLazy(range, [](const LazyImageEntry&) { return true; });
+		ForEachTracked(range, [](uint64_t, const LinearImage&) { return true; });
 		std::erase_if(m_deferred,
 		              [&](const LazyImageEntry& entry) { return entry.range.Overlaps(range); });
 		m_promoted.erase(m_promoted.lower_bound({range.address, 0}),

@@ -12,11 +12,14 @@
 #include "graphics/gpu_v2/telemetry/gpuTimeline.h"
 
 #include <atomic>
-#include <bit>
+#include <condition_variable>
 #include <cstdint>
+#include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace Kyty::GpuV2 {
@@ -30,10 +33,13 @@ struct ComputeConstants {
 	uint32_t work_iters = 0;
 	uint32_t dst_index  = 0;
 	uint32_t keep_mask  = 0; // Leave it 0: it only stops the driver from dropping the work.
+	uint32_t group_step = 0; // Else group (x, y, z) writes (x + 16 y + 256 z) * group_step words further on.
+	uint32_t pad[3] {};
 };
 // Draw: buffer 0 and images 1..4 are read. The triangle covers `extent` of the target in each direction, and
 // is filled with the RGBA8 texel in word `color_index` of buffer 0. A writable image, of any binding, is the
-// target; without one it is a scratch image.
+// target; without one it is a scratch image. With use_image_heap it samples the images of four heap slots
+// instead of those at 1..4.
 struct DrawConstants {
 	float    extent      = 1.0f;
 	uint32_t color_index = 0;
@@ -43,10 +49,8 @@ struct DrawConstants {
 
 template <typename Desc, typename Constants>
 void SetConstants(Desc& desc, const Constants& constants) {
-	static_assert(sizeof(Constants) == VkExecutor::PUSH_CONST_BYTES);
-	const auto words        = std::bit_cast<std::array<uint64_t, 2>>(constants);
-	desc.push_constants[0] = words[0];
-	desc.push_constants[1] = words[1];
+	static_assert(sizeof(Constants) <= sizeof(desc.push_constants));
+	std::memcpy(desc.push_constants, &constants, sizeof(constants));
 }
 
 // Stage A: checks commands, notes in guest order what each of them writes, and hands them to VkExecutor on
@@ -70,6 +74,12 @@ public:
 	bool SubmitDraw(const DrawDesc& desc) override;
 	bool SubmitDispatch(const DispatchDesc& desc) override;
 	bool SubmitUpload(const UploadDesc& desc) override;
+	bool SubmitDrawIndirect(const IndirectDrawDesc& desc) override;
+	bool SubmitDispatchIndirect(const IndirectDispatchDesc& desc) override;
+	// The store comes from a thread of its own, which never makes anybody wait. WaitIdle() has made all of them.
+	bool SubmitAsyncLabel(const AsyncLabelDesc& desc) override;
+	// Id 0 empties the slot.
+	bool RegisterImageHeapSlot(uint32_t slot, uint64_t image_id, uint64_t guest_address) override;
 
 	// The image is a linear one at `range`, and its last draw was submitted. range.size is at most
 	// VkExecutor::IMAGE_BYTES.
@@ -78,8 +88,8 @@ public:
 	// Also puts the bytes in guest memory, and opens the pages if the GPU owns nothing else there.
 	bool RequestReadback(uint64_t guest_addr, void* dst, uint32_t size, ReadbackResult* out_result) override;
 
-	// Call it before the store. Brings back what the GPU owns beside it, then opens the pages.
-	// shortcut: a store to a linear image reaches buffers there but not the image, upload it if a game does so.
+	// Call it before the store. Brings back what the GPU owns beside it, then opens the pages. The buffers and
+	// linear images there get the bytes before the next command that uses them.
 	void NotifyCpuWriteFault(GuestRange range) override;
 	// Call it before the memory goes away.
 	void NotifyUnmap(GuestRange range) override;
@@ -96,7 +106,11 @@ public:
 	[[nodiscard]] uint64_t        FailedOps() const;
 	[[nodiscard]] uint32_t        ValidationErrors() const;
 	[[nodiscard]] bool            ValidationActive() const;
-	[[nodiscard]] CpuStageSummary CpuStages() const;
+	[[nodiscard]] bool            UsesDescriptorPools() const;
+	// Of Stage B in all frames so far: its times also hold these waits for the GPU to end an older frame.
+	[[nodiscard]] double          GpuWaitMs() const;
+	// Set it before Initialize(): the image heap then works as on a driver without descriptor indexing.
+	bool static_heap_for_tests = false;
 
 private:
 	enum class OwnerKind : uint8_t { Buffer, LazyImage, CopiedImage };
@@ -132,7 +146,27 @@ private:
 
 	void Consume(const PacketHeader& header, const void* payload);
 
+	struct Label {
+		uint64_t       id = 0;
+		AsyncLabelDesc desc;
+		uint64_t       mapping_gen = 0;
+		uint64_t       writer_seq  = 0; // The last GPU write before it.
+		QueueKind      queue       = QueueKind::AsyncCompute;
+		uint64_t       tick        = 0;
+		bool           recorded    = false; // Queue and tick are known.
+	};
+	void LabelRecorded(uint64_t id);
+	void RunLabels();
+
 	// The caller holds m_mutex.
+	void     StoreLabel(const Label& label);
+	void     StoreDoneLabels();
+	void     CopyDeferred();
+	bool     PushCustom(CustomPacket kind, const void* payload, uint32_t size);
+	template <typename Desc>
+	bool     ValidDraw(const Desc& desc) const;
+	template <typename Packet, typename Desc>
+	bool     CommitDispatch(const Desc& desc, Packet& packet);
 	bool     Usable(GuestRange range) const;
 	bool     PrepareBuffers(const BufferBinding* buffers, uint32_t count);
 	uint64_t CommitWrite(GuestRange range, uint64_t mapping_gen, Owner owner);
@@ -152,6 +186,19 @@ private:
 	IntervalMap<Owner>     m_owned;
 	uint64_t               m_next_op     = 1;
 	uint64_t               m_backing_gen = 1;
+	uint64_t               m_last_seq    = 0; // Of the GPU writes.
+	GuestRange             m_images_at;       // Holds every image in m_owned, and more.
+	bool                   m_deferred = false; // The readback manager has images for CopyDeferred().
+	std::vector<uint64_t>  m_heap_images;      // Image ids by slot.
+
+	// The labels that wait for the compute queue, in order. m_mutex comes before this one.
+	std::mutex              m_label_mutex;
+	std::condition_variable m_label_wake;
+	std::deque<Label>       m_labels;
+	bool                    m_label_stop = false;
+	uint64_t                m_next_label = 1;
+	std::thread             m_label_thread;
+	uint64_t                m_labels_stored = 0;
 
 	uint64_t m_frames             = 0;
 	uint64_t m_draws              = 0;

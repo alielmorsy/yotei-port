@@ -10,6 +10,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -93,6 +94,14 @@ public:
 	bool ReleaseForAsyncStore(GuestRange range);
 	// The images that were taken out. The caller copies them back with its next batch of work.
 	std::vector<LazyImageEntry> TakeDeferredCopies();
+	// Remembers where a linear image lies in guest memory, for NotifyCpuStoreRange, until the memory is
+	// unmapped or the image is noted at another place. ArmLazyImage does this itself.
+	void TrackLinearImage(uint64_t image_id, GuestRange range, uint64_t mapping_gen);
+	// The CPU stores exactly these bytes, not their whole page. Returns the noted images of this
+	// mapping that overlap them: the copy on the GPU is old now and has to be uploaded again before its next
+	// use. Forgets copies back and ring words that the store replaces. Of an image that is replaced in part,
+	// the other bytes may exist on the GPU only, so copy it back with HandleCpuReadFault first.
+	std::vector<uint64_t> NotifyCpuStoreRange(GuestRange range, uint64_t mapping_gen);
 	// Call before the memory goes away: waits until no PublishCallback writes there. Also does the
 	// ring.
 	void HandleUnmap(GuestRange range);
@@ -134,6 +143,14 @@ private:
 	using LazyMap =
 	    std::map<std::pair<uint64_t, uint64_t>, LazyImageEntry>; // By address and writer_seq.
 
+	struct LinearImage {
+		uint64_t size        = 0;
+		uint64_t mapping_gen = 0;
+	};
+
+	void              TrackLocked(uint64_t image_id, GuestRange range, uint64_t mapping_gen);
+	template <typename Fn>
+	void ForEachTracked(GuestRange range, Fn&& fn);
 	LazyMap::iterator FindOldestLazy(GuestRange range);
 	bool              IsDownloading(GuestRange range) const;
 	template <typename Fn>
@@ -151,6 +168,10 @@ private:
 	std::vector<LazyImageEntry>             m_deferred;
 	std::set<std::pair<uint64_t, uint64_t>> m_promoted; // Address and mapping_gen.
 	uint64_t                                m_lazy_promotions = 0;
+
+	std::map<std::pair<uint64_t, uint64_t>, LinearImage> m_tracked; // By address and image_id.
+	std::unordered_map<uint64_t, uint64_t>               m_tracked_at; // Address by image_id.
+	uint64_t                                             m_largest_tracked = 0;
 
 	bool                    m_ring_enabled   = false;
 	uint32_t                m_ring_max_slots = 0;

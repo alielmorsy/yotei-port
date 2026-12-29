@@ -225,6 +225,67 @@ TEST(GpuV2Lazy, AsyncLabelNeverWaits) {
 	EXPECT_TRUE(manager.TakeDeferredCopies().empty());
 }
 
+TEST(GpuV2CpuStore, NamesTheImagesUntilTheyAreUnmapped) {
+	using Ids = std::vector<uint64_t>;
+	ReadbackManager manager;
+	manager.Configure({});
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x4000, 1)));
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE + 0x4000, 0x400, 2)));
+	manager.TrackLinearImage(7, {BASE + 0x3f00, 0x200}, 1);
+	EXPECT_EQ(manager.NotifyCpuStoreRange({BASE + 0x3fff, 2}, 1), (Ids {1, 7, 2}));
+	EXPECT_TRUE(manager.NotifyCpuStoreRange({BASE + 0x4400, 0x1000}, 1).empty());
+	EXPECT_TRUE(manager.NotifyCpuStoreRange({BASE, 0}, 1).empty());
+	// Also after the CPU read it: its pages are open, but the GPU's copy still gets old.
+	bool promoted = false;
+	EXPECT_TRUE(manager.HandleCpuReadFault({BASE, 4}, 1, Fill, promoted));
+	EXPECT_EQ(manager.NotifyCpuStoreRange({BASE, 4}, 1), Ids {1});
+	EXPECT_EQ(manager.NotifyCpuStoreRange({BASE, 4}, 1), Ids {1});
+	// Refused, as it is promoted, and at another place now.
+	manager.TrackLinearImage(1, {BASE + 0x8000, 0x100}, 1);
+	EXPECT_TRUE(manager.NotifyCpuStoreRange({BASE, 4}, 1).empty());
+	EXPECT_FALSE(manager.ArmLazyImage(Image(BASE, 0x4000, 1)));
+	EXPECT_EQ(manager.NotifyCpuStoreRange({BASE, 4}, 1), Ids {1});
+	EXPECT_TRUE(manager.NotifyCpuStoreRange({BASE + 0x8000, 4}, 1).empty());
+	manager.HandleUnmap({BASE, 0x1000});
+	EXPECT_EQ(manager.NotifyCpuStoreRange({BASE, 0x5000}, 1), (Ids {7, 2}));
+	EXPECT_TRUE(manager.NotifyCpuStoreRange({BASE, 0x5000}, 2).empty()); // Of an earlier mapping.
+	EXPECT_TRUE(manager.NotifyCpuStoreRange({BASE, 0x5000}, 1).empty());
+}
+
+TEST(GpuV2CpuStore, DropsOnlyWhatItReplacesWhole) {
+	alignas(256) uint8_t memory[256] {};
+	ReadbackManager      manager;
+	manager.Configure({});
+	ASSERT_TRUE(manager.ConfigureScalarRing(memory, sizeof(memory), 64, 4));
+	uint64_t offset = 0;
+	uint32_t value  = 0;
+	EXPECT_TRUE(manager.AllocateSlot(BASE + 0x10, 4, 1, 1, QueueKind::Graphics, 1, offset));
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 1)));
+	manager.NotifyCpuStoreRange({BASE + 0x20, 4}, 1);
+	EXPECT_TRUE(manager.TryReadExact(BASE + 0x10, 4, 1, 1, 1, 0, &value, {}));
+	manager.NotifyCpuStoreRange({BASE + 0x10, 4}, 1);
+	EXPECT_FALSE(manager.TryReadExact(BASE + 0x10, 4, 1, 1, 1, 0, &value, {}));
+	EXPECT_TRUE(manager.HasLazyCovering({BASE, 4})); // The rest of it is on the GPU only.
+	manager.NotifyCpuStoreRange({BASE, 0x400}, 1);
+	EXPECT_FALSE(manager.HasLazyCovering({BASE, 4}));
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 2)));
+	EXPECT_TRUE(manager.ReleaseForAsyncStore({BASE, 4}));
+	manager.NotifyCpuStoreRange({BASE, 0x400}, 1);
+	EXPECT_TRUE(manager.TakeDeferredCopies().empty());
+	// During the download: nothing of it may land.
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 3)));
+	bool promoted  = false;
+	bool published = false;
+	manager.HandleCpuReadFault(
+	    {BASE, 4}, 1,
+	    [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+		    manager.NotifyCpuStoreRange({BASE, 0x400}, 1);
+		    return Fill(entry, dst, size);
+	    },
+	    promoted, [&](const LazyImageEntry&, const void*, uint64_t) { published = true; });
+	EXPECT_FALSE(published);
+}
+
 TEST(GpuV2ScalarRing, ReturnsExactlyTheWriteThatWasAskedFor) {
 	alignas(256) uint8_t memory[256 * 2] {};
 	ReadbackManager      manager;

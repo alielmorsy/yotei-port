@@ -119,7 +119,8 @@ TEST_F(ConfigFile, FullExample) {
   "gpuBackend": {
     "deviceBlockMb": 32, "strictBudgetGc": false, "allowFullKeptCut": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
     "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "scalarPublishRing": false, "scalarRingSlots": 128,
-    "gpuProfileGroups": false, "gpuDebugLabels": true, "cpuSampleStride": 0
+    "gpuProfileGroups": false, "gpuDebugLabels": true, "cpuSampleStride": 0,
+    "memoryPriority": false, "uploadRingMb": 64, "forceDescriptorPool": true, "imageHeapSlots": 2048
   },
   "shaders": {
     "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
@@ -163,6 +164,10 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.scalar_publish_ring);
 	EXPECT_FALSE(gpu.gpu_profile_groups);
 	EXPECT_TRUE(gpu.gpu_debug_labels);
+	EXPECT_FALSE(gpu.enable_memory_priority);
+	EXPECT_TRUE(gpu.force_descriptor_pool);
+	EXPECT_EQ(gpu.upload_ring_mb, 64u);
+	EXPECT_EQ(gpu.image_heap_slots, 2048u);
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
@@ -252,10 +257,14 @@ TEST_F(ConfigFile, EveryFlagCanBeUndone) {
 TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	ASSERT_EQ(LaunchWith(R"({ "gpuBackend": { "deviceBlockMb": 1000, "pipeSpinUs": 7 } })",
 	                     {"--gpu-pipe-spin-us", "99999", "--gpu-pipe-capacity-mb", "9",
-	                      "--gpu-scalar-ring-slots", "0", "--gpu-push-descriptor-mode", "Off"}),
+	                      "--gpu-scalar-ring-slots", "0", "--gpu-upload-ring-mb", "1",
+	                      "--gpu-image-heap-slots", "99999", "--gpu-push-descriptor-mode", "Off"}),
 	          0);
 	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
 	EXPECT_TRUE(g_run->config.gpu_backend.async_compute && !g_run->config.gpu_backend.gpu_debug_labels);
+	EXPECT_EQ(g_run->config.gpu_backend.upload_ring_mb, 1u);
+	EXPECT_TRUE(g_run->config.gpu_backend.enable_memory_priority &&
+	            !g_run->config.gpu_backend.force_descriptor_pool);
 	Config::Initialize();
 	Config::Load(g_run->config);
 	const auto gpu = Config::GetGpuBackendConfig();
@@ -265,6 +274,8 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_EQ(gpu.pipe_capacity_mb, 16u);
 	EXPECT_EQ(gpu.scalar_ring_slots, 1u);
 	EXPECT_EQ(gpu.vram_budget_mb, 0u);
+	EXPECT_EQ(gpu.upload_ring_mb, 4u);
+	EXPECT_EQ(gpu.image_heap_slots, 65536u);
 }
 
 TEST_F(ConfigFile, RelativePathsCountFromTheFile) {
@@ -361,6 +372,7 @@ TEST_F(ConfigFile, WrongValuesNameTheKey) {
 	    {R"({ "gpuBackend": { "deviceBlockMb": -1 } })", "gpuBackend.deviceBlockMb"},
 	    {R"({ "gpuBackend": { "pushDescriptorMode": "on" } })", "gpuBackend.pushDescriptorMode"},
 	    {R"({ "gpuBackend": { "asyncCompute": 1 } })", "gpuBackend.asyncCompute"},
+	    {R"({ "gpuBackend": { "uploadRingMb": true } })", "gpuBackend.uploadRingMb"},
 	    {R"({ "shaders": { "pauseOnCompile": { "mode": "on" } } })", "shaders.pauseOnCompile.mode"},
 	    {R"({ "controller": { "keymap": { "Cross": 3 } } })", "controller.keymap.Cross"},
 	    {R"({ "environment": { "PATH": "x" } })", "environment.PATH"},
