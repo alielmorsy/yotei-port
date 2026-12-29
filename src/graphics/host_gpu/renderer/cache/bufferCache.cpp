@@ -861,7 +861,8 @@ bool BufferCache::HasImageDownloadOrWriteBack(uint64_t vaddr, uint64_t size) con
 	const auto overlaps = [&](const auto& entry) {
 		return entry.range.address < vaddr + size && vaddr < entry.range.End();
 	};
-	return std::ranges::any_of(m_texture_cache.m_image_downloads, overlaps) ||
+	return std::ranges::any_of(m_texture_cache.m_lazy_readbacks, overlaps) ||
+	       std::ranges::any_of(m_texture_cache.m_image_downloads, overlaps) ||
 	       std::ranges::any_of(m_texture_cache.m_write_backs, overlaps);
 }
 

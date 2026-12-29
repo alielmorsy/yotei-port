@@ -183,6 +183,11 @@ public:
 	[[nodiscard]] bool     HasCleanTrackedImage(uint64_t address, uint64_t size);
 	// GPU thread: returns once every recorded image download over the range is in guest memory.
 	void WaitImageDownloads(uint64_t address, uint64_t size);
+	// KYTY_LAZY_LINEAR_READBACK: whether the range holds bytes of a linear image that were not copied back.
+	[[nodiscard]] bool HasLazyReadback(uint64_t address, uint64_t size);
+	// Opens the range's pages to the CPU, with such images copied back first where the thread can wait for
+	// it. Returns whether any was closed for one.
+	bool ServeLazyReadbacks(uint64_t address, uint64_t size);
 	void RunGarbageCollector();
 	void DumpDiagStats(FILE* out, double seconds = 1.0);
 
@@ -230,6 +235,14 @@ private:
 	// A recorded image download whose guest pages stay inaccessible until it lands.
 	struct WriteBack {
 		GuestRange range;
+		uint64_t   tick;
+	};
+
+	// A linear image whose guest pages stay closed until the CPU wants them. The tick is that of its copy,
+	// 0 before one is recorded.
+	struct LazyReadback {
+		GuestRange range;
+		ImageId    id;
 		uint64_t   tick;
 	};
 
@@ -438,7 +451,18 @@ private:
 	// Caller holds m_lock. With unlocked_copy, m_lock is released while the guest bytes are copied
 	// and the download is dropped if the image changed meanwhile, so the caller must not keep
 	// references or iterators into the cache across the call.
-	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool unlocked_copy = false);
+	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool unlocked_copy = false,
+	                                       bool collected = false);
+	[[nodiscard]] bool HasLazyReadbacks() const noexcept {
+		return m_pending_lazy_readbacks.load(std::memory_order_acquire) != 0;
+	}
+	void ArmLazyReadback(ImageId id, const Image& image);
+	void RecordLazyReadbacks(uint64_t address, uint64_t size);
+	void ReleaseLazyReadback(ImageId id);
+	// Without m_lock. `queue` has those not copied back yet go with the next queued downloads.
+	template <typename Pred>
+	void ReleaseLazyReadbacks(Pred&& pred, bool queue);
+	void MoveReadback(ImageId source, ImageId destination);
 	void (*m_download_read_hook)(uint64_t address, bool read) = nullptr; // For tests.
 	[[nodiscard]] bool DownloadQueuedImages();
 
@@ -479,6 +503,15 @@ private:
 
 	std::atomic<uint32_t>                             m_pending_write_backs {0};
 	std::atomic<uint32_t>                             m_pending_image_downloads {0};
+	// Under m_write_back_mutex, down to m_lazy_bytes.
+	std::vector<LazyReadback>                         m_lazy_readbacks;
+	std::vector<ImageId>                              m_lazy_queued;
+	uint64_t                                          m_lazy_armed  = 0;
+	uint64_t                                          m_lazy_faults = 0;
+	uint64_t                                          m_lazy_bytes  = 0;
+	std::atomic<uint32_t>                             m_pending_lazy_readbacks {0};
+	// Addresses, as the images over them come and go every frame.
+	std::unordered_set<uint64_t>                      m_cpu_read_images;
 	std::atomic<uint64_t>                             m_meta_fill_seq {0};
 	std::atomic<uint64_t>                             m_meta_fill_begin {UINT64_MAX};
 	std::atomic<uint64_t>                             m_meta_fill_end {0};
@@ -498,6 +531,7 @@ private:
 	std::chrono::steady_clock::time_point m_3s_start     = std::chrono::steady_clock::now();
 	const ImageDesc* m_diag_lookup     = nullptr; // The FindImage under way.
 	bool     m_readback_linear_images  = false;
+	bool     m_lazy_linear_readback    = false;
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
 

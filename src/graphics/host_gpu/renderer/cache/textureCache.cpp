@@ -8,6 +8,7 @@
 #include "common/longFrames.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -19,6 +20,7 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/memory.h"
 
@@ -180,6 +182,10 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()),
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
+	// KYTY_LAZY_LINEAR_READBACK=1: linear images that the CPU never touches are not copied back.
+	if (const auto* lazy = std::getenv("KYTY_LAZY_LINEAR_READBACK"); lazy != nullptr) {
+		m_lazy_linear_readback = lazy[0] != '\0' && lazy[0] != '0';
+	}
 	// KYTY_KEEP_TEXTURES_MB=0 frees idle textures by age as before.
 	if (const auto* limit = std::getenv("KYTY_KEEP_TEXTURES_MB"); limit != nullptr) {
 		m_max_kept_bytes = std::strtoull(limit, nullptr, 10) << 20u;
@@ -209,6 +215,7 @@ void TextureCache::ConfigureGarbageCollectionBudget(uint64_t available_budget) {
 }
 
 TextureCache::~TextureCache() {
+	ReleaseLazyReadbacks([](const LazyReadback&) { return true; }, false);
 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
 		if (image.registered) {
 			UnregisterImage(id);
@@ -580,6 +587,11 @@ void TextureCache::DeleteImage(ImageId id, bool retire) {
 		}
 	}
 	m_download_images.erase(id);
+	ReleaseLazyReadback(id);
+	if (m_lazy_linear_readback) {
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		std::erase(m_lazy_queued, id);
+	}
 	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
 		// Only the last image to acquire an HTile range releases its clear state.
 		const auto metadata = m_surface_metas.find(image.info.metadata.range.address);
@@ -713,14 +725,24 @@ void TextureCache::UnparkImage(ImageId id, Image& image) {
 }
 
 uint64_t TextureCache::KeptLimit() const noexcept {
-	return m_max_kept_bytes - std::min(m_kept_cut, m_max_kept_bytes / 2);
+	static const bool allow_full_cut = [] {
+		const auto* value = std::getenv("KYTY_FULL_KEPT_CUT");
+		return value != nullptr && value[0] != '\0' && value[0] != '0';
+	}();
+	const uint64_t max_cut = allow_full_cut ? m_max_kept_bytes : m_max_kept_bytes / 2;
+	return m_max_kept_bytes - std::min(m_kept_cut, max_cut);
 }
 
 void TextureCache::TrimKeptTextures() {
 	// Halved at once, the limit freed hundreds of textures in a few frames that the game then loaded again,
 	// whenever the card's usage crossed its budget.
+	static const bool allow_full_cut = [] {
+		const auto* value = std::getenv("KYTY_FULL_KEPT_CUT");
+		return value != nullptr && value[0] != '\0' && value[0] != '0';
+	}();
 	constexpr uint64_t CutPerFrame = 8ull << 20u;
-	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, m_max_kept_bytes / 2)
+	const uint64_t     max_cut     = allow_full_cut ? m_max_kept_bytes : m_max_kept_bytes / 2;
+	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, max_cut)
 	                         : m_kept_cut - std::min(m_kept_cut, CutPerFrame);
 	const uint64_t limit = KeptLimit();
 	if (m_kept_bytes <= limit) [[likely]] {
@@ -848,6 +870,154 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
 	}
 }
 
+void TextureCache::ArmLazyReadback(ImageId id, const Image& image) {
+	const auto range = image.info.data;
+	{
+		std::scoped_lock lock {m_write_back_mutex};
+		if (std::ranges::find(m_lazy_readbacks, id, &LazyReadback::id) != m_lazy_readbacks.end()) {
+			return;
+		}
+	}
+	// Only the GPU thread adds any. The watchers come first, as whoever takes the entry out removes them.
+	m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
+	std::scoped_lock lock {m_write_back_mutex};
+	m_lazy_readbacks.push_back({range, id, 0});
+	m_pending_lazy_readbacks.store(static_cast<uint32_t>(m_lazy_readbacks.size()),
+	                               std::memory_order_release);
+	m_lazy_armed++;
+}
+
+template <typename Pred>
+void TextureCache::ReleaseLazyReadbacks(Pred&& pred, bool queue) {
+	if (!HasLazyReadbacks()) [[likely]] {
+		return;
+	}
+	Common::SmallVector<GuestRange, 4> ranges;
+	{
+		std::scoped_lock lock {m_write_back_mutex};
+		std::erase_if(m_lazy_readbacks, [&](const LazyReadback& entry) {
+			if (!pred(entry)) {
+				return false;
+			}
+			ranges.push_back(entry.range);
+			if (queue && entry.tick == 0) {
+				m_lazy_queued.push_back(entry.id);
+			}
+			return true;
+		});
+		m_pending_lazy_readbacks.store(static_cast<uint32_t>(m_lazy_readbacks.size()),
+		                               std::memory_order_release);
+	}
+	for (const auto& range: ranges) {
+		m_page_manager.UpdatePageWatchers<false, true>(range.address, range.size);
+	}
+}
+
+void TextureCache::ReleaseLazyReadback(ImageId id) {
+	ReleaseLazyReadbacks([id](const LazyReadback& entry) { return entry.id == id; }, false);
+}
+
+bool TextureCache::HasLazyReadback(uint64_t address, uint64_t size) {
+	if (!HasLazyReadbacks()) [[likely]] {
+		return false;
+	}
+	std::scoped_lock lock {m_write_back_mutex};
+	return std::ranges::any_of(m_lazy_readbacks, [&](const LazyReadback& entry) {
+		return entry.range.address < address + size && address < entry.range.End();
+	});
+}
+
+bool TextureCache::ServeLazyReadbacks(uint64_t address, uint64_t size) {
+	// Whole pages are closed, so an access beside an image in one of its pages has to open it too.
+	const auto begin    = Common::AlignDown(address, TRACKER_PAGE_SIZE);
+	const auto end      = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
+	const auto overlaps = [&](const LazyReadback& entry) {
+		return entry.range.address < end && begin < entry.range.End();
+	};
+	if (!HasLazyReadback(begin, end - begin)) [[likely]] {
+		return false;
+	}
+	// Neither thread can wait for the copy: the GPU thread may be inside a draw, and copies land on the
+	// other one. As without lazy readback, they see what is there, and the image is copied back later.
+	if (GuestGpu::IsGpuThread() || CommandScheduler::InDeferredOperation()) {
+		ReleaseLazyReadbacks(overlaps, true);
+		return true;
+	}
+	uint64_t   tick    = 0;
+	const auto pending = [&] { // Whether a copy has still to be recorded.
+		std::scoped_lock lock {m_write_back_mutex};
+		bool             unrecorded = false;
+		for (const auto& entry: m_lazy_readbacks) {
+			if (overlaps(entry)) {
+				unrecorded |= entry.tick == 0;
+				tick = std::max(tick, entry.tick);
+			}
+		}
+		return unrecorded;
+	};
+	if (pending()) {
+		m_scheduler.Context().GetGpu().SendReadbackSync([&](bool inside_packet) {
+			// Inside a packet the GPU thread waits for the card only, so it gets to this soon.
+			if (inside_packet) {
+				return false;
+			}
+			RecordLazyReadbacks(begin, end - begin);
+			(void)pending();
+			return true;
+		});
+	}
+	if (tick != 0) {
+		PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::WriteBackWait);
+		m_scheduler.GetMasterSemaphore().WaitFinished(tick);
+		m_scheduler.WaitPriorityOperations(tick);
+	}
+	// Closed until now, so that no other thread read the old bytes meanwhile.
+	ReleaseLazyReadbacks(
+	    [&](const LazyReadback& entry) {
+		    return overlaps(entry) && entry.tick != 0 && entry.tick <= tick;
+	    },
+	    false);
+	return true;
+}
+
+void TextureCache::RecordLazyReadbacks(uint64_t address, uint64_t size) {
+	Common::SmallVector<ImageId, 4> ids;
+	{
+		std::scoped_lock lock {m_write_back_mutex};
+		for (const auto& entry: m_lazy_readbacks) {
+			if (entry.tick == 0 && entry.range.address < address + size &&
+			    address < entry.range.End()) {
+				ids.push_back(entry.id);
+			}
+		}
+	}
+	bool recorded = false;
+	for (const auto id: ids) {
+		std::scoped_lock lock {m_lock};
+		const auto*      image = m_slot_images.try_get(id);
+		if (image == nullptr) {
+			ReleaseLazyReadback(id);
+			continue;
+		}
+		m_cpu_read_images.insert(image->info.data.address);
+		if (!DownloadImageMemory(id, true)) {
+			ReleaseLazyReadback(id); // Its bytes are in guest memory or in a buffer.
+			continue;
+		}
+		recorded = true;
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		const auto entry = std::ranges::find(m_lazy_readbacks, id, &LazyReadback::id);
+		if (entry != m_lazy_readbacks.end()) {
+			entry->tick = m_scheduler.CurrentTick();
+			m_lazy_faults++;
+			m_lazy_bytes += entry->range.size;
+		}
+	}
+	if (recorded) {
+		m_scheduler.Flush();
+	}
+}
+
 void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	// Small tiled targets are written back too: games read GPU results such as reductions and
 	// simulation state from them on the CPU (PPSA04263 keeps the origin of its ocean wave grid
@@ -855,6 +1025,13 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto& info   = image.info;
 	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
 	                     info.extent.depth * info.resources.layers;
+	// Those the CPU read before are copied back ahead of the next read, which then never waits.
+	if (m_lazy_linear_readback && m_readback_linear_images && !m_readback_storage_images &&
+	    !info.IsTiled() && !image.depth_id && image.SafeToDownload() && CanDownload(image) &&
+	    !m_cpu_read_images.contains(info.data.address)) {
+		ArmLazyReadback(id, image);
+		return;
+	}
 	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
 	                   : m_readback_linear_images) {
 		m_download_images.insert(id);
@@ -1048,11 +1225,23 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModified();
 		// Freeing the source drops its queued readback: PPSA26344 keeps a hi-Z pyramid for its CPU
 		// that ends each frame as the D32 copy of an R32 storage image.
-		if (m_download_images.contains(source_id)) {
-			m_download_images.insert(destination_id);
-		}
+		MoveReadback(source_id, destination_id);
 	}
 	destination.ClearBufferModified();
+}
+
+void TextureCache::MoveReadback(ImageId source, ImageId destination) {
+	if (m_download_images.contains(source)) {
+		m_download_images.insert(destination);
+	}
+	bool lazy = false;
+	if (HasLazyReadbacks()) [[unlikely]] {
+		std::scoped_lock lock {m_write_back_mutex};
+		lazy = std::ranges::find(m_lazy_readbacks, source, &LazyReadback::id) != m_lazy_readbacks.end();
+	}
+	if (lazy) {
+		TrackImageDownload(destination, m_slot_images[destination]);
+	}
 }
 
 void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint32_t mip,
@@ -1074,9 +1263,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	destination.missed_write |= source.missed_write;
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModified();
-		if (m_download_images.contains(source_id)) {
-			m_download_images.insert(destination_id);
-		}
+		MoveReadback(source_id, destination_id);
 	}
 }
 
@@ -1620,9 +1807,14 @@ void TextureCache::InitializeImage(ImageId id) {
 			missed = false;
 		}
 		if (PerfDiag::g_enabled) {
+			const char* bind_kind = image.usage.render_target   ? "RT"
+			                        : image.info.IsDepth()      ? "Depth"
+			                        : image.binding.shader_write ? "Storage"
+			                                                    : "Tex";
 			auto& name = PerfDiag::RecordImageUpload(image.info.data.address, image.info.data.size,
 			                                         static_cast<uint32_t>(image.info.pixel_format), reason,
-			                                         bytes.load(std::memory_order_relaxed) - before);
+			                                         bytes.load(std::memory_order_relaxed) - before,
+			                                         bind_kind);
 			if (name.empty()) {
 				name = DescribeImage(image.info);
 			}
@@ -2836,7 +3028,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
+bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool collected) {
 	auto* image = &m_slot_images[id];
 	if (image->depth_id) {
 		return false;
@@ -2844,9 +3036,15 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 	if (!image->SafeToDownload() || !CanDownload(*image)) {
 		return false;
 	}
-	const auto range = image->info.data;
-	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
-	                    .MapDownload(range.size, std::max<uint64_t>(image->info.bytes_per_block, 4));
+	const auto range     = image->info.data;
+	const auto alignment = std::max<uint64_t>(image->info.bytes_per_block, 4);
+	const auto serial    = image->serial;
+	if (unlocked_copy) {
+		// A full ring waits for the priority thread, whose labels take m_lock too.
+		m_lock.unlock();
+	}
+	auto download =
+	    m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).MapDownload(range.size, alignment);
 	// Before the memory is read: a store then either gets into the copy or sees that one is under way.
 	{
 		std::scoped_lock write_back_lock {m_write_back_mutex};
@@ -2870,8 +3068,6 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 		// Guest write faults wait for m_lock in InvalidateMemory and would spin for the whole copy.
 		// A write that lands meanwhile marks the image CPU dirty, and a freed slot can be reused,
 		// so look the image up again before recording the download.
-		const auto serial = image->serial;
-		m_lock.unlock();
 		const bool read = LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size);
 		m_lock.lock();
 		image = m_slot_images.try_get(id);
@@ -2890,6 +3086,14 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy) {
 	DownloadImage(*image, *download.buffer, download.offset, range.size,
 	              image->info.resources.levels);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
+	if (PerfDiag::g_enabled) {
+		auto& name = PerfDiag::RecordImageDownload(
+		    range.address, range.size, static_cast<uint32_t>(image->info.pixel_format), range.size,
+		    collected);
+		if (name.empty()) {
+			name = DescribeImage(image->info);
+		}
+	}
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
 	                        vk::AccessFlagBits::eShaderWrite;
@@ -2972,6 +3176,9 @@ uint64_t TextureCache::ImageDownloadTick(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::HasPendingImageDownload(uint64_t address, uint64_t size) {
+	if (HasLazyReadback(address, size)) [[unlikely]] {
+		return true;
+	}
 	if (m_pending_image_downloads.load(std::memory_order_acquire) == 0) [[likely]] {
 		return false;
 	}
@@ -2994,7 +3201,7 @@ void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
 bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	bool             found = DropMetaFills(address, size);
-	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
 		found = true;
 		image.ForgetFill();
 		// A block alias keeps no bytes of its own while clean, so it takes writes anywhere in it. Nor
@@ -3004,6 +3211,7 @@ bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 			image.missed_write = true;
 			return;
 		}
+		ReleaseLazyReadback(id);
 		image.ClearGpuModified();
 		image.MarkBufferModified();
 	});
@@ -3571,6 +3779,15 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	             static_cast<double>(std::exchange(m_lru_moves, 0)) / seconds);
 	std::fprintf(out, "    idle textures kept: %.1f of %.1f MB\n", m_kept_bytes / (1024.0 * 1024.0),
 	             m_max_kept_bytes / (1024.0 * 1024.0));
+	if (m_lazy_linear_readback) {
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		std::fprintf(out,
+		             "    LAZY_LINEAR: closed=%zu armed=%llu waited for=%llu (%.2f MB) read by the CPU=%zu\n",
+		             m_lazy_readbacks.size(),
+		             static_cast<unsigned long long>(std::exchange(m_lazy_armed, 0)),
+		             static_cast<unsigned long long>(std::exchange(m_lazy_faults, 0)),
+		             std::exchange(m_lazy_bytes, 0) / (1024.0 * 1024.0), m_cpu_read_images.size());
+	}
 	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
 	PerfDiag::PrintImageUploads(out);
 }
@@ -3728,7 +3945,7 @@ void TextureCache::RunGarbageCollector() {
 		const bool download = owner->SafeToDownload();
 		// DownloadImageMemory drops m_lock for the copy, so owner is not used after this.
 		if (download &&
-		    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true))) {
+		    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true, true))) {
 			continue;
 		}
 		downloaded += download ? size : 0;
@@ -3756,14 +3973,28 @@ bool TextureCache::WriteBackImages() {
 }
 
 bool TextureCache::DownloadQueuedImages() {
-	std::scoped_lock lock {m_lock};
-	bool             downloaded = false;
-	for (const auto id: m_download_images) {
-		if (m_slot_images[id].IsGpuModified()) {
-			downloaded |= DownloadImageMemory(id);
+	std::scoped_lock     lock {m_lock};
+	std::vector<ImageId> queued;
+	if (m_lazy_linear_readback) {
+		std::scoped_lock write_back_lock {m_write_back_mutex};
+		queued.swap(m_lazy_queued);
+	}
+	for (const auto id: queued) {
+		if (const auto* image = m_slot_images.try_get(id); image != nullptr) {
+			m_cpu_read_images.insert(image->info.data.address);
+			m_download_images.insert(id);
 		}
 	}
+	// DownloadImageMemory drops m_lock.
+	queued.assign(m_download_images.begin(), m_download_images.end());
 	m_download_images.clear();
+	bool downloaded = false;
+	for (const auto id: queued) {
+		if (const auto* image = m_slot_images.try_get(id);
+		    image != nullptr && image->IsGpuModified()) {
+			downloaded |= DownloadImageMemory(id, true);
+		}
+	}
 	return downloaded;
 }
 

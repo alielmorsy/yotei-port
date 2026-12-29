@@ -673,6 +673,10 @@ struct TextureCacheTestAccess {
     cache.m_readback_linear_images = enabled;
   }
 
+  static void SetLazyLinearReadback(TextureCache &cache, bool enabled) {
+    cache.m_lazy_linear_readback = enabled;
+  }
+
   static void SetStorageReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_storage_images = enabled;
   }
@@ -5213,6 +5217,131 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // KYTY_LAZY_LINEAR_READBACK: pages of `base` up to `base` + 0x3000. The images begin and end inside
+  // their pages, as the masks of PPSA26344 do.
+  static void CheckLazyLinearReadback(RenderContext &resources, uint64_t base,
+                                      const std::array<float, 4> &texel) {
+    constexpr const char *name = "LazyLinearReadback";
+    constexpr std::array<uint32_t, 4> beside{0x22222222u, 0x33333333u,
+                                             0x44444444u, 0x55555555u};
+    const auto written = std::bit_cast<std::array<uint32_t, 4>>(texel);
+    auto &cache = resources.GetTextureCache();
+    auto &scheduler = resources.GetCommandScheduler();
+    auto &gpu = resources.GetGpu();
+    const auto write_image = [&](uint64_t address, uint32_t height = 8) {
+      ImageId id{};
+      gpu.SendCommandSync([&] {
+        auto desc = MakeLinearDesc(address, 0, vk::Format::eR32G32B32A32Sfloat,
+                                   Prospero::BufferFormat::k32_32_32_32Float,
+                                   Prospero::ImageType::kColor2D,
+                                   {8, height, 1}, 1, 16, 1);
+        desc.type = TextureCache::BindingType::Storage;
+        desc.info.tile_mode = Prospero::TileMode::kLinear;
+        desc.info.pitch = 0;
+        desc.info.UpdateSize();
+        desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        id = cache.FindImage(desc);
+        (void)cache.FindTexture(id, desc);
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            vk::ClearValue{vk::ClearColorValue{texel}});
+      });
+      return id;
+    };
+    // A guest access whose fault is never settled runs for ever.
+    const auto ends = [](std::function<void()> access) {
+      auto done = std::make_shared<std::binary_semaphore>(0);
+      std::thread([done, access = std::move(access)] {
+        access();
+        done->release();
+      }).detach();
+      return done->try_acquire_for(std::chrono::seconds(10));
+    };
+    const auto read = [](uint64_t address) {
+      std::array<uint32_t, 4> data{};
+      std::memcpy(data.data(), reinterpret_cast<const void *>(address),
+                  sizeof(data));
+      return data;
+    };
+    const auto closed = [](uint64_t address) {
+      return LibKernel::Memory::PageWatchState(address, 4) ==
+             LibKernel::Memory::WatchKind::Access;
+    };
+    const auto queued = [&](ImageId id) {
+      return TextureCacheTestAccess::PendingDownload(cache, id);
+    };
+    static std::array<uint32_t, 4> got;
+    std::memset(reinterpret_cast<void *>(base), 0x11, 0x3000);
+    for (uint64_t page = base; page < base + 0x3000; page += 0x1000) {
+      std::memcpy(reinterpret_cast<void *>(page + 0xc80), beside.data(),
+                  sizeof(beside));
+    }
+    gpu.SendCommandSync([&] {
+      TextureCacheTestAccess::SetLinearReadback(cache, true);
+      TextureCacheTestAccess::SetLazyLinearReadback(cache, true);
+    });
+
+    // A load beside the image, in its page.
+    const uint64_t first = base + 0x400;
+    const auto first_id = write_image(first);
+    Require(name, "armed", closed(first) && !queued(first_id),
+            "an image nobody read was queued, or its pages stayed open");
+    Require(name, "load beside an image",
+            ends([=] { got = read(base + 0xc80); }) && got == beside,
+            "a load beside the image, in its page, never ended or was wrong");
+    Require(name, "load of an image",
+            ends([=] { got = read(first); }) && got == written && !closed(first),
+            "a load of the image did not see what the GPU wrote");
+    // The CPU reads this one, so from now on it is copied back without a wait.
+    const auto rewritten = write_image(first);
+    Require(name, "rewrite of a read image", queued(rewritten) && !closed(first),
+            "an image that the CPU reads was closed again");
+
+    // A store beside an image keeps the image's bytes, also with a buffer that the GPU wrote in the page.
+    const uint64_t second = base + 0x1400;
+    (void)write_image(second);
+    gpu.SendCommandSync([&] {
+      (void)resources.GetBufferCache().ObtainBuffer(base + 0x1d00, 4, true, false);
+    });
+    Require(name, "store beside an image", ends([=] {
+              std::memcpy(reinterpret_cast<void *>(base + 0x1100), beside.data(),
+                          sizeof(beside));
+              got = read(second);
+            }) && got == written && read(base + 0x1100) == beside,
+            "a store beside the image never ended, or bytes were lost");
+    Require(name, "load of a buffer beside an image",
+            ends([=] { got = read(base + 0x1d00); }),
+            "a load of GPU-written buffer bytes beside the image never ended");
+
+    // A label written once the card is done must not wait for the card.
+    // The image spans two pages: a store beside one within a page makes it load again instead.
+    const uint64_t third = base + 0x1f00;
+    const auto third_id = write_image(third, 16);
+    gpu.SendCommandSync([&] {
+      scheduler.DeferPriorityOperation([&resources, base] {
+        resources.StoreOwn(base + 0x2f80, &got, 4);
+      });
+      scheduler.Flush();
+    });
+    Require(name, "label beside an image",
+            ends([&scheduler] { scheduler.DrainPriorityOperations(); }) &&
+                !closed(third),
+            "a label beside the image never landed");
+    gpu.SendCommandSync([&] {
+      cache.ProcessDownloadImages();
+      scheduler.Flush();
+    });
+    scheduler.DrainPriorityOperations();
+    Require(name, "image beside a label",
+            !queued(third_id) && read(third) == written,
+            "an image was not copied back after a label opened its page");
+    gpu.SendCommandSync([&] {
+      TextureCacheTestAccess::SetLazyLinearReadback(cache, false);
+      TextureCacheTestAccess::SetLinearReadback(cache, false);
+    });
+  }
+
   void CheckGpuCommandLane() {
     EnsureRuntimeContext();
     auto &context = Renderer();
@@ -6656,6 +6785,7 @@ public:
       gpu.SendCommandSync([&] {
         TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
       });
+      CheckLazyLinearReadback(resources, fault_base + 0x35000, texel);
       LibKernel::Memory::InstallGpuResources(nullptr);
       Require("GpuCommandLane", "linear readback at the suspend point",
               unsubmitted && suspended == written,

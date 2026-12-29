@@ -126,6 +126,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	if (m_texture_cache.ServeLazyReadbacks(fault_vaddr, fault_size) && access != PageFaultAccess::Write &&
+	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+		return true;
+	}
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size, access == PageFaultAccess::Write)) {
 		return true;
@@ -222,7 +226,8 @@ LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
 		}
 	}
 	if (last <= vaddr || !IsMapped(vaddr, last - vaddr) ||
-	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0) {
+	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0 ||
+	    m_texture_cache.HasLazyReadback(page, last - page)) {
 		return None;
 	}
 	// Draws can close open pages again before the loop goes on, as RepeatedFaults describes.
@@ -706,6 +711,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store) {
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
 	// pages, and a later write-back would overwrite it.
+	(void)m_texture_cache.ServeLazyReadbacks(vaddr, size);
 	(void)WaitWriteBacks(vaddr, size, true);
 	if (!IsMapped(vaddr, size)) {
 		return false;
