@@ -344,6 +344,9 @@ private:
 	// The new buffer must be registered next, over the whole overlap: its addresses replace those of the old.
 	void JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumulate_stream_score);
 	[[nodiscard]] BufferId CreateBuffer(uint64_t vaddr, uint64_t size);
+	void                   ParseInPlaceRanges();
+	[[nodiscard]] bool     IntersectsActiveInPlaceRange(uint64_t vaddr, uint64_t size) const noexcept;
+	bool                   DisableInPlaceForWrite(uint64_t vaddr, uint64_t size, const char* reason);
 	void                   Register(BufferId id);
 	// replaced: a buffer registered next covers it, so its addresses stay in the shaders' table until then.
 	void Unregister(BufferId id, bool replaced = false);
@@ -576,6 +579,13 @@ private:
 		ParticleCounts::Handover handed;
 		uint32_t                 place = 0; // Its first word in m_particle_counts, modulo PARTICLE_COUNTS.
 	};
+	struct InPlaceRange {
+		uint64_t          begin = 0;
+		uint64_t          end   = 0;
+		std::atomic<bool> disabled {false};
+	};
+	std::array<InPlaceRange, 4> m_in_place_ranges {};
+	uint32_t                    m_in_place_range_count = 0;
 	static constexpr uint32_t  PARTICLE_COUNTS = 65536; // Those of a hundred frames.
 	std::unique_ptr<Buffer>    m_particle_counts;       // Made for the first of them.
 	uint32_t                   m_next_particle_count = 0;

@@ -3,13 +3,19 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#include <atomic>
+#include <bit>
 #include <cstring>
+#include <fmt/format.h>
 #include <numeric>
+#include <string_view>
 #include <vk_mem_alloc.h>
 
 namespace Libs::Graphics {
@@ -58,19 +64,12 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 	return true;
 }
 
-} // namespace
-
-Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
-               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
-    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
-      m_size(size) {
-	KYTY_PROFILER_FUNCTION();
-	EXIT_IF(graphics.allocator == nullptr || size == 0);
-
-	vk::BufferCreateInfo buffer_info {};
-	buffer_info.size        = size;
-	buffer_info.usage       = flags;
-	uint32_t families[] {graphics.queue_family, 0, 0};
+void FillBufferCreateInfo(vk::BufferCreateInfo& buffer_info, const GraphicContext& graphics,
+                          MemoryUsage usage, vk::BufferUsageFlags flags, uint64_t size,
+                          uint32_t (&families)[3]) {
+	buffer_info.size  = size;
+	buffer_info.usage = flags;
+	families[0]       = graphics.queue_family;
 	uint32_t family_count = 1;
 	// Readbacks copy game buffers into download memory on the transfer queue.
 	if (graphics.transfer_queue != nullptr &&
@@ -86,25 +85,54 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		buffer_info.queueFamilyIndexCount = family_count;
 		buffer_info.pQueueFamilyIndices   = families;
 	}
+}
+
+} // namespace
+
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
+               uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(usage), m_cpu_address(cpu_address),
+      m_size(size) {
+	KYTY_PROFILER_FUNCTION();
+	InitNormal(flags);
+}
+
+Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+               vk::BufferUsageFlags flags, uint64_t size, void* host_pointer)
+    : m_graphics(&graphics), m_scheduler(&scheduler), m_usage(MemoryUsage::DeviceLocal),
+      m_cpu_address(cpu_address), m_size(size) {
+	KYTY_PROFILER_FUNCTION();
+	if (!TryInitHostImported(flags, host_pointer)) {
+		InitNormal(flags);
+	}
+}
+
+void Buffer::InitNormal(vk::BufferUsageFlags flags) {
+	auto& graphics = *m_graphics;
+	EXIT_IF(graphics.allocator == nullptr || m_size == 0);
+
+	vk::BufferCreateInfo buffer_info {};
+	uint32_t             families[3] {};
+	FillBufferCreateInfo(buffer_info, graphics, m_usage, flags, m_size, families);
 
 	const bool with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
 	VmaAllocationCreateInfo allocation_info {};
 	// Device-local buffers must not fall back to system memory while the budget is exceeded.
 	allocation_info.flags =
-	    AllocationFlags(usage) |
-	    (usage == MemoryUsage::DeviceLocal ? 0 : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
-	allocation_info.usage = AllocationUsage(usage);
-	allocation_info.preferredFlags = usage == MemoryUsage::DeviceLocal
+	    AllocationFlags(m_usage) |
+	    (m_usage == MemoryUsage::DeviceLocal ? 0 : VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT);
+	allocation_info.usage = AllocationUsage(m_usage);
+	allocation_info.preferredFlags = m_usage == MemoryUsage::DeviceLocal
 	                                     ? VkMemoryPropertyFlags {}
 	                                     : VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	if (usage == MemoryUsage::DeviceLocal && size > GraphicContext::MemoryBlockSize / 2) {
-		graphics.WaitForRoom(size);
+	if (m_usage == MemoryUsage::DeviceLocal && m_size > GraphicContext::MemoryBlockSize / 2) {
+		graphics.WaitForRoom(m_size);
 	}
 	const auto result = graphics.Allocate([&] {
-		if (usage == MemoryUsage::DeviceLocal &&
+		if (m_usage == MemoryUsage::DeviceLocal &&
 		    graphics.CreateBufferInBlock(buffer_info, native_buffer, m_allocation, allocation_result)) {
 			return VK_SUCCESS;
 		}
@@ -129,8 +157,133 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
-		            static_cast<size_t>(size)};
+		            static_cast<size_t>(m_size)};
 	}
+}
+
+bool Buffer::TryInitHostImported(vk::BufferUsageFlags flags, void* host_pointer) {
+	auto&      graphics = *m_graphics;
+	const auto fail     = [&](std::string_view reason) {
+		if (m_buffer != nullptr) {
+			graphics.device.destroyBuffer(m_buffer, nullptr);
+			m_buffer = nullptr;
+		}
+		if (m_imported_memory != nullptr) {
+			graphics.device.freeMemory(m_imported_memory, nullptr);
+			m_imported_memory = nullptr;
+		}
+		m_device_address = 0;
+		static std::atomic<bool> logged {false};
+		if (!logged.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "KYTY_IN_PLACE: host memory import failed ({}), falling back to normal buffers\n",
+			    reason));
+		}
+	};
+	if (host_pointer == nullptr || m_size == 0 ||
+	    VULKAN_HPP_DEFAULT_DISPATCHER.vkGetMemoryHostPointerPropertiesEXT == nullptr) {
+		fail("VK_EXT_external_memory_host unavailable");
+		return false;
+	}
+	vk::PhysicalDeviceExternalMemoryHostPropertiesEXT host_props {};
+	vk::PhysicalDeviceProperties2                     props2 {};
+	props2.pNext = &host_props;
+	graphics.physical_device.getProperties2(&props2);
+	const auto align = host_props.minImportedHostPointerAlignment;
+	if (align == 0 || (reinterpret_cast<uintptr_t>(host_pointer) % align) != 0 ||
+	    (m_size % align) != 0) {
+		fail("host pointer or size misaligned");
+		return false;
+	}
+
+	vk::ExternalMemoryBufferCreateInfo external_info {};
+	external_info.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+	vk::BufferCreateInfo buffer_info {};
+	uint32_t             families[3] {};
+	FillBufferCreateInfo(buffer_info, graphics, MemoryUsage::DeviceLocal, flags, m_size, families);
+	buffer_info.pNext = &external_info;
+	if (const auto res = graphics.device.createBuffer(&buffer_info, nullptr, &m_buffer);
+	    res != vk::Result::eSuccess) {
+		fail(fmt::format("createBuffer: {}", vk::to_string(res)));
+		return false;
+	}
+
+	const auto req = graphics.device.getBufferMemoryRequirements(m_buffer);
+	if (req.size > m_size ||
+	    (req.alignment != 0 && (reinterpret_cast<uintptr_t>(host_pointer) % req.alignment) != 0)) {
+		fail("buffer requirements exceed host span");
+		return false;
+	}
+
+	vk::MemoryHostPointerPropertiesEXT ptr_props {};
+	if (const auto res = graphics.device.getMemoryHostPointerPropertiesEXT(
+	        vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT, host_pointer, &ptr_props);
+	    res != vk::Result::eSuccess) {
+		fail(fmt::format("getMemoryHostPointerPropertiesEXT: {}", vk::to_string(res)));
+		return false;
+	}
+	const uint32_t compatible = req.memoryTypeBits & ptr_props.memoryTypeBits;
+	if (compatible == 0) {
+		fail("no compatible host memory type");
+		return false;
+	}
+	const auto& mem_props = graphics.physical_device_memory_properties;
+	const auto  find_type = [&](vk::MemoryPropertyFlags want) -> uint32_t {
+		for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+			if ((compatible & (1u << i)) != 0 &&
+			    (mem_props.memoryTypes[i].propertyFlags & want) == want) {
+				return i;
+			}
+		}
+		return UINT32_MAX;
+	};
+	uint32_t memory_type = find_type(vk::MemoryPropertyFlagBits::eHostVisible |
+	                                 vk::MemoryPropertyFlagBits::eHostCoherent |
+	                                 vk::MemoryPropertyFlagBits::eHostCached);
+	if (memory_type == UINT32_MAX) {
+		memory_type = find_type(vk::MemoryPropertyFlagBits::eHostCoherent);
+	}
+	if (memory_type == UINT32_MAX) {
+		memory_type = static_cast<uint32_t>(std::countr_zero(compatible));
+	}
+
+	const bool                  with_bda = bool(flags & vk::BufferUsageFlagBits::eShaderDeviceAddress);
+	vk::MemoryAllocateFlagsInfo alloc_flags {};
+	alloc_flags.flags = vk::MemoryAllocateFlagBits::eDeviceAddress;
+
+	vk::ImportMemoryHostPointerInfoEXT import_info {};
+	import_info.pNext        = with_bda ? &alloc_flags : nullptr;
+	import_info.handleType   = vk::ExternalMemoryHandleTypeFlagBits::eHostAllocationEXT;
+	import_info.pHostPointer = host_pointer;
+
+	vk::MemoryAllocateInfo alloc_info {};
+	alloc_info.pNext           = &import_info;
+	alloc_info.allocationSize  = m_size;
+	alloc_info.memoryTypeIndex = memory_type;
+
+	if (const auto res = graphics.device.allocateMemory(&alloc_info, nullptr, &m_imported_memory);
+	    res != vk::Result::eSuccess) {
+		fail(fmt::format("allocateMemory: {}", vk::to_string(res)));
+		return false;
+	}
+	if (const auto res = graphics.device.bindBufferMemory(m_buffer, m_imported_memory, 0);
+	    res != vk::Result::eSuccess) {
+		fail(fmt::format("bindBufferMemory: {}", vk::to_string(res)));
+		return false;
+	}
+	if (with_bda) {
+		vk::BufferDeviceAddressInfo address_info {};
+		address_info.buffer = m_buffer;
+		m_device_address    = graphics.device.getBufferAddress(address_info);
+		if (m_device_address == 0) {
+			fail("getBufferAddress returned 0");
+			return false;
+		}
+	}
+	m_coherent = bool(mem_props.memoryTypes[memory_type].propertyFlags &
+	                  vk::MemoryPropertyFlagBits::eHostCoherent);
+	in_place = true;
+	return true;
 }
 
 Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::BufferUsageFlags flags,
@@ -152,7 +305,13 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::Buffer
 }
 
 Buffer::~Buffer() {
-	if (m_buffer != nullptr) {
+	if (m_imported_memory != nullptr) {
+		CommandRecorder::DrainBeforeDestroy();
+		if (m_buffer != nullptr) {
+			m_graphics->device.destroyBuffer(m_buffer, nullptr);
+		}
+		m_graphics->device.freeMemory(m_imported_memory, nullptr);
+	} else if (m_buffer != nullptr) {
 		m_graphics->DeleteBuffer(m_buffer, m_allocation);
 	}
 }

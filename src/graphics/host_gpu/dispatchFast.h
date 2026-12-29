@@ -150,6 +150,15 @@ inline int g_image_fills = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
+// KYTY_KEEP_TARGETS=1 keeps what the card renders into in video memory: the collector leaves images whose
+// contents only they hold until the card is full, and one that another use of its address replaces stays
+// for the next turn. 2 also checks and counts what is wrong. 0 and unset collect and free them as other
+// images. Not constant for the tests.
+inline int g_keep_targets = [] {
+	const char* value = std::getenv("KYTY_KEEP_TARGETS");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
+
 // Skip the pre-copy SyncAll barrier in CopyWordsToStream when the command buffer is already synced
 // and no pending compute dispatch writes any of the source words. KYTY_SKIP_WORD_SYNC=0 restores
 // the unconditional barrier. Not constant for the tests.
@@ -198,6 +207,15 @@ inline int g_async_early_labels = [] {
 	return value == nullptr ? 1 : std::atoi(value);
 }();
 
+// For held labels that the guest needs only for the order of work. KYTY_ASYNC_ORDER_LABELS=1: a list that waits
+// for its own one gets a barrier on the compute queue instead of a stop. 2 and unset: also, once the command
+// processor has nothing to run, the graphics queue waits for the dispatches and the guest gets the held labels
+// at once. 0 does neither. Not constant for the tests.
+inline int g_async_order_labels = [] {
+	const char* value = std::getenv("KYTY_ASYNC_ORDER_LABELS");
+	return value == nullptr ? 2 : std::atoi(value);
+}();
+
 // A list that ends or stops with nothing recorded since the last submission, for example right after an early
 // one, makes no empty submission. KYTY_SKIP_EMPTY_SUBMITS=0 makes it. Not constant for the tests.
 inline bool g_skip_empty_submits = [] {
@@ -206,8 +224,11 @@ inline bool g_skip_empty_submits = [] {
 }();
 
 // The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
+// Those of 1.512, then those of 02.002.000 in the same order.
 inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
-                                                      0x45901a54018384eaull, 0x666c48a90778606cull};
+                                                      0x45901a54018384eaull, 0x666c48a90778606cull,
+                                                      0xfa1d388fee13854bull, 0x954024f4f04f71f9ull,
+                                                      0x6540d35b864ba0a8ull, 0x9343b120cf56a68cull};
 
 } // namespace Libs::Graphics
 

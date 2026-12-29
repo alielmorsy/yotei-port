@@ -243,6 +243,23 @@ public:
 		}
 	}
 
+	// Returns the writable alias pointer if the whole range is one continuous backed run, else null.
+	[[nodiscard]] void* BackingPointer(uint64_t vaddr, uint64_t size) const {
+		if (size == 0 || UINT64_MAX - vaddr < size) {
+			return nullptr;
+		}
+		void* ptr = nullptr;
+		ForEachRun(
+		    vaddr, size,
+		    [&](uint64_t offset, uint64_t start, uint64_t bytes) {
+			    if (start == vaddr && bytes == size) {
+				    ptr = m_backing_base + offset;
+			    }
+		    },
+		    [](uint64_t, uint64_t) {});
+		return ptr;
+	}
+
 	// Mapping and unmapping hold the state lock exclusively.
 	bool MapFixed(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	              VirtualMemory::Mode mode, FailureReason* failure_reason = nullptr) {
@@ -732,6 +749,10 @@ public:
 		m_backing->Visit(vaddr, size, visit);
 	}
 	void VisitBacking(const BackingVisitor& visit) const { m_backing->Visit(visit); }
+
+	[[nodiscard]] void* BackingPointer(uint64_t vaddr, uint64_t size) const {
+		return Owns(vaddr, size) ? m_backing->BackingPointer(vaddr, size) : nullptr;
+	}
 
 	[[nodiscard]] bool CanReadSparse(uint64_t vaddr, uint64_t size) const {
 		if (!Owns(vaddr, size)) {

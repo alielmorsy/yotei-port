@@ -3996,6 +3996,11 @@ void VisitBacking(const BackingVisitor& visit) {
 	g_guest_address_space->VisitBacking(visit);
 }
 
+void* BackingPointer(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space != nullptr ? g_guest_address_space->BackingPointer(vaddr, size)
+	                                        : nullptr;
+}
+
 static std::atomic<bool> g_backing_trimmed = false;
 
 void TrimBacking([[maybe_unused]] uint64_t vaddr, [[maybe_unused]] uint64_t offset,

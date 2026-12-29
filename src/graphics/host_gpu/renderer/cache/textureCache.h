@@ -347,7 +347,11 @@ private:
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id, bool retire = false);
-	void FreeImage(ImageId id, std::source_location from = std::source_location::current());
+	// alias: another use of its address replaces it.
+	void FreeImage(ImageId id, bool alias = false,
+	               std::source_location from = std::source_location::current());
+	// Whether only the card holds contents of the image or of one of its stencil planes.
+	[[nodiscard]] bool        HoldsCardContents(const Image& image) const;
 	void                      TouchImage(Image& image);
 	// Textures of the guest's memory that no frame used for a while stay in a list of their own until
 	// they take too much together.
@@ -463,6 +467,10 @@ private:
 	uint64_t m_few_idle       = 0; // Got a new one as too few were idle.
 	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
 	uint32_t                                          m_reused_images = 0; // Since the last print.
+	// Of GPU-written images, since the last print. See KYTY_KEEP_TARGETS.
+	uint64_t m_parked_reused = 0, m_target_refills = 0, m_target_refill_bytes = 0;
+	uint64_t m_keep_checked = 0, m_keep_wrong = 0; // Of the whole session.
+	bool     m_targets_released = false;           // Whether a full card was reported.
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
@@ -497,6 +505,7 @@ private:
 	friend class BufferCache;
 	friend class RenderExecutor;
 	friend class ImageHeap;
+	friend class PassProbe;
 	friend class ResolveCache;
 	friend bool BcAlias::Matches(const ImageInfo&, const ImageInfo&);
 	friend bool BcAlias::Publish(TextureCache&, Image&);

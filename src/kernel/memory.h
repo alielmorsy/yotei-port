@@ -78,6 +78,8 @@ using BackingVisitor = std::function<void(uint64_t vaddr, uint64_t offset, uint6
 void VisitBacking(uint64_t vaddr, uint64_t size, const BackingVisitor& visit);
 // The same for all that is mapped.
 void VisitBacking(const BackingVisitor& visit);
+// The address in the writable backing alias if the whole range is one continuous piece, else null.
+[[nodiscard]] void* BackingPointer(uint64_t vaddr, uint64_t size);
 // Any thread, takes no lock: lets Windows take whole pages out of RAM that have one address in guest
 // memory. They keep their bytes, and any access brings them back.
 void TrimBacking(uint64_t vaddr, uint64_t offset, uint64_t size);

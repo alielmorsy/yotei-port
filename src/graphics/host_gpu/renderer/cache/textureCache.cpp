@@ -53,6 +53,8 @@ constexpr uint64_t MaxUnmappedBytes    = 64ull << 20u;
 // stay for the next of their kind, as long as they take little together.
 constexpr uint64_t MaxLargeBytes     = 96ull << 20u;
 constexpr uint64_t MaxLargeBytesFull = 32ull << 20u; // On a full card.
+// KYTY_KEEP_TARGETS: what stays of replaced GPU-written images, none of it on a full card.
+constexpr uint64_t MaxParkedBytes = 96ull << 20u;
 // Color metadata slices consist of complete blocks of this size.
 constexpr uint64_t MetadataBlockSize = 0x1000;
 // The DCC code of a block of one color, which its first texel holds.
@@ -391,6 +393,14 @@ ImageId TextureCache::ReuseImage(const ImageInfo& info) {
 	const auto id = retired->first;
 	m_retired_images.erase(retired);
 	auto& image = m_slot_images[id];
+	if (image.alias_parked) [[unlikely]] {
+		m_parked_reused++;
+		if (g_keep_targets == 2) [[unlikely]] {
+			m_keep_checked++;
+			m_keep_wrong += image.binding.is_bound || image.binding.is_target ||
+			                image.heap_refs.load(std::memory_order_relaxed) != 0u;
+		}
+	}
 	image.Reuse(info);
 	// Image heap elements without an image retry as they do for a new one.
 	Image::serials.fetch_add(1u, std::memory_order_relaxed);
@@ -459,26 +469,32 @@ void TextureCache::RetireImage(ImageId id) {
 }
 
 void TextureCache::TrimRetiredImages() {
-	uint64_t bytes = 0, large_bytes = 0;
+	uint64_t bytes = 0, large_bytes = 0, parked_bytes = 0;
 	for (const auto& [id, retired_tick]: m_retired_images) {
 		const auto& image = m_slot_images[id];
-		if (image.info.IsBlock()) {
+		if (image.alias_parked) {
+			parked_bytes += m_gc_tick - retired_tick > RetiredImageFrames ? image.AccountedSize() : 0;
+		} else if (image.info.IsBlock()) {
 			bytes += KeptSize(image);
 		} else if (IsLargeImage(image) && m_gc_tick - retired_tick > RetiredImageFrames) {
 			large_bytes += image.AccountedSize(); // Without those that take turns in every frame.
 		}
 	}
-	const auto max_large = m_card_full ? MaxLargeBytesFull : MaxLargeBytes;
+	const auto max_large  = m_card_full ? MaxLargeBytesFull : MaxLargeBytes;
+	const auto max_parked = m_card_full ? 0 : MaxParkedBytes;
 	std::erase_if(m_retired_images, [&](const auto& entry) { // Oldest first.
 		const auto& image = m_slot_images[entry.first];
 		const auto  age   = m_gc_tick - entry.second;
-		const bool  large = IsLargeImage(image);
+		const bool  parked = image.alias_parked;
+		const bool  large  = !parked && IsLargeImage(image);
 		if (age <= RetiredImageFrames ||
-		    (image.info.IsBlock() && age <= UnmappedImageFrames && bytes <= MaxUnmappedBytes) ||
-		    (large && large_bytes <= max_large)) {
+		    (!parked && image.info.IsBlock() && age <= UnmappedImageFrames && bytes <= MaxUnmappedBytes) ||
+		    (large && large_bytes <= max_large) || (parked && parked_bytes <= max_parked)) {
 			return false;
 		}
-		if (image.info.IsBlock()) {
+		if (parked) {
+			parked_bytes -= image.AccountedSize();
+		} else if (image.info.IsBlock()) {
 			bytes -= KeptSize(image);
 		} else if (large) {
 			large_bytes -= image.AccountedSize();
@@ -583,7 +599,7 @@ void TextureCache::DeleteImage(ImageId id, bool retire) {
 	}
 }
 
-void TextureCache::FreeImage(ImageId id, std::source_location from) {
+void TextureCache::FreeImage(ImageId id, bool alias, std::source_location from) {
 	auto& image = m_slot_images[id];
 	if (PerfDiag::g_enabled && image.registered) {
 		auto& frees = PerfDiag::GetImageFrees();
@@ -613,14 +629,27 @@ void TextureCache::FreeImage(ImageId id, std::source_location from) {
 		}
 	}
 	image.ClearGpuModified();
+	// The next one gets it zeroed and fills it from memory, as it does a new one.
+	const bool park     = alias && g_keep_targets != 0 && image.gpu_written;
 	const auto in_table = [&](ImageId plane) {
 		return m_slot_images[plane].heap_refs.load(std::memory_order_relaxed) != 0u;
 	};
-	const bool keep = IsLargeImage(image) && image.tick_accessed_last != m_gc_tick &&
+	const bool large = IsLargeImage(image) &&
+	                   image.AccountedSize() <= (m_card_full ? MaxLargeBytesFull : MaxLargeBytes);
+	const bool keep  = (park || large) && image.tick_accessed_last != m_gc_tick &&
 	                  !image.binding.is_bound && !image.binding.is_target && !in_table(id) &&
-	                  std::ranges::none_of(image.stencil_ids, in_table) &&
-	                  image.AccountedSize() <= (m_card_full ? MaxLargeBytesFull : MaxLargeBytes);
+	                  std::ranges::none_of(image.stencil_ids, in_table);
+	image.alias_parked = park && keep;
 	DeleteImage(id, keep);
+}
+
+bool TextureCache::HoldsCardContents(const Image& image) const {
+	const auto holds = [](const Image& owner) {
+		return owner.IsGpuModified() && !owner.IsBufferModified() && !owner.IsDefinitelyCpuDirty();
+	};
+	return holds(image) || std::ranges::any_of(image.stencil_ids, [&](ImageId id) {
+		       return holds(m_slot_images[id]);
+	       });
 }
 
 // KYTY_LAZY_LRU=0 moves an image to the end of the collector's list in every frame that uses it.
@@ -1321,7 +1350,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		                                 requested.mip_layout.begin() + shared_levels,
 		                                 cached.info.mip_layout.begin()))) {
 			if (safe_to_delete) {
-				FreeImage(cached_id);
+				FreeImage(cached_id, true);
 			}
 			return {merged_id};
 		}
@@ -1407,7 +1436,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 	}
 	// The guest gave the memory of an idle texture to something else.
 	if ((requested.data.address >= cached.info.data.address || cached.kept) && safe_to_delete) {
-		FreeImage(cached_id);
+		FreeImage(cached_id, true);
 	}
 	return {merged_id};
 }
@@ -1596,6 +1625,10 @@ void TextureCache::InitializeImage(ImageId id) {
 			                                         bytes.load(std::memory_order_relaxed) - before);
 			if (name.empty()) {
 				name = DescribeImage(image.info);
+			}
+			if (image.gpu_written && reason != PerfDiag::UploadReason::New) {
+				m_target_refills++;
+				m_target_refill_bytes += bytes.load(std::memory_order_relaxed) - before;
 			}
 		}
 		image.ClearBufferModified();
@@ -3509,6 +3542,30 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	}
 	std::fprintf(out, "    retired images: %zu kept (%.1f MB) %.1f/s reused\n", m_retired_images.size(),
 	             retired_bytes / (1024.0 * 1024.0), std::exchange(m_reused_images, 0) / seconds);
+	uint64_t held = 0, held_bytes = 0, parked = 0, parked_bytes = 0;
+	m_slot_images.ForEach([&](ImageId, const Image& img) {
+		if (img.registered && !img.depth_id && age(img) >= 80 && HoldsCardContents(img)) {
+			held++;
+			held_bytes += img.AccountedSize();
+		}
+	});
+	for (const auto& [id, retired_tick]: m_retired_images) {
+		if (const auto& img = m_slot_images[id]; img.alias_parked) {
+			parked++;
+			parked_bytes += img.AccountedSize();
+		}
+	}
+	std::fprintf(out,
+	             "    KYTY_KEEP_TARGETS %d: GPU-written idle>=80 %llu (%.1f MB), parked %llu (%.1f MB), "
+	             "reused from parking %.1f/s | GPU-written images refilled %.1f/s %.1f MB/s | checked %llu, "
+	             "wrong %llu\n",
+	             g_keep_targets, static_cast<unsigned long long>(held), held_bytes / (1024.0 * 1024.0),
+	             static_cast<unsigned long long>(parked), parked_bytes / (1024.0 * 1024.0),
+	             std::exchange(m_parked_reused, 0) / seconds,
+	             std::exchange(m_target_refills, 0) / seconds,
+	             std::exchange(m_target_refill_bytes, 0) / (1024.0 * 1024.0) / seconds,
+	             static_cast<unsigned long long>(m_keep_checked),
+	             static_cast<unsigned long long>(m_keep_wrong));
 	std::fprintf(out, "    images used, once per frame: %.0f/s, moved in the collector's list: %.0f/s\n",
 	             static_cast<double>(std::exchange(m_lru_uses, 0)) / seconds,
 	             static_cast<double>(std::exchange(m_lru_moves, 0)) / seconds);
@@ -3575,6 +3632,8 @@ void TextureCache::RunGarbageCollector() {
 	// 80 frames are 10 s at 8 FPS, so a full card held the textures of two scenes. Those the
 	// guest still has in memory go after 3 s there; everything else keeps its age.
 	const uint64_t texture_age = m_card_full ? std::min(age, m_frames_of_3s) : age;
+	// KYTY_KEEP_TARGETS: only then does what the card alone holds leave it.
+	const bool exhausted = m_card_full || m_total_used_memory >= m_full_gc_memory;
 	std::vector<ImageId> candidates;
 	// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 	// first.
@@ -3597,6 +3656,11 @@ void TextureCache::RunGarbageCollector() {
 		std::ranges::stable_sort(candidates, std::greater {}, [&](ImageId id) {
 			return m_slot_images[id].AccountedSize();
 		});
+		if (g_keep_targets != 0) { // Those last.
+			std::ranges::stable_partition(candidates, [&](ImageId id) {
+				return !HoldsCardContents(m_slot_images[id]);
+			});
+		}
 	}
 	for (const auto id: candidates) {
 		if (deletions == 0) {
@@ -3614,6 +3678,30 @@ void TextureCache::RunGarbageCollector() {
 		if (tick - owner->used_tick < age &&
 		    (!owner->info.IsBlock() || owner->SafeToDownload())) {
 			continue;
+		}
+		// Before the edges are hashed below, as these come every frame.
+		if (g_keep_targets != 0 && HoldsCardContents(*owner)) {
+			if (!exhausted) [[likely]] {
+				if (g_keep_targets == 2) [[unlikely]] { // Unmapping should have freed it.
+					m_keep_checked++;
+					m_keep_wrong += !LibKernel::Memory::CanReadSparseBacking(owner->info.data.address,
+					                                                        owner->info.data.size);
+				}
+				continue;
+			}
+			if (!std::exchange(m_targets_released, true)) {
+				uint64_t count = 0, bytes = 0;
+				m_slot_images.ForEach([&](ImageId, const Image& image) {
+					if (image.registered && !image.depth_id && HoldsCardContents(image)) {
+						count++;
+						bytes += image.AccountedSize();
+					}
+				});
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "KYTY_KEEP_TARGETS: video memory is exhausted ({} of {} MB), so idle ones of {} GPU-written "
+				    "images ({} MB) leave it\n",
+				    m_total_used_memory >> 20u, m_full_gc_memory >> 20u, count, bytes >> 20u));
+			}
 		}
 		// The game turns back to what it showed seconds ago: in a walk through a town 3 of 4 textures
 		// made in the slow frames had left shortly before, 20 a frame, with room on the card.

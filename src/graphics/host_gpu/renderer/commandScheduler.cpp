@@ -4,13 +4,18 @@
 #include "common/debugCounters.h"
 #include "common/guestPause.h"
 #include "common/longFrames.h"
+#include "graphics/guest_gpu/burnProbe.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
+#include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cardBurn.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/waitLog.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -699,16 +704,19 @@ void GpuTimer::PrintAsync(FILE* out, double frames) {
 	};
 	const auto signals = take(stats.async_signals);
 	const auto held    = take(stats.async_signal_ns) / 1e6;
+	const auto passed  = take(stats.async_barrier_waits);
+	const auto early   = take(stats.async_idle_releases);
 	std::fprintf(out,
 	             "  ASYNC_COMPUTE per frame: submits=%.2f dispatches=%.1f busy=%.2f ms, %.2f of it beside "
 	             "graphics work | change of queue %.3f ms | graphics waited %.2f ms, asked by: page table "
-	             "%.2f, same guest queue %.2f, copy %.2f | signals held %.2f, %.2f ms each\n",
+	             "%.2f, same guest queue %.2f, copy %.2f | signals held %.2f, %.2f ms each | waits made barriers %.2f, "
+	             "stores released early while idle %.2f\n",
 	             take(stats.async_submits), take(stats.async_dispatches), ms(m_async_busy),
 	             ms(m_async_beside), ms(m_async_change), ms(m_async_waited),
 	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Table)]),
 	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Queue)]),
 	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Copy)]), signals,
-	             signals != 0.0 ? held / signals : 0.0);
+	             signals != 0.0 ? held / signals : 0.0, passed, early);
 	std::fprintf(out, "  CARD_BUSY with both queues: %.2f ms/frame\n",
 	             ms(m_busy + m_async_busy - std::min(m_async_beside, m_async_busy)));
 	m_async_busy = m_async_beside = m_async_change = m_async_waited = 0;
@@ -942,7 +950,13 @@ void CommandScheduler::CountWork() {
 	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
 	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
 	m_work_count++;
+	if (PassProbe::s_active && PassProbe::TakesCut()) [[unlikely]] {
+		Flush();
+	}
 	if (!m_early_submit) {
+		if (WaitLog::g_enabled) [[unlikely]] {
+			WaitLog::NoteItem();
+		}
 		return;
 	}
 	if (const auto tick = CurrentTick(); m_work_tick != tick) {
@@ -980,6 +994,10 @@ void CommandScheduler::CountWork() {
 			m_work      = 0;
 		}
 		m_work_check = m_work + WorkPerCheck;
+	}
+	// After the submission above: this draw or dispatch goes into the next one.
+	if (WaitLog::g_enabled) [[unlikely]] {
+		WaitLog::NoteItem();
 	}
 	m_work++;
 }
@@ -1374,8 +1392,9 @@ bool CommandScheduler::TakesCompute() {
 }
 
 void CommandScheduler::AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
-                                    uint64_t size, Common::UniqueFunction<void>&& interrupt) {
-	m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now()});
+                                    uint64_t size, Common::UniqueFunction<void>&& interrupt,
+                                    std::optional<uint64_t> value) {
+	m_held_stores.push_back({std::move(store), address, size, std::chrono::steady_clock::now(), value});
 	const bool all_work = static_cast<bool>(interrupt);
 	auto       run      = [this, until = m_stores_run + m_held_stores.size(),
 	                       interrupt = std::move(interrupt)] {
@@ -1408,6 +1427,39 @@ bool CommandScheduler::HoldsStore(uint64_t address, uint64_t size) const {
 	return std::ranges::any_of(m_held_stores, [&](const auto& store) {
 		return address < store.address + store.size && store.address < address + size;
 	});
+}
+
+std::optional<uint64_t> CommandScheduler::HeldValue(uint64_t address, uint64_t size) const {
+	// All held stores are from that guest queue, see TakesCompute.
+	if (m_guest_queue != m_async_queue) {
+		return std::nullopt;
+	}
+	const HeldStore* found = nullptr;
+	for (const auto& store: m_held_stores) {
+		if (address < store.address + store.size && store.address < address + size) {
+			if (found != nullptr) {
+				return std::nullopt;
+			}
+			found = &store;
+		}
+	}
+	if (found == nullptr || !found->value || address < found->address ||
+	    address + size > found->address + found->size) {
+		return std::nullopt;
+	}
+	return *found->value >> (8u * (address - found->address));
+}
+
+void CommandScheduler::BarrierCompute() {
+	// A submitted buffer of that queue ended with a barrier for what follows it, see Submit.
+	if (RecordsCompute()) {
+		(void)m_async_command.SyncAll(PerfDiag::ComputeBarrier::Command);
+	}
+}
+
+size_t CommandScheduler::HeldLabels() const {
+	return static_cast<size_t>(
+	    std::ranges::count_if(m_held_stores, [](const auto& store) { return store.size != 0; }));
 }
 
 void CommandScheduler::ReleaseStores() {
@@ -1511,6 +1563,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			m_command.EndRendering();
 			(void)m_command.SyncAll(PerfDiag::ComputeBarrier::Submit);
 		}
+		if (BurnProbe::CardEnabled()) [[unlikely]] {
+			BurnCard();
+		}
 		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait));
 		m_command.End();
 		m_pending_buffers.push_back(m_command.m_buffer);
@@ -1528,6 +1583,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_master.NoteCompute(CurrentTick());
 	}
 	const auto tick = m_master.NextTick();
+	if (WaitLog::g_enabled) [[unlikely]] {
+		if (this == &m_context.GetCommandScheduler()) {
+			WaitLog::NoteSubmit(tick, m_master);
+		}
+	}
 	submit.AddSignal(m_master.Handle(), tick);
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::Submit(tick, PerfDiag::WaitReasonName(PerfDiag::CurrentWaitReason()),
@@ -1585,6 +1645,24 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_async_pool->MaybeAdvanceSlot(tick);
 	}
 	return tick;
+}
+
+void CommandScheduler::BurnCard() {
+	if (!GuestGpu::IsGpuThread() || this != &m_context.GetCommandScheduler()) {
+		return;
+	}
+	bool       shader  = false;
+	const auto part_ns = BurnProbe::CardPartNs(shader);
+	if (m_card_burn == nullptr) {
+		if (part_ns == 0) {
+			return;
+		}
+		m_card_burn = std::make_unique<CardBurn>(*this);
+	}
+	// Without a part it only reads the times of earlier ones. What it binds needs no restoring: the
+	// buffer ends here, and the next one begins with nothing bound.
+	m_card_burn->Record(part_ns != 0 ? m_command.Handle(PerfDiag::ComputeBarrier::Submit) : vk::CommandBuffer {},
+	                    CurrentTick(), part_ns, shader);
 }
 
 void CommandScheduler::CopyFirst(vk::Buffer source, vk::Buffer destination,

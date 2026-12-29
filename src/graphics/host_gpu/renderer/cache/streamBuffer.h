@@ -41,6 +41,9 @@ class Buffer {
 public:
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsage usage,
 	       uint64_t cpu_address, vk::BufferUsageFlags flags, uint64_t size);
+	// Imports host memory at `host_pointer` directly; falls back to DeviceLocal if import fails.
+	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, uint64_t cpu_address,
+	       vk::BufferUsageFlags flags, uint64_t size, void* host_pointer);
 	// A partially resident buffer; the owner binds its memory.
 	Buffer(GraphicContext& graphics, CommandScheduler& scheduler, vk::BufferUsageFlags flags,
 	       uint64_t size);
@@ -77,13 +80,17 @@ public:
 	int    stream_score = 0;
 	size_t lru_id       = 0;
 	// Shaders reach it through the page table, which touches nothing.
-	bool   read_by_address = false;
+	bool     read_by_address = false;
+	bool     in_place        = false;
+	uint64_t in_place_reads  = 0;
 
 protected:
 	[[nodiscard]] GraphicContext&   Graphics() const noexcept { return *m_graphics; }
 	[[nodiscard]] CommandScheduler& Scheduler() const noexcept { return *m_scheduler; }
 
 private:
+	void               InitNormal(vk::BufferUsageFlags flags);
+	[[nodiscard]] bool TryInitHostImported(vk::BufferUsageFlags flags, void* host_pointer);
 	[[nodiscard]] vk::BufferMemoryBarrier Barrier(uint64_t offset, uint64_t size,
 	                                              vk::AccessFlags source,
 	                                              vk::AccessFlags destination) const;
@@ -93,8 +100,9 @@ private:
 	MemoryUsage                   m_usage       = MemoryUsage::DeviceLocal;
 	uint64_t                      m_cpu_address = 0;
 	vk::DeviceAddress             m_device_address = 0;
-	vk::Buffer                    m_buffer     = nullptr;
-	VmaAllocation                 m_allocation = nullptr;
+	vk::Buffer                    m_buffer          = nullptr;
+	VmaAllocation                 m_allocation      = nullptr;
+	vk::DeviceMemory              m_imported_memory = nullptr;
 	uint64_t                      m_size;
 	bool                          m_coherent = false;
 	std::span<uint8_t>            m_mapped;

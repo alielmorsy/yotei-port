@@ -19,6 +19,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <span>
 #include <string>
@@ -28,6 +29,8 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+class CardBurn;
 
 // Times submissions on the GPU and, with KYTY_GPU_PROFILE=1, each draw and dispatch by shader and
 // the work between them. A span runs from the end of everything before it to its own end, so the
@@ -317,9 +320,19 @@ public:
 	[[nodiscard]] bool   ComputeBehind();
 	// Runs a signal to the guest on the GPU thread once those dispatches are done, in the order of the
 	// calls: store, which writes the label at address, and then interrupt, if any. That one also waits for
-	// what is recorded for the graphics queue so far. ReleaseStores can run store earlier.
+	// what is recorded for the graphics queue so far. ReleaseStores can run store earlier. value: what store
+	// writes there, if that is known already.
 	void                 AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
-	                                  uint64_t size, Common::UniqueFunction<void>&& interrupt);
+	                                  uint64_t size, Common::UniqueFunction<void>&& interrupt,
+	                                  std::optional<uint64_t> value = std::nullopt);
+	// GPU thread: what the bytes will hold, if the current guest queue holds exactly one store that touches
+	// them, and that one covers them with a known value.
+	[[nodiscard]] std::optional<uint64_t> HeldValue(uint64_t address, uint64_t size) const;
+	// What is dispatched next on the compute queue waits for everything there before it, caches included.
+	void                 BarrierCompute();
+	// GPU thread: held stores that write a label, and the guest queue they are from.
+	[[nodiscard]] size_t   HeldLabels() const;
+	[[nodiscard]] uint32_t ComputeGuestQueue() const noexcept { return m_async_queue; }
 	// GPU thread, between lists: whether a store to these bytes is held back.
 	[[nodiscard]] bool   HoldsStore(uint64_t address, uint64_t size) const;
 	// Runs all of them now. What the guest does once it sees them gets to the card in later submissions of
@@ -423,6 +436,7 @@ private:
 		uint64_t                              address = 0;
 		uint64_t                              size    = 0;
 		std::chrono::steady_clock::time_point since;
+		std::optional<uint64_t>               value;
 	};
 
 	struct SubmitScratch {
@@ -432,6 +446,8 @@ private:
 	};
 
 	void     BeginNext();
+	// KYTY_BURN_ON=card: at the end of a submission's commands.
+	void     BurnCard();
 	// A new buffer of the graphics queue; with times it starts the submission's timing.
 	void     OpenBuffer(bool times);
 	// Whether the graphics queue has recorded work that is not submitted.
@@ -480,6 +496,7 @@ private:
 	CommandPool                          m_command_pool;
 	CommandBuffer                        m_command;
 	GpuTimer                             m_gpu_timer;
+	std::unique_ptr<CardBurn>            m_card_burn;
 	DynamicState                         m_dynamic_state;
 	std::vector<vk::CommandBuffer>       m_pending_buffers;
 	std::vector<ChunkBuffers::Buffer>    m_placed; // Those of m_pending_buffers that workers recorded.

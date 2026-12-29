@@ -7,6 +7,7 @@
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/burnProbe.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/guestQueryStats.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
@@ -22,6 +23,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -78,6 +80,12 @@ void GuestGpu::Shutdown() {
 	}
 	if (m_thread.joinable()) {
 		m_thread.join();
+	}
+	if (BurnProbe::Enabled()) [[unlikely]] {
+		BurnProbe::Flush();
+	}
+	if (WaitLog::g_enabled) [[unlikely]] {
+		WaitLog::Flush();
 	}
 	if (auto* ahead = m_renderer.GetPipelineCache().GetReadAhead()) {
 		ahead->Stop();
@@ -276,6 +284,19 @@ bool GuestGpu::ReleaseHeldLabels() {
 	return true;
 }
 
+bool GuestGpu::ReleaseIdleLabels() {
+	auto&      scheduler = m_renderer.GetCommandScheduler();
+	const auto held      = scheduler.HeldLabels();
+	if (held == 0 || !m_queues[scheduler.ComputeGuestQueue()].empty()) {
+		return false;
+	}
+	PerfDiag::GetStats().async_idle_releases.fetch_add(held, std::memory_order_relaxed);
+	m_queue_mutex.Unlock();
+	scheduler.ReleaseStores();
+	m_queue_mutex.Lock();
+	return true;
+}
+
 void GuestGpu::ProcessReadbacks() {
 	std::vector<std::shared_ptr<ReadbackRequest>> requests;
 	{
@@ -324,9 +345,26 @@ void GuestGpu::SuspendPoint() {
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// process the preceding graphics frame. The first point returns immediately.
 	Common::LongFrames::Watch(Common::LongFrames::Who::Game);
+	if (WaitLog::g_enabled) [[unlikely]] {
+		WaitLog::NoteSuspendPoint();
+	}
+	uint64_t burn_ns = 0;
+	uint64_t wait_ns = 0;
+	if (BurnProbe::Enabled()) [[unlikely]] {
+		burn_ns = BurnProbe::MaybeBurnGame();
+	}
 	{
 		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::GpuThread);
-		m_suspend_point_ready.acquire();
+		if (BurnProbe::Enabled()) [[unlikely]] {
+			const auto start = std::chrono::steady_clock::now();
+			m_suspend_point_ready.acquire();
+			wait_ns = BurnProbe::NsSince(start);
+		} else {
+			m_suspend_point_ready.acquire();
+		}
+	}
+	if (BurnProbe::Enabled()) [[unlikely]] {
+		BurnProbe::RecordGame(burn_ns, wait_ns);
 	}
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
@@ -463,6 +501,18 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 	T value {};
 	LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(addr), &value, sizeof(value));
 	if (!TestWaitRegMemValue(value, ref, mask, func)) {
+		if (g_async_order_labels != 0) [[unlikely]] {
+			// This queue's own label, held until the card is done: the wait asks only for the order.
+			const auto held = GetScheduler().HeldValue(reinterpret_cast<uint64_t>(addr), sizeof(value));
+			if (held && TestWaitRegMemValue(static_cast<T>(*held), ref, mask, func)) {
+				GetScheduler().BarrierCompute();
+				// What the list stores from here on tells the guest the same as after a flush, or changes
+				// what the dispatches before this still read.
+				m_stops_for_compute = true;
+				PerfDiag::GetStats().async_barrier_waits.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
+		}
 		g_current_execution->m_wait = {reinterpret_cast<uint64_t>(addr), ref, mask, func, sizeof(value)};
 		SuspendPm4();
 	}
@@ -667,11 +717,20 @@ void GuestGpu::ThreadRun(void* data) {
 					flush_tick        = gpu->m_pending_flush_tick;
 					break;
 				}
+				if (g_async_order_labels >= 2 && gpu->ReleaseIdleLabels()) [[unlikely]] {
+					continue;
+				}
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
 				const PerfDiag::GpuThreadScope idle(PerfDiag::GpuThreadTime::NoList);
 				const Common::LongFrames::Scope waiting(Common::LongFrames::Part::NoList);
-				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				if (BurnProbe::Enabled()) [[unlikely]] {
+					const auto start = std::chrono::steady_clock::now();
+					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+					BurnProbe::AddCmdIdle(BurnProbe::NsSince(start));
+				} else {
+					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				}
 			}
 			if (flush_before_wait) {
 				gpu->m_processing = true;
@@ -701,22 +760,23 @@ void GuestGpu::ThreadRun(void* data) {
 						flush_tick        = gpu->m_pending_flush_tick;
 						gpu->m_processing = true;
 					} else {
-						if (g_async_early_labels != 0 &&
+						bool released = g_async_order_labels >= 2 && gpu->ReleaseIdleLabels();
+						if (!released && g_async_early_labels != 0 &&
 						    (gpu->m_renderer.GetCommandScheduler().HoldsSignals() ||
 						     std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
 							     return !queue.empty() && queue.front().stopped_store.size != 0;
 						     }))) [[unlikely]] {
 							gpu->m_queue_mutex.Unlock();
-							const bool released = gpu->ReleaseHeldLabels();
+							released = gpu->ReleaseHeldLabels();
 							gpu->m_queue_mutex.Lock();
-							if (released) {
-								for (auto& queue: gpu->m_queues) {
-									if (!queue.empty()) {
-										queue.front().blocked = false;
-									}
+						}
+						if (released) [[unlikely]] {
+							for (auto& queue: gpu->m_queues) {
+								if (!queue.empty()) {
+									queue.front().blocked = false;
 								}
-								continue;
 							}
+							continue;
 						}
 						gpu->m_processing = false;
 						const auto                     idle_since = std::chrono::steady_clock::now();
@@ -737,6 +797,9 @@ void GuestGpu::ThreadRun(void* data) {
 							stats.label_sleeps.fetch_add(1, std::memory_order_relaxed);
 							stats.label_sleep_ns.fetch_add(NanosecondsSince(idle_since),
 							                               std::memory_order_relaxed);
+						}
+						if (BurnProbe::Enabled()) [[unlikely]] {
+							BurnProbe::AddCmdIdle(BurnProbe::NsSince(idle_since));
 						}
 						for (auto& suspended: PerfDiag::GetWriteHistory().suspended) {
 							if (suspended.waiting == 0) continue;
@@ -889,6 +952,17 @@ bool GuestGpu::Process(Submission& submission) {
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
 			m_renderer.GetCommandScheduler().DrainUploads();
+			if (BurnProbe::Enabled()) [[unlikely]] {
+				const auto& stats = PerfDiag::GetStats();
+				BurnProbe::OnSuspendPoint(stats.async_barrier_waits.load(std::memory_order_relaxed),
+				                          stats.async_idle_releases.load(std::memory_order_relaxed));
+				// Only this thread reads it, and only as it decides what to do with a wait or an idle
+				// moment: nothing is left behind that the other value would not serve. Held stores and
+				// stopped lists go on through the thread that waits for the compute queue.
+				static const int from_env = g_async_order_labels;
+				const auto       phase    = BurnProbe::Phase();
+				g_async_order_labels      = phase == 5 ? 1 : phase == 6 ? 2 : from_env;
+			}
 			m_suspend_point_ready.release();
 			break;
 	}
@@ -1286,6 +1360,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			return;
+		}
+		if (BurnProbe::Enabled()) [[unlikely]] {
+			BurnProbe::OnPacket(opcode);
 		}
 		cursor.offset_dw += packet_dw;
 		execution.m_made_progress = true;
@@ -1979,6 +2056,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	if (data_sel == 0 && !interrupt) {
 		return;
 	}
+	if (WaitLog::g_touch) [[unlikely]] {
+		WaitLog::NoteRelease(static_cast<uint32_t>(IsAsyncComputeQueue() ? m_interrupt_event_id - 0x20 + 1 : 0));
+	}
 	// Dispatches on the card's compute queue run beside the work after them, so the guest learns of
 	// their end when it comes. Reading GDS waits for everything anyway.
 	if (data_sel != 5 && GetScheduler().ComputeBehind()) [[unlikely]] {
@@ -1991,9 +2071,16 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			};
 		}
 		const uint64_t size = data_sel == 0 ? 0 : data_sel == 1 ? sizeof(uint32_t) : sizeof(uint64_t);
+		// A clock or GDS value is not known before the store.
+		std::optional<uint64_t> value;
+		if (data_sel == 1) {
+			value = static_cast<uint32_t>(data);
+		} else if (data_sel == 2) {
+			value = data;
+		}
 		GetScheduler().AfterCompute(
 		    [this, data_sel, address, data] { StoreEndOfPipe(data_sel, address, data); },
-		    reinterpret_cast<uint64_t>(address), size, std::move(trigger));
+		    reinterpret_cast<uint64_t>(address), size, std::move(trigger), value);
 		return;
 	}
 
@@ -2043,6 +2130,9 @@ void CommandProcessor::StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t
 			break;
 		}
 		default: EXIT("unknown release_mem data selector: %" PRIu32 "\n", data_sel);
+	}
+	if (WaitLog::g_touch) [[unlikely]] {
+		WaitLog::NoteGiven(static_cast<uint32_t>(IsAsyncComputeQueue() ? m_interrupt_event_id - 0x20 + 1 : 0));
 	}
 }
 

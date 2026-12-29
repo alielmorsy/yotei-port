@@ -203,6 +203,7 @@
     }
     // Held labels first without the early ones, which would let the third list of a round go on.
     const auto old_early_labels = std::exchange(g_async_early_labels, 0);
+    const auto old_order_labels = std::exchange(g_async_order_labels, 0);
     for (u32 round = 0; round < 3; ++round) {
       // Graphics work beside dispatches that cannot go on.
       volatile u32 done = 0, beside = 0, after = 0;
@@ -640,6 +641,122 @@
                   measure(true, false), measure(false, true), measure(true, true));
     }
     {
+      // KYTY_ASYNC_ORDER_LABELS=1: a list that waits for its own held labels goes on behind barriers. The
+      // labels still come only once the dispatches are done.
+      g_async_order_labels = 1;
+      volatile u32 first = 0, second = 0, done = 0;
+      store(1, 200);
+      List list;
+      dispatch(list, cloth, 1, 2);
+      release(list, &first, 1);
+      wait(list, &first, 1);
+      dispatch(list, cloth_by_address, 2, 3);
+      release(list, &second, 1);
+      wait(list, &second, 1);
+      dispatch(list, cloth, 3, 4);
+      release(list, &done, 1);
+      const auto recorded = stats.async_dispatches.load();
+      const auto passed = stats.async_barrier_waits.load();
+      close();
+      gpu.SubmitCompute(queue, list);
+      if (async) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (stats.async_dispatches.load() < recorded + 3 && std::chrono::steady_clock::now() < end) {
+          std::this_thread::yield();
+        }
+        Require(name, "own labels",
+                stats.async_dispatches.load() == recorded + 3 && stats.async_barrier_waits.load() == passed + 2,
+                "a list stopped at its own label");
+        Require(name, "own labels held", !reaches(first, 1, Short) && second == 0 && done == 0,
+                "a label came before the dispatches were done");
+      }
+      open();
+      Require(name, "own labels done", reaches(done, 1, Long) && first == 1 && second == 1, "a label was lost");
+      finish();
+      check(4, 230, "order between groups of dispatches");
+    }
+    {
+      // The word is used again, with a store of the command processor between: that one waits for the label
+      // before it, as after a flush.
+      volatile u32 word = 0, done = 0;
+      store(1, 300);
+      List list;
+      dispatch(list, cloth, 1, 2);
+      release(list, &word, 1);
+      wait(list, &word, 1);
+      dispatch(list, cloth, 2, 3);
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&word), high(&word), 0});
+      dispatch(list, cloth, 3, 4);
+      release(list, &word, 1);
+      wait(list, &word, 1);
+      dispatch(list, cloth, 4, 5);
+      release(list, &done, 1);
+      const auto recorded = stats.async_dispatches.load();
+      close();
+      gpu.SubmitCompute(queue, list);
+      if (async) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (stats.async_dispatches.load() < recorded + 2 && std::chrono::steady_clock::now() < end) {
+          std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(Short));
+        Require(name, "reused word", stats.async_dispatches.load() == recorded + 2 && word == 0,
+                "a store overtook the held label of the same word, or the list stopped before it");
+      }
+      open();
+      Require(name, "reused word done", reaches(done, 1, Long) && word == 1, "a label was lost or stored late");
+      finish();
+      check(5, 340, "order with a reused word");
+    }
+    {
+      // 2: with nothing else to run, the guest gets the label while the dispatches have not run. What reads
+      // their results waits for them, and what the guest rewrites then does not reach them.
+      g_async_order_labels = 2;
+      volatile u32 done = 0, after = 0, reused = 0;
+      store(1, 400);
+      store(2, 0);
+      List first, second, third;
+      dispatch(first, cloth, 1, 2);
+      release(first, &done, 1);
+      dispatch(second, plain, 2, 3);
+      release(second, &after, 1);
+      dispatch(third, plain, 1, 6);
+      release(third, &reused, 1);
+      const auto releases = stats.async_idle_releases.load();
+      close();
+      gpu.SubmitCompute(queue, first);
+      const bool early = reaches(done, 1, Long);
+      store(1, 450); // The guest may reuse it now.
+      gpu.Submit(second);
+      gpu.Submit(third);
+      const bool went_on = reaches(after, 1, Long) && reaches(reused, 1, Long);
+      bool finished = false;
+      gpu.SendCommandSync([&] {
+        scheduler.Flush();
+        finished = scheduler.IsFinished(scheduler.CurrentTick() - 1);
+      });
+      volatile u32 returned = 0;
+      u32 value = 0;
+      std::jthread reader([&] {
+        value = read(2);
+        returned = 1;
+      });
+      const bool waited = !async || !reaches(returned, 1, Short);
+      open();
+      reader.join();
+      Require(name, "idle label", early && went_on, "a label waited for the card while nothing could run");
+      Require(name, "idle label count", !async || stats.async_idle_releases.load() == releases + 1,
+              "the label was not released for idling");
+      Require(name, "idle label order", !async || !finished,
+              "graphics work behind an idle label did not wait for the compute queue");
+      Require(name, "idle label readback", waited && value == 410,
+              "a readback behind an idle label did not get the finished data: " + std::to_string(value));
+      check(3, 411, "graphics work behind an idle label");
+      check(6, 451, "upload behind an idle label");
+      finish();
+      g_async_order_labels = 0;
+    }
+    {
       // Memory goes away, and the renderer with it, while dispatches still use it.
       store(1, 7);
       List list;
@@ -666,6 +783,7 @@
     scheduler.GetGpuTimer().Print(stdout, 1.0, 1);
     g_async_compute_shaders = old_shaders;
     g_async_early_labels = old_early_labels;
+    g_async_order_labels = old_order_labels;
     m_runtime_context.async_compute = false;
     m_device.destroySemaphore(gate, nullptr);
     Require(name, "release",

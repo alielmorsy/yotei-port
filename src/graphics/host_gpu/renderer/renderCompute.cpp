@@ -758,6 +758,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ChunkTrace::NoteShader(input_info.stage);
 		ChunkTrace::NoteGroups(thread_group_x, thread_group_y, thread_group_z);
 	}
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Begin(fmt::format("dispatch cs={:016x} {}x{}x{}", program.shader_hash,
+		                               thread_group_x, thread_group_y, thread_group_z));
+	}
 	ShaderBufferResource fill {};
 	uint32_t             fill_value = 0;
 	uint64_t             fill_size  = 0;
@@ -782,6 +786,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		if (TryConsumeComputeMetaClear(input_info, buffer) ||
 		    TryConsumeComputeFill(input_info, buffer, thread_group_x, thread_group_y,
 		                          thread_group_z, mode)) {
+			if (PassProbe::s_active) [[unlikely]] {
+				m_pass_probe.Note("not run: taken as a clear or fill, whose result is not examined");
+			}
 			ResetBindings();
 			return;
 		}
@@ -793,6 +800,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 
 	if ((Config::Fsr3ToDlssEnabled() || FrameGeneration::Enabled()) &&
 	    ReplaceFsr3(input_info, buffer)) {
+		if (PassProbe::s_active) [[unlikely]] {
+			m_pass_probe.Note("not run: the upscaler takes the place of the game's");
+		}
 		ResetBindings();
 		return;
 	}
@@ -833,6 +843,13 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	Enter(Part::Buffers);
 	BindSharedMemory(m_context, input_info, bindings);
 	RebindBuffers(bindings);
+	if (PassProbe::s_active) [[unlikely]] {
+		if (async) {
+			m_pass_probe.Note("not examined: runs on the compute queue");
+		} else {
+			m_pass_probe.Inputs(std::span {&descriptor_stage, 1u});
+		}
+	}
 	Enter(Part::Barriers);
 
 	// The preparation can submit, for a new buffer for example.
@@ -960,6 +977,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	target.EndCompute(access, writes_memory, false);
 	Enter(Part::Rest);
 	FinishDepthWrites();
+	if (PassProbe::s_active && !async) [[unlikely]] {
+		m_pass_probe.Outputs(std::span {&descriptor_stage, 1u});
+	}
 	ShaderBufferResource htile {};
 	if (const auto masked = ResolveMaskedHtileFill(input_info, thread_group_x, htile)) {
 		const bool keeps_stencil = *masked == HtileFill::ClearDepth;
@@ -1092,6 +1112,10 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		ChunkTrace::NoteShader(input_info.stage);
 		ChunkTrace::NoteRange(args_addr, sizeof(vk::DispatchIndirectCommand), false);
 	}
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Begin(fmt::format("dispatch cs={:016x} indirect",
+		                               input_info.stage.module->info.shader_hash));
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -1128,6 +1152,9 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		}
 	}
 	RebindBuffers(bindings);
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Inputs(std::span {&descriptor_stage, 1u});
+	}
 	if (counts_threads) {
 		ConvertThreadCounts(buffer, args_buffer->BufferDeviceAddress() + args_offset, args_addr,
 		                    input_info);
@@ -1164,6 +1191,9 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);
 	FinishDepthWrites();
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Outputs(std::span {&descriptor_stage, 1u});
+	}
 	ResetBindings();
 	return true;
 }

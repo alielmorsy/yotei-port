@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -240,7 +241,9 @@ static bool WrittenPartsEnabled() {
 uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
                    const ShaderBufferResource& descriptor, uint64_t size) {
 	constexpr uint32_t Vertex = 52;
-	if (shader != 0xd930a34f06ae16cfull || descriptor.Stride() != Vertex || size < Vertex ||
+	// The second is the same shader of 02.002.000.
+	if ((shader != 0xd930a34f06ae16cfull && shader != 0x8b91c681006e0586ull) ||
+	    descriptor.Stride() != Vertex || size < Vertex ||
 	    size > UINT32_MAX || size != descriptor.GetSize() || resource.atomic) [[likely]] {
 		return 0;
 	}
@@ -1803,6 +1806,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& layout   = program.bindings;
 
 	PerfDiag::ScopedWriter writer(PerfDiag::Writer::Shader, program.shader_hash);
+	if (WaitLog::g_enabled) [[unlikely]] {
+		WaitLog::t_compute = program.stage == ShaderType::Compute;
+	}
 	struct CheckedParts {
 		RangeSet unwritten, written;
 	};
@@ -1854,6 +1860,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			if (size != 0) (written_parts.empty() ? checked->written : checked->unwritten).Add(address, size);
 			for (const auto& part: written_parts) checked->written.Add(address + part.offset, part.size);
 			written_parts = {};
+		}
+		if (WaitLog::g_touch) [[unlikely]] {
+			WaitLog::t_binding = index;
 		}
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 		                                              resource, buffer_offset, written_parts);

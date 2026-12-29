@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/leaveOut.h"
+#include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -409,7 +410,12 @@ public:
 		return m_cpu_thread_counts.contains(shader);
 	}
 	// At the end of a guest frame.
-	void EndFrame() { m_frame++; }
+	void EndFrame() {
+		m_frame++;
+		if (PassProbe::s_enabled) [[unlikely]] {
+			m_pass_probe.EndFrame(m_frame);
+		}
+	}
 	[[nodiscard]] LeaveOut::Stats& GetLeaveOutStats() { return m_leave_out_stats; }
 	[[nodiscard]] const ShadowProbes& GetShadowProbes() const { return m_shadow_probes; }
 	[[nodiscard]] ShadowProbes&       GetShadowProbes() { return m_shadow_probes; }
@@ -606,6 +612,7 @@ private:
 	std::unordered_set<uint64_t>          m_cpu_thread_counts;
 	std::vector<UpscalerContext>          m_upscaler_contexts;
 	UpscaleGuard                          m_upscale_guard;
+	PassProbe                             m_pass_probe {m_context};
 	// Of the FSR3 frame being recorded; its images are what the game passed in.
 	std::optional<Pssr::Request>          m_fsr3_request;
 	float                                 m_fsr3_pre_exposure = 1.0f;

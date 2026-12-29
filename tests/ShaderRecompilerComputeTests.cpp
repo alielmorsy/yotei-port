@@ -17773,6 +17773,109 @@ public:
     std::printf("[host]    %-32s ok\n", name);
   }
 
+  // KYTY_KEEP_TARGETS: the collector leaves what only the card holds until the card is full, and an image
+  // that another use of its address replaces keeps its native one, which starts again as a new one.
+  void CheckKeptTargets(RenderContext &context, uint8_t *memory, uint64_t base) {
+    constexpr const char *name = "KeptTargets";
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    const auto usual_mode = g_keep_targets;
+    cache.UnmapMemory(base, 0x200000);
+    const auto describe = [&](uint64_t offset, uint32_t side, vk::Format format,
+                              Prospero::BufferFormat guest, uint32_t bytes) {
+      auto desc = MakeLinearDesc(base + offset, uint64_t{side} * side * bytes, format, guest,
+                                 Prospero::ImageType::kColor2D, {side, side, 1}, 1, bytes, 1);
+      desc.info.UpdateSize();
+      return desc;
+    };
+    const auto find = [&](TextureCache::ImageDesc desc) {
+      const auto id = cache.FindImage(desc);
+      (void)cache.FindTexture(id, desc);
+      return id;
+    };
+    const auto draw = [&](ImageId id) {
+      vk::ClearValue clear{};
+      clear.color = vk::ClearColorValue{std::array{1.0f, 1.0f, 1.0f, 1.0f}};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+                                         {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+      cache.MarkGpuWritten(id);
+    };
+    const auto target = describe(0x100000, 64, vk::Format::eR8G8B8A8Unorm,
+                                 Prospero::BufferFormat::k8_8_8_8UNorm, 4);
+    const auto collect = [&](ImageId id, bool full_card) {
+      TextureCacheTestAccess::ConfigureGarbageCollection(cache, std::array{id}, 1000, 0);
+      TextureCacheTestAccess::SetCardFull(cache, full_card, 80);
+      cache.RunGarbageCollector();
+      TextureCacheTestAccess::SetCardFull(cache, false, 80);
+      return TextureCacheTestAccess::Contains(cache, id);
+    };
+
+    std::memset(memory + 0x100000, 0x33, 0x4000);
+    g_keep_targets = 0;
+    auto id = find(target);
+    draw(id);
+    Require(name, "collected", !collect(id, false), "an idle target stayed with the switch off");
+    scheduler.Finish();
+
+    g_keep_targets = 2;
+    std::memset(memory + 0x100000, 0x33, 0x4000);
+    id = find(target);
+    draw(id);
+    Require(name, "kept", collect(id, false), "the collector took what only the card holds");
+    Require(name, "full card", !collect(id, true), "a full card kept the target");
+    scheduler.Finish();
+    uint32_t published = 0;
+    Require(name, "published",
+            LibKernel::Memory::TryReadBacking(base + 0x100000, &published, sizeof(published)) &&
+                published == 0xffffffffu,
+            "a target that left a full card lost what was drawn");
+    id = find(target);
+    draw(id);
+    cache.UnmapMemory(base + 0x100000, 0x4000);
+    Require(name, "destroyed", !TextureCacheTestAccess::Contains(cache, id),
+            "unmapping left the target");
+
+    // Two uses of one address in turn, each drawn to, and the guest memory written in between.
+    const auto big = describe(0, 64, vk::Format::eR8G8B8A8Unorm,
+                              Prospero::BufferFormat::k8_8_8_8UNorm, 4);
+    const auto small_target = describe(0, 32, vk::Format::eR16G16B16A16Sfloat,
+                                Prospero::BufferFormat::k16_16_16_16Float, 8);
+    for (const int mode : {0, 1, 2}) {
+      g_keep_targets = mode;
+      cache.UnmapMemory(base, 0x4000);
+      std::memset(memory, 0x33, 0x4000);
+      const auto first = find(big);
+      const auto big_native = cache.GetImage(first).backing.image;
+      draw(first);
+      TextureCacheTestAccess::SkipFrames(cache, 17);
+      const auto second = find(small_target);
+      Require(name, "replaced", !TextureCacheTestAccess::Contains(cache, first),
+              "the other use of the address did not replace the idle target");
+      const auto small_native = cache.GetImage(second).backing.image;
+      draw(second);
+      std::memset(memory, 0x5a, 0x4000);
+      TextureCacheTestAccess::SkipFrames(cache, 17);
+      const auto third = find(big);
+      Require(name, "stale alias", ReadCachedTexel(name, context, third).front() == 0x5a5a5a5au,
+              "an image kept its own old contents though the other use wrote there in between");
+      Require(name, "first native kept",
+              mode == 0 || cache.GetImage(third).backing.image == big_native,
+              "the replaced target did not come back with its native image");
+      draw(third);
+      std::memset(memory, 0x33, 0x4000);
+      TextureCacheTestAccess::SkipFrames(cache, 17);
+      const auto fourth = find(small_target);
+      Require(name, "stale other alias",
+              ReadCachedTexel(name, context, fourth).front() == 0x33333333u &&
+                  (mode == 0 || cache.GetImage(fourth).backing.image == small_native),
+              "the second use did not come back as a new image of its native one");
+      scheduler.Finish();
+    }
+    g_keep_targets = usual_mode;
+    cache.UnmapMemory(base, 0x200000);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // Render targets share blocks, where a new one does not show what was there before.
   void CheckSharedTargets(RenderContext &context, uint8_t *memory, uint64_t base) {
     constexpr const char *name = "SharedTargets";
@@ -18580,6 +18683,7 @@ public:
     CheckScratchShrink(context);
     CheckKeptLargeImages(context, memory, base);
     CheckSharedTargets(context, memory, base);
+    CheckKeptTargets(context, memory, base);
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);
@@ -62188,6 +62292,205 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+void CheckShaderManifest(VulkanHarness &vulkan) {
+  constexpr const char *name = "ShaderManifest";
+  constexpr uintptr_t base = 0x0000000206000000ull;
+  constexpr uint64_t allocation_size = 0x10000;
+  constexpr u32 value = 0x2a;
+  std::vector<u32> compute;
+  AppendVMovU32(&compute, 1, value);
+  compute.insert(compute.end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 0, 0)});
+  AppendEnd(&compute);
+  std::vector<u32> vertex;
+  AppendVMovU32(&vertex, 0, 0);
+  AppendVMovLiteral(&vertex, 1, 0x3f800000u);
+  vertex.insert(vertex.end(), {EncodeExp0(0x0c, 0xf), EncodeExp1(0, 0, 0, 1)});
+  AppendEnd(&vertex);
+  std::vector<u32> pixel;
+  AppendVMovLiteral(&pixel, 0, 0x3f800000u);
+  pixel.insert(pixel.end(), {EncodeExp0(0x00, 0xf), EncodeExp1(0, 0, 0, 0)});
+  AppendEnd(&pixel);
+  static ShaderUserData vertex_user_data{};
+  const auto map = [](const std::vector<u32> &code, Prospero::ShaderBinaryType type,
+                      ShaderUserData *user_data = nullptr) {
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = type,
+                       .user_data = user_data,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  };
+  map(compute, Prospero::ShaderBinaryType::kCs);
+  map(vertex, Prospero::ShaderBinaryType::kGs, &vertex_user_data);
+  map(pixel, Prospero::ShaderBinaryType::kPs);
+  int64_t direct_offset = -1;
+  void *mapped = reinterpret_cast<void *>(base);
+  Require(name, "output memory",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, 0x10000, 0,
+              &direct_offset) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                       direct_offset, 0x10000) == 0,
+          "output allocation or mapping failed");
+
+  const auto temp_dir = std::filesystem::temp_directory_path() /
+                        fmt::format("kyty_shader_manifest_{}",
+                                    std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto store = temp_dir / "TEST00000.shaders";
+  const auto list = temp_dir / "TEST00000.v1.shaderlist";
+  const auto manifest = temp_dir / "TEST00000.v1.shadermanifest";
+  const auto game_root = temp_dir / "game";
+  const auto pack_path = game_root / "cache_ps5" / "all_shaders.xpps";
+
+  struct Session {
+    std::array<size_t, 2> prewarmed{}, pipelines{};
+    std::array<uint32_t, static_cast<size_t>(ShaderType::TessellationEvaluation) + 1> compiled{};
+    u32 output = 0;
+    bool operator==(const Session &) const = default;
+  };
+  const auto run = [&](const std::filesystem::path &run_store,
+                       const std::filesystem::path &run_list = {},
+                       std::array<uint32_t, 4> *loaded_out = nullptr) {
+    std::memset(mapped, 0, allocation_size);
+    RenderContext context(vulkan.RuntimeContext(), run_store, true, run_list);
+    auto &pipelines = context.GetPipelineCache();
+    if (loaded_out != nullptr) {
+      *loaded_out = PipelineCacheTestAccess::LoadedModules(pipelines);
+    }
+    Session session{.prewarmed = PipelineCacheTestAccess::Pipelines(pipelines)};
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &registers = processor.GetCtx();
+      auto &shaders = processor.GetShCtx();
+      registers.SetRenderTargetMask(0xf);
+      registers.SetShaderMask(0xf);
+      registers.SetTargetOutputMode(0, 4);
+      registers.SetViewportTransformControl(0x300);
+      processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(vertex.data()));
+      shaders.SetPsShaderBase(reinterpret_cast<uint64_t>(pixel.data()));
+      shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(compute.data()),
+                           .num_thread_x = 1,
+                           .num_thread_y = 1,
+                           .num_thread_z = 1,
+                           .wave_size = 64,
+                           .user_sgpr = 4});
+      const ShaderBufferResource output{
+          {static_cast<u32>(base), static_cast<u32>(base >> 32u), 4,
+           DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)}};
+      for (u32 i = 0; i < 4; i++) shaders.SetCsUserSgpr(i, output.fields[i]);
+      context.MapMemory(base, allocation_size);
+      processor.DispatchDirect(1, 1, 1, 0x41u);
+      auto &scheduler = context.GetCommandScheduler();
+      DrawRenderState state{.topology = vk::PrimitiveTopology::eTriangleList};
+      pipelines.GetGraphicsPrograms(scheduler.Current(), state);
+      (void)pipelines.GetGraphicsPipeline(scheduler.Current(), state, {});
+      context.GetBufferCache().ReadMemory(base, sizeof(u32));
+      (void)LibKernel::Memory::TryReadBacking(base, &session.output, sizeof(u32));
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    session.compiled = PipelineCacheTestAccess::Compiled(pipelines);
+    session.pipelines = PipelineCacheTestAccess::Pipelines(pipelines);
+    return session;
+  };
+
+  const auto cold = run(store, list);
+  Require(name, "cold start",
+          cold.output == value && cold.pipelines == std::array<size_t, 2>{1, 1} &&
+              std::filesystem::exists(list),
+          "cold run did not produce shaderlist and pipelines");
+
+  // Build fake uncompressed all_shaders.xpps containing all three shaders with padding.
+  std::filesystem::create_directories(pack_path.parent_path());
+  std::vector<uint8_t> pack_bytes;
+  const auto append_pad = [&](size_t count, uint8_t fill) {
+    pack_bytes.insert(pack_bytes.end(), count, fill);
+  };
+  const auto append_code = [&](const std::vector<u32> &words) {
+    const size_t offset = pack_bytes.size();
+    const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+    pack_bytes.insert(pack_bytes.end(), raw, raw + words.size() * sizeof(u32));
+    return offset;
+  };
+  append_pad(16, 0xaa);
+  const size_t compute_off = append_code(compute);
+  append_pad(20, 0xbb);
+  (void)append_code(vertex);
+  append_pad(24, 0xcc);
+  (void)append_code(pixel);
+  append_pad(16, 0xdd);
+  {
+    std::ofstream out(pack_path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(pack_bytes.data()), std::ssize(pack_bytes));
+  }
+
+  const auto stats = ExportShaderManifest(list, game_root, {}, manifest);
+  Require(name, "export manifest",
+          stats.ok && stats.modules_total == 3 && stats.modules_matched == 3 &&
+              stats.modules_unmatched == 0 && stats.pipelines_exported >= 1,
+          "manifest export did not match all 3 modules and pipeline");
+
+  // Verify raw shader bytecode does not appear in the exported manifest.
+  {
+    const auto manifest_size = std::filesystem::file_size(manifest);
+    std::vector<uint8_t> manifest_bytes(static_cast<size_t>(manifest_size));
+    std::ifstream in(manifest, std::ios::binary);
+    in.read(reinterpret_cast<char *>(manifest_bytes.data()), std::ssize(manifest_bytes));
+    const auto contains_code = [&](const std::vector<u32> &words) {
+      const auto *raw = reinterpret_cast<const uint8_t *>(words.data());
+      return !std::ranges::search(manifest_bytes, std::span(raw, words.size() * sizeof(u32)))
+                  .empty();
+    };
+    Require(name, "no raw bytecode",
+            !contains_code(compute) && !contains_code(vertex) && !contains_code(pixel),
+            "exported manifest contained raw shader bytecode");
+  }
+
+  // Delete store and shaderlist; warm up solely from manifest + game pack file.
+  std::filesystem::remove(store);
+  std::filesystem::remove(list);
+  Loader::SystemContentSetGameDirs(game_root, {});
+  std::array<uint32_t, 4> loaded{};
+  const auto from_manifest = run(store, list, &loaded);
+  auto warm = cold;
+  warm.prewarmed = cold.pipelines;
+  warm.compiled = {};
+  Require(name, "warmup from manifest",
+          loaded == std::array<uint32_t, 4>{0, 0, 3, 0} && from_manifest == warm,
+          "manifest warmup did not prebuild all 3 modules and 2 pipelines");
+  Require(name, "warm run after manifest", run(store) == warm,
+          "subsequent run after manifest warmup did not hit cached pipelines");
+
+  // Corrupt one byte inside the compute shader bytecode and verify warmup skips cleanly.
+  std::filesystem::remove(store);
+  std::filesystem::remove(list);
+  pack_bytes[compute_off] ^= 0xffu;
+  {
+    std::ofstream out(pack_path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(pack_bytes.data()), std::ssize(pack_bytes));
+  }
+  {
+    RenderContext context(vulkan.RuntimeContext(), store, true, list);
+    auto &pipelines = context.GetPipelineCache();
+    const auto corrupt_loaded = PipelineCacheTestAccess::LoadedModules(pipelines);
+    Require(name, "corrupt pack skips cleanly",
+            corrupt_loaded == std::array<uint32_t, 4>{0, 0, 2, 0},
+            "corrupted shader hash was not skipped cleanly");
+  }
+
+  Loader::SystemContentSetGameDirs({}, {});
+  std::filesystem::remove_all(temp_dir);
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+          "output memory release failed");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // A start of the emulator in the current folder, a copy of a game's with _PipelineCache/<title>.bin and
 // .shaders: builds the pipelines of the store. The line "Shader cache: loaded" has the time, which a
 // second start has to cut to seconds. As with --native-rt and --shader-list on request, then of
@@ -69489,6 +69792,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
     VulkanHarness vulkan;
     CheckShaderStore(vulkan);
+    CheckShaderManifest(vulkan);
     CheckOtherPlans(vulkan);
     CheckGraphicsPushDataModules(vulkan);
     CheckSharedGraphicsModules(vulkan);
@@ -70844,6 +71148,19 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--shader-manifest-only") == 0) {
+    VulkanHarness vulkan;
+    CheckShaderManifest(vulkan);
+    return 0;
+  }
+  if ((argc == 5 || argc == 6) && std::strcmp(argv[1], "--export-shader-manifest") == 0) {
+    const auto stats = ExportShaderManifest(argv[2], argv[3], argc == 6 ? argv[5] : "", argv[4]);
+    std::printf(
+        "ExportShaderManifest: ok=%d modules=%u/%u unmatched=%u pipelines=%u layouts=%u\n",
+        stats.ok ? 1 : 0, stats.modules_matched, stats.modules_total, stats.modules_unmatched,
+        stats.pipelines_exported, stats.layouts_exported);
+    return stats.ok ? 0 : 1;
+  }
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   if (argc == 2 && std::strcmp(argv[1], "--reverse-rt-death") == 0) {
     RunReverseRenderTargetDeathCase();
@@ -71065,6 +71382,7 @@ int main(int argc, char **argv) {
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
+  CheckShaderManifest(vulkan);
   CheckOtherPlans(vulkan);
   CheckShaderGaps();
   vulkan.CheckOrderedDispatch();

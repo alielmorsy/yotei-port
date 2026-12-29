@@ -1772,7 +1772,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
                                          const DrawIndexBufferSource& index_source) {
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
+	bool       probed_alone             = false; // KYTY_PASS_PROBE: a full-screen draw.
+	if (PassProbe::s_active) [[unlikely]] {
+		probed_alone = !draw.indexed && draw.index_count <= 6 && draw.instance_count == 1 &&
+		               emit.indirect.address == 0 && emit.instance_count_address == 0;
+		m_pass_probe.BeginDraw(
+		    fmt::format("draw vs={:016x} ps={:016x}",
+		                state.vertex_info[0].stage.module->info.shader_hash,
+		                state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0),
+		    m_targets, probed_alone);
+	}
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
+		if (PassProbe::s_active) [[unlikely]] {
+			m_pass_probe.EndDraw(m_targets, {}, true);
+		}
 		return;
 	}
 	const auto  vertex_stages = state.VertexStages();
@@ -1926,6 +1939,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		task_params  = stream.BufferDeviceAddress() + stream.Copy(&params, sizeof(params), 8);
 	}
 
+	if (probed_alone) [[unlikely]] {
+		m_pass_probe.Inputs(stages);
+	}
+
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
@@ -2018,6 +2035,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		// The pass, its clears, barriers and all state are recorded, and the next draw binds its own
 		// pipeline.
 		if (LeavesOut(buffer, draw, state, emit, pipeline, static_cast<bool>(shader_write_stages))) {
+			if (PassProbe::s_active) [[unlikely]] {
+				m_pass_probe.Note("draw left out: its pipeline is not ready");
+			}
 			return;
 		}
 	}
@@ -2065,6 +2085,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	if (state.ps_active) {
 		NoteFrameGenerationPass(state.ps_input_info.stage);
+	}
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.EndDraw(m_targets, stages, probed_alone);
 	}
 }
 
@@ -2309,8 +2332,15 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 		return true;
 	}
 
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.BeforeDraw(buffer.GetRegisters());
+	}
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
+		if (PassProbe::s_active) [[unlikely]] {
+			m_pass_probe.Begin("draw");
+			m_pass_probe.Note("not run: taken as a clear, resolve or copy, whose result is not examined");
+		}
 		ResetBindings();
 		return true;
 	}
@@ -2453,8 +2483,15 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 		return false;
 	}
 
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.BeforeDraw(buffer.GetRegisters());
+	}
 	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
 	    ResolveColorTargets(buffer)) {
+		if (PassProbe::s_active) [[unlikely]] {
+			m_pass_probe.Begin("draw");
+			m_pass_probe.Note("not run: taken as a clear, resolve or copy, whose result is not examined");
+		}
 		ResetBindings();
 		return true;
 	}

@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Keeps the card busy for KYTY_BURN_ON=card: see cardBurn.h. The result is stored so the loop stays.
+layout(local_size_x = 64) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Sink {
+	uint value[];
+};
+// Parameters in cardBurn.cpp.
+layout(push_constant) uniform Push {
+	Sink sink;
+	uint iterations;
+	uint seed;
+};
+
+void main() {
+	uint x = seed ^ gl_GlobalInvocationID.x;
+	for (uint i = 0; i < iterations; ++i) {
+		x = x * 1664525u + 1013904223u;
+		x ^= x >> 13;
+	}
+	sink.value[gl_GlobalInvocationID.x] = x;
+}

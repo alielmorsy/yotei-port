@@ -21,10 +21,12 @@ class Image;
 struct GraphicContext;
 struct VulkanImage;
 
-// Ghost of Yotei 1.512, SDR. The first pixel shader writes the picture after tone mapping and grading, into
+// Ghost of Yotei, SDR. The first pixel shader writes the picture after tone mapping and grading, into
 // which the game then draws its UI. The second one encodes that for the screen and adds noise.
 inline constexpr uint64_t HUDLESS_TONE_MAPPING = 0x684af9a47bb31a76;
-inline constexpr uint64_t HUDLESS_LAST_PASS    = 0x2932e66999cd9b1a;
+inline constexpr uint64_t HUDLESS_LAST_PASS    = 0x2932e66999cd9b1a; // Also of 02.002.000.
+// 02.002.000: samples as the first one of 1.512 does and is drawn last before the UI.
+inline constexpr uint64_t HUDLESS_TONE_MAPPING_2_002 = 0xc46b6184d28d2092;
 
 // The finished picture of a frame without the game's UI. Frame generation interpolates it instead of the
 // one with the UI and takes what differs between the two from the finished one, where it stands still.

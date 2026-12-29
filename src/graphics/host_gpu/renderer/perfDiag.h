@@ -191,6 +191,8 @@ struct Stats {
 	Counter                           async_dispatches {0};
 	Counter                           async_signals {0}; // Held back until the work is done.
 	Counter                           async_signal_ns {0};
+	Counter                           async_barrier_waits {0}; // For an own held label, without a stop.
+	Counter                           async_idle_releases {0}; // Labels stored as nothing else could run.
 	std::array<Counter, kPathCount>   readback_paths {};
 	std::array<Counter, kReasonCount> wait_count {};
 	std::array<Counter, kReasonCount> wait_ns {};
@@ -921,8 +923,8 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             static_cast<unsigned long long>(s.skin_wrong.load()));
 		if (std::ranges::any_of(s.cpu_only_checks, [](const auto& count) { return count != 0; })) {
 			std::fprintf(out,
-			             "  EMITTER_LOADS so far, different of compared: 0x11ddb62 %llu of %llu | "
-			             "0x11ddf07 %llu of %llu | 0x11f00b1 %llu of %llu\n",
+			             "  EMITTER_LOADS so far, different of compared: size %llu of %llu | "
+			             "size again %llu of %llu | first slot %llu of %llu\n",
 			             static_cast<unsigned long long>(s.cpu_only_wrong[0].load()),
 			             static_cast<unsigned long long>(s.cpu_only_checks[0].load()),
 			             static_cast<unsigned long long>(s.cpu_only_wrong[1].load()),

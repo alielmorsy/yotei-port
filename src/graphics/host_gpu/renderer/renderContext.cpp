@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "libs/errno.h"
@@ -127,6 +128,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (WaitWriteBacks(fault_vaddr, fault_size, access == PageFaultAccess::Write)) {
 		return true;
 	}
+	if (WaitLog::g_touch) [[unlikely]] {
+		// Only the faulting byte is known.
+		WaitLog::Touch(access == PageFaultAccess::Write, fault_vaddr, nullptr).Done(fault_size);
+	}
 	if (access == PageFaultAccess::Write) {
 		m_buffer_cache.HandleWriteFault(fault_vaddr);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
@@ -160,6 +165,10 @@ bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept 
 	if (!StoresInPlace() || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
 	    !IsMapped(fault_vaddr, 1)) {
 		return false;
+	}
+	// KYTY_WAIT_LOG_TOUCH: such pages stay closed, so that each store is seen.
+	if (WaitLog::g_touch && !GuestGpu::IsGpuThread() && WaitLog::Watches(fault_vaddr, 1)) [[unlikely]] {
+		return FindsRepeatedFaults() || m_buffer_cache.IsRegionGpuModified(fault_vaddr, 1);
 	}
 	if (!m_buffer_cache.IsRegionGpuModified(fault_vaddr, 1)) {
 		thread_local RepeatedFaults::Thread faults;
@@ -222,7 +231,8 @@ LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
 	last_vaddr          = vaddr;
 	last_time           = now;
 	auto& stats         = PerfDiag::GetStats();
-	if (written || repeated) {
+	if (written || repeated ||
+	    (WaitLog::g_touch && FindsRepeatedFaults() && WaitLog::Watches(vaddr, last - vaddr))) {
 		if (!StoresInPlace()) {
 			return None;
 		}
@@ -234,6 +244,9 @@ LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
 		return None;
 	}
 	stats.loops_opened.fetch_add(1, std::memory_order_relaxed);
+	if (WaitLog::g_touch) [[unlikely]] {
+		WaitLog::Touch(true, vaddr, nullptr).Done(last - vaddr); // Its stores then go unseen.
+	}
 	m_buffer_cache.HandleWriteFault(vaddr, last - vaddr);
 	m_texture_cache.InvalidateMemory(vaddr, last - vaddr);
 	m_image_heap.InvalidateMemory(vaddr, last - vaddr);
@@ -250,6 +263,14 @@ bool RenderContext::FindsRepeatedFaults() noexcept {
 
 bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	using enum MemoryTracker::StorePastResult;
+	if (WaitLog::g_touch && !WaitLog::t_touching[1]) [[unlikely]] {
+		const WaitLog::Touch touch(true, vaddr, data);
+		const bool           done = StoreInPlace(vaddr, data, size);
+		if (done) {
+			touch.Done(size);
+		}
+		return done;
+	}
 	// Not on a page with GPU-written bytes: see CanStoreInPlace.
 	if (FindsRepeatedFaults() && !m_buffer_cache.IsRegionGpuModified(vaddr, size) &&
 	    m_texture_cache.WriteBackTick(vaddr, size) == 0 && IsMapped(vaddr, size)) {
@@ -301,6 +322,19 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 	    lands(vaddr, size)) [[unlikely]] {
 		stats.fast_writes_fallback.fetch_add(1, std::memory_order_relaxed);
 		return 0;
+	}
+	if (WaitLog::g_touch && !WaitLog::t_touching[1]) [[unlikely]] {
+		const uint32_t       fill = fill_byte * 0x01010101u;
+		const WaitLog::Touch touch(true, vaddr, is_fill ? &fill : data);
+		const auto           done = TryDirectGuestWrite(vaddr, data, fill_byte, is_fill, size, source);
+		touch.Done(done);
+		// The source is read here too. Closed to loads, it faults and is logged there.
+		const auto from = reinterpret_cast<uint64_t>(data);
+		if (done != 0 && !is_fill &&
+		    LibKernel::Memory::PageWatchState(from, size) != LibKernel::Memory::WatchKind::Access) {
+			WaitLog::Touch(false, from, nullptr).Done(done);
+		}
+		return done;
 	}
 	const auto*             src_bytes     = static_cast<const uint8_t*>(data);
 	const auto              end           = vaddr + size;
@@ -403,6 +437,7 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 				} else if (++slot.count >= OpenThreshold) {
 					slot.count = 0u;
 					if (m_buffer_cache.HasTrackerRegion(page) &&
+					    !(WaitLog::g_touch && WaitLog::Watches(page, 1)) &&
 					    m_buffer_cache.TryOpenPageForWrites(page)) {
 						m_texture_cache.InvalidateMemory(cur, run_size);
 						m_image_heap.InvalidateMemory(cur, run_size);
@@ -551,7 +586,8 @@ bool RenderContext::CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
 	                        .count();
 	auto& site = g_load_sites[(pc ^ (pc >> 8u)) % g_load_sites.size()];
 	if (site.pc.load(std::memory_order_relaxed) == pc &&
-	    now_ns < site.until_ns.load(std::memory_order_relaxed)) {
+	    now_ns < site.until_ns.load(std::memory_order_relaxed) &&
+	    !(WaitLog::g_touch && WaitLog::Watches(fault_vaddr, 1))) {
 		return false;
 	}
 	PerfDiag::GetStats().host_load_faults.fetch_add(1, std::memory_order_relaxed);
@@ -563,6 +599,14 @@ bool RenderContext::CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept {
 constexpr uint64_t MaxLoadInPlace = 256;
 
 bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	if (WaitLog::g_touch && !WaitLog::t_touching[0]) [[unlikely]] {
+		const WaitLog::Touch touch(false, vaddr, nullptr);
+		const bool           done = LoadInPlace(vaddr, data, size);
+		if (done) {
+			touch.Done(size);
+		}
+		return done;
+	}
 	const int mode = LoadInPlaceMode();
 	if (mode == 0 || size == 0 || size > MaxLoadInPlace || !m_buffer_cache.LoadInPlace(vaddr, data, size)) {
 		return false;
@@ -632,12 +676,28 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store) {
 	}
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
 	PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::WriteBackWait);
+	std::optional<WaitLog::Wait> log;
+	if (WaitLog::g_enabled && !GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation())
+	    [[unlikely]] {
+		log.emplace();
+		log->start   = std::chrono::steady_clock::now();
+		log->source  = store ? "writeback_store" : "writeback_load";
+		log->address = vaddr;
+		log->size    = size;
+	}
 	if (GuestGpu::IsGpuThread()) {
 		m_command_scheduler.WaitFinished(tick);
 	} else if (tick == m_command_scheduler.CurrentTick()) {
 		GetGpu().SendCommandSync([this, tick] { m_command_scheduler.WaitFinished(tick); });
 	}
+	const auto submitted =
+	    log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
 	m_command_scheduler.WaitPriorityOperations(tick);
+	if (log) [[unlikely]] {
+		log->request_ns = WaitLog::NsBetween(log->start, submitted);
+		log->card_ns    = WaitLog::NsBetween(submitted, std::chrono::steady_clock::now());
+		WaitLog::Log(*log);
+	}
 	return true;
 }
 

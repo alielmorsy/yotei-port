@@ -119,6 +119,9 @@ void RenderExecutor::ProcessPssr(CommandBuffer& buffer, const Pssr::Request& req
 	        output_descriptor.BaseLevel() != 0 || output_descriptor.LastLevel() != 0 ||
 	        output_descriptor.MaxMip() != 0 || output_descriptor.BaseArray5() != 0 ||
 	        output_descriptor.Depth() != 0 || request.width == 0 || request.height == 0);
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Begin("pssr");
+	}
 	(void)RecordUpscale(buffer, request, true);
 }
 
@@ -232,6 +235,15 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 		return false;
 	}
 
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Note("the upscaler takes what follows");
+		m_pass_probe.Examine(input.image_id, source_view, false);
+		for (const auto& binding: dlss_bindings) {
+			if (binding) {
+				m_pass_probe.Examine(binding->image_id, binding->desc.view_info, false);
+			}
+		}
+	}
 	buffer.EndRendering();
 	const auto command = buffer.Handle();
 	const auto range   = [](const ImageViewInfo& view) {
@@ -309,6 +321,9 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 			}
 		}
 		if (readable && Upscale(command, request, inputs)) {
+			if (PassProbe::s_active) [[unlikely]] {
+				m_pass_probe.Examine(output.image_id, destination_view, true);
+			}
 			ResetBindings();
 			return true;
 		}
@@ -364,6 +379,9 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 	command.dispatch((parameters.output_size[0] + 7) / 8,
 	                 (parameters.output_size[1] + 7) / 8, 1);
 	ShaderAccessBarrier(command, vk::PipelineStageFlagBits::eComputeShader);
+	if (PassProbe::s_active) [[unlikely]] {
+		m_pass_probe.Examine(output.image_id, destination_view, true);
+	}
 	ResetBindings();
 	return true;
 }
@@ -451,7 +469,8 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 
 void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
 	const auto hash = pixel.module->info.shader_hash;
-	if (hash != HUDLESS_TONE_MAPPING && hash != HUDLESS_LAST_PASS) [[likely]] {
+	if (hash != HUDLESS_TONE_MAPPING && hash != HUDLESS_TONE_MAPPING_2_002 &&
+	    hash != HUDLESS_LAST_PASS) [[likely]] {
 		return;
 	}
 	auto* generator = GetFrameGenerator();

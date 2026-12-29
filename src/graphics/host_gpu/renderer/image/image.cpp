@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "kernel/memory.h"
 
@@ -160,6 +161,15 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
+	}
+
+	if (PassProbe::s_active) [[unlikely]] {
+		constexpr auto writes =
+		    vk::AccessFlagBits2::eTransferWrite | vk::AccessFlagBits2::eShaderWrite |
+		    vk::AccessFlagBits2::eMemoryWrite | vk::AccessFlagBits2::eColorAttachmentWrite;
+		if (destination_access & writes) {
+			PassProbe::NoteWrite(serial);
+		}
 	}
 
 	const bool partial =

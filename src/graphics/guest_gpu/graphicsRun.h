@@ -95,6 +95,10 @@ private:
 	// graphics queue goes on beside those.
 	bool              ReleaseHeldLabels();
 	bool              ReleaseStoppedStore(uint64_t address, uint64_t size); // Under m_queue_mutex.
+	// GPU thread, with nothing to run, under m_queue_mutex, which it leaves for a while. For
+	// KYTY_ASYNC_ORDER_LABELS=2: stores all held labels, unless a list of the queue that made them is left,
+	// which the guest may reuse once it has its label.
+	bool              ReleaseIdleLabels();
 	void              WatchQueues() { // Under m_queue_mutex.
 		m_watch_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
 	}

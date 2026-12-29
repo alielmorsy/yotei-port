@@ -125,6 +125,8 @@ public:
 		m_cpu_dirty          = next.metadata.compression == VideoOutCompression::Uncompressed;
 		m_maybe_cpu_dirty    = false;
 		m_gpu_modified       = false;
+		gpu_written          = false;
+		alias_parked         = false;
 		drawn                = {};
 		cleared              = {};
 		depth_only           = {};
@@ -143,7 +145,7 @@ public:
 	[[nodiscard]] bool WasFilled() const noexcept { return m_filled; }
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	void               MarkGpuModified() noexcept { m_gpu_modified = gpu_written = true; }
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
@@ -248,6 +250,8 @@ public:
 	bool             missed_write       = false;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
+	bool             gpu_written  = false; // The GPU wrote to it at some time, unlike IsGpuModified.
+	bool             alias_parked = false; // Retired for the next turn of its use, see KYTY_KEEP_TARGETS.
 	// A BC image and raw images of its blocks are cached over the same guest memory. A write to one
 	// makes the others upload again, and an upload first publishes what the others wrote.
 	bool block_alias = false;

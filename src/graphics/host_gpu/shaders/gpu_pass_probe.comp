@@ -1,0 +1,72 @@
+#version 450 core
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Counts and sums up one level of an image for KYTY_PASS_PROBE, see passProbe.cpp. The bits are tested, as a
+// compiler may assume that there is no NaN.
+layout(local_size_x = 8, local_size_y = 8) in;
+#ifdef VOLUME
+layout(binding = 0) uniform texture3D source;
+#else
+layout(binding = 0) uniform texture2DArray source;
+#endif
+// Record in passProbe.cpp, all zero before.
+layout(std430, binding = 1) buffer Record {
+	uint nans; // Texels with one in any channel.
+	uint infs;
+	uint finite[4]; // By channel, as all that follows.
+	uint low[4];    // The key of the smallest value, inverted.
+	uint high[4];
+	uint sums[64][4]; // Floats, in parts so that few groups wait for each other.
+} record;
+
+const uint INFINITY = 0x7f800000u;
+const uint SIGN = 0x80000000u;
+
+shared uvec4 texels[64];
+
+void main() {
+	uvec3 extent = uvec3(textureSize(source, 0));
+	if (all(lessThan(gl_GlobalInvocationID, extent))) {
+		texels[gl_LocalInvocationIndex] = floatBitsToUint(texelFetch(source, ivec3(gl_GlobalInvocationID), 0));
+	}
+	barrier();
+	if (gl_LocalInvocationIndex != 0) {
+		return;
+	}
+	uint nans = 0, infs = 0;
+	uvec4 count = uvec4(0), low = uvec4(~0u), high = uvec4(0);
+	vec4 sum = vec4(0.0);
+	for (uint i = 0; i < 64; ++i) {
+		if (any(greaterThanEqual(gl_GlobalInvocationID + uvec3(i % 8, i / 8, 0), extent))) {
+			continue;
+		}
+		uvec4 bits = texels[i];
+		uvec4 size = bits & ~SIGN;
+		bvec4 finite = lessThan(size, uvec4(INFINITY));
+		nans += any(greaterThan(size, uvec4(INFINITY))) ? 1 : 0;
+		infs += any(equal(size, uvec4(INFINITY))) ? 1 : 0;
+		// Unsigned numbers in the order of the floats.
+		uvec4 key = mix(bits | SIGN, ~bits, notEqual(bits & SIGN, uvec4(0)));
+		low = min(low, mix(uvec4(~0u), key, finite));
+		high = max(high, mix(uvec4(0), key, finite));
+		count += uvec4(finite);
+		sum += uintBitsToFloat(mix(uvec4(0), bits, finite));
+	}
+	atomicAdd(record.nans, nans);
+	atomicAdd(record.infs, infs);
+	uint part = (gl_WorkGroupID.x + gl_WorkGroupID.y * 7 + gl_WorkGroupID.z * 13) % 64;
+	for (uint i = 0; i < 4; ++i) {
+		atomicAdd(record.finite[i], count[i]);
+		atomicMax(record.low[i], ~low[i]);
+		atomicMax(record.high[i], high[i]);
+		uint seen = 0;
+		for (;;) {
+			uint sums = floatBitsToUint(uintBitsToFloat(seen) + sum[i]);
+			uint now = atomicCompSwap(record.sums[part][i], seen, sums);
+			if (now == seen) {
+				break;
+			}
+			seen = now;
+		}
+	}
+}

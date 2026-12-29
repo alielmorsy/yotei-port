@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
@@ -465,6 +466,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	       unused_attachments, depth_bias_control] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
+	if (const char* in_place = std::getenv("KYTY_IN_PLACE");
+	    in_place != nullptr && in_place[0] != '\0') {
+		add(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+	}
 	const bool extended_dynamic_state = add(VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME);
 	if (!add(VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR>();
