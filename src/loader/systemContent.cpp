@@ -94,6 +94,8 @@ struct SystemContent {
 	Psf                   psf;
 	PlayGo                playgo;
 	std::filesystem::path icon_path;
+	std::filesystem::path app_dir;
+	std::filesystem::path update_dir;
 };
 
 Psf::~Psf() {
@@ -622,6 +624,8 @@ void SystemContentLoadParamSfo(const std::filesystem::path& file_name,
 	}
 
 	const auto app_root = app_dir.empty() ? file_name.parent_path().parent_path() : app_dir;
+	sc->app_dir         = app_root;
+	sc->update_dir      = update_dir;
 	const auto find     = [&](const char* name) {
 		return Common::File::PreferUpdate(update_dir, app_root, name);
 	};
@@ -702,6 +706,30 @@ bool SystemContentGetChunksNum(uint32_t* num) {
 	auto* sc = Common::Singleton<SystemContent>::Instance();
 
 	return sc->playgo.GetChunksNum(num);
+}
+
+void SystemContentSetGameDirs(const std::filesystem::path& app_dir,
+                              const std::filesystem::path& update_dir) {
+	auto* sc       = Common::Singleton<SystemContent>::Instance();
+	sc->app_dir    = app_dir;
+	sc->update_dir = update_dir;
+}
+
+std::filesystem::path SystemContentResolveGameFile(const std::filesystem::path& rel_path) {
+	if (rel_path.empty() || rel_path.is_absolute() || rel_path.has_root_name() ||
+	    rel_path.has_root_directory()) {
+		return {};
+	}
+	for (const auto& part: rel_path) {
+		if (part == "..") {
+			return {};
+		}
+	}
+	auto* sc = Common::Singleton<SystemContent>::Instance();
+	if (sc->app_dir.empty() && sc->update_dir.empty()) {
+		return {};
+	}
+	return Common::File::PreferUpdate(sc->update_dir, sc->app_dir, rel_path);
 }
 
 } // namespace Loader

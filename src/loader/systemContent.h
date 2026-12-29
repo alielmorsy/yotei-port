@@ -15,6 +15,9 @@ namespace Loader {
 void     SystemContentLoadParamSfo(const std::filesystem::path& file_name,
                                    const std::filesystem::path& app_dir    = {},
                                    const std::filesystem::path& update_dir = {});
+void     SystemContentSetGameDirs(const std::filesystem::path& app_dir,
+                                  const std::filesystem::path& update_dir);
+std::filesystem::path SystemContentResolveGameFile(const std::filesystem::path& rel_path);
 bool     SystemContentIsTrinityMode();
 bool     SystemContentParamSfoGetInt(const char* name, int32_t* value);
 bool     SystemContentParamSfoGetString(const char* name, std::string* value);

@@ -181,6 +181,15 @@ struct ShaderBuild {
 };
 extern ShaderBuild g_shader_build;
 
+struct ShaderManifestExportStats {
+	uint32_t modules_total      = 0;
+	uint32_t modules_matched    = 0;
+	uint32_t modules_unmatched  = 0;
+	uint32_t pipelines_exported = 0;
+	uint32_t layouts_exported   = 0;
+	bool     ok                 = false;
+};
+
 // Stored plans have the numbers of opcodes, so they can be read as long as the first ones, as many as
 // there were, are the same. New ones at the end do no harm.
 struct StoredOpcodes {
@@ -966,6 +975,14 @@ private:
 	// Opens the shader list and rebuilds its modules that are not loaded. Returns the keys it added
 	// to the graphics pipelines.
 	std::vector<const GraphicsPipelineKey*> LoadShaderList(std::stop_token stop);
+	std::vector<const GraphicsPipelineKey*> LoadShaderManifest(
+	    const std::filesystem::path& manifest_path, std::stop_token stop);
+	friend ShaderManifestExportStats ExportShaderManifest(
+	    const std::filesystem::path& shader_list_path,
+	    const std::filesystem::path& game_root,
+	    const std::filesystem::path& update_root,
+	    const std::filesystem::path& out_manifest_path,
+	    std::span<const std::string> candidate_rel_paths);
 	void ListInputs(const ModuleInputs& inputs);
 	void ListPipeline(const GraphicsPipelineKey& key);
 	void ListLayout(uint64_t key, const ShaderTessellationInputInfo& layout);
@@ -1036,6 +1053,13 @@ std::filesystem::path ShaderStorePath();
 constexpr uint32_t kShaderListVersion = 1;
 // The shader list of the running title; empty unless --shader-list is on.
 std::filesystem::path ShaderListPath();
+
+ShaderManifestExportStats ExportShaderManifest(
+    const std::filesystem::path& shader_list_path,
+    const std::filesystem::path& game_root,
+    const std::filesystem::path& update_root,
+    const std::filesystem::path& out_manifest_path,
+    std::span<const std::string> candidate_rel_paths = {});
 // What GraphicContext::PrepareTextures keeps of the running title; empty without one.
 std::filesystem::path TextureLevelsPath();
 // Host capabilities that change the emitted SPIR-V.

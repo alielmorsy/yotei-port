@@ -11,6 +11,7 @@
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
+#include "loader/systemContent.h"
 #include "shaderCode.h"
 
 #include <algorithm>
@@ -23,6 +24,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -107,6 +109,66 @@ enum class Record : uint8_t {
 	Code,
 	Renewed, // Only in <store>.new, for one shader: records of the store kept and dropped, and added.
 	Ready,   // The same, how many of the Renewed can be used.
+};
+
+constexpr std::array<uint8_t, 8> kShaderManifestMagic = {'K', 'Y', 'T', 'Y', 'S', 'M', '0', '1'};
+constexpr uint32_t               kShaderManifestVersion = 1;
+constexpr size_t                 kShaderManifestHeaderSize =
+    kShaderManifestMagic.size() + sizeof(kShaderManifestVersion);
+
+enum class ManifestRecord : uint8_t {
+	ModuleRef          = 1,
+	GraphicsPipeline   = 2,
+	TessellationLayout = 3,
+};
+
+std::filesystem::path ShaderManifestPathFromList(const std::filesystem::path& list_path) {
+	if (list_path.empty()) {
+		return {};
+	}
+	const auto                 name    = list_path.filename().string();
+	constexpr std::string_view kSuffix = ".shaderlist";
+	if (!name.ends_with(kSuffix)) {
+		return {};
+	}
+	auto out_name = name.substr(0, name.size() - kSuffix.size());
+	out_name += ".shadermanifest";
+	return list_path.parent_path() / out_name;
+}
+
+bool IsSafeRelPath(std::string_view rel) {
+	if (rel.empty() || rel.front() == '/' || rel.front() == '\\' ||
+	    rel.find(':') != std::string_view::npos) {
+		return false;
+	}
+	const std::filesystem::path path(rel);
+	if (path.is_absolute() || path.has_root_name() || path.has_root_directory()) {
+		return false;
+	}
+	for (const auto& part: path) {
+		if (part == "..") {
+			return false;
+		}
+	}
+	return true;
+}
+
+template <class S, class Inputs> void IoInputsMeta(S& io, Inputs& inputs) {
+	IoAll(io, inputs.id, inputs.stage, inputs.hash, inputs.user_data_count, inputs.resource_counts,
+	      inputs.specialization, inputs.push_data);
+	switch (inputs.stage) {
+		case ShaderType::Pixel: IoAll(io, inputs.pixel); break;
+		case ShaderType::Compute: IoAll(io, inputs.compute); break;
+		default: IoAll(io, inputs.vertex); break;
+	}
+}
+
+struct ManifestSliceLoc {
+	std::string rel_path;
+	uint64_t    file_offset = 0;
+	uint32_t    byte_len    = 0;
+	uint64_t    hash        = 0;
+	bool        matched     = false;
 };
 
 // Precedes each record's zstd frame.
@@ -820,6 +882,12 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		RebuildStoreCaptureGuard guard(compact_store ? &capture : nullptr);
 		if (!m_shader_list_path.empty()) {
 			listed_pipelines = LoadShaderList(stop);
+		}
+		if (const auto manifest_path = ShaderManifestPathFromList(m_shader_list_path);
+		    !manifest_path.empty() && !stop.stop_requested()) {
+			auto manifest_pipelines = LoadShaderManifest(manifest_path, stop);
+			listed_pipelines.insert(listed_pipelines.end(), manifest_pipelines.begin(),
+			                        manifest_pipelines.end());
 		}
 		DropServedModules();
 		MergeListedModules(stop);
@@ -2254,6 +2322,521 @@ void PipelineCache::WriteUses(const std::filesystem::path& path) {
 	} else if (m_uses.file.Open(path, Common::File::Mode::ReadWrite)) {
 		m_uses.file.Seek(words.size() * sizeof(uint64_t));
 	}
+}
+
+std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderManifest(
+    const std::filesystem::path& manifest_path, std::stop_token stop) {
+	if (manifest_path.empty() || !Common::File::IsFileExisting(manifest_path)) {
+		return {};
+	}
+	const auto start = std::chrono::steady_clock::now();
+	const auto name  = Common::PathToString(manifest_path);
+	std::vector<uint8_t> bytes;
+	if (!ReadBytes(manifest_path, bytes)) {
+		Log::WriteToConsoleAndLog(fmt::format("Shader manifest: cannot read {}\n", name));
+		return {};
+	}
+	if (bytes.size() < kShaderManifestHeaderSize ||
+	    !std::ranges::equal(std::span(bytes).first(kShaderManifestMagic.size()),
+	                        kShaderManifestMagic)) {
+		Log::WriteToConsoleAndLog(fmt::format("Shader manifest: invalid header in {}\n", name));
+		return {};
+	}
+	uint32_t version = 0;
+	std::memcpy(&version, bytes.data() + kShaderManifestMagic.size(), sizeof(version));
+	if (version != kShaderManifestVersion) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader manifest: unsupported version {} in {}\n", version, name));
+		return {};
+	}
+
+	std::unordered_map<std::string, std::optional<std::vector<uint8_t>>> file_cache;
+	const auto load_game_file = [&](const std::string& rel_path) -> const std::vector<uint8_t>* {
+		if (const auto it = file_cache.find(rel_path); it != file_cache.end()) {
+			return it->second ? &*it->second : nullptr;
+		}
+		if (!IsSafeRelPath(rel_path)) {
+			file_cache.emplace(rel_path, std::nullopt);
+			return nullptr;
+		}
+		const auto resolved = Loader::SystemContentResolveGameFile(rel_path);
+		if (resolved.empty() || !Common::File::IsFileExisting(resolved)) {
+			file_cache.emplace(rel_path, std::nullopt);
+			return nullptr;
+		}
+		std::vector<uint8_t> data;
+		if (!ReadBytes(resolved, data) || data.empty()) {
+			file_cache.emplace(rel_path, std::nullopt);
+			return nullptr;
+		}
+		auto [inserted, _] = file_cache.emplace(rel_path, std::move(data));
+		return &*inserted->second;
+	};
+	const auto resolve_slice = [&](const std::string& rel_path, uint64_t offset, uint32_t byte_len,
+	                               uint64_t expected_hash, std::vector<uint32_t>& out) -> bool {
+		if (byte_len == 0 || (byte_len % sizeof(uint32_t)) != 0) {
+			return false;
+		}
+		const auto* file = load_game_file(rel_path);
+		if (file == nullptr || offset > file->size() || byte_len > file->size() - offset) {
+			return false;
+		}
+		const uint8_t* ptr = file->data() + offset;
+		if (XXH3_64bits(ptr, byte_len) != expected_hash) {
+			return false;
+		}
+		out.resize(byte_len / sizeof(uint32_t));
+		std::memcpy(out.data(), ptr, byte_len);
+		return true;
+	};
+
+	const auto                              loaded = MapModules();
+	std::vector<ModuleInputs>               missing;
+	std::vector<GraphicsPipelineKey>        listed_keys;
+	std::vector<const GraphicsPipelineKey*> pipelines;
+	std::unordered_map<uint64_t, uint64_t>  identities;
+	std::unordered_map<uint64_t, uint64_t>  current;
+	std::unordered_set<uint64_t>            building;
+	std::unordered_set<uint64_t>            current_ids;
+	uint32_t found = 0, cached = 0, skipped = 0;
+
+	auto                 records = std::span<const uint8_t>(bytes).subspan(kShaderManifestHeaderSize);
+	std::vector<uint8_t> raw;
+	while (const auto size = ReadFrame(records, raw)) {
+		if (stop.stop_requested()) {
+			return pipelines;
+		}
+		records = records.subspan(size);
+		found++;
+		Reader     reader {raw};
+		auto       type     = ManifestRecord::ModuleRef;
+		const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+		IoAll(reader, type);
+		switch (type) {
+			case ManifestRecord::ModuleRef: {
+				std::string  rel_path, back_rel_path;
+				uint64_t     file_offset = 0, code_hash = 0;
+				uint32_t     code_bytes = 0;
+				uint64_t     back_offset = 0, back_hash = 0;
+				uint32_t     back_bytes = 0;
+				ModuleInputs inputs;
+				IoAll(reader, rel_path, file_offset, code_bytes, code_hash, back_rel_path,
+				      back_offset, back_bytes, back_hash);
+				IoInputsMeta(reader, inputs);
+				if (!complete()) {
+					skipped++;
+					break;
+				}
+				UpdateSpecialization(inputs.specialization);
+				ProgramKey key {.stage           = inputs.stage,
+				                .hash            = inputs.hash,
+				                .user_data_count = inputs.user_data_count};
+				const auto identity = InputsIdentity(inputs, key.static_state);
+				if (!identity) {
+					skipped++;
+					break;
+				}
+				if (loaded.contains(inputs.id)) {
+					identities.emplace(inputs.id, *identity);
+					current.insert_or_assign(*identity, inputs.id);
+					current_ids.insert(inputs.id);
+					cached++;
+					break;
+				}
+				if (current.contains(*identity) || building.contains(*identity)) {
+					identities.emplace(inputs.id, *identity);
+					cached++;
+					break;
+				}
+				if (!resolve_slice(rel_path, file_offset, code_bytes, code_hash, inputs.code)) {
+					skipped++;
+					break;
+				}
+				if (back_bytes > 0 && !resolve_slice(back_rel_path, back_offset, back_bytes,
+				                                     back_hash, inputs.back_code)) {
+					skipped++;
+					break;
+				}
+				identities.emplace(inputs.id, *identity);
+				building.insert(*identity);
+				missing.push_back(std::move(inputs));
+				break;
+			}
+			case ManifestRecord::GraphicsPipeline: {
+				GraphicsPipelineKey key;
+				reader.Raw(&key, sizeof(key));
+				if (!complete() || key.rendering.color_count > RENDER_COLOR_ATTACHMENTS_MAX ||
+				    key.vertex_input.binding_count > ShaderVertexInputInfo::RES_MAX ||
+				    key.vertex_input.attribute_count > ShaderVertexInputInfo::RES_MAX) {
+					skipped++;
+					break;
+				}
+				listed_keys.push_back(key);
+				break;
+			}
+			case ManifestRecord::TessellationLayout: {
+				uint64_t                    key = 0;
+				ShaderTessellationInputInfo layout;
+				IoAll(reader, key, layout);
+				if (!complete()) {
+					skipped++;
+					break;
+				}
+				cached++;
+				if (m_tess_layouts.try_emplace(key, TessLayoutEntry {layout, false}).second) {
+					StoreLayout(key, layout);
+				}
+				break;
+			}
+			default: skipped++; break;
+		}
+	}
+
+	uint32_t rebuilt = 0;
+	if (!missing.empty()) {
+		SetShaderWarmUpPhase(ShaderWarmUpPhase::RebuildingShaders);
+		SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(missing.size()));
+		std::vector<std::optional<RebuiltModule>> results(missing.size());
+		Common::ParallelFor(missing.size(), [&](size_t i) {
+			if (stop.stop_requested()) {
+				return;
+			}
+			auto inputs = missing[i];
+			inputs.id   = 0;
+			results[i]  = RebuildModule(std::move(inputs));
+			IncrementShaderWarmUpPipelinesDone();
+		});
+		std::unordered_set<uint64_t> added;
+		for (size_t i = 0; i < results.size(); ++i) {
+			auto& result = results[i];
+			if (!result) {
+				skipped++;
+				continue;
+			}
+			rebuilt++;
+			const auto id     = result->compiled.module.id;
+			const auto old_id = missing[i].id;
+			current.insert_or_assign(identities.at(old_id), id);
+			current_ids.insert(id);
+			if (loaded.contains(id) || !added.insert(id).second) {
+				m_graphics.device.destroyShaderModule(result->compiled.module.module, nullptr);
+				continue;
+			}
+			AddRebuilt(std::move(*result));
+			m_rebuilt_now++;
+		}
+	}
+
+	for (auto& key: listed_keys) {
+		bool changed = false;
+		bool ok      = true;
+		for (auto& id: key.stage_ids) {
+			if (id == 0) {
+				continue;
+			}
+			if (loaded.contains(id)) {
+				continue;
+			}
+			const auto identity = identities.find(id);
+			if (identity == identities.end()) {
+				ok = false;
+				break;
+			}
+			const auto module = current.find(identity->second);
+			if (module == current.end()) {
+				ok = false;
+				break;
+			}
+			changed |= module->second != id;
+			id = module->second;
+		}
+		if (!ok) {
+			skipped++;
+			continue;
+		}
+		if (m_names_motion_target) key.NameMotionTarget();
+		const auto [entry, inserted] = m_known_graphics.insert(key);
+		if (inserted) {
+			pipelines.push_back(&*entry);
+			if (changed) {
+				StorePipeline(*entry);
+			}
+		} else {
+			cached++;
+		}
+	}
+
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader manifest: {} records in {}, {} already cached, {} shaders rebuilt, {} skipped, {} "
+	    "pipelines to build, {} ms{}\n",
+	    found, name, cached, rebuilt, skipped, pipelines.size(),
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
+	                                                          start)
+	        .count(),
+	    stop.stop_requested() ? " (cancelled)" : ""));
+	return pipelines;
+}
+
+ShaderManifestExportStats ExportShaderManifest(
+    const std::filesystem::path& shader_list_path,
+    const std::filesystem::path& game_root,
+    const std::filesystem::path& update_root,
+    const std::filesystem::path& out_manifest_path,
+    std::span<const std::string> candidate_rel_paths) {
+	ShaderManifestExportStats stats;
+	if (shader_list_path.empty() || !Common::File::IsFileExisting(shader_list_path) ||
+	    out_manifest_path.empty()) {
+		return stats;
+	}
+	std::vector<uint8_t> bytes;
+	if (!ReadBytes(shader_list_path, bytes)) {
+		return stats;
+	}
+
+	struct ListedModule {
+		PipelineCache::ModuleInputs inputs;
+		size_t                      code_target = std::numeric_limits<size_t>::max();
+		size_t                      back_target = std::numeric_limits<size_t>::max();
+	};
+	struct SliceTarget {
+		const uint8_t*   ptr  = nullptr;
+		size_t           size = 0;
+		uint64_t         hash = 0;
+		ManifestSliceLoc loc;
+	};
+	struct SliceKey {
+		size_t   size = 0;
+		uint64_t hash = 0;
+		bool     operator==(const SliceKey& other) const = default;
+	};
+	struct SliceKeyHash {
+		size_t operator()(const SliceKey& k) const {
+			return k.hash ^ (k.size * 0x9e3779b97f4a7c15ull);
+		}
+	};
+
+	std::vector<ListedModule>                                           modules;
+	std::unordered_set<uint64_t>                                        seen_ids;
+	std::vector<GraphicsPipelineKey>                                    pipelines;
+	std::vector<std::pair<uint64_t, ShaderTessellationInputInfo>>       layouts;
+	std::unordered_map<SliceKey, size_t, SliceKeyHash>                  target_index;
+	std::vector<SliceTarget>                                            targets;
+
+	const auto add_target = [&](const std::vector<uint32_t>& words) -> size_t {
+		if (words.empty()) {
+			return std::numeric_limits<size_t>::max();
+		}
+		const size_t   size = words.size() * sizeof(uint32_t);
+		const uint8_t* ptr  = reinterpret_cast<const uint8_t*>(words.data());
+		const uint64_t hash = XXH3_64bits(ptr, size);
+		const SliceKey key {.size = size, .hash = hash};
+		if (const auto it = target_index.find(key); it != target_index.end()) {
+			return it->second;
+		}
+		const size_t idx = targets.size();
+		targets.push_back({.ptr = ptr, .size = size, .hash = hash});
+		target_index.emplace(key, idx);
+		return idx;
+	};
+
+	auto                 records = std::span<const uint8_t>(bytes);
+	std::vector<uint8_t> raw;
+	while (const auto size = ReadFrame(records, raw)) {
+		records = records.subspan(size);
+		Reader     reader {raw};
+		auto       type     = Record::Module;
+		const auto complete = [&] { return reader.ok && reader.bytes.empty(); };
+		IoAll(reader, type);
+		switch (type) {
+			case Record::ModuleInputs: {
+				PipelineCache::ModuleInputs inputs;
+				IoInputs(reader, inputs);
+				if (!complete() || !seen_ids.insert(inputs.id).second) {
+					break;
+				}
+				modules.push_back({.inputs = std::move(inputs)});
+				break;
+			}
+			case Record::GraphicsPipeline: {
+				GraphicsPipelineKey key;
+				reader.Raw(&key, sizeof(key));
+				if (!complete() || key.rendering.color_count > RENDER_COLOR_ATTACHMENTS_MAX ||
+				    key.vertex_input.binding_count > ShaderVertexInputInfo::RES_MAX ||
+				    key.vertex_input.attribute_count > ShaderVertexInputInfo::RES_MAX) {
+					break;
+				}
+				pipelines.push_back(key);
+				break;
+			}
+			case Record::TessellationLayout: {
+				uint64_t                    key = 0;
+				ShaderTessellationInputInfo layout;
+				IoAll(reader, key, layout);
+				if (!complete()) {
+					break;
+				}
+				layouts.emplace_back(key, layout);
+				break;
+			}
+			default: break;
+		}
+	}
+
+	for (auto& module: modules) {
+		module.code_target = add_target(module.inputs.code);
+		module.back_target = add_target(module.inputs.back_code);
+	}
+
+	constexpr size_t                                  kPrefixLen = 16;
+	std::unordered_map<uint64_t, std::vector<size_t>> by_prefix;
+	std::vector<size_t>                               short_targets;
+	for (size_t i = 0; i < targets.size(); ++i) {
+		if (targets[i].size >= kPrefixLen) {
+			const auto prefix_hash = XXH3_64bits(targets[i].ptr, kPrefixLen);
+			by_prefix[prefix_hash].push_back(i);
+		} else {
+			short_targets.push_back(i);
+		}
+	}
+
+	static const std::array<std::string, 1> kDefaultCandidates = {"cache_ps5/all_shaders.xpps"};
+	const std::span<const std::string> candidates =
+	    candidate_rel_paths.empty() ? std::span<const std::string>(kDefaultCandidates)
+	                                : candidate_rel_paths;
+
+	for (const auto& rel_path: candidates) {
+		if (!IsSafeRelPath(rel_path)) {
+			continue;
+		}
+		const auto resolved = Common::File::PreferUpdate(update_root, game_root, rel_path);
+		if (resolved.empty() || !Common::File::IsFileExisting(resolved)) {
+			continue;
+		}
+		std::vector<uint8_t> data;
+		if (!ReadBytes(resolved, data) || data.empty()) {
+			continue;
+		}
+		if (!by_prefix.empty() && data.size() >= kPrefixLen) {
+			for (size_t off = 0; off + kPrefixLen <= data.size(); off += sizeof(uint32_t)) {
+				const auto prefix_hash = XXH3_64bits(data.data() + off, kPrefixLen);
+				const auto it          = by_prefix.find(prefix_hash);
+				if (it == by_prefix.end()) {
+					continue;
+				}
+				for (const size_t idx: it->second) {
+					auto& target = targets[idx];
+					if (target.loc.matched || off + target.size > data.size()) {
+						continue;
+					}
+					if (std::memcmp(data.data() + off, target.ptr, target.size) == 0) {
+						target.loc = {
+						    .rel_path    = rel_path,
+						    .file_offset = off,
+						    .byte_len    = static_cast<uint32_t>(target.size),
+						    .hash        = target.hash,
+						    .matched     = true,
+						};
+					}
+				}
+			}
+		}
+		for (const size_t idx: short_targets) {
+			auto& target = targets[idx];
+			if (target.loc.matched || target.size > data.size()) {
+				continue;
+			}
+			for (size_t off = 0; off + target.size <= data.size(); off += sizeof(uint32_t)) {
+				if (std::memcmp(data.data() + off, target.ptr, target.size) == 0) {
+					target.loc = {
+					    .rel_path    = rel_path,
+					    .file_offset = off,
+					    .byte_len    = static_cast<uint32_t>(target.size),
+					    .hash        = target.hash,
+					    .matched     = true,
+					};
+					break;
+				}
+			}
+		}
+	}
+
+	if (const auto parent = out_manifest_path.parent_path(); !parent.empty()) {
+		Common::File::CreateDirectories(parent);
+	}
+	const auto   temp_path = WithSuffix(out_manifest_path, ".tmp");
+	Common::File out;
+	if (!out.Create(temp_path)) {
+		return stats;
+	}
+	bool       complete = true;
+	const auto write    = [&](std::span<const uint8_t> chunk) {
+		uint32_t written = 0;
+		out.Write(chunk.data(), static_cast<uint32_t>(chunk.size()), &written);
+		complete = complete && written == chunk.size();
+	};
+	write(kShaderManifestMagic);
+	write(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(&kShaderManifestVersion),
+	                                 sizeof(kShaderManifestVersion)));
+
+	std::unordered_set<uint64_t> matched_ids;
+	stats.modules_total = static_cast<uint32_t>(modules.size());
+	for (const auto& module: modules) {
+		const bool has_code =
+		    module.code_target < targets.size() && targets[module.code_target].loc.matched;
+		const bool has_back = module.back_target == std::numeric_limits<size_t>::max() ||
+		                      targets[module.back_target].loc.matched;
+		if (!has_code || !has_back) {
+			stats.modules_unmatched++;
+			continue;
+		}
+		const auto& code_loc = targets[module.code_target].loc;
+		static const ManifestSliceLoc kEmptyLoc {};
+		const auto& back_loc = module.back_target == std::numeric_limits<size_t>::max()
+		                           ? kEmptyLoc
+		                           : targets[module.back_target].loc;
+		Writer record;
+		IoAll(record, ManifestRecord::ModuleRef, code_loc.rel_path, code_loc.file_offset,
+		      code_loc.byte_len, code_loc.hash, back_loc.rel_path, back_loc.file_offset,
+		      back_loc.byte_len, back_loc.hash);
+		IoInputsMeta(record, module.inputs);
+		write(Pack(record.bytes));
+		matched_ids.insert(module.inputs.id);
+		stats.modules_matched++;
+	}
+
+	for (const auto& [key, layout]: layouts) {
+		Writer record;
+		IoAll(record, ManifestRecord::TessellationLayout, key, layout);
+		write(Pack(record.bytes));
+		stats.layouts_exported++;
+	}
+
+	for (const auto& key: pipelines) {
+		const bool all_matched = std::ranges::all_of(key.stage_ids, [&](uint64_t id) {
+			return id == 0 || matched_ids.contains(id);
+		});
+		if (!all_matched) {
+			continue;
+		}
+		Writer record;
+		IoAll(record, ManifestRecord::GraphicsPipeline);
+		record.Raw(&key, sizeof(key));
+		write(Pack(record.bytes));
+		stats.pipelines_exported++;
+	}
+
+	complete = out.Flush() && complete;
+	out.Close();
+	std::error_code error;
+	if (complete) {
+		std::filesystem::rename(temp_path, out_manifest_path, error);
+	}
+	if (!complete || error) {
+		std::filesystem::remove(temp_path, error);
+		return stats;
+	}
+	stats.ok = true;
+	return stats;
 }
 
 } // namespace Libs::Graphics
