@@ -541,6 +541,27 @@ IR::U32 Translator::DsAddress(const Decoder::Instruction& inst, IR::U32 address)
 	                : address;
 }
 
+// What the lanes below this one add at the same address, if all lanes add the same value there.
+IR::U32 Translator::AddedByLanesBelow(IR::U32 address, IR::U32 value) {
+	const auto zero = IR::U32(IR::Value(0u));
+	auto       same = ExecMask();
+	// shortcut: bits 2 to 12 are all that differ in the shaders of RanksLanesInOrder, take more for others.
+	for (uint32_t bit = 2; bit <= 12; ++bit) {
+		const auto set   = ir.INotEqual(ir.BitwiseAnd(address, IR::U32(IR::Value(1u << bit))), zero);
+		const auto lanes = BallotMask(set);
+		const auto flip  = ir.Select(set, zero, IR::U32(IR::Value(0xffffffffu)));
+		for (uint32_t half = 0; half < 2; ++half) {
+			same[half] = ir.BitwiseAnd(same[half], ir.BitwiseXor(lanes[half], flip));
+		}
+	}
+	const auto count = [&](bool low) {
+		const auto below = LanesBelow(low);
+		return IR::U32(ir.Emit(IR::ValueOpcode::BitCount32, {ir.BitwiseAnd(same[low ? 0 : 1], below)}));
+	};
+	const auto low = count(true);
+	return ir.IMul(ir.IAdd(low, count(false)), value);
+}
+
 void Translator::DS_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                            bool returns_value) {
 	const auto memory  = MemoryInfoFromDecoded(inst);
@@ -553,7 +574,10 @@ void Translator::DS_ATOMIC(const Decoder::Instruction& inst, IR::ValueOpcode opc
 	const auto result = inst.src_count == 3u
 	                        ? ir.Emit(opcode, {address, value, read(inst.src2), ir.GetExec()}, flags)
 	                        : ir.Emit(opcode, {address, value, ir.GetExec()}, flags);
-	if (returns_value) {
+	if (returns_value && opcode == IR::ValueOpcode::SharedAtomicIAdd32 &&
+	    RanksLanesInOrder(program.shader_hash)) [[unlikely]] {
+		WriteOperand(inst.dst, AddedByLanesBelow(address, IR::U32(value)));
+	} else if (returns_value) {
 		WriteOperand(inst.dst, result);
 	}
 }

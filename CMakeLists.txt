@@ -140,7 +140,7 @@ if (KYTY_LINKER STREQUAL LD AND NOT LINUX)
 	set(KYTY_LD_OPTIONS "-Wl,--image-base=0x100000000000")
 endif()
 
-project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.5.0)
+project(Kyty${KYTY_PROJECT_NAME}${CMAKE_BUILD_TYPE}${KYTY_COMPILER} VERSION 0.5.1)
 
 include_directories(
 	${KYTY_THIRD_PARTY_DIR}/gtest/include
@@ -441,6 +441,7 @@ add_gpu_blit_shader(gpu_pass_probe gpu_pass_probe.comp)
 add_gpu_blit_shader(gpu_pass_probe_volume gpu_pass_probe.comp -DVOLUME=1)
 add_gpu_blit_shader(gpu_thread_counts gpu_thread_counts.comp)
 add_gpu_blit_shader(gpu_card_burn gpu_card_burn.comp)
+add_gpu_blit_shader(gpu_lane_order gpu_lane_order.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.

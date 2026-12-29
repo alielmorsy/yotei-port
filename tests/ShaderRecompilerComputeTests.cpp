@@ -47448,6 +47448,117 @@ void CheckTwoLaneHelperCarry(VulkanHarness &vulkan) {
       RunCase(&vulkan, TwoLaneHelperCarry(helper, wave));
 }
 
+// The step of a radix sort that needs the lanes of a wave in ascending order: each adds 1 to the counter of
+// its digit that only its wave has, and gets its place among the equal digits of the wave.
+TestCase DsAddRanksLanes(uint64_t hash) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 128u, off_lane = 37u;
+  TestCase test;
+  test.name = hash == 0u ? "DsAddRanksLanesPlain" : "DsAddRanksLanes";
+  test.shader_hash = hash;
+  auto &code = test.code;
+  AppendVMovU32(&code, 2, 0);
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0a)});
+  code.insert(code.end(), {EncodeMubuf0(0x0c), EncodeMubuf1(3, 0, 1)});
+  code.push_back(EncodeVop2(0x1a, 4, InlineU32(5), 3)); // The counters of a digit.
+  code.push_back(EncodeVop2(0x16, 5, InlineU32(6), 0));
+  code.push_back(EncodeVop2(0x1a, 5, InlineU32(3), 5)); // The byte of the wave.
+  AppendVMovU32(&code, 6, 1);
+  code.push_back(EncodeVop2(0x1a, 6, Vgpr(5), 6));
+  code.push_back(EncodeSop1(0x04, 10, 126));
+  code.push_back(EncodeVopc(0xd5, InlineU32(off_lane), 0));
+  code.insert(code.end(), {EncodeDs0(0x20), EncodeDs1(7, 6, 4)});
+  AppendVop3(&code, 0x148, 7, Vgpr(7), Vgpr(5), InlineU32(8));
+  AppendStoreVgprAtLaneDwordOffset(&code, 7, 0, threads);
+  code.insert(code.end(), {EncodeSop1(0x04, 126, 10), EncodeSopp(0x0a)});
+  code.insert(code.end(), {EncodeDs0(0x36), EncodeDs1(8, 0, 1)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 8, 0, threads * 2u);
+  AppendEnd(&code);
+  test.initial.assign(threads * 3u, 0xcdcdcdcdu);
+  for (u32 lane = 0; lane < threads; ++lane) test.initial[lane] = (lane * 11u >> 3u) % 16u;
+  test.expected = test.initial;
+  std::fill_n(test.expected.begin() + threads * 2u, threads, 0u);
+  for (u32 lane = 0; lane < threads; ++lane) {
+    if (lane == off_lane) continue;
+    const u32 shift = lane / 64u * 8u;
+    auto &counter = test.expected[threads * 2u + test.initial[lane] * 8u];
+    test.expected[threads + lane] = counter >> shift & 0xffu;
+    counter += 1u << shift;
+  }
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64;
+  test.compute_info.lds_size_dwords = threads;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_MOV_B32, O::V_LSHLREV_B32, O::V_LSHRREV_B32, O::DS_WRITE_B32,
+                  O::S_BARRIER, O::BUFFER_LOAD_DWORD, O::S_MOV_B64, O::V_CMPX_NE_U32,
+                  O::DS_ADD_RTN_U32, O::V_BFE_U32, O::DS_READ_B32, O::BUFFER_STORE_DWORD,
+                  O::S_ENDPGM};
+  return test;
+}
+
+// The walk to the root of the shaders of CutsParentWalks, with the parent's index at the pc it has there.
+// Every node is the child of the one before it, so the walks end by themselves whatever `nodes` says.
+TestCase ParentWalkCase(uint64_t hash, u32 nodes) {
+  using O = ShaderOpcode;
+  const bool first = hash == 0xcbe672c242463bc8ull; // The first pass of rotations.
+  const bool rotates = first || hash == 0xf0e29b98215b1f52ull;
+  const u32 steps = rotates ? 107u : 106u, count = first ? 22u : rotates ? 18u : 13u;
+  const u32 loop = (rotates && !first ? 384u : 120u) / 4u - 7u, move = rotates ? 0x03u : 0x04u;
+  TestCase test;
+  test.name = first ? "ParentWalkRotatesFirst" : rotates ? "ParentWalkRotates" : "ParentWalkLevels";
+  test.shader_hash = hash;
+  auto &code = test.code;
+  code.push_back(EncodeSop1(move, 20, 126));
+  AppendSMovLiteral(&code, count, nodes);
+  code.push_back(EncodeSop1(0x03, steps, InlineU32(0)));
+  code.push_back(EncodeVop1(0x01, 1, Vgpr(0)));
+  code.resize(loop, EncodeSopp(0x00));
+  code.insert(code.end(),
+              {EncodeVop1(0x01, 2, steps), EncodeVopc(0xd5, InlineU32(0), 1), EncodeSopp(0x08, 7),
+               EncodeVop2(0x1a, 3, InlineU32(2), 1), EncodeMubuf0(0x0c), EncodeMubuf1(1, 0, 3),
+               EncodeSop2(0x02, steps, steps, InlineU32(1))});
+  AppendVop3(&code, 0x148, 1, Vgpr(1), InlineU32(3), InlineU32(27));
+  code.insert(code.end(), {EncodeSopp(0x02, static_cast<u32>(-10)), EncodeSop1(move, 126, 20)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, 64);
+  AppendEnd(&code);
+  test.initial.assign(128, 7u);
+  for (u32 node = 1; node < 64u; ++node) test.initial[node] = (node - 1u) << 3u | 2u;
+  test.expected = test.initial;
+  for (u32 node = 0; node < 64u; ++node) test.expected[64u + node] = std::min(node, nodes);
+  test.compute_info.threads_num[0] = 64;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = rotates ? 32 : 64;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_MOV_B32, O::S_MOV_B32, O::S_NOP, O::V_CMPX_NE_U32, O::S_CBRANCH_EXECZ,
+                  O::V_LSHLREV_B32, O::BUFFER_LOAD_DWORD, O::S_ADD_I32, O::V_BFE_U32, O::S_BRANCH,
+                  O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (!rotates) test.opcodes.push_back(O::S_MOV_B64);
+  return test;
+}
+
+void CheckGuestTreeShaders(VulkanHarness &vulkan) {
+  const auto ballots = [&](uint64_t hash) {
+    const auto spirv = CompileCase(DsAddRanksLanes(hash), vulkan.SubgroupSize()).spirv;
+    size_t count = 0;
+    for (size_t at = 5; at < spirv.size(); at += spirv[at] >> 16u)
+      count += (spirv[at] & 0xffffu) == 339u; // OpGroupNonUniformBallot
+    return count;
+  };
+  const auto plain = ballots(0);
+  for (const uint64_t hash : {0xe3b01d60469434edull, 0xf2b8714061a64874ull}) {
+    // Most cards serve the lanes in order anyway, so the result alone does not show the difference.
+    Require("DsAddRanksLanes", "lane order", ballots(hash) >= plain + 11u,
+            "the place of a lane still depends on the order in which the card serves the lanes");
+    RunCase(&vulkan, DsAddRanksLanes(hash));
+  }
+  for (const uint64_t hash : {0xcbe672c242463bc8ull, 0xf0e29b98215b1f52ull, 0xd43528010570ce1bull})
+    for (const u32 nodes : {64u, 5u, UINT32_MAX}) RunCase(&vulkan, ParentWalkCase(hash, nodes));
+}
+
 // Every lane looks for its first triangle in two meshes, `walks` times, as the shaders of
 // PlacesMeshParticles do. With such a hash and four walks the triangles come from a table in shared
 // memory, with another number the loops stay; the words written must be those of the plain loop.
@@ -70292,6 +70403,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     CheckTwoLaneHelperCarry(vulkan);
     for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
+    CheckGuestTreeShaders(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--uniform-table-only") == 0) {
@@ -71363,6 +71475,7 @@ int main(int argc, char **argv) {
   CheckRuntimeBufferRecords(vulkan);
   CheckSharedIndirectBufferLoads(vulkan);
   CheckTwoLaneHelperCarry(vulkan);
+  CheckGuestTreeShaders(vulkan);
   CheckMeshWalk(vulkan);
   CheckWorkgroupVisibility(vulkan);
   for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));

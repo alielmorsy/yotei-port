@@ -9,6 +9,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/shader/recompiler/ShaderRecompiler.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/shaderCompiler.h"
 #include "loader/systemContent.h"
@@ -63,6 +64,14 @@ ShaderBuild g_shader_build {
                    module.info.stage == ShaderType::TessellationControl ||
                    module.info.stage == ShaderType::TessellationEvaluation;
         }, // Tessellation layout/lowering fixes, dynamic factors, outer-factor init, and stride folding.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::Frontend::RanksLanesInOrder(module.info.shader_hash);
+        }, // The radix sorts relied on the order in which the card serves the lanes of a wave.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::Frontend::CutsParentWalks(module.info.shader_hash);
+        }, // Walks to the root of a broken tree never ended.
+        [](const ShaderModule& module) { return module.info.shader_hash == 0xcbe672c242463bc8ull; },
+        // The same in this shader, for stores that already have the line above without it.
     }};
 
 namespace {

@@ -344,14 +344,19 @@ void Translator::V_BCNT_U32_B32(const Decoder::Instruction& inst) {
 	WriteOperand(DestinationOperand(inst), ir.IAdd(count, ReadU32(inst.src1)));
 }
 
-void Translator::V_MBCNT_U32_B32(const Decoder::Instruction& inst, bool low) {
+// The lanes with a lower number than this one, of the low or high half of the wave.
+IR::U32 Translator::LanesBelow(bool low) {
 	const auto lane  = IR::U32(ir.Emit(IR::ValueOpcode::LaneId));
 	const auto local = ir.BitwiseAnd(lane, IR::U32(IR::Value(31u)));
 	const auto below = RightMask32(local);
 	const auto high_lane =
 	    IR::U1(ir.Emit(IR::ValueOpcode::UGreaterThanEqual32, {lane, IR::Value(32u)}));
-	const auto thread_mask = low ? ir.Select(high_lane, IR::U32(IR::Value(0xffffffffu)), below)
-	                             : ir.Select(high_lane, below, IR::U32(IR::Value(0u)));
+	return low ? ir.Select(high_lane, IR::U32(IR::Value(0xffffffffu)), below)
+	           : ir.Select(high_lane, below, IR::U32(IR::Value(0u)));
+}
+
+void Translator::V_MBCNT_U32_B32(const Decoder::Instruction& inst, bool low) {
+	const auto thread_mask = LanesBelow(low);
 	const auto active      = ir.BitwiseAnd(ReadU32(inst.src0), thread_mask);
 	const auto count       = IR::U32(ir.Emit(IR::ValueOpcode::BitCount32, {active}));
 	WriteOperand(DestinationOperand(inst), ir.IAdd(count, ReadU32(inst.src1)));
@@ -465,7 +470,30 @@ void Translator::V_BFE_U32(const Decoder::Instruction& inst, bool sign) {
 	    ir.Emit(IR::ValueOpcode::UMin32, {raw_count, ir.ISub(IR::U32(IR::Value(32u)), offset)}));
 	const auto opcode =
 	    sign ? IR::ValueOpcode::BitFieldSExtract : IR::ValueOpcode::BitFieldUExtract;
-	WriteOperand(DestinationOperand(inst), ir.Emit(opcode, {source, offset, count}));
+	auto result = ir.Emit(opcode, {source, offset, count});
+	// The index of a node's parent, which ends the walk when it is 0, in the shaders of CutsParentWalks.
+	// They count their steps in a register, here vcc_hi or vcc_lo, and have the number of nodes in another.
+	struct ParentWalk {
+		uint64_t shader;
+		uint32_t pc, steps, nodes;
+	};
+	static constexpr std::array walks {ParentWalk {0xcbe672c242463bc8ull, 120, 107, 22},
+	                                   ParentWalk {0xf0e29b98215b1f52ull, 384, 107, 18},
+	                                   ParentWalk {0xd43528010570ce1bull, 120, 106, 13}};
+	for (const auto& walk: walks) {
+		if (program.shader_hash != walk.shader || inst.pc != walk.pc) [[likely]] {
+			continue;
+		}
+		// The lowest of n nodes is n - 1 steps from the root at most. No tree over 96-bit keys is as deep as
+		// MaxDepth, should the number of nodes be wrong itself.
+		constexpr uint32_t MaxDepth = 4096;
+		const auto         steps    = ReadScalarCode(walk.steps);
+		const auto         nodes    = ReadScalarCode(walk.nodes);
+		const auto         limit =
+		    IR::U32(ir.Emit(IR::ValueOpcode::UMin32, {nodes, IR::Value(MaxDepth)}));
+		result = ir.Select(ir.ULessThan(steps, limit), IR::U32(result), IR::U32(IR::Value(0u)));
+	}
+	WriteOperand(DestinationOperand(inst), result);
 }
 
 void Translator::V_BFI_B32(const Decoder::Instruction& inst) {
