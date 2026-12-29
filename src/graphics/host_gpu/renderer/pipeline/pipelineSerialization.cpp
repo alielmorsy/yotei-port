@@ -486,6 +486,25 @@ struct RewrittenPlace {
 	size_t   size   = 0;
 };
 
+// Tracks per-module outdated status and file offsets while WarmUp loads a store under
+// KYTY_REBUILD_ON_START=1 so only genuinely outdated listed modules are rebuilt and m_on_demand
+// can be restored even when no store rewrite occurs.
+struct WarmUpLoadState {
+	std::unordered_set<uint64_t> outdated_module_ids;
+	std::vector<RewrittenPlace>  loaded_places;
+};
+thread_local WarmUpLoadState* g_warmup_load = nullptr;
+
+struct WarmUpLoadStateGuard {
+	explicit WarmUpLoadStateGuard(WarmUpLoadState* state) : prev(g_warmup_load) {
+		g_warmup_load = state;
+	}
+	~WarmUpLoadStateGuard() { g_warmup_load = prev; }
+	WarmUpLoadStateGuard(const WarmUpLoadStateGuard&)            = delete;
+	WarmUpLoadStateGuard& operator=(const WarmUpLoadStateGuard&) = delete;
+	WarmUpLoadState* prev = nullptr;
+};
+
 // Atomically rewrites `path` with non-replaced old records, then `code`, the newly rebuilt
 // module records in `capture`, pipeline keys not about to be stored by WarmUp, and tessellation
 // layouts. Returns the new file size on success, or std::nullopt on failure (leaving `path` intact).
@@ -723,7 +742,17 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	std::vector<uint8_t> store_header;
 	uint64_t             store_kept_bytes = 0;
 	bool                 compact_store    = false;
-	m_code                                = CodeWithSwitches();
+	WarmUpLoadState      warmup_load;
+	WarmUpLoadStateGuard load_guard(rebuild_on_start ? &warmup_load : nullptr);
+	const auto           restore_on_demand = [&](std::span<const RewrittenPlace> places) {
+		m_on_demand = want_on_demand && m_store.OpenToRead(path);
+		if (m_on_demand) {
+			for (const auto& place: places) {
+				m_store.NotePlace(place.module, place.offset, place.size);
+			}
+		}
+	};
+	m_code = CodeWithSwitches();
 	if (!path.empty()) {
 		store_header = StoreHeader(m_graphics);
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
@@ -777,7 +806,11 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		compact_store    = rebuild_on_start && reusable && m_old_modules != 0;
 		if (!compact_store) {
 			m_store.Open(path, store_header, store_kept_bytes);
-			m_on_demand = rebuild_on_start ? false : (m_on_demand && m_store.OpenToRead(path));
+			if (rebuild_on_start) {
+				restore_on_demand(warmup_load.loaded_places);
+			} else {
+				m_on_demand = m_on_demand && m_store.OpenToRead(path);
+			}
 			old_store_bytes.clear();
 		}
 	}
@@ -839,6 +872,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			}
 		} else {
 			m_store.Open(path, store_header, store_kept_bytes);
+			restore_on_demand(warmup_load.loaded_places);
 		}
 		old_store_bytes.clear();
 		old_store_bytes.shrink_to_fit();
@@ -1041,12 +1075,15 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	const bool                                   rebuild_on_start = RebuildOnStartEnabled();
 	std::unordered_set<uint64_t>                 outdated_ids;
 	std::unordered_map<uint64_t, ProgramEntry*>  outdated_programs;
-	if (rebuild_on_start) {
+	if (rebuild_on_start && g_warmup_load != nullptr) {
 		for (auto& entry: m_program_cache) {
 			if (!entry.second.outdated) {
 				continue;
 			}
 			for (const auto& module: entry.second.modules) {
+				if (!g_warmup_load->outdated_module_ids.contains(module.id)) {
+					continue;
+				}
 				outdated_ids.insert(module.id);
 				outdated_programs.emplace(module.id, &entry);
 			}
@@ -1210,8 +1247,13 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			}
 		}
 		outdated_programs.erase(found);
+		if (g_warmup_load != nullptr) {
+			g_warmup_load->outdated_module_ids.erase(old_id);
+		}
 		if (modules.empty() || std::ranges::none_of(modules, [&](const ShaderModule& module) {
-			    return outdated_programs.contains(module.id);
+			    return outdated_programs.contains(module.id) ||
+			           (g_warmup_load != nullptr &&
+			            g_warmup_load->outdated_module_ids.contains(module.id));
 		    })) {
 			entry->second.outdated = false;
 			ProgramKey stored_key  = entry->first;
@@ -1419,6 +1461,14 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, uint64_t offse
 			}
 			(old ? m_old_modules : m_current_modules)++;
 			entry->second.outdated |= old;
+			if (g_warmup_load != nullptr) {
+				if (old) {
+					g_warmup_load->outdated_module_ids.insert(module.id);
+				} else {
+					g_warmup_load->outdated_module_ids.erase(module.id);
+				}
+				g_warmup_load->loaded_places.push_back({module.id, offset, size});
+			}
 			if (m_on_demand) {
 				m_store.NotePlace(module.id, offset, size);
 			} else {

@@ -61971,6 +61971,10 @@ void CheckShaderStore(VulkanHarness &vulkan) {
                     prewarmed == cold.pipelines,
                 "KYTY_REBUILD_ON_START=1 did not rebuild all outdated modules and pipelines "
                 "before the start");
+        Require(name, "second rebuild on start",
+                renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0} &&
+                    prewarmed == cold.pipelines,
+                "a second launch with KYTY_REBUILD_ON_START=1 rebuilt already-current modules");
       }
       {
         ScopedEnv no_rebuild("KYTY_REBUILD_ON_START", "0");
