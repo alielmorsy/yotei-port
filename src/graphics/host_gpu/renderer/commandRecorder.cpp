@@ -5,6 +5,7 @@
 #include "common/profiler.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/deviceLostDebug.h"
 
 #include <algorithm>
 #include <array>
@@ -1655,6 +1656,7 @@ void DrainForDirect(vk::CommandBuffer buffer) {
 	if (IsRouted(static_cast<VkCommandBuffer>(buffer))) {
 		g_recorder->Drain(Reason::Direct);
 	}
+	DeviceLostDebug::NoteLibrary(buffer);
 }
 
 void Print(FILE* out, double seconds, uint64_t frames) {

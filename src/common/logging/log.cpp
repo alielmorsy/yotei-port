@@ -1,6 +1,9 @@
 #include "common/logging/log.h"
 
 #include "common/emulatorConfig.h"
+#ifdef KYTY_DEVICE_LOST_DEBUG
+#include "kytyGitVersion.h"
+#endif
 
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +14,9 @@
 #include <spdlog/pattern_formatter.h>
 #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/sinks/stdout_sinks.h>
+#ifdef KYTY_DEVICE_LOST_DEBUG
+#include <system_error>
+#endif
 
 namespace Log {
 
@@ -45,6 +51,17 @@ void Initialize() {
 			std::filesystem::create_directories(path.parent_path());
 		}
 		const bool truncate = std::getenv(RelaunchedVariable) == nullptr;
+#ifdef KYTY_DEVICE_LOST_DEBUG
+		if (truncate) {
+			// Who starts the game again after a crash still has the log of the crash.
+			auto kept = path;
+			kept.replace_filename(path.stem());
+			kept += "_previous";
+			kept += path.extension();
+			std::error_code error;
+			std::filesystem::rename(path, kept, error);
+		}
+#endif
 		sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.native(), truncate);
 	}
 	if (sink != nullptr) {
@@ -52,6 +69,16 @@ void Initialize() {
 		    "%v", spdlog::pattern_time_type::local, ""));
 		g_logger = new spdlog::logger("kyty", std::move(sink));
 	}
+#ifdef KYTY_DEVICE_LOST_DEBUG
+	if (g_logger != nullptr) {
+		// Every line leaves the process at once, so a crash of the driver takes none along.
+		g_logger->flush_on(spdlog::level::info);
+	}
+	Write({}, fmt::format("==== DEVICE-LOST DEBUG BUILD: {} of {} ====\n"
+	                      "Slower than a normal build. When the game stops, please send this whole file. A section "
+	                      "\"DEVICE LOST\" near its end says why the graphics card gave up.\n\n",
+	                      KYTY_BUILD_LABEL, __DATE__));
+#endif
 }
 
 void Flush() {

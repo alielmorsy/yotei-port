@@ -6,11 +6,17 @@
 // Full commit identity used for compatibility checks.
 #define KYTY_GIT_REVISION "@KYTY_GIT_REVISION@"
 
+#ifdef KYTY_DEVICE_LOST_DEBUG
+#define KYTY_BUILD_KIND "DEVICE-LOST DEBUG "
+#else
+#define KYTY_BUILD_KIND ""
+#endif
+
 /* Build provenance, shown in the window title and in crash reports. */
 #if defined(KYTY_OFFICIAL_BUILD)
-#define KYTY_BUILD_LABEL "Official build " KYTY_RELEASE_TAG
+#define KYTY_BUILD_LABEL KYTY_BUILD_KIND "Official build " KYTY_RELEASE_TAG
 #elif defined(KYTY_FORK_BUILD)
-#define KYTY_BUILD_LABEL "Fork build " KYTY_BUILD_REPOSITORY " " KYTY_GIT_HASH
+#define KYTY_BUILD_LABEL KYTY_BUILD_KIND "Fork build " KYTY_BUILD_REPOSITORY " " KYTY_GIT_HASH
 #else
-#define KYTY_BUILD_LABEL "Source build " KYTY_GIT_HASH
+#define KYTY_BUILD_LABEL KYTY_BUILD_KIND "Source build " KYTY_GIT_HASH
 #endif
