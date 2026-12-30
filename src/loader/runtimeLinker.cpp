@@ -674,6 +674,11 @@ static bool ServeCpuOnlyLoad(const Common::HostException::ExceptionInfo& info, s
 	return true; // The load runs again.
 }
 
+// The function of SkinMatrixWrites, found before the guest's instructions were patched. The
+// protection of the red zone changes some of its loads and stores, and so its hash, but it works as
+// before.
+static uint64_t g_skin_function = 0;
+
 // KYTY_SKIN_MATRICES: 0 off, 1 on (default), 2 also compares guest memory with what was written.
 static int SkinMatrixMode() noexcept {
 	static const int mode = [] {
@@ -1707,7 +1712,11 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 	    SystemContentParamSfoGetString("APP_VER", &version)) {
 		const auto* game   = m_programs.front();
 		auto*       memory = reinterpret_cast<uint8_t*>(game->base_vaddr);
-		if (SkinMatrixWrites::Matches(title_id, version, memory, game->mapped_size)) {
+		const auto* code   = title_id == "PPSA26344" ? SkinMatrixWrites::Of(version) : nullptr;
+		if (SkinMatrixWrites::Matches(title_id, version, memory, game->mapped_size) ||
+		    (code != nullptr && g_skin_function == game->base_vaddr + code->offset &&
+		     std::memcmp(memory + code->offset, SkinMatrixWrites::Start.data(),
+		                 SkinMatrixWrites::Start.size()) == 0)) {
 			const auto thunk = Libs::LibKernel::Memory::AllocateRuntimeMemory(
 			    0, UNRESOLVED_STUB_PAGE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
 			    "skin_matrix_thunk");
@@ -2233,6 +2242,20 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		if (tsc_multiplier != 0 || tsc_clock != nullptr) {
 			X64InstructionEmulator::SetCounterReader(
 			    [] { return Libs::LibKernel::KernelReadTsc(); });
+		}
+		if (g_skin_function == 0) {
+			for (const auto& code: {SkinMatrixWrites::Game, SkinMatrixWrites::Game2002}) {
+				const auto address = program->base_vaddr + code.offset;
+				const auto holds   = [&](const auto& segment) {
+					return address >= segment.first &&
+					       address + code.length <= segment.first + segment.second;
+				};
+				if (std::ranges::any_of(executable_segments, holds) &&
+				    SkinMatrixWrites::Hash(reinterpret_cast<const uint8_t*>(address),
+				                           code.length) == code.hash) {
+					g_skin_function = address;
+				}
+			}
 		}
 		GuestInstructionPatchResult totals {};
 		for (const auto& [segment_addr, segment_size]: executable_segments) {
