@@ -128,6 +128,7 @@ Most speed-ups are on by default. The launcher has the most useful switches unde
 | `KYTY_IMAGE_FILLS` | `0` | `3` clears the game's motion vectors as on the console. Under suspicion of turning the picture black for good. `1` also clears other images directly instead of loading them. `gpuBackend.imageFills` in `config.json` is the same as `3`; the launcher turns it on with an AMD card, where other pictures shone through moving things without it. |
 | `KYTY_UPSCALE_GUARD` | `1` | Replaces broken numbers (NaN, infinity) in what DLSS, FSR and frame generation are given. They can turn the scene black for good. `1` checks the motion vectors, `2` also colour and exposure, `0` nothing. |
 | `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
+| `KYTY_SPARSE_BDA` | `1`, on AMD cards `0` | Gives memory only to the used parts of a table of addresses on the card. AMD's driver loses the device with it. `0` gives the whole table memory, 768 MB; `--skip-texture-levels` then does nothing. |
 | `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
 
 ### Known problems
