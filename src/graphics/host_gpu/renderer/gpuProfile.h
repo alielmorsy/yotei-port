@@ -36,6 +36,11 @@ public:
 		uint64_t triangles = 0, drawn = 0, pixels = 0, patches = 0, vertices = 0;
 	};
 
+	struct Extent {
+		uint32_t width = 0, height = 0;
+		auto     operator<=>(const Extent&) const = default;
+	};
+
 	// A group of dispatches that overlap, a pass, or a single one of them. Nobody can tell what each shader of
 	// a mixed group took: they get equal parts, and the whole time counts as "with others".
 	void AddGroup(Queue queue, bool compute, std::span<const Use> uses, uint64_t ticks) {
@@ -60,9 +65,10 @@ public:
 			(distinct == 1 ? total.alone : total.shared) += ticks;
 		}
 	}
-	// written: how many of the pixels passed all tests and the shader's own discards, where that was counted.
-	void AddPatches(uint64_t shader, const Patches& counted, std::optional<uint64_t> written = {}) {
-		auto& [sum, draws, passed, passed_of] = m_patches[shader];
+	// area: of the viewport, as the game draws some shaders at half size at times. written: how many of the
+	// pixels passed all tests and the shader's own discards, where that was counted.
+	void AddPatches(uint64_t shader, Extent area, const Patches& counted, std::optional<uint64_t> written = {}) {
+		auto& [sum, draws, passed, passed_of] = m_patches[{shader, area}];
 		if (written) {
 			passed += *written;
 			passed_of += counted.pixels;
@@ -162,16 +168,17 @@ public:
 			               key.compute ? "dispatches" : "draws", each(shader->groups));
 		}
 		if (!m_patches.empty()) {
-			text += "  GPU_PATCHES per frame, by pixel shader. The counter around each of these draws can keep it "
-			        "from overlapping the next, so their times may be a little longer:\n";
+			text += "  GPU_PATCHES per frame, by pixel shader and viewport. The counter around each of these draws can "
+			        "keep it from overlapping the next, so their times may be a little longer:\n";
 		}
-		for (const auto& [shader, counted]: m_patches) {
+		for (const auto& [drawn, counted]: m_patches) {
+			const auto& [shader, area]                  = drawn;
 			const auto& [sum, draws, passed, passed_of] = counted;
 			std::format_to(out,
-			               "    0x{:016x}: {:.1f} draws, {:.0f} patches, {:.0f} evaluated vertices, {:.0f} triangles, "
-			               "{:.0f} of them after clipping, {:.0f} pixel shader runs",
-			               shader, each(draws), each(sum.patches), each(sum.vertices), each(sum.triangles),
-			               each(sum.drawn), each(sum.pixels));
+			               "    0x{:016x}, {}x{}: {:.1f} draws, {:.0f} patches, {:.0f} evaluated vertices, "
+			               "{:.0f} triangles, {:.0f} of them after clipping, {:.0f} pixel shader runs",
+			               shader, area.width, area.height, each(draws), each(sum.patches), each(sum.vertices),
+			               each(sum.triangles), each(sum.drawn), each(sum.pixels));
 			if (passed_of != 0) {
 				std::format_to(out, ", {:.1f} % of them wrote",
 				               static_cast<double>(passed) * 100.0 / static_cast<double>(passed_of));
@@ -236,7 +243,7 @@ private:
 		Patches  sum;
 		uint64_t draws = 0, passed = 0, passed_of = 0;
 	};
-	std::map<uint64_t, PatchSums>                                  m_patches;
+	std::map<std::pair<uint64_t, Extent>, PatchSums>               m_patches;
 	std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> m_markers; // Ticks, spans.
 	std::vector<Use>                                               m_sorted;
 	uint64_t                                                       m_graphics = 0, m_compute = 0, m_beside = 0;

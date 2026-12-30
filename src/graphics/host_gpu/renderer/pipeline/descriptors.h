@@ -66,8 +66,9 @@ struct PreparedBindings {
 	std::vector<vk::DescriptorBufferInfo> buffers;
 	std::vector<TextureBinding>           images;
 	std::vector<ImageSource>              image_sources;
-	// Whole-array cache for images: valid when module, descriptor words, ResolveCache epoch,
-	// and (when any bound image uses clear_keys) draw window / scheduler tick all match.
+	// Whole-array cache for images: valid when module, descriptor words, ResolveCache epoch, or
+	// what each image depends on, and (when any bound image uses clear_keys) draw window / scheduler
+	// tick all match.
 	std::vector<ShaderRecompiler::IR::DescriptorValue> image_values;
 	uint64_t                                           images_module         = 0;
 	uint64_t                                           images_resolve_epoch  = 0;
@@ -75,6 +76,8 @@ struct PreparedBindings {
 	uint64_t                                           images_tick           = 0;
 	bool                                               images_cache_valid    = false;
 	bool                                               images_has_clear_keys = false;
+	// One of them lacks its finest levels, which ResolveCache::Reuse has to look at each time.
+	bool                                               images_partial        = false;
 	std::vector<vk::Sampler>              samplers;
 	// What the samplers were made from, as for an image.
 	std::vector<ShaderRecompiler::IR::DescriptorValue> sampler_values;

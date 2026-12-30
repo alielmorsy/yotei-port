@@ -67,6 +67,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ActiveValueForwarding.h"
@@ -653,6 +654,8 @@ struct TextureCacheTestAccess {
 
   // Changes between color and depth that did not need the old contents.
   static uint64_t UnneededDepthCopies(const TextureCache &cache) { return cache.m_depth_copies[0]; }
+
+  static uint64_t HtileWrites(const TextureCache &cache) { return cache.m_htile_writes; }
 
   static void SetCheckFills(TextureCache &cache, bool enabled) { cache.m_check_fills = enabled; }
 
@@ -3844,10 +3847,11 @@ public:
     profile.AddBetween(graphics, GpuTimer::BufferCopy | GpuTimer::Clear, 50);
     profile.AddBetween(graphics, 0, 20);
     profile.AddBetween(graphics, GpuTimer::RayTracing, 0);
-    profile.AddPatches(0xc, {.triangles = 40, .drawn = 30, .pixels = 500, .patches = 10, .vertices = 60});
-    profile.AddPatches(0xc, {.triangles = 4, .drawn = 2, .pixels = 100, .patches = 2, .vertices = 20});
-    profile.AddPatches(0xd, {.pixels = 400}, 100);
-    profile.AddPatches(0xd, {.pixels = 600}); // Within a query of the guest.
+    profile.AddPatches(0xc, {1792, 1008}, {.triangles = 40, .drawn = 30, .pixels = 500, .patches = 10, .vertices = 60});
+    profile.AddPatches(0xc, {1792, 1008}, {.triangles = 4, .drawn = 2, .pixels = 100, .patches = 2, .vertices = 20});
+    profile.AddPatches(0xd, {1792, 1008}, {.pixels = 400}, 100);
+    profile.AddPatches(0xd, {1792, 1008}, {.pixels = 600}); // Within a query of the guest.
+    profile.AddPatches(0xd, {896, 504}, {.pixels = 80}, 60);
     profile.AddBusy(1370, 300, 100);
     profile.AddFrames(1, 1.5);
     profile.AddFrames(1, 2.5);
@@ -3871,9 +3875,11 @@ public:
           "draws in 0.5 groups\n");
     shows("0x000000000000000a:    1.50 ms/frame, groups of its own   1.50, with others   0.00 | compute queue, 0.5 "
           "dispatches in 0.5 groups\n");
-    shows("0x000000000000000c: 1.0 draws, 6 patches, 40 evaluated vertices, 22 triangles, 16 of them after clipping, "
+    shows("0x000000000000000c, 1792x1008: 1.0 draws, 6 patches, 40 evaluated vertices, 22 triangles, 16 of them after clipping, "
           "300 pixel shader runs\n");
     shows("500 pixel shader runs, 25.0 % of them wrote\n");
+    shows("0x000000000000000d, 896x504: 0.5 draws, 0 patches, 0 evaluated vertices, 0 triangles, 0 of them after "
+          "clipping, 40 pixel shader runs, 75.0 % of them wrote\n");
     Require(name, "no patches", GpuProfile{}.Text(0.01).find("GPU_PATCHES") == std::string::npos, "has patches");
     Require(name, "nothing recorded", text.find("ray tracing") == std::string::npos, text);
     const auto shorter = profile.Text(0.01, 1);
@@ -3882,6 +3888,145 @@ public:
                 shorter.find("0x000000000000000b") == std::string::npos,
             shorter);
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The guest's time stamps: frames of a begin, a pass between two stamps and an end, whose slots take turns.
+  void CheckCardClock() {
+    constexpr const char *name = "CardClock";
+    CardClock clock;
+    std::unordered_map<uint64_t, uint64_t> memory;
+    std::vector<std::pair<uint64_t, uint64_t>> marks; // Number, work of the card.
+    uint64_t newest = 0, worked = 0;
+    const auto stamp = [&](uint64_t address, uint64_t now, uint64_t work) {
+      uint64_t number = 0;
+      const auto value = clock.Stamp(address, now, number);
+      Require(name, "order", value >= newest && value <= now, "a stamp ran backwards or ahead of the clock");
+      memory[address] = newest = value;
+      marks.emplace_back(number, worked += work);
+    };
+    const auto card_done = [&](uint64_t now) {
+      for (const auto &[number, work] : std::exchange(marks, {})) clock.Measured(number, work);
+      const auto corrections = clock.TakeCorrections(now);
+      for (const auto &[address, stored, value] : corrections) {
+        Require(name, "still there", memory.at(address) == stored && value <= now, "corrected something else");
+        memory[address] = value;
+        newest = std::max(newest, value);
+      }
+      return corrections.size();
+    };
+    const auto slot = [](uint32_t frame, uint32_t index) { return 0x1000u + frame % 2u * 0x40u + index * 0x100u; };
+    const auto between = [&](uint64_t from, uint64_t to) { return memory.at(to) - memory.at(from); };
+    // Recorded within 30 ticks, while the card works 10, `pass` and 10.
+    const auto frame = [&](uint32_t number, uint64_t now, uint64_t pass, bool has_pass = true) {
+      stamp(slot(number, 0), now, 5);
+      if (has_pass) {
+        stamp(slot(number, 1), now + 10, 10);
+        stamp(slot(number, 1) + 32, now + 20, pass);
+      }
+      stamp(slot(number, 0) + 32, now + 30, 10);
+      clock.EndFrame();
+    };
+    frame(0, 10000, 400);
+    Require(name, "first frame", between(slot(0, 1), slot(0, 1) + 32) == 10, "not the time of recording it");
+    Require(name, "corrected", card_done(11000) == 2 && between(slot(0, 1), slot(0, 1) + 32) == 400 &&
+                                   between(slot(0, 0), slot(0, 0) + 32) == 420, "not the card's times");
+    frame(1, 12000, 400);
+    Require(name, "other slot", card_done(13000) == 2 && between(slot(1, 1), slot(1, 1) + 32) == 400, "wrong");
+    // The slot is known now, and the frame's end comes out at the clock.
+    frame(2, 14000, 100);
+    Require(name, "at once", between(slot(2, 1), slot(2, 1) + 32) == 400 && newest == 14000, "not the last time");
+    // Frame 4 takes over the slots of frame 2 before the card is done with that.
+    frame(3, 16000, 100);
+    frame(4, 18000, 100);
+    const auto in_use = memory.at(slot(4, 0));
+    (void)card_done(19000);
+    Require(name, "late", between(slot(4, 1), slot(4, 1) + 32) == 100 && between(slot(3, 1), slot(3, 1) + 32) == 100 &&
+                              memory.at(slot(4, 0)) == in_use, "wrong times after three frames at once");
+    // Without the pass, then with it again: its last time still counts, and the order holds.
+    frame(5, 20000, 0, false);
+    Require(name, "skipped pass", card_done(21000) == 1 && between(slot(5, 0), slot(5, 0) + 32) == 10, "wrong");
+    frame(6, 22000, 300);
+    Require(name, "pass is back", between(slot(6, 1), slot(6, 1) + 32) == 100, "forgot its time");
+    Require(name, "and corrected", card_done(23000) == 2 && between(slot(6, 1), slot(6, 1) + 32) == 300, "wrong");
+    // The clock stands still, as in a loading pause, and the card never gets to one of the stamps.
+    stamp(slot(7, 0), 23000, 0);
+    marks.clear();
+    stamp(slot(7, 0) + 32, 23000, 50);
+    clock.EndFrame();
+    (void)card_done(23000);
+    frame(8, 23000, 300);
+    frame(9, 23030, 5000); // Longer than what has passed.
+    (void)card_done(23060);
+    Require(name, "standing clock", memory.at(slot(9, 0) + 32) <= 23060, "ran ahead");
+    const auto text = clock.Text(10, true);
+    Require(name, "text", text.find("CARD_CLOCK given to the game: stamps per frame 3.6") != std::string::npos &&
+                              text.find("0x0000001100") != std::string::npos, text);
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The same with the card and the packets of a graphics queue.
+  void CheckGuestStamps(bool given) {
+    constexpr const char *name = "GuestStamps";
+    constexpr uint64_t base = 0x0000000207b00000ull, size = 0x10000;
+    EnsureRuntimeContext();
+    const auto old = std::exchange(GpuTimer::TrueTimes(), given);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &scheduler = context.GetCommandScheduler();
+      const auto word = [](uint64_t address) {
+        uint64_t value = 0;
+        LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+        return value;
+      };
+      const auto release = [&](uint32_t data_sel, uint64_t address) {
+        processor.ReleaseMem(data_sel, 0, reinterpret_cast<void *>(address), 1, 0, false);
+      };
+      uint64_t last = 0, corrected = 0;
+      for (uint32_t frame = 0; frame < 4; ++frame) {
+        release(3, base);
+        for (uint32_t i = 0; i < 100; ++i) cache.FillBuffer(0, cache.GetGdsBuffer()->Size(), i, true);
+        release(3, base + 32);
+        const auto begin = word(base), at_once = word(base + 32) - begin;
+        Require(name, "order", begin >= last && begin + at_once <= Sync::ReadReferenceClock(), "wrong order");
+        Require(name, "last time", frame == 0 || !given || at_once == corrected,
+                std::to_string(at_once) + " instead of " + std::to_string(corrected));
+        context.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.Flush(); // Reads what is done.
+        release(2, base + 0x2000);
+        corrected = word(base + 32) - word(base);
+        Require(name, "kept", given || corrected == at_once, "a stamp changed with the switch off");
+        Require(name, "label", word(base + 0x2000) == 1, "a label is missing");
+        last = word(base + 32);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      Require(name, "measured", corrected != 0, "the card took no time");
+      scheduler.GetGpuTimer().Print(stdout, 1.0, 4);
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    GpuTimer::TrueTimes() = old;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // Which lists of the guest's compute queues move, by what the lists before them held.
@@ -4562,6 +4707,52 @@ public:
         Require(name, "ahead of an image", bind() == Used{false, true},
                 "a lookup ahead was used though an image was registered since");
         TextureCacheTestAccess::DeleteImage(cache, later_image);
+        // That image lay beside the texture, so the kept entry is of before, and no thread would take it.
+        auto current = bindings.images[0];
+        current.desc.stamp = resolve_cache.Stamp(current.desc.info, 1, image);
+        resolve_cache.SetTexture(resource, value, current);
+        // Changes that the image does not depend on leave the lookup as it is, more than one as well.
+        const auto image_range = cache.GetImage(image).info.data;
+        const auto changed_before = resolve_cache.counts.ahead_changed;
+        for (uint32_t i = 0; i < 2; ++i) {
+          look();
+          resolve_cache.NoteClears();
+          resolve_cache.Invalidate({image_range.address + 0x4000000, 0x1000});
+          Require(name, "ahead of changes elsewhere", bind() == Used{true, true} && found.images[0].image_view == view,
+                  "a lookup ahead was thrown away for a change of something else");
+        }
+        // The slot of the draw thread itself, asked for again after such a change.
+        resolve_cache.NoteClears();
+        const auto resolved = stats.textures_resolved.load() + stats.textures_kept.load();
+        executor.PrepareBindings(ahead_runtime, found);
+        Require(name, "again after a change elsewhere",
+                found.images_resolve_epoch == resolve_cache.Epoch() &&
+                    stats.textures_resolved + stats.textures_kept == resolved,
+                "the images of a stage were looked up again for a change of something else");
+        look();
+        resolve_cache.Invalidate({image_range.End() - 1, 1});
+        Require(name, "ahead of a change of the image", bind() == Used{false, true} &&
+                    resolve_cache.counts.ahead_changed == changed_before + 1,
+                "a lookup ahead was used though the images over its range changed");
+        // Without its finest level, an image holds only until the GPU writes to it, which no epoch tells.
+        {
+          auto lacking = bindings.images[0];
+          auto &native = cache.GetImage(image);
+          native.backing.first_level = 1;
+          lacking.desc.stamp = resolve_cache.Stamp(lacking.desc.info, 1, image);
+          resolve_cache.SetTexture(resource, value, lacking);
+          look();
+          const bool holds = &executor.BindingsOf(ahead_runtime, own) == &found && found.images_partial;
+          native.MarkGpuModified();
+          const bool written = &executor.BindingsOf(ahead_runtime, own) == &own;
+          native.ClearGpuModified();
+          native.gpu_written = false;
+          native.backing.first_level = 0;
+          lacking.desc.stamp = resolve_cache.Stamp(lacking.desc.info, 1, image);
+          resolve_cache.SetTexture(resource, value, lacking);
+          Require(name, "ahead without the finest level", holds && written,
+                  "an image without its finest level was not used ahead, or still was after a GPU write");
+        }
         look();
         (void)buffers.ObtainBuffer(base + 0xc0000, whole_buffer, false);
         Require(name, "ahead of a buffer", !bind().second,
@@ -8478,6 +8669,33 @@ public:
               "commit missed a resident image that left the read layout after discovery");
       scheduler.Finish();
       heap.BeginDraw();
+      // One that keeps the layout and only gets another access, as a depth image both tested and sampled,
+      // is away from then on. So leaving the layout later needs no second note.
+      Require(name, "other access", acquire(sampled), "the view was declined");
+      heap.Rebind(executor);
+      image.binding.is_target = true; // So that this draw does not take it back.
+      image.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eColorAttachmentRead, {},
+                    scheduler.Current().Handle());
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      image.binding = {};
+      Require(name, "kept access",
+              image.backing.state.access_mask == vk::AccessFlagBits2::eColorAttachmentRead,
+              "commit took back an image that the draw has as its target");
+      scheduler.Finish();
+      heap.BeginDraw();
+      Require(name, "after another access", acquire(sampled), "the view was declined");
+      heap.Rebind(executor);
+      const auto noted = queued();
+      image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, {},
+                    scheduler.Current().Handle());
+      Require(name, "one note", queued() == noted, "an image that was away left the read state again");
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      Require(name, "read after another access",
+              image.backing.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
+                  image.backing.state.access_mask == vk::AccessFlagBits2::eShaderRead,
+              "commit missed a resident image that left the read layout from another access");
+      scheduler.Finish();
+      heap.BeginDraw();
 
       // An image freed during a draw's discovery lives until the tick ends, and the draw's
       // slots still select it.
@@ -11169,6 +11387,171 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // A shader reads the HTile of a depth image that was drawn to: the words must hold the depths of each tile,
+  // as the PS5's depth hardware leaves them there, and be made again only after a draw or a clear.
+  void CheckHtileWords() {
+    constexpr const char *name = "HtileWords";
+    constexpr uint64_t base = 0x0000000208100000ull;
+    constexpr uint64_t size = 0x800000, output = base + 0x440000;
+    constexpr u32 width = 1100, height = 516; // Four blocks of HTile, and tiles cut by both borders.
+    // word[i] of s[4..7] = word[i] of s[0..3], for i = group * 64 + thread, as the game copies its HTile.
+    std::vector<u32> code{0xd7460004u, 0x04010c08u, // v4 = (s8 << 6) + v0
+                          EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(1, 0, 4), 0xbf8c3f70u,
+                          EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 1, 4)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    // The bits of the place of a word in its block of 32 KiB, from bit 2 on, by the bits of its x and y.
+    const auto place = [](u32 x, u32 y) {
+      const auto X = [x](u32 bit) { return x >> bit & 1u; };
+      const auto Y = [y](u32 bit) { return y >> bit & 1u; };
+      const u32 bits[] = {X(3), Y(4), X(6), Y(6), X(7), Y(7), Y(3) ^ X(3), Y(4) ^ X(4), Y(5) ^ X(6),
+                          Y(6) ^ X(5), X(8), Y(8), X(9)};
+      u32 word = (x / 1024u + (width + 1023u) / 1024u * (y / 512u)) * 0x2000u;
+      for (u32 i = 0; i < std::size(bits); ++i) word += bits[i] << i;
+      return word;
+    };
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    constexpr u32 untouched = 0x12345670u;
+    std::fill_n(reinterpret_cast<u32 *>(base + 0x580000), 0x8000 / sizeof(u32), untouched);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto surface = [&](uint64_t address, uint64_t stencil_at, uint64_t htile_at, u32 w, u32 h,
+                               bool stencil_state) {
+        TileSizeAlign stencil{}, htile{}, depth{};
+        Require(name, "sizes", TileGetDepthSize(w, h, Prospero::DepthFormat::kZ32F,
+                    Prospero::StencilFormat::k8UInt, true, stencil, htile, depth, 0),
+                "the depth surface has no size");
+        auto desc = MakeLinearDesc(address, 0, vk::Format::eD32SfloatS8Uint,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {w, h, 1}, 1, 4, 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.tile_mode = Prospero::TileMode::kDepth;
+        desc.info.pitch = TileGetRenderTargetPitch(w, 4, 0);
+        desc.info.UpdateSize();
+        desc.info.stencil = {stencil_at, stencil.size};
+        desc.info.metadata.range = {htile_at, htile.size};
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.clear_word = std::bit_cast<u32>(0.25f);
+        desc.info.metadata.stencil_compressed = stencil_state;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      std::vector<float> texels(width * height);
+      // Binds the image as a draw does, and puts the texels of the rectangle into it.
+      const auto draw = [&](TextureCache::ImageDesc desc, u32 x, u32 y, u32 w, u32 h) {
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindDepthTarget(id, desc);
+        (void)cache.TakeMetaClears(id, desc);
+        auto source = std::make_shared<Libs::Graphics::Buffer>(context.GetGraphics(), scheduler, MemoryUsage::Upload, 0,
+            vk::BufferUsageFlagBits::eTransferSrc, texels.size() * sizeof(float));
+        std::memcpy(source->Mapped().data(), texels.data(), texels.size() * sizeof(float));
+        source->Flush(0, source->Size());
+        const vk::BufferImageCopy copy{(uint64_t{y} * width + x) * sizeof(float), width, height,
+            {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
+            {static_cast<int32_t>(x), static_cast<int32_t>(y), 0}, {w, h, 1}};
+        cache.GetImage(id).Upload({&copy, 1}, source->Handle(), 0, source->Size());
+        scheduler.DeferOperation([source] {});
+        return id;
+      };
+      const auto read = [&](GuestRange htile) {
+        const u32 words = static_cast<u32>(htile.size / sizeof(u32));
+        u32 sgpr = 0;
+        for (const auto address : {htile.address, output}) {
+          for (const u32 field : {static_cast<u32>(address), static_cast<u32>(address >> 32u) | 4u << 16u, words,
+                                  DstSel(4, 5, 6, 7) | static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u})
+            shaders.SetCsUserSgpr(sgpr++, field);
+        }
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true});
+        processor.DispatchDirect(words / 64u, 1, 1, 0x41u);
+        std::vector<u32> result(words);
+        context.GetBufferCache().ReadMemory(output, htile.size);
+        LibKernel::Memory::TryReadBacking(output, result.data(), htile.size);
+        return result;
+      };
+      const auto matches = [&](const std::vector<u32> &words) {
+        for (u32 y = 0; y < height; y += 8)
+          for (u32 x = 0; x < width; x += 8) {
+            float low = 1.0f, high = 0.0f;
+            for (u32 v = y; v < std::min(y + 8, height); ++v)
+              for (u32 u = x; u < std::min(x + 8, width); ++u) {
+                low = std::min(low, texels[v * width + u]);
+                high = std::max(high, texels[v * width + u]);
+              }
+            const auto bits = [](float value) { return std::min(static_cast<u32>(value * 16384.0f), 16383u); };
+            if (words[place(x, y)] != (bits(high) << 18u | bits(low) << 4u | 0xfu)) return false;
+          }
+        return true;
+      };
+
+      const auto depth = surface(base, base + 0x300000, base + 0x400000, width, height, false);
+      const auto htile = depth.info.metadata.range;
+      Require(name, "htile size", htile.size == 0x20000, "the HTile of the test has another size");
+      for (u32 i = 0; i < texels.size(); ++i)
+        texels[i] = static_cast<float>((i * 2654435761u) >> 8u) / 16777215.0f; // From 0 to 1.
+      const auto id = draw(depth, 0, 0, width, height);
+      Require(name, "drawn", matches(read(htile)), "HTile does not hold the depths of a drawn image");
+      const auto writes = TextureCacheTestAccess::HtileWrites(cache);
+      Require(name, "once", matches(read(htile)) && TextureCacheTestAccess::HtileWrites(cache) == writes,
+              "HTile was written again though nothing was drawn");
+      // Over the corner where four blocks of HTile meet.
+      for (u32 y = 509; y < 514; ++y)
+        for (u32 x = 1020; x < 1060; ++x) texels[y * width + x] = 0.5f;
+      Require(name, "same image", draw(depth, 1020, 509, 40, 5) == id, "a second draw took another image");
+      Require(name, "partly drawn", matches(read(htile)), "HTile does not hold what a second draw changed");
+      // The CPU sees the words too, and none of them looks like a clear.
+      std::vector<u32> seen(htile.size / sizeof(u32));
+      context.GetBufferCache().ReadMemory(htile.address, htile.size);
+      LibKernel::Memory::TryReadBacking(htile.address, seen.data(), htile.size);
+      Require(name, "read by the CPU", matches(seen), "the CPU reads other words than a shader");
+      // A clear that no draw used is in the image and the words before the shader reads them.
+      Require(name, "clear", cache.NoteMetaFill(htile.address, htile.size, 0, false),
+              "a clear after the words were written was not noticed");
+      std::ranges::fill(texels, 0.25f);
+      Require(name, "cleared", matches(read(htile)) && !cache.IsMetaCleared(htile.address, 0) &&
+                  ReadCachedTexel(name, context, id, {}, {1, 1, 1}).front() == std::bit_cast<u32>(0.25f),
+              "HTile read after a clear does not hold the clear value, or the image was not cleared");
+      Require(name, "clear again", cache.NoteMetaFill(htile.address, htile.size, 0, false) &&
+                  cache.IsMetaCleared(htile.address, 0),
+              "a later clear was not noticed");
+      // With stencil state the words have another layout, which nothing here makes.
+      const auto stencil = surface(base + 0x500000, base + 0x560000, base + 0x580000, 128, 128, true);
+      (void)draw(stencil, 0, 0, 128, 128);
+      Require(name, "stencil state", std::ranges::all_of(read(stencil.info.metadata.range),
+                  [](u32 word) { return word == untouched; }),
+              "HTile with stencil state was overwritten");
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   // g_depth_writer reads a depth image and writes some of its texels. The image must stay a depth
   // image, and its texels and what the shader read must be those of the usual way.
   void CheckDepthWriter() {
@@ -12232,12 +12615,12 @@ public:
       const auto label = base + 30 * block;
       packets(std::array<u32, 5>{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, static_cast<u32>(label),
                                  static_cast<u32>(label >> 32u), 1u});
-      const auto after = gained(stats.uploads_after_signal, [&] {
+      const auto after = gained(stats.front_sections, [&] {
         input(1) = 50;
         dispatch(1, 15);
       });
       const auto older = output(14), newer = output(15);
-      Require(name, "after a label", after != 0 && older == 41 && newer == 51,
+      Require(name, "after a label", after == 1 && older == 41 && newer == 51,
               "a dispatch before a label saw bytes stored after it: " + std::to_string(older) + ", " +
                   std::to_string(newer));
       // The next command buffer begins anew.
@@ -48580,6 +48963,47 @@ void CheckOverwrittenHalves(VulkanHarness &vulkan) {
     for (const u32 active : {64u, 50u, 3u}) RunCase(&vulkan, OverwrittenHalvesCase(hash, active));
 }
 
+// The choice of the shader of FogReadsPc at its pc: lanes with v19 below 0.8 go on, but not those without
+// coverage in v26. With another hash they do, too.
+TestCase FogReadsCase(uint64_t hash) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 64u;
+  TestCase test;
+  const bool listed = ShaderRecompiler::Frontend::FogReadsPc(hash) != UINT32_MAX;
+  test.name = listed ? "FogReadsListed" : "FogReads";
+  test.shader_hash = hash;
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 19, 1);
+  AppendVMovU32(&code, 2, threads * 4u);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 2));
+  AppendBufferLoadDword(&code, 26, 1);
+  AppendVMovU32(&code, 2, 1);
+  code.resize(4684u / 4u, EncodeSopp(0x00));
+  code.insert(code.end(), {0x7c2826ffu, 0x3f4ccccdu}); // v_cmpx_gt_f32 0.8, v19
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, threads * 2u);
+  AppendEnd(&code);
+  constexpr std::array fog{0.5f, 0.9f, 0.0f, 0.8f};
+  constexpr std::array coverage{0u, 0x80000000u, 0x3e800000u, 0x3f800000u, 0x7fc00000u}; // 0, -0, 0.25, 1, NaN
+  test.initial.assign(threads * 3u, 0u);
+  for (u32 lane = 0; lane < threads; ++lane) {
+    test.initial[lane] = std::bit_cast<u32>(fog[lane % fog.size()]);
+    test.initial[threads + lane] = coverage[lane % coverage.size()];
+  }
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < threads; ++lane)
+    test.expected[threads * 2u + lane] =
+        lane % 2u == 0u && (!listed || lane % coverage.size() >= 2u) ? 1u : 0u;
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::BUFFER_LOAD_DWORD, O::V_MOV_B32, O::V_ADD_NC_U32, O::S_NOP,
+                  O::V_CMPX_GT_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
 enum class PieceLoop { Plain, VectorLoop, UseAfter, Store, Atomic, LaneOperation, CountBeside };
 
 // Every round serves the lanes whose piece is that of the first lane left: it loads the V# and a count
@@ -62932,7 +63356,8 @@ void CheckVertexFormatModules(VulkanHarness &vulkan) {
     input.resources[0].fields[3] = DstSel(4, 5, 6, 7) | BufferFormat(format) << 12u;
     input.resources_dst[0] = {.registers_num = 4, .attr_id = 0};
     const auto *module = PipelineCacheTestAccess::GetProgram(cache, params, input);
-    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).Wait()};
+    // As if no register had changed: the vertex input still has to be compared.
+    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}, true).Wait()};
   };
   const auto uint8 = draw(F::k8_8_8_8UInt);
   const auto uint16 = draw(F::k16_16_16_16UInt);
@@ -71390,6 +71815,9 @@ int main(int argc, char **argv) {
     vulkan.CheckOfferedMaterials();
     vulkan.CheckOfferedRows();
     vulkan.CheckDepthWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckHtileWords();
+#endif
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, true>());
@@ -71507,6 +71935,7 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckGpuProfile();
     CheckOverwrittenHalves(vulkan);
+    for (const uint64_t hash : {uint64_t{0}, uint64_t{0x556a66a552ba5339}}) RunCase(&vulkan, FogReadsCase(hash));
     return 0;
   }
   if (argc == 3 && std::strcmp(argv[1], "--piece-loops-only") == 0) {
@@ -71710,6 +72139,9 @@ int main(int argc, char **argv) {
     vulkan.CheckSubmitInPass();
     vulkan.CheckSubmitTrial();
     vulkan.CheckGpuProfile();
+    vulkan.CheckCardClock();
+    vulkan.CheckGuestStamps(false);
+    vulkan.CheckGuestStamps(true);
     vulkan.CheckComputeRuns();
     vulkan.CheckCommandRecorder();
     return 0;
@@ -72211,6 +72643,9 @@ int main(int argc, char **argv) {
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
     vulkan.CheckDepthWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckHtileWords();
+#endif
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-offset-only") == 0) {
@@ -72686,6 +73121,9 @@ int main(int argc, char **argv) {
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
     vulkan.CheckDepthWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckHtileWords();
+#endif
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);

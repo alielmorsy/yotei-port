@@ -477,8 +477,9 @@ public:
 	// Null unless KYTY_READ_AHEAD is set.
 	[[nodiscard]] TableReadAhead* GetReadAhead() const { return m_read_ahead.get(); }
 
+	// same_registers: the context registers and targets are those of the last call.
 	Pipeline& GetGraphicsPipeline(const CommandBuffer& command, const DrawRenderState& state,
-	                              const DrawTargets& targets);
+	                              const DrawTargets& targets, bool same_registers = false);
 	Pipeline& GetComputePipeline(const ShaderComputeInputInfo& input_info);
 	// GPU thread, for a graphics pipeline that is not ready and whose draw is recorded all the same: its
 	// build goes before those of draws that are left out, and it can pause the game.
@@ -776,6 +777,19 @@ private:
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	// Recent draw pipeline entries (MRU at index 0).
 	std::array<std::pair<const GraphicsPipelineKey, Pipeline>*, 4>             m_recent_pipelines {};
+	// What the key of m_recent_pipelines[0] followed from besides context registers, targets and vertex input.
+	struct KeySource {
+		std::array<uint64_t, 4> stage_ids {};
+		vk::PrimitiveTopology   topology                 = vk::PrimitiveTopology::ePointList;
+		Prospero::PrimitiveType primitive                {};
+		uint32_t                control_points           = 0;
+		bool                    primitive_restart_enable = false;
+		bool                    sample_shading           = false;
+		ShaderAlphaBlendSource  alpha_source             = ShaderAlphaBlendSource::None;
+
+		bool operator==(const KeySource&) const = default;
+	};
+	KeySource                                                                  m_key_source;
 	std::unordered_map<uint64_t, Pipeline>                                     m_compute_pipelines;
 	// Pipelines are created when the game first needs them, see Config::PipelinesOnDemandEnabled. Needs a
 	// driver cache and a store. The modules in the store are freed then.

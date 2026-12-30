@@ -169,8 +169,11 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 		if (context_changed || Empty()) {
 			draw.own_context = registers.context;
 			draw.context     = &draw.own_context;
+			draw.context_number = ++m_contexts;
 		} else {
-			draw.context = At(m_added - 1u).draw.context;
+			const auto& previous = At(m_added - 1u).draw;
+			draw.context         = previous.context;
+			draw.context_number  = previous.context_number;
 		}
 	}
 	m_added++;

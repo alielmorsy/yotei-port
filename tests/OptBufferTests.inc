@@ -222,14 +222,14 @@
         std::memcpy(reinterpret_cast<void *>(slot(index)), &value, sizeof(value));
       };
       const auto bind = [&](u32 index) { return cache.ObtainBuffer(slot(index), block, false); };
-      const auto gained = [](PerfDiag::Counter &counter, auto &&work) {
+      const auto gained = [](auto &counter, auto &&work) {
         const auto before = counter.load();
         work();
         return counter.load() - before;
       };
       // Records a read of the slot's first word, as a draw or dispatch would.
-      auto results = CreateHostBuffer(name, 8 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
-                                      std::vector<u32>(8, 0xdeadbeefu));
+      auto results = CreateHostBuffer(name, 14 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
+                                      std::vector<u32>(14, 0xdeadbeefu));
       const auto read = [&](u32 index, u32 result) {
         const auto [buffer, offset] = bind(index);
         scheduler.EndRendering();
@@ -253,7 +253,8 @@
       scheduler.NoteGuestSignal();
       write(0, 2);
       Require(name, "signal after a read", scheduler.GuestSignalled() &&
-                                               gained(stats.uploads_after_signal, [&] { read(0, 1); }) == 1,
+                                               gained(stats.front_sections, [&] { read(0, 1); }) == 1 &&
+                                               !scheduler.GuestSignalled(),
               "an upload overtook work the guest may know to be done");
 
       // A fill in the place of a dispatch.
@@ -296,7 +297,7 @@
               "an unmap waited for a command that only reads its copy of the range");
       context.MapMemory(slot(5), block);
       write(5, 8);
-      Require(name, "mapped anew", gained(stats.uploads_after_signal, [&] { read(5, 7); }) == 1,
+      Require(name, "mapped anew", gained(stats.front_sections, [&] { read(5, 7); }) == 1,
               "bytes of a new mapping overtook a command that read the old one");
 
       // The full barrier before a fill or copy also serves the next writer.
@@ -305,9 +306,48 @@
       Require(name, "one barrier", scheduler.Current().IsSynced() == g_one_barrier,
               "a fill left the command buffer in the wrong state");
 
+      // A signal begins a section with the first upload after it. Later ones join it ahead of what the
+      // section holds, but not over bytes that one of its commands may have read before they were stored.
       scheduler.Finish();
-      const auto words = ReadBuffer(name, results, 8);
-      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8};
+      g_front_copies = 2;
+      const auto wrong = gained(stats.front_wrong, [&] {
+        write(0, 10);
+        read(0, 8);
+        scheduler.NoteGuestSignal();
+        for (u32 index = 0; index < 3; ++index) write(index, 11 + index);
+        const auto tick = scheduler.CurrentTick();
+        Require(name, "section", gained(stats.front_sections, [&] { read(0, 9); }) == 1 &&
+                                     scheduler.InLaterSection(),
+                "the first upload after a signal began no section");
+        (void)cache.ObtainBuffer(slot(0), 256, false); // The check mode keeps these bytes.
+        Require(name, "joins the section",
+                gained(stats.uploads_first, [&] { read(1, 10); }) == 1 && !scheduler.GuestSignalled(),
+                "an upload stored before the section was not put ahead of it");
+        write(0, 14);
+        Require(name, "read in the section", gained(stats.uploads_first, [&] {
+                  Require(name, "stays in place",
+                          gained(stats.uploads_after_signal, [&] { read(0, 11); }) == 1,
+                          "bytes stored within a section were not uploaded in place");
+                }) == 0,
+                "an upload overtook a command of its section that read the bytes");
+        const auto sections = scheduler.SectionCount();
+        Require(name, "beside a store", gained(stats.uploads_first, [&] { read(2, 12); }) == 1 &&
+                                            scheduler.SectionCount() == sections,
+                "a store kept the upload of other bytes in place");
+        scheduler.NoteGuestSignal();
+        write(1, 15);
+        read(1, 13);
+        Require(name, "one submission", scheduler.SectionCount() == sections + 1 &&
+                                            scheduler.CurrentTick() == tick,
+                "a second signal began no section of the same submission");
+      });
+      g_front_copies = 1;
+      Require(name, "sections checked", wrong == 0, "an upload changed bytes under an earlier binding");
+      scheduler.Finish();
+      Require(name, "next submission", !scheduler.InLaterSection(), "a section outlasted its submission");
+
+      const auto words = ReadBuffer(name, results, 14);
+      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8, 10, 11, 12, 14, 13, 15};
       for (u32 i = 0; i < expected.size(); ++i) {
         Require(name, "contents", words[i] == expected[i],
                 "read " + std::to_string(i) + " gave " + std::to_string(words[i]) + " instead of " +

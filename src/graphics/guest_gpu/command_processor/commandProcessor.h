@@ -120,6 +120,9 @@ public:
 	void ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address, uint64_t data,
 	                uint32_t interrupt_context_id, bool gl2_writeback);
 	void StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data);
+	void StoreLabel(uint64_t vaddr, const void* value, uint64_t size);
+	// Gives time stamps of the guest that are still in memory the times of the card, see CardClock.
+	void CorrectStamps();
 	void WriteBackImages();
 	void Flip(int handle, int index, int flip_mode, int64_t flip_arg);
 	void PrepareCpuFlip(uint64_t request_id);

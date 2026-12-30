@@ -399,7 +399,12 @@ private:
 	bool                   LogGpuWrites();
 	// Whether a command recorded since the last submission writes any of the bytes.
 	[[nodiscard]] bool     WrittenInBuffer(uint64_t vaddr, uint64_t size);
-	// Puts the copies ahead of what is recorded (KYTY_FRONT_COPIES), or returns false.
+	// Whether one of the pages may have changed since the section began. An upload of any other page was due
+	// before that, and no command of the section can have read the older bytes: it would have uploaded them.
+	[[nodiscard]] bool     StoredInSection(uint64_t vaddr, uint64_t size);
+	// With m_bda_sync_mutex, before the pages of the range open to stores.
+	void                   NoteStorePages(uint64_t vaddr, uint64_t size);
+	// Puts the copies ahead of what the section holds (KYTY_FRONT_COPIES), or returns false.
 	[[nodiscard]] bool     UploadFirst(const Buffer& source, std::span<const BufferUpload> uploads,
 	                                   std::span<const vk::BufferCopy> copies);
 	// Whether the shader words can be copied ahead of what is recorded, as nothing in it writes them.
@@ -509,8 +514,9 @@ private:
 	uint64_t                                          m_writes_near_fills  = 0;
 	uint64_t                                          m_unfinished_reads   = 0;
 	uint64_t                                          m_wrong_known_writes = 0;
-	// Of tick m_front_tick: what was uploaded in place, and what the copies ahead of it write and read.
-	uint64_t                                          m_front_tick = 0;
+	// Of a section (CommandScheduler::BeginSection) of tick m_front_tick: what was uploaded in place, and
+	// what the copies ahead of it write and read.
+	uint64_t                                          m_front_tick = 0, m_front_section = 0;
 	RangeSet                                          m_in_place, m_front_writes, m_front_reads;
 	struct BoundBytes {
 		uint64_t             address = 0;
@@ -553,6 +559,7 @@ private:
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
 	RangeSet                                          m_faulted_pages; // Not yet closed again.
+	RangeSet                                          m_section_stores; // See StoredInSection.
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;

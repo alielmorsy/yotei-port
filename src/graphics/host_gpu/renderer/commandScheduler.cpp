@@ -496,6 +496,7 @@ void CommandScheduler::CountWork() {
 }
 
 void CommandScheduler::EndTrialFrame() {
+	m_gpu_timer.EndGuestFrame();
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
 	}
@@ -1078,9 +1079,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_pending_buffers.push_back(m_command.m_buffer);
 		m_command.m_buffer = nullptr;
 	}
-	if (const auto first = RecordFirst(); first) {
-		m_pending_buffers.insert(m_pending_buffers.begin(), first);
-	}
+	PlaceFirst();
+	m_section_at = 0;
 	EXIT_IF(m_pending_buffers.empty() && submit.num_wait_semaphores == 0 &&
 	        submit.num_signal_semaphores == 0);
 	EXIT_IF(m_graphics.queue == nullptr);
@@ -1183,6 +1183,29 @@ void CommandScheduler::CopyFirst(vk::Buffer source, vk::Buffer destination,
 	m_command.m_touched = true;
 }
 
+void CommandScheduler::BeginSection() {
+	CheckActive();
+	EXIT_IF(m_command.IsInvalid());
+	m_command.EndRendering();
+	(void)m_command.SyncAll(PerfDiag::ComputeBarrier::Upload);
+	GpuTimer::Note(GpuTimer::BufferCopy);
+	m_command.End();
+	m_pending_buffers.push_back(std::exchange(m_command.m_buffer, nullptr));
+	PlaceFirst();
+	m_section_at = m_pending_buffers.size();
+	m_sections++;
+	m_signal_tick = 0;
+	OpenBuffer(false);
+	// Only the copies come between, and the barrier after them is for everything.
+	m_command.m_synced = true;
+}
+
+void CommandScheduler::PlaceFirst() {
+	if (const auto first = RecordFirst(); first) {
+		m_pending_buffers.insert(m_pending_buffers.begin() + static_cast<ptrdiff_t>(m_section_at), first);
+	}
+}
+
 vk::CommandBuffer CommandScheduler::RecordFirst() {
 	if (m_first_barriers.empty() && m_first_copies.empty()) [[likely]] {
 		return nullptr;
@@ -1209,9 +1232,11 @@ vk::CommandBuffer CommandScheduler::RecordFirst() {
 			buffer.pipelineBarrier(from, to, {}, 1, &barrier, 0, nullptr, 0, nullptr);
 		};
 		// Any stage of earlier submissions may have used these buffers, and any of this one may next. Reads
-		// before a copy only need the order, so just writes are made available.
-		order(vk::PipelineStageFlagBits::eAllCommands, vk::AccessFlagBits::eMemoryWrite,
-		      vk::PipelineStageFlagBits::eTransfer, copy);
+		// before a copy only need the order, so just writes are made available. BeginSection has done it.
+		if (!InLaterSection()) {
+			order(vk::PipelineStageFlagBits::eAllCommands, vk::AccessFlagBits::eMemoryWrite,
+			      vk::PipelineStageFlagBits::eTransfer, copy);
+		}
 		for (size_t i = 0; i < m_first_copies.size(); ++i) {
 			const auto& entry = m_first_copies[i];
 			if (entry.ordered && i != 0) [[unlikely]] {

@@ -2483,30 +2483,56 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 }
 
+// Late, but not too late: only this thread stores stamps, so one that is still there has not been reused, and
+// the guest reads it just before it lets the queue write it again.
+void CommandProcessor::CorrectStamps() {
+	auto& timer = GetScheduler().GetGpuTimer();
+	for (const auto& stamp: timer.TakeCorrections(Sync::ReadReferenceClock())) {
+		uint64_t found = 0;
+		if (!m_renderer.IsMapped(stamp.address, sizeof(found)) ||
+		    m_renderer.GetBufferCache().HasGpuDirtyBytes(stamp.address, sizeof(found)) ||
+		    !LibKernel::Memory::TryReadBacking(stamp.address, &found, sizeof(found)) || found != stamp.stored) {
+			timer.GuestClock().NoteRefused();
+			continue;
+		}
+		StoreLabel(stamp.address, &stamp.value, sizeof(stamp.value));
+	}
+}
+
+// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
+// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
+// downloads GPU-written bytes under the label before the store.
+void CommandProcessor::StoreLabel(uint64_t vaddr, const void* value, uint64_t size) {
+	auto& buffers = m_renderer.GetBufferCache();
+	if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
+	    buffers.HasGpuDirtyBytes(vaddr, size) || !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
+		m_renderer.StoreOwn(vaddr, value, size);
+	}
+}
+
 void CommandProcessor::StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data) {
 	GetScheduler().NoteGuestSignal(); // It may come between packets.
-	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
-	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
-	// downloads GPU-written bytes under the label before the store.
-	const auto write_label = [this, address](const void* value, uint64_t size) {
-		const auto vaddr   = reinterpret_cast<uint64_t>(address);
-		auto&      buffers = m_renderer.GetBufferCache();
-		if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
-		    buffers.HasGpuDirtyBytes(vaddr, size) ||
-		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
-			m_renderer.StoreOwn(vaddr, value, size);
-		}
-	};
+	CorrectStamps();
+	const auto vaddr = reinterpret_cast<uint64_t>(address);
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
 	switch (data_sel) {
 		case 0: break;
 		case 1: {
 			const auto value = static_cast<uint32_t>(data);
-			write_label(&value, sizeof(value));
+			StoreLabel(vaddr, &value, sizeof(value));
 			break;
 		}
-		case 3: data = Sync::ReadReferenceClock(); [[fallthrough]];
-		case 2: write_label(&data, sizeof(data)); break;
+		case 3: {
+			data        = Sync::ReadReferenceClock();
+			auto& timer = GetScheduler().GetGpuTimer();
+			if (IsAsyncComputeQueue()) {
+				timer.GuestClock().NoteCompute();
+			} else {
+				data = timer.GuestStamp(vaddr, data);
+			}
+		}
+			[[fallthrough]];
+		case 2: StoreLabel(vaddr, &data, sizeof(data)); break;
 		case 5: {
 			GetScheduler().Finish();
 			const auto gds = static_cast<uint32_t>(data);

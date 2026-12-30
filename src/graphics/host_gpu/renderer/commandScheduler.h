@@ -121,8 +121,9 @@ public:
 	// recorded since the last submission. On NVIDIA any barrier parts the dispatches around it.
 	void BarrierFirst(const vk::ImageMemoryBarrier2& barrier) { m_first_barriers.push_back(barrier); }
 
-	// Copies ahead of everything recorded since the last submission, after everything before it. With
+	// Copies ahead of everything recorded in the current section, after everything before it. With
 	// ordered, also after the copies this has already taken; without, none of those may touch the bytes.
+	// A submission begins with a section, and BeginSection begins another in it.
 	void CopyFirst(vk::Buffer source, vk::Buffer destination, std::span<const vk::BufferCopy> regions,
 	               bool ordered);
 	// The guest may learn from now on that work recorded so far is done, or the command processor itself
@@ -141,7 +142,14 @@ public:
 			m_upload_jobs->Drain();
 		}
 	}
+	// Whether a signal came since the section began.
 	[[nodiscard]] bool GuestSignalled() const noexcept { return m_signal_tick == CurrentTick(); }
+	// Ends the open pass and what was recorded so far. Copies that go first from now on follow it, behind
+	// one full barrier.
+	void                   BeginSection();
+	[[nodiscard]] bool     InLaterSection() const noexcept { return m_section_at != 0; }
+	// How many BeginSection began.
+	[[nodiscard]] uint64_t SectionCount() const noexcept { return m_sections; }
 	// A shader that stores by address, so nobody knows where, was recorded.
 	void               NoteAddressWrites() noexcept { m_address_write_tick = CurrentTick(); }
 	[[nodiscard]] bool WrittenByAddress() const noexcept { return m_address_write_tick == CurrentTick(); }
@@ -330,7 +338,8 @@ private:
 	void     QueueAfterCompute(Common::UniqueFunction<void>&& operation, bool all_work);
 	void     RunHeldStores(uint64_t until);
 	void     AfterComputeThread(std::stop_token stop);
-	// The command buffer for BarrierFirst and CopyFirst, or null without any.
+	// Puts the commands of BarrierFirst and CopyFirst, if there are any, where the section begins.
+	void     PlaceFirst();
 	[[nodiscard]] vk::CommandBuffer RecordFirst();
 	static void QueueSubmit2(const void* data, const vk::CommandBuffer* buffers, uint32_t count);
 	void     PriorityOperationsThread(std::stop_token stop);
@@ -355,8 +364,10 @@ private:
 	};
 	std::vector<FirstCopy>               m_first_copies;
 	std::vector<vk::BufferCopy>          m_first_regions;
+	size_t                               m_section_at      = 0; // Its place in m_pending_buffers.
+	uint64_t                             m_sections        = 0;
 	UploadJobs*                          m_upload_jobs     = nullptr;
-	uint64_t                             m_signal_tick     = 0; // Of the last guest signal.
+	uint64_t                             m_signal_tick     = 0; // Of the section's last guest signal.
 	uint64_t                             m_address_write_tick = 0; // Of the last NoteAddressWrites.
 	uint64_t                             m_bind_waited     = 0; // Highest GraphicContext::texture_binds.
 	uint64_t                             m_work_tick       = 0; // Tick m_work counts for.

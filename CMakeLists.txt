@@ -379,6 +379,7 @@ set(gpu_tiler_shader_names
 	demote_d16
 	color_transform
 	color_clear
+	htile
 )
 file(GLOB gpu_tiler_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/gpu_tiler_*.inc")
 foreach(shader_name IN LISTS gpu_tiler_shader_names)
@@ -445,6 +446,7 @@ add_gpu_blit_shader(gpu_hudless gpu_hudless.comp)
 add_gpu_blit_shader(gpu_upscale_guard gpu_upscale_guard.comp)
 add_gpu_blit_shader(gpu_pass_probe gpu_pass_probe.comp)
 add_gpu_blit_shader(gpu_pass_probe_volume gpu_pass_probe.comp -DVOLUME=1)
+add_gpu_blit_shader(gpu_pass_probe_data gpu_pass_probe_data.comp)
 add_gpu_blit_shader(gpu_thread_counts gpu_thread_counts.comp)
 add_gpu_blit_shader(gpu_card_burn gpu_card_burn.comp)
 add_gpu_blit_shader(gpu_lane_order gpu_lane_order.comp)

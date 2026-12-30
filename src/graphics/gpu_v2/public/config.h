@@ -52,6 +52,10 @@ struct GpuV2Config {
 	bool     vmem_store_in_place        = true; // So do stores.
 	bool     vmem_fast_writes           = true; // Copies and fills of the guest's libraries cause no faults.
 
+	// The guest's time stamps tell when the card gets to them, not when the emulator reads their packet. A game
+	// that chooses its resolution or effects by them then does as on the console.
+	bool true_card_times = false;
+
 	// Correlated CPU/GPU profiling.
 	bool     gpu_profile_groups = false;
 	bool     gpu_debug_labels   = false;

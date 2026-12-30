@@ -79,6 +79,12 @@ bool ResolveCache::Reuse(ImageId id, const ResolveStamp& stamp) {
 	return true;
 }
 
+bool ResolveCache::ReuseAll(std::span<const TextureBinding> images) {
+	return std::ranges::all_of(images, [&](const TextureBinding& image) {
+		return !image.image_id || Reuse(image.image_id, image.desc.stamp);
+	});
+}
+
 bool ResolveCache::FindColor(uint32_t slot, const HW::RenderTarget& rt, bool exact_format,
                              RenderColorInfo& r) {
 	const auto& last = m_colors[slot];
@@ -135,7 +141,14 @@ ResolveCache::Texture* ResolveCache::KeptTexture(const ShaderRecompiler::IR::Ima
 const TextureBinding* ResolveCache::FindTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                                 const ShaderRecompiler::IR::DescriptorValue& value) {
 	auto* kept = KeptTexture(resource, value);
-	if (kept == nullptr || !Reuse(kept->binding.image_id, kept->binding.desc.stamp)) {
+	if (kept == nullptr) {
+		counts.unknown++;
+		return nullptr;
+	}
+	if (const auto& stamp = kept->binding.desc.stamp; !Reuse(kept->binding.image_id, stamp)) {
+		(stamp.epoch == 0 || !Unchanged(stamp) ? counts.changed
+		 : stamp.clear_keys                    ? counts.clear_keys
+		                                       : counts.partial)++;
 		return nullptr;
 	}
 	kept->used.store(NextUse(), std::memory_order_relaxed);

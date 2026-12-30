@@ -2,11 +2,14 @@
 
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
+#include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/renderContext.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <optional>
@@ -31,9 +34,15 @@ GpuTimer::Mode& GpuTimer::Setting() {
 	return mode;
 }
 
+bool& GpuTimer::TrueTimes() {
+	static bool on = Config::GetGpuBackendConfig().true_card_times;
+	return on;
+}
+
 GpuTimer::GpuTimer(CommandScheduler& scheduler)
     : m_scheduler(scheduler), m_mode(Setting()), m_labels(WantsLabels()),
-      m_spans_wanted(m_labels || m_mode != Mode::Submissions) {}
+      m_spans_wanted(m_labels || m_mode != Mode::Submissions),
+      m_true_times(TrueTimes() && &scheduler == &scheduler.Context().GetCommandScheduler()) {}
 
 GpuTimer::~GpuTimer() {
 	for (const auto& lane: m_lanes) {
@@ -41,6 +50,7 @@ GpuTimer::~GpuTimer() {
 	}
 	m_scheduler.Graphics().device.destroyQueryPool(m_patch_pool, nullptr);
 	m_scheduler.Graphics().device.destroyQueryPool(m_written_pool, nullptr);
+	m_scheduler.Graphics().device.destroyQueryPool(m_mark_pool, nullptr);
 }
 
 GpuTimer::Spent GpuTimer::SpentNs() {
@@ -81,14 +91,18 @@ void GpuTimer::StartBlock(Lane& lane, vk::CommandBuffer command) {
 		command.resetQueryPool(m_patch_pool, lane.next * PatchDraws, PatchDraws);
 		command.resetQueryPool(m_written_pool, lane.next * PatchDraws, PatchDraws);
 	}
+	if (&lane == &Graphics() && m_mark_pool != nullptr) {
+		command.resetQueryPool(m_mark_pool, lane.next * MarksPerBlock, MarksPerBlock);
+	}
 	lane.Next().spans.assign(1, {});
 	lane.Next().patch_draws.clear();
+	lane.Next().marks.clear();
 	lane.open = true;
 }
 
 void GpuTimer::BeginBuffer() {
-	// Only the statistics and SubmitTrial read the times.
-	if (!PerfDiag::g_enabled && g_submit_in_pass != 3) {
+	// Only the statistics, SubmitTrial and the guest's stamps need the times.
+	if (!PerfDiag::g_enabled && g_submit_in_pass != 3 && !m_true_times) {
 		return;
 	}
 	auto& lane = Graphics();
@@ -98,6 +112,10 @@ void GpuTimer::BeginBuffer() {
 			m_spans = 0;
 			return;
 		}
+		const vk::QueryPoolCreateInfo marks {.queryType  = vk::QueryType::eTimestamp,
+		                                     .queryCount = Blocks * MarksPerBlock};
+		RequireVulkanSuccess(m_scheduler.Graphics().device.createQueryPool(&marks, nullptr, &m_mark_pool),
+		                     "create queries of the guest's stamps");
 		if (m_mode == Mode::Groups && s_counts_stages) {
 			using Bit = vk::QueryPipelineStatisticFlagBits;
 			const vk::QueryPoolCreateInfo info {
@@ -115,7 +133,8 @@ void GpuTimer::BeginBuffer() {
 			    "create queries of written pixels");
 		}
 	}
-	if (lane.Next().tick != 0) {
+	// The guest's stamps are corrected soon, so not only when the queries run out.
+	if (lane.Next().tick != 0 || m_open_marks != 0) {
 		Collect();
 	}
 	if (lane.Next().tick != 0) {
@@ -254,9 +273,11 @@ uint32_t GpuTimer::BeginPatches(vk::CommandBuffer command, uint64_t shader, bool
 	if (m_patch_pool == nullptr || !lane.open || lane.Next().patch_draws.size() == PatchDraws) [[likely]] {
 		return NoQuery;
 	}
-	auto&      draws = lane.Next().patch_draws;
-	const auto query = lane.next * PatchDraws + static_cast<uint32_t>(draws.size());
-	draws.push_back({shader, !in_query});
+	auto&       draws    = lane.Next().patch_draws;
+	const auto  query    = lane.next * PatchDraws + static_cast<uint32_t>(draws.size());
+	const auto& viewport = m_scheduler.Buffer().GetRegisters().GetScreenViewport().viewports[0];
+	const auto  size     = [](float scale) { return static_cast<uint32_t>(std::lround(std::abs(scale) * 2.0f)); };
+	draws.push_back({shader, !in_query, {size(viewport.xscale), size(viewport.yscale)}});
 	command.beginQuery(m_patch_pool, query, {});
 	if (!in_query) {
 		command.beginQuery(m_written_pool, query, vk::QueryControlFlagBits::ePrecise);
@@ -402,8 +423,58 @@ void GpuTimer::CollectPatches() {
 			                                                vk::QueryResultFlagBits::e64),
 			                     "read queries of written pixels");
 		}
-		m_profile.AddPatches(draws[i].shader, counted[i], written);
+		m_profile.AddPatches(draws[i].shader, draws[i].area, counted[i], written);
 	}
+}
+
+void GpuTimer::CollectMarks(uint64_t begin, uint64_t end) {
+	const auto& lane  = Graphics();
+	const auto& marks = lane.blocks[lane.oldest].marks;
+	if (marks.empty()) [[likely]] {
+		return;
+	}
+	std::array<uint64_t, MarksPerBlock> times {};
+	RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
+	                         m_mark_pool, lane.oldest * MarksPerBlock, static_cast<uint32_t>(marks.size()),
+	                         marks.size() * sizeof(uint64_t), times.data(), sizeof(uint64_t),
+	                         vk::QueryResultFlagBits::e64),
+	                     "read queries of the guest's stamps");
+	for (size_t i = 0; i < marks.size(); ++i) {
+		// Time in which the card had nothing to do, as it waited for this program, is not in m_worked.
+		const auto worked = m_worked + (std::clamp(times[i], begin, std::max(begin, end)) - begin);
+		m_clock.Measured(marks[i], static_cast<uint64_t>(static_cast<double>(worked) * MsPerTick() * 1e5));
+	}
+	m_open_marks -= marks.size();
+	m_new_marks = true;
+}
+
+uint64_t GpuTimer::GuestStamp(uint64_t address, uint64_t now) {
+	auto& lane = Graphics();
+	if (!m_true_times && !lane.open) [[likely]] {
+		return now;
+	}
+	uint64_t   number = 0;
+	const auto value  = m_clock.Stamp(address, now, number);
+	if (lane.open && lane.Next().marks.size() < MarksPerBlock) [[likely]] {
+		auto& marks = lane.Next().marks;
+		Buffer(Queue::Graphics)
+		    .writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_mark_pool,
+		                    lane.next * MarksPerBlock + static_cast<uint32_t>(marks.size()));
+		marks.push_back(number);
+		m_open_marks++;
+	}
+	return m_true_times ? value : now;
+}
+
+std::vector<CardClock::Correction> GpuTimer::TakeCorrections(uint64_t now) {
+	if (!std::exchange(m_new_marks, false)) [[likely]] {
+		return {};
+	}
+	auto corrections = m_clock.TakeCorrections(now);
+	if (!m_true_times) {
+		corrections.clear();
+	}
+	return corrections;
 }
 
 void GpuTimer::Collect() {
@@ -423,7 +494,10 @@ void GpuTimer::Collect() {
 		const auto idle_since = m_last_end;
 		// A submission can start before the last one ends, so count the overlap once.
 		const auto begin = std::max(times[0], m_last_end);
-		m_busy += times[1] > begin ? times[1] - begin : 0;
+		const auto worked = times[1] > begin ? times[1] - begin : 0;
+		m_busy += worked;
+		CollectMarks(begin, times[1]);
+		m_worked += worked;
 		if (idle_since != 0 && times[0] > idle_since) {
 			// The gap ends with the submission's way to the card, before which lies its recording.
 			const auto gap = static_cast<double>(times[0] - idle_since) * MsPerTick();
@@ -580,6 +654,7 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 		             static_cast<double>(spent[i] - before[i]) / 1e6 / per);
 	}
 	std::fprintf(out, "\n");
+	std::fputs(m_clock.Text(frames, m_true_times).c_str(), out);
 	m_gap_spent   = {};
 	m_gap_compute = m_gap_recorded = m_gap_handover = 0;
 	m_gaps                                          = 0;

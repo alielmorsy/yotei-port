@@ -1309,6 +1309,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 		prepared.image_sources.resize(images.size());
 		bool     all        = true;
 		bool     clear_keys = false;
+		bool     partial    = false;
 		uint64_t tick       = 0;
 		for (size_t i = 0; i < images.size(); i++) {
 			auto&       image    = prepared.images[i];
@@ -1337,7 +1338,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 			}
 			image.mip_views.clear();
 			prepared.image_sources[i] = {value, stage_images.Key(place)};
-			all &= whole;
+			partial |= !whole;
 			if (const auto& stamp = image.desc.stamp; stamp.clear_keys) {
 				all &= stamp.window == window && (!clear_keys || stamp.tick == tick);
 				clear_keys = true;
@@ -1352,6 +1353,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 			// A tick that a stamp was made in. If it is still the current one, it is DrawTick as well.
 			prepared.images_tick           = tick;
 			prepared.images_has_clear_keys = clear_keys;
+			prepared.images_partial        = partial;
 			prepared.images_cache_valid    = true;
 		}
 	}
@@ -1395,16 +1397,30 @@ PreparedBindings& RenderExecutor::BindingsOf(const ShaderStageRuntime& stage, Pr
 	if (stage.ahead == nullptr) {
 		return own;
 	}
-	auto&       stats = PerfDiag::GetStats();
-	const auto& ahead = *stage.ahead;
-	const bool  holds = stage.module->info.info.images.empty() ||
-	                    (ahead.images_cache_valid &&
-	                     ahead.images_resolve_epoch == m_context.GetResolveCache().Epoch() &&
-	                     (!ahead.images_has_clear_keys ||
-	                      (ahead.images_window == m_context.GetBufferCache().DrawWindow() &&
-	                       ahead.images_tick == m_context.GetCommandScheduler().CurrentTick())));
+	auto& stats = PerfDiag::GetStats();
+	auto& ahead = *stage.ahead;
+	bool  holds = stage.module->info.info.images.empty();
+	if (!holds) {
+		auto&      cache = m_context.GetResolveCache();
+		const auto epoch = cache.Epoch();
+		if (!ahead.images_cache_valid ||
+		    (ahead.images_has_clear_keys &&
+		     (ahead.images_window != m_context.GetBufferCache().DrawWindow() ||
+		      ahead.images_tick != m_context.GetCommandScheduler().CurrentTick()))) {
+			cache.counts.ahead_unknown++;
+		} else if (!ahead.images_partial && ahead.images_resolve_epoch == epoch) [[likely]] {
+			holds = true;
+		} else if (cache.ReuseAll(ahead.images)) {
+			// What changed since are clears, or images beside those of this stage.
+			holds                      = true;
+			ahead.images_resolve_epoch = epoch;
+			cache.counts.ahead_kept++;
+		} else {
+			cache.counts.ahead_changed++;
+		}
+	}
 	CountOnGpuThread(holds ? stats.ahead_images : stats.ahead_images_checked);
-	return holds ? *stage.ahead : own;
+	return holds ? ahead : own;
 }
 
 static void ReportAhead(uint64_t wrong, std::string_view what, uint64_t shader) {
@@ -1425,11 +1441,16 @@ void RenderExecutor::CheckAhead(const ShaderStageRuntime& runtime, const Prepare
 		if (program.info.images[i].heap) continue;
 		const auto  again = ResolveTexture(stage_images.Resource(i), snapshot.images[i]);
 		const auto& found = prepared.images[i];
-		// The view that TextureCache::FindTexture would give: LookUpAhead leaves out images that lack a level
-		// or have a view for each.
+		// The view that TextureCache::FindTexture would give: LookUpAhead leaves out images that have a view for
+		// each level.
 		const auto  has_view = [&] {
-			auto& image = m_context.GetTextureCache().GetImage(again.image_id);
-			return image.backing.first_level == 0 && image.FindView(again.desc.view_info) == found.image_view;
+			auto&      image = m_context.GetTextureCache().GetImage(again.image_id);
+			auto       view  = again.desc.view_info;
+			const auto first = image.backing.first_level;
+			if (first > view.base_level) {
+				view.min_lod = std::max(view.min_lod, (first - view.base_level) * 256u);
+			}
+			return image.FindView(view) == found.image_view;
 		};
 		wrong += again.image_id != found.image_id ||
 		                 (again.image_id && (again.desc.type != found.desc.type ||
@@ -1448,6 +1469,22 @@ void RenderExecutor::CheckAhead(const ShaderStageRuntime& runtime, const Prepare
 	ReportAhead(wrong, "images or samplers", program.shader_hash);
 }
 
+static void WriteHtileForReads(TextureCache& cache, const ShaderStageRuntime& runtime) {
+	const auto& info = runtime.module->info.info;
+	for (uint32_t i = 0; i < info.buffers.size(); i++) {
+		const auto& buffer = info.buffers[i];
+		// One that writes every word where it read it, without the tile order and its XORs, is a fill that
+		// keeps some bits, see ResolveMaskedHtileFill: it needs no depths.
+		if (!buffer.read || (buffer.written && !info.has_bitwise_xor)) {
+			continue;
+		}
+		const auto address = DecodeNativeDescriptor<ShaderBufferResource>(runtime.resources->buffers[i]).Base48();
+		if (cache.HasOldHtile(address)) [[unlikely]] {
+			cache.WriteHtile(address);
+		}
+	}
+}
+
 void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
                                      PreparedBindings& prepared) {
 	KYTY_PROFILER_FUNCTION();
@@ -1456,6 +1493,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const auto& snapshot = *runtime.resources;
 	if (program.has_address_writes) [[unlikely]] {
 		m_context.GetTextureCache().ForgetImageFills();
+	}
+	if (program.stage == ShaderType::Compute) {
+		WriteHtileForReads(m_context.GetTextureCache(), runtime);
 	}
 	prepared.runtime = &runtime;
 	prepared.gds = {nullptr, 0, VK_WHOLE_SIZE};
@@ -1479,13 +1519,15 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 		const bool images_fast_hit =
 		    !m_lod_stats && prepared.images_cache_valid &&
 		    prepared.images_module == stage_images.Key() &&
-		    prepared.images_resolve_epoch == resolve_epoch &&
 		    prepared.images.size() == image_count &&
 		    (!prepared.images_has_clear_keys ||
 		     (prepared.images_window == window && prepared.images_tick == tick)) &&
-		    (from_ahead || SameDescriptorValues(prepared.image_values, snapshot.images));
+		    (from_ahead || SameDescriptorValues(prepared.image_values, snapshot.images)) &&
+		    ((!prepared.images_partial && prepared.images_resolve_epoch == resolve_epoch) ||
+		     resolve_cache.ReuseAll(prepared.images));
 
 		if (images_fast_hit) [[likely]] {
+			prepared.images_resolve_epoch = resolve_epoch;
 			m_bound_images.reserve(m_bound_images.size() + image_count);
 			for (const auto& image: prepared.images) {
 				if (image.image_id) {
@@ -1501,6 +1543,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 			bool all_cacheable  = !m_lod_stats && program.shader_hash != g_depth_writer &&
 			                      snapshot.images.size() == image_count;
 			bool has_clear_keys = false;
+			bool partial        = false;
 			uint32_t kept = 0, resolved = 0;
 			if (g_lookup_tables && !m_lod_stats) {
 				// They are far apart in memory, so fetch them together.
@@ -1568,11 +1611,11 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				}
 				if (all_cacheable) {
 					if (image.image_id) {
-						if (image.desc.stamp.epoch == 0 ||
-						    texture_cache.m_slot_images[image.image_id].backing.first_level != 0) {
+						if (image.desc.stamp.epoch == 0) {
 							all_cacheable = false;
 						} else {
 							has_clear_keys |= image.desc.stamp.clear_keys;
+							partial |= texture_cache.m_slot_images[image.image_id].backing.first_level != 0;
 						}
 					} else if (image.desc.info.data.size != 0) {
 						// FindImage failed due to overlap; must retry next draw.
@@ -1594,6 +1637,7 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 				prepared.images_window         = window;
 				prepared.images_tick           = tick;
 				prepared.images_has_clear_keys = has_clear_keys;
+				prepared.images_partial        = partial;
 				prepared.images_cache_valid    = true;
 			} else {
 				prepared.images_cache_valid = false;

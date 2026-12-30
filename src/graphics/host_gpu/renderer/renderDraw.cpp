@@ -1184,6 +1184,7 @@ void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask) {
 	last.depth_clear_value   = hw.GetDepthClearValue();
 	last.stencil_clear_value = hw.GetStencilClearValue();
 	m_pass.number            = 0;
+	m_target_changes++;
 }
 
 bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
@@ -1257,6 +1258,7 @@ static bool SelectPackedUnormViews(const HW::Context& hw, std::span<RenderColorI
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state, NotedDraw* noted) {
 	m_context.GetImageHeap().BeginDraw();
+	m_draw_context  = noted != nullptr ? noted->context_number : 0;
 	auto& pipelines = m_context.GetPipelineCache();
 	auto* tables    = noted != nullptr ? &noted->tables : nullptr;
 	PerfDiag::GetStats().draws_noted.fetch_add(noted != nullptr ? 1u : 0u, std::memory_order_relaxed);
@@ -1293,6 +1295,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	if (KeepTargets(hw, state.mrt_mask)) {
 		if (SelectPackedUnormViews(hw, {targets.colors, targets.color_count})) [[unlikely]] {
 			m_pass.number = 0; // The open pass has the other view.
+			m_target_changes++;
 		}
 		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active;
 		if (!has_target) state.tess_drop = TessDropReason::NoTarget;
@@ -1996,7 +1999,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(0);
 #endif
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+	// Targets that were found again for this draw are not known.
+	const bool same_registers = m_draw_context != 0 && m_draw_context == m_fixed_state.context &&
+	                            m_target_changes == m_fixed_state.targets && m_target_registers.known;
+	auto&      pipeline       = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets,
+	                                                                             same_registers);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Skip(); // The pipeline lookup is none of the stages.
 #endif
@@ -2098,8 +2105,20 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
-	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
-	                           rendering, m_shadow_probes);
+	const FixedState fixed {.context    = m_draw_context,
+	                        .targets    = m_target_changes,
+	                        .last_stage = vertex_stages.back().stage.module->id,
+	                        .primitive  = ucfg.GetPrimType(),
+	                        .width      = rendering.width,
+	                        .height     = rendering.height};
+	if (!same_registers || fixed != m_fixed_state) {
+		UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
+		                           rendering, m_shadow_probes);
+		m_fixed_state = fixed;
+	} else if (dynamic_state.depth_bias_enabled && m_targets.depth.image_id) {
+		m_shadow_probes.NoteDepthBias(m_targets.depth.desc.view_info.format,
+		                              buffer.GetRegisters().GetPolyOffset());
+	}
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 

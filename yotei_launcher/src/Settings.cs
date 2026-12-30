@@ -27,7 +27,7 @@ public sealed class Settings : INotifyPropertyChanged
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
     int fps = 60, textureSkip = 1, gpu = -1, language = 1, upscaleGuard = 1, emitterLoads = 3, chunks;
     double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
-    bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuImageFills, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
+    bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuImageFills, gpuTrueCardTimes, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
     double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
     string gpuPushDescriptorMode = "off";
     string[] patches = [];
@@ -136,6 +136,7 @@ public sealed class Settings : INotifyPropertyChanged
     public double GpuImageHeapSlots { get => gpuImageHeapSlots; set => Set(ref gpuImageHeapSlots, Math.Round(value)); }
     public bool GpuLazyLinearReadback { get => gpuLazyLinearReadback; set => Set(ref gpuLazyLinearReadback, value); }
     public bool GpuImageFills { get => gpuImageFills; set => Set(ref gpuImageFills, value); }
+    public bool GpuTrueCardTimes { get => gpuTrueCardTimes; set => Set(ref gpuTrueCardTimes, value); }
     public bool GpuVmemLateCloses { get => gpuVmemLateCloses; set => Set(ref gpuVmemLateCloses, value); }
     public double GpuVmemProtectMaxGapPages { get => gpuVmemProtectMaxGapPages; set => Set(ref gpuVmemProtectMaxGapPages, Math.Round(value)); }
     public bool GpuVmemLoadInPlace { get => gpuVmemLoadInPlace; set => Set(ref gpuVmemLoadInPlace, value); }
@@ -148,7 +149,7 @@ public sealed class Settings : INotifyPropertyChanged
     [
         "gpuDeviceBlockMb", "gpuStrictBudgetGc", "gpuKeepRenderTargets", "gpuVramBudgetMb", "gpuMemoryPriority",
         "gpuPipeCapacityMb", "gpuPipeSpinUs", "gpuAsyncCompute", "gpuPushDescriptorMode", "gpuForceDescriptorPool", "gpuImageHeapSlots",
-        "gpuLazyLinearReadback", "gpuImageFills", "gpuVmemLateCloses", "gpuVmemProtectMaxGapPages", "gpuVmemLoadInPlace",
+        "gpuLazyLinearReadback", "gpuImageFills", "gpuTrueCardTimes", "gpuVmemLateCloses", "gpuVmemProtectMaxGapPages", "gpuVmemLoadInPlace",
         "gpuVmemStoreInPlace", "gpuVmemFastWrites", "gpuProfileGroups", "gpuDebugLabels", "gpuCpuSampleStride",
     ];
 

@@ -75,6 +75,8 @@ static void PrintUsage() {
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
 	::printf("  --gpu-image-fills                    Clear motion vectors as the console does, not from\n"
 	         "                                       memory. Experimental.\n");
+	::printf("  --gpu-true-card-times                Tell the game how long the card really works. It may then\n"
+	         "                                       lower its resolution or effects, as on the console.\n");
 	::printf("  --no-gpu-vmem-late-closes            Close guest pages at once, each with its own call.\n");
 	::printf("  --gpu-vmem-protect-max-gap-pages <0-1024>  Closed pages between two others that one call\n"
 	         "                                       may cover. Default: 64.\n");
@@ -319,6 +321,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
     {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
+    {"--gpu-true-card-times", nullptr, true, &GpuV2Config::true_card_times},
     {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
     {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
     {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},

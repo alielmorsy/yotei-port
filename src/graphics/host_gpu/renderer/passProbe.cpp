@@ -2,10 +2,12 @@
 
 #include "common/assert.h"
 #include "common/logging/log.h"
+#include "gpu_blit_shaders/gpu_pass_probe_data_spv.h"
 #include "gpu_blit_shaders/gpu_pass_probe_spv.h"
 #include "gpu_blit_shaders/gpu_pass_probe_volume_spv.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
@@ -16,6 +18,7 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/shader.h"
+#include "kernel/memory.h"
 
 #include <algorithm>
 #include <bit>
@@ -32,7 +35,7 @@
 namespace Libs::Graphics {
 namespace {
 
-// Record in gpu_pass_probe.comp.
+// Record in gpu_pass_probe.comp. gpu_pass_probe_data.comp uses the lists differently, see there.
 struct Record {
 	uint32_t nans;
 	uint32_t infs;
@@ -89,7 +92,17 @@ void DescribeRecord(std::string& line, const Record& record, uint32_t channels) 
 	}
 }
 
+void DescribeCount(std::string& line, const Record& record, uint32_t dwords) {
+	line += fmt::format(" | all of it: [{} of {} dwords not 0] nan={} inf={}", record.finite[1], dwords,
+	                    record.nans, record.infs);
+	if (record.finite[0] != 0) {
+		line += fmt::format(" floats[min={:g} max={:g}]", FromKey(~record.low[0]), FromKey(record.high[0]));
+	}
+	line += fmt::format(" integers[min={:08x} max={:08x}]", ~record.low[1], record.high[1]);
+}
+
 void DescribeData(std::string& line, std::span<const uint32_t> words) {
+	line += fmt::format(" [{} of {} dwords not 0]", words.size() - std::ranges::count(words, 0u), words.size());
 	for (const auto word: words.first(std::min<size_t>(words.size(), MaxDwords))) {
 		line += fmt::format(" {:g}/{:08x}", std::bit_cast<float>(word), word);
 	}
@@ -108,6 +121,8 @@ struct PassProbe::Frame {
 		Kind        kind  = Kind::Text;
 		uint32_t    index = 0; // Of the record or data.
 		uint32_t    count = 0; // Channels or bytes.
+		uint32_t    whole = 0; // Dwords of the range that the data begins, if it is longer,
+		uint32_t    whole_index = 0; // and the record of all of them.
 	};
 	using Chunks = std::vector<std::unique_ptr<Buffer>>;
 
@@ -127,6 +142,7 @@ PassProbe::~PassProbe() {
 		const auto device = m_context.GetGraphics().device;
 		device.destroyPipeline(m_pipeline, nullptr);
 		device.destroyPipeline(m_volume_pipeline, nullptr);
+		device.destroyPipeline(m_data_pipeline, nullptr);
 		device.destroyPipelineLayout(m_layout, nullptr);
 		device.destroyDescriptorSetLayout(m_descriptors, nullptr);
 	}
@@ -138,7 +154,8 @@ void PassProbe::Create() {
 		return vk::DescriptorSetLayoutBinding {index, type, 1, vk::ShaderStageFlagBits::eCompute};
 	};
 	const std::array bindings {binding(0, vk::DescriptorType::eSampledImage),
-	                           binding(1, vk::DescriptorType::eStorageBuffer)};
+	                           binding(1, vk::DescriptorType::eStorageBuffer),
+	                           binding(2, vk::DescriptorType::eStorageBuffer)};
 	const vk::DescriptorSetLayoutCreateInfo descriptors {
 	    .flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
 	    .bindingCount = static_cast<uint32_t>(bindings.size()),
@@ -153,6 +170,8 @@ void PassProbe::Create() {
 	                                          "create pass probe pipeline");
 	m_volume_pipeline = CreateComputePipeline(device, GPU_PASS_PROBE_VOLUME_SPV, m_layout,
 	                                          "create pass probe volume pipeline");
+	m_data_pipeline   = CreateComputePipeline(device, GPU_PASS_PROBE_DATA_SPV, m_layout,
+	                                          "create pass probe data pipeline");
 }
 
 void PassProbe::NoteWrite(uint64_t serial) {
@@ -185,6 +204,7 @@ void PassProbe::EndFrame(uint64_t next) {
 	m_draws         = 0;
 	s_recorded      = 0;
 	s_active        = true;
+	s_current       = this;
 	m_targets.clear();
 	s_seen.clear();
 	Log::WriteToConsoleAndLog(fmt::format("Pass probe: examining guest frame {}\n", next));
@@ -192,6 +212,7 @@ void PassProbe::EndFrame(uint64_t next) {
 
 void PassProbe::Finish() {
 	s_active        = false;
+	s_current       = nullptr;
 	auto& scheduler = m_context.GetCommandScheduler();
 	auto& buffer    = scheduler.Current();
 	auto& frame     = *m_frame;
@@ -245,6 +266,11 @@ void PassProbe::Write(const Frame& frame) {
 			read(frame.data, item.index, DataPerChunk, DataSize, words.data(),
 			     words.size() * sizeof(uint32_t));
 			DescribeData(text, words);
+			if (item.whole != 0) {
+				Record record {};
+				read(frame.results, item.whole_index, RecordsPerChunk, RecordStride, &record, sizeof(record));
+				DescribeCount(text, record, item.whole);
+			}
 		}
 		text += '\n';
 	}
@@ -337,6 +363,9 @@ void PassProbe::Inputs(std::span<PreparedBindings* const> stages) {
 		if (info.uses_image_heap) {
 			Note("in  not examined: images of the resident heap");
 		}
+		if (info.uses_dma) {
+			AddressReads(*stage);
+		}
 		for (size_t i = 0; i < info.images.size(); ++i) {
 			const auto& resource = info.images[i];
 			if (resource.heap || (resource.resource_class != IR::ImageResourceClass::Sampled &&
@@ -352,8 +381,31 @@ void PassProbe::Inputs(std::span<PreparedBindings* const> stages) {
 	}
 }
 
+void PassProbe::AddressReads(const PreparedBindings& stage) {
+	constexpr uint64_t Shown = MaxDwords * sizeof(uint32_t);
+	const auto&        data  = stage.runtime->resources->user_data;
+	if (data.size() < 2) {
+		return;
+	}
+	const auto address = (uint64_t {data[1]} & 0xffffu) << 32u | (data[0] & ~3u);
+	std::array<uint32_t, MaxDwords> memory {};
+	if (address == 0 || !LibKernel::Memory::TryReadBacking(address, memory.data(), Shown)) {
+		return;
+	}
+	auto text = fmt::format("in  by address 0x{:010x}, in system memory:", address);
+	DescribeData(text, memory);
+	Note(std::move(text));
+	auto& buffers = m_context.GetBufferCache();
+	if (const auto id = buffers.PeekBuffer(address, Shown)) {
+		auto& buffer = buffers.GetBuffer(id);
+		Data(fmt::format("in  by address 0x{:010x}, on the card", address), buffer.Handle(),
+		     buffer.Offset(address), Shown);
+	} else {
+		Note(fmt::format("in  by address 0x{:010x}: no buffer on the card", address));
+	}
+}
+
 void PassProbe::Outputs(std::span<PreparedBindings* const> stages) {
-	auto& scheduler = m_context.GetCommandScheduler();
 	for (const auto* stage: stages) {
 		const auto& program = stage->runtime->module->info;
 		if (program.has_address_writes) {
@@ -381,34 +433,79 @@ void PassProbe::Outputs(std::span<PreparedBindings* const> stages) {
 			if (source.address == 0 || source.size == 0) {
 				continue; // The stores are dropped.
 			}
-			auto text = fmt::format("out buffer 0x{:010x} {} bytes", source.address, source.size);
-			if (source.size > DataSize) {
-				Note(text + ", not examined: too large");
-				continue;
-			}
-			auto& frame = *m_frame;
-			if (frame.data_count % DataPerChunk == 0) {
-				frame.data.push_back(std::make_unique<Buffer>(
-				    m_context.GetGraphics(), scheduler, MemoryUsage::Download, 0,
-				    vk::BufferUsageFlagBits::eTransferDst, DataSize * DataPerChunk));
-			}
-			const auto index = frame.data_count++;
 			// The binding begins before the guest's range where the alignment asks for it.
-			const auto&          bound = stage->buffers[resource.descriptor_index];
-			const vk::BufferCopy copy {bound.offset + bound.range - source.size,
-			                           index % DataPerChunk * DataSize, source.size};
-			auto&                buffer = scheduler.Current();
-			buffer.EndRendering();
-			Sync(buffer).copyBuffer(bound.buffer, frame.data.back()->Handle(), 1, &copy);
-			(void)Sync(buffer);
-			s_recorded++;
-			Note(text + ":");
-			auto& item = frame.items.back();
-			item.kind  = Frame::Kind::Data;
-			item.index = index;
-			item.count = static_cast<uint32_t>(source.size);
+			const auto& bound = stage->buffers[resource.descriptor_index];
+			Data(fmt::format("out buffer 0x{:010x} {} bytes", source.address, source.size), bound.buffer,
+			     bound.offset + bound.range - source.size, source.size);
 		}
 	}
+}
+
+void PassProbe::Data(std::string text, vk::Buffer source, uint64_t offset, uint64_t size) {
+	auto& scheduler = m_context.GetCommandScheduler();
+	auto& frame     = *m_frame;
+	uint32_t whole = 0, whole_index = 0;
+	if (size > DataSize) {
+		whole       = static_cast<uint32_t>(std::min<uint64_t>(size / sizeof(uint32_t), UINT32_MAX));
+		whole_index = Count(source, offset, size);
+		size        = DataSize;
+		text += ", the first 4096";
+	}
+	if (frame.data_count % DataPerChunk == 0) {
+		frame.data.push_back(std::make_unique<Buffer>(
+		    m_context.GetGraphics(), scheduler, MemoryUsage::Download, 0,
+		    vk::BufferUsageFlagBits::eTransferDst, DataSize * DataPerChunk));
+	}
+	const auto           index = frame.data_count++;
+	const vk::BufferCopy copy {offset, index % DataPerChunk * DataSize, size};
+	auto&                buffer = scheduler.Current();
+	buffer.EndRendering();
+	Sync(buffer).copyBuffer(source, frame.data.back()->Handle(), 1, &copy);
+	(void)Sync(buffer);
+	s_recorded++;
+	Note(text + ":");
+	auto& item = frame.items.back();
+	item.kind  = Frame::Kind::Data;
+	item.index = index;
+	item.count = static_cast<uint32_t>(size);
+	item.whole = whole;
+	item.whole_index = whole_index;
+}
+
+uint32_t PassProbe::Count(vk::Buffer source, uint64_t offset, uint64_t size) {
+	constexpr uint32_t GroupDwords = 256;
+	const auto& limits  = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
+	const auto  skipped = offset % std::max<uint64_t>(limits.minStorageBufferOffsetAlignment, 4);
+	// More than the card lets one binding or dispatch have is left out.
+	const auto range =
+	    std::min({(skipped + size) & ~uint64_t {3}, uint64_t {limits.maxStorageBufferRange} & ~uint64_t {3},
+	              uint64_t {limits.maxComputeWorkGroupCount[0]} * GroupDwords * sizeof(uint32_t)});
+	auto& buffer = m_context.GetCommandScheduler().Current();
+	buffer.EndRendering();
+	const auto index   = NewRecord();
+	const auto command = Sync(buffer);
+	const vk::DescriptorBufferInfo record {m_frame->records.back()->Handle(),
+	                                       index % RecordsPerChunk * RecordStride, sizeof(Record)};
+	const vk::DescriptorBufferInfo words {source, offset - skipped, range};
+	const auto                     skipped_dwords = static_cast<uint32_t>(skipped / sizeof(uint32_t));
+	command.updateBuffer(record.buffer, record.offset + offsetof(Record, sums), sizeof(skipped_dwords),
+	                     &skipped_dwords);
+	(void)Sync(buffer);
+	std::array<vk::WriteDescriptorSet, 2> writes {};
+	for (uint32_t i = 0; i < writes.size(); ++i) {
+		writes[i].dstBinding      = i + 1;
+		writes[i].descriptorCount = 1;
+		writes[i].descriptorType  = vk::DescriptorType::eStorageBuffer;
+	}
+	writes[0].pBufferInfo = &record;
+	writes[1].pBufferInfo = &words;
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_data_pipeline);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_layout, 0,
+	                             static_cast<uint32_t>(writes.size()), writes.data());
+	command.dispatch(static_cast<uint32_t>((range / sizeof(uint32_t) + GroupDwords - 1) / GroupDwords), 1, 1);
+	(void)Sync(buffer);
+	s_recorded++;
+	return index;
 }
 
 uint32_t PassProbe::NewRecord() {

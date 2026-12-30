@@ -118,7 +118,7 @@ TEST_F(ConfigFile, FullExample) {
   },
   "gpuBackend": {
     "deviceBlockMb": 32, "strictBudgetGc": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
-    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "imageFills": true,
+    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "imageFills": true, "trueCardTimes": true,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "forceDescriptorPool": true, "imageHeapSlots": 2048,
     "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false,
@@ -163,6 +163,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.async_compute);
 	EXPECT_FALSE(gpu.lazy_linear_readback);
 	EXPECT_TRUE(gpu.image_fills);
+	EXPECT_TRUE(gpu.true_card_times);
 	EXPECT_TRUE(gpu.gpu_profile_groups);
 	EXPECT_TRUE(gpu.gpu_debug_labels);
 	EXPECT_FALSE(gpu.enable_memory_priority);
@@ -277,6 +278,7 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_TRUE(g_run->config.gpu_backend.enable_memory_priority &&
 	            !g_run->config.gpu_backend.force_descriptor_pool);
 	EXPECT_FALSE(g_run->config.gpu_backend.image_fills);
+	EXPECT_FALSE(g_run->config.gpu_backend.true_card_times);
 	Config::Initialize();
 	Config::Load(g_run->config);
 	const auto gpu = Config::GetGpuBackendConfig();

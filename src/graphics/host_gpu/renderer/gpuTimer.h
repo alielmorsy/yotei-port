@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_GPUTIMER_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/cardClock.h"
 #include "graphics/host_gpu/renderer/gpuProfile.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -88,6 +89,15 @@ public:
 	static constexpr uint32_t NoQuery = UINT32_MAX;
 	[[nodiscard]] uint32_t    BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query);
 	void                      EndPatches(vk::CommandBuffer command, uint32_t query);
+	// Whether the guest gets the card's times (gpuBackend.trueCardTimes). Read by each new timer.
+	[[nodiscard]] static bool& TrueTimes();
+	// The value of a time stamp that the guest's graphics queue stores at `now`, see CardClock: with TrueTimes
+	// off just that. Also marks the place in the buffer; a timestamp may lie within a pass.
+	[[nodiscard]] uint64_t GuestStamp(uint64_t address, uint64_t now);
+	void                   EndGuestFrame() { m_clock.EndFrame(); }
+	[[nodiscard]] CardClock& GuestClock() noexcept { return m_clock; }
+	// What earlier stamps should hold instead.
+	[[nodiscard]] std::vector<CardClock::Correction> TakeCorrections(uint64_t now);
 	// Whether the device has pipelineStatisticsQuery and occlusionQueryPrecise on. Set when it is made, and only
 	// for Mode::Groups.
 	inline static bool s_counts_stages = false;
@@ -103,6 +113,7 @@ private:
 	static constexpr uint32_t AsyncBlocks = 64;
 	static constexpr uint32_t SpansPerRun = 1024; // Including the submission's own span.
 	static constexpr uint32_t PatchDraws  = 64;   // Counted per block; those past it are not.
+	static constexpr uint32_t MarksPerBlock = 16; // Of the guest's stamps. Those past it keep what they got.
 
 	using Spent = std::array<uint64_t, static_cast<size_t>(PerfDiag::GpuThreadTime::Count)>;
 	// Nanoseconds of PerfDiag::Stats::gpu_thread_ns.
@@ -120,8 +131,9 @@ private:
 		std::string                  marker; // The guest's, with KYTY_GUEST_MARKERS.
 	};
 	struct PatchDraw {
-		uint64_t shader        = 0;
-		bool     counts_writes = false;
+		uint64_t           shader        = 0;
+		bool               counts_writes = false;
+		GpuProfile::Extent area;
 	};
 	struct Block {
 		uint64_t          tick  = 0; // 0 while its queries are unused.
@@ -131,6 +143,7 @@ private:
 		Spent             spent {};
 		std::vector<Span> spans; // The first is the submission's own.
 		std::vector<PatchDraw> patch_draws; // By query in m_patch_pool and m_written_pool.
+		std::vector<uint64_t>  marks;       // Numbers of CardClock's stamps, by query in m_mark_pool.
 	};
 	// Of one queue. A block's queries are the begin and end of its spans; with groups the begin and end of the
 	// submission, then the begins of the groups.
@@ -174,6 +187,8 @@ private:
 	void ReadTimes(Lane& lane, std::vector<uint64_t>& times) const;
 	void Collect();
 	void CollectPatches();
+	// begin: since when the card works on the oldest block alone.
+	void CollectMarks(uint64_t begin, uint64_t end);
 	void CollectAsync(const Block& block, uint64_t begin, uint64_t end, uint64_t idle_since);
 	// Adds the spans of a block to the profile. done: until when the queue's time is counted already.
 	void CollectSpans(Queue queue, const Block& block, const std::vector<uint64_t>& times, uint64_t done);
@@ -186,6 +201,12 @@ private:
 	std::array<Lane, 2> m_lanes;
 	vk::QueryPool       m_patch_pool   = nullptr; // Of the graphics lane, PatchDraws per block.
 	vk::QueryPool       m_written_pool = nullptr; // The same. Occlusion queries.
+	vk::QueryPool       m_mark_pool    = nullptr; // The same, MarksPerBlock per block.
+	const bool          m_true_times;
+	CardClock           m_clock;
+	uint64_t            m_worked  = 0;     // Device ticks since the start.
+	size_t              m_open_marks = 0;    // Not measured yet.
+	bool                m_new_marks = false; // Measured since TakeCorrections.
 	uint32_t            m_spans = 0; // Per block; 0 before the first use.
 	GpuProfile          m_profile;
 	uint64_t            m_last_end = 0;

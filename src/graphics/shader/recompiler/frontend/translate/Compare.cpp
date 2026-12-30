@@ -58,9 +58,14 @@ void Translator::EmitFloatCompare(const Decoder::Instruction& inst, IR::ValueOpc
 	};
 	const bool flush_f32 = !half && type == IR::Type::F32 && program.stage == ShaderType::Compute &&
 	                       (float_mode & 0x10u) == 0;
-	const auto result = ir.Emit(opcode, {read(inst.src0), read(inst.src1)},
-	                            IR::FPCompareFlags{.flush_input_denorms = flush_f32});
-	EmitCompareResult(inst, IR::U1(result), false);
+	auto result = IR::U1(ir.Emit(opcode, {read(inst.src0), read(inst.src1)},
+	                             IR::FPCompareFlags{.flush_input_denorms = flush_f32}));
+	if (inst.pc == FogReadsPc(program.shader_hash)) [[unlikely]] {
+		const auto coverage = ir.BitwiseAnd(ir.GetVectorReg(static_cast<IR::VectorReg>(26)),
+		                                    IR::U32(IR::Value(0x7fffffffu)));
+		result = ir.LogicalAnd(result, ir.INotEqual(coverage, IR::U32(IR::Value(0u))));
+	}
+	EmitCompareResult(inst, result, false);
 }
 
 void Translator::EmitFloatOrderedCompare(const Decoder::Instruction& inst, bool ordered,

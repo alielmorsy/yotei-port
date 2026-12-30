@@ -43,7 +43,7 @@ static class LogicTests
             ("gpuBackend.keepRenderTargets", "true"), ("gpuBackend.vramBudgetMb", "0"), ("gpuBackend.memoryPriority", "true"),
             ("gpuBackend.pipeCapacityMb", "16"), ("gpuBackend.pipeSpinUs", "100"), ("gpuBackend.asyncCompute", "true"),
             ("gpuBackend.pushDescriptorMode", "\"off\""), ("gpuBackend.forceDescriptorPool", "false"), ("gpuBackend.imageHeapSlots", "1024"),
-            ("gpuBackend.lazyLinearReadback", "true"), ("gpuBackend.imageFills", "false"),
+            ("gpuBackend.lazyLinearReadback", "true"), ("gpuBackend.imageFills", "false"), ("gpuBackend.trueCardTimes", "false"),
             ("gpuBackend.vmemLateCloses", "true"), ("gpuBackend.vmemProtectMaxGapPages", "64"), ("gpuBackend.vmemLoadInPlace", "true"),
             ("gpuBackend.vmemStoreInPlace", "true"), ("gpuBackend.vmemFastWrites", "true"), ("gpuBackend.gpuProfileGroups", "false"),
             ("gpuBackend.gpuDebugLabels", "false"), ("gpuBackend.cpuSampleStride", "64"),
@@ -61,14 +61,14 @@ static class LogicTests
             UpscaleGuard = 2, EmitterLoads = 1, DrawSpin = 250, ProtectGapPages = 0, UploadGapPages = 48, Chunks = 1,
             GpuDeviceBlockMb = 8, GpuStrictBudgetGc = false, GpuKeepRenderTargets = false, GpuVramBudgetMb = 6144, GpuMemoryPriority = false,
             GpuPipeCapacityMb = 64, GpuPipeSpinUs = 0, GpuAsyncCompute = false, GpuPushDescriptorMode = "verify", GpuForceDescriptorPool = true, GpuImageHeapSlots = 2048,
-            GpuLazyLinearReadback = false, GpuImageFills = true, GpuVmemLateCloses = false, GpuVmemProtectMaxGapPages = 0, GpuVmemLoadInPlace = false,
+            GpuLazyLinearReadback = false, GpuImageFills = true, GpuTrueCardTimes = true, GpuVmemLateCloses = false, GpuVmemProtectMaxGapPages = 0, GpuVmemLoadInPlace = false,
             GpuVmemStoreInPlace = false, GpuVmemFastWrites = false, GpuProfileGroups = true, GpuDebugLabels = true, GpuCpuSampleStride = 0,
         };
         full.Keys = new(full.Keys) { ["Cross"] = "=", ["L1"] = "" };
         full.PadKeys = new(full.PadKeys) { ["Cross"] = "East", ["Circle"] = "South" };
         Same(Config.Read(Written(full)).ToJson(), full.ToJson(), "round trip through config.json");
         var standard = new Settings().ToNode();
-        Yes(Settings.GpuBackend.Length == 21, "all GPU backend keys");
+        Yes(Settings.GpuBackend.Length == 22, "all GPU backend keys");
         foreach (var key in Settings.GpuBackend) Yes(!JsonNode.DeepEquals(full.ToNode()[key], standard[key]), "the round trip changes " + key);
         var older = Config.Read(Config.Parse("""{"graphics":{"asyncCompute":true}}""")!);
         foreach (var key in Settings.GpuBackend) Yes(JsonNode.DeepEquals(older.ToNode()[key], standard[key]), "a file without gpuBackend: " + key);

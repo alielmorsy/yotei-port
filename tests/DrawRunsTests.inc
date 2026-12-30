@@ -268,6 +268,7 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares draws");
   uint64_t by_threads = 0;
   StartLookedAhead();
+  PerfDiag::GetStats().pipelines_kept = 0;
   PerfDiag::GetStats().indirect_noted = PerfDiag::GetStats().indirect_at_once = 0;
   PerfDiag::GetStats().dispatches_noted = 0;
   const bool counted = std::exchange(DispatchRepeats::g_enabled, true);
@@ -543,6 +544,8 @@ void CheckDrawRuns(VulkanHarness &vulkan) {
   Require(name, "use", by_threads > rounds * count / 2, "other threads prepared hardly any draw");
   Require(name, "check mode", PerfDiag::GetStats().draws_wrong == 0,
           "other threads found something else than the GPU thread");
+  Require(name, "kept pipelines", PerfDiag::GetStats().pipelines_kept != 0,
+          "no draw kept the pipeline of the last one, so nothing was tested");
   CheckLookedAhead(name, true);
 
   context.GetGpu().SendCommandSync([&] {

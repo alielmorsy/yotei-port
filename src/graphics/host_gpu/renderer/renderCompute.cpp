@@ -620,9 +620,10 @@ static PerfDiag::ComputeStay WhyOnGraphicsQueue(RenderContext& context, const Sh
 		return Stay::Fill;
 	}
 	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
-		if ((info.buffers[i].written || info.buffers[i].atomic) &&
-		    context.GetTextureCache().IsMeta(
-		        DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48())) {
+		const auto address = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48();
+		if (((info.buffers[i].written || info.buffers[i].atomic) && context.GetTextureCache().IsMeta(address)) ||
+		    // Its words are first made from the depth image.
+		    (info.buffers[i].read && context.GetTextureCache().HasOldHtile(address))) {
 			return Stay::Fill;
 		}
 	}

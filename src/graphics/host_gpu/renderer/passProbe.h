@@ -28,7 +28,9 @@ struct PreparedBindings;
 
 // KYTY_PASS_PROBE=1: once a file _probe is in the working directory, deletes it and examines the next guest
 // frame: the images that its passes and dispatches write and those that dispatches and full-screen draws
-// read, and small buffers that they write. Writes _probe_<frame>.txt with a line for each, in the
+// read, the begin of the buffers that they write and the range of all their values, the begin of what the
+// first user data of shaders that read by address point to, and what is copied to or from GDS, such as the
+// counts of indirect dispatches. Writes _probe_<frame>.txt with a line for each, in the
 // order of execution: NaN and Inf texels, and the smallest, largest and mean value of each channel. All on
 // the GPU thread. Callers test s_active before anything else.
 class PassProbe {
@@ -37,7 +39,8 @@ public:
 		const char* value = std::getenv("KYTY_PASS_PROBE");
 		return value != nullptr && value[0] != '\0' && value[0] != '0';
 	}();
-	static inline bool s_active = false; // While a frame is examined.
+	static inline bool       s_active  = false;   // While a frame is examined.
+	static inline PassProbe* s_current = nullptr; // Then, for those that do not know the executor.
 
 	explicit PassProbe(RenderContext& context);
 	~PassProbe();
@@ -63,6 +66,8 @@ public:
 	void Inputs(std::span<PreparedBindings* const> stages);
 	void Outputs(std::span<PreparedBindings* const> stages);
 	void Examine(Common::SlotId id, ImageViewInfo view, bool written);
+	// The first 4 KiB of a buffer's range, and what is in all of it if it is larger, outside of a pass.
+	void Data(std::string text, vk::Buffer buffer, uint64_t offset, uint64_t size);
 	// A line without values.
 	void Note(std::string text);
 
@@ -78,6 +83,10 @@ private:
 
 	void                   Create();
 	void                   EndPass();
+	// What the shader reads by address, if it finds the address in its first two user data dwords.
+	void                   AddressReads(const PreparedBindings& stage);
+	// Looks through all of a range. Returns the record.
+	[[nodiscard]] uint32_t Count(vk::Buffer source, uint64_t offset, uint64_t size);
 	void                   Finish();
 	[[nodiscard]] uint32_t NewRecord();
 	static void            Write(const Frame& frame);
@@ -90,6 +99,7 @@ private:
 	vk::PipelineLayout      m_layout          = nullptr;
 	vk::Pipeline            m_pipeline        = nullptr;
 	vk::Pipeline            m_volume_pipeline = nullptr;
+	vk::Pipeline            m_data_pipeline   = nullptr;
 	std::unique_ptr<Frame>  m_frame;
 	uint32_t                m_step = 0; // Passes, full-screen draws and dispatches so far.
 	std::string             m_name;     // Of the current one, or of the last draw of the noted pass.

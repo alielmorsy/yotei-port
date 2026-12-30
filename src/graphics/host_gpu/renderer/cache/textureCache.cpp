@@ -2818,6 +2818,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 		}
 		// The bind uses them up: a later owner must not clear what is drawn now.
 		DropMetaFills(range.address, range.size);
+		metadata->second.words_old = true;
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -3667,6 +3668,8 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 			meta.by_fill.set(slice, fill != HtileFill::Expand);
 			cleared = fill != HtileFill::Expand;
 		}
+		// The fill itself may have been left out.
+		meta.words_old |= first < last && fill != HtileFill::Expand;
 		if (const auto* owner = m_slot_images.try_get(meta.owner)) {
 			// A resident heap samples the image without a lookup that would apply the clear.
 			owner->HeapChanged();
@@ -3869,6 +3872,45 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 	}
 	found->second.clear_mask.set(slice, is_clear);
 	return true;
+}
+
+bool TextureCache::HasOldHtile(uint64_t address) {
+	constexpr uint64_t Alignment = 0x8000;
+	if (KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2 || address % Alignment != 0) [[likely]] {
+		return false;
+	}
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	return found != m_surface_metas.end() && found->second.words_old;
+}
+
+void TextureCache::WriteHtile(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	const auto       found = m_surface_metas.find(address);
+	if (found == m_surface_metas.end()) {
+		return;
+	}
+	const auto  id    = found->second.owner;
+	const auto* owner = m_slot_images.try_get(id);
+	// shortcut: words with stencil state have another layout, and those of arrays and several samples are
+	// not made either; add them when a shader is seen to read such HTile.
+	if (owner == nullptr || !owner->registered || owner->depth_id || !owner->info.IsDepth() ||
+	    owner->info.metadata.kind != ImageMetadataKind::Htile ||
+	    owner->info.metadata.range.address != address || owner->info.metadata.stencil_compressed ||
+	    owner->backing.image_type != vk::ImageType::e2D || owner->backing.samples != 1 ||
+	    owner->backing.layers != 1) {
+		return;
+	}
+	const auto range = owner->info.metadata.range;
+	ApplyMetaClears(id, 0, 1); // The words will not look like a clear any more.
+	DropMetaFills(range.address, range.size);
+	auto& image = m_slot_images[id];
+	TouchImage(image);
+	RefreshImage(id);
+	const auto [buffer, offset] = m_buffer_cache.ObtainBuffer(range.address, range.size, true);
+	m_tiler.WriteHtile(image, {buffer->Handle(), offset, range.size});
+	found->second.words_old = false;
+	m_htile_writes++;
 }
 
 bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
@@ -4085,6 +4127,16 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	std::fprintf(out, "    images of BC blocks written back: %.1f/s together, %.1f/s one by one\n",
 	             static_cast<double>(std::exchange(m_tiled_together, 0)) / seconds,
 	             static_cast<double>(std::exchange(m_tiled_alone, 0)) / seconds);
+	std::fprintf(out, "    HTile written for shaders that read it: %.1f/s\n",
+	             static_cast<double>(std::exchange(m_htile_writes, 0)) / seconds);
+	const auto counts = std::exchange(m_resolve_cache.counts, {});
+	const auto rate   = [seconds](uint64_t count) { return static_cast<double>(count) / seconds; };
+	std::fprintf(out,
+	             "    textures looked up per second: not known %.0f, images came or went beside them %.0f, colour "
+	             "clears of another window %.0f, without finest level %.0f | stages looked up ahead: with "
+	             "something unknown %.0f, kept past a change elsewhere %.0f, changed %.0f\n",
+	             rate(counts.unknown), rate(counts.changed), rate(counts.clear_keys), rate(counts.partial),
+	             rate(counts.ahead_unknown), rate(counts.ahead_kept), rate(counts.ahead_changed));
 	for (const auto& [text, count]: std::exchange(m_stencil_copies, {})) {
 		std::fprintf(out, "    stencil copied %.1f/s: %s\n", static_cast<double>(count) / seconds, text.c_str());
 	}

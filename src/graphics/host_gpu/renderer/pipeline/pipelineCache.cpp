@@ -2633,9 +2633,32 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	return module;
 }
 
+static PipelineVertexInputState VertexInputOf(const ShaderVertexInputInfo& info) {
+	EXIT_IF(info.buffers_num < 0 || info.buffers_num > ShaderVertexInputInfo::RES_MAX ||
+	        info.resources_num < 0 || info.resources_num > ShaderVertexInputInfo::RES_MAX);
+	PipelineVertexInputState input;
+	input.binding_count   = static_cast<uint8_t>(info.buffers_num);
+	input.attribute_count = static_cast<uint8_t>(info.resources_num);
+	for (int binding = 0; binding < info.buffers_num; binding++) {
+		const auto& buffer      = info.buffers[binding];
+		input.bindings[binding] = {.stride = buffer.stride, .instance = buffer.fetch_index != 0};
+	}
+	for (int attribute = 0; attribute < info.resources_num; attribute++) {
+		const auto binding = info.resources_dst[attribute].buffer_index;
+		EXIT_IF(binding < 0 || binding >= info.buffers_num);
+		input.attributes[attribute] = {
+		    .offset  = static_cast<uint32_t>(info.resources[attribute].Base48() - info.buffers[binding].addr),
+		    .binding = static_cast<uint8_t>(binding),
+		    .format  = info.resources[attribute].RawFormat(),
+		};
+	}
+	return input;
+}
+
 PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
-                                                            const DrawTargets&     targets) {
+                                                            const DrawTargets&     targets,
+                                                            bool                   same_registers) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -2655,16 +2678,35 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
 	const auto color_count = targets.color_count;
 
+	KeySource source {.topology                 = state.topology,
+	                  .primitive                = command.GetUserConfig().GetPrimType(),
+	                  .control_points           = tessellation ? vs_input_info.tess.input_control_points : 0u,
+	                  .primitive_restart_enable = state.primitive_restart_enable,
+	                  .sample_shading           = ps_active && ps_input_info.ps_sample_shading,
+	                  .alpha_source             = ps_active ? ps_input_info.alpha_blend_source
+	                                                        : ShaderAlphaBlendSource::None};
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) {
+			source.stage_ids[i] = stages[i]->id;
+		}
+	}
+	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
+		StoreBuilt();
+	}
+	const auto vertex_input = mesh ? PipelineVertexInputState {} : VertexInputOf(vs_input_info);
+	if (auto* last = m_recent_pipelines[0]; same_registers && last != nullptr && source == m_key_source &&
+	                                        std::memcmp(&last->first.vertex_input, &vertex_input,
+	                                                    sizeof(vertex_input)) == 0) {
+		PerfDiag::GetStats().pipelines_kept.fetch_add(1, std::memory_order_relaxed);
+		return last->second;
+	}
+	m_key_source = source;
+
 	auto&             ctx = command.GetRegisters();
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
-	GraphicsPipelineKey key {};
-	for (uint32_t i = 0; i < stages.size(); i++) {
-		if (stages[i] != nullptr) {
-			key.stage_ids[i] = stages[i]->id;
-		}
-	}
+	GraphicsPipelineKey key {.stage_ids = source.stage_ids, .vertex_input = vertex_input};
 	auto&    static_params      = key.static_params;
 	auto&    rendering          = key.rendering;
 	uint32_t attachment_samples = 0;
@@ -2794,35 +2836,8 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		static_params.patch_control_points = 3;
 	}
 
-	if (!mesh) {
-		EXIT_IF(vs_input_info.buffers_num < 0 ||
-		        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX ||
-		        vs_input_info.resources_num < 0 ||
-		        vs_input_info.resources_num > ShaderVertexInputInfo::RES_MAX);
-		key.vertex_input.binding_count   = static_cast<uint8_t>(vs_input_info.buffers_num);
-		key.vertex_input.attribute_count = static_cast<uint8_t>(vs_input_info.resources_num);
-		for (int binding = 0; binding < vs_input_info.buffers_num; binding++) {
-			const auto& buffer = vs_input_info.buffers[binding];
-			key.vertex_input.bindings[binding] = {.stride   = buffer.stride,
-			                                      .instance = buffer.fetch_index != 0};
-		}
-		for (int attribute = 0; attribute < vs_input_info.resources_num; attribute++) {
-			const auto binding = vs_input_info.resources_dst[attribute].buffer_index;
-			EXIT_IF(binding < 0 || binding >= vs_input_info.buffers_num);
-			key.vertex_input.attributes[attribute] = {
-			    .offset = static_cast<uint32_t>(vs_input_info.resources[attribute].Base48() -
-			                                    vs_input_info.buffers[binding].addr),
-			    .binding = static_cast<uint8_t>(binding),
-			    .format  = vs_input_info.resources[attribute].RawFormat(),
-			};
-		}
-	}
-
 	if (m_names_motion_target) {
 		key.NameMotionTarget();
-	}
-	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
-		StoreBuilt();
 	}
 	for (size_t i = 0; i < m_recent_pipelines.size(); ++i) {
 		auto* entry = m_recent_pipelines[i];

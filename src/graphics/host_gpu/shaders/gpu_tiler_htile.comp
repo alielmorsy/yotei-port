@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Writes the HTile words of a depth image without stencil state, as the depth hardware of the PS5 keeps them:
+// for each 8x8 tile its largest depth in bits 31:18, its smallest in 17:4, both in 1/16384 and rounded down,
+// and ZMask 15 for a tile that is not cleared in 3:0. Each invocation makes the word of one tile.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform texture2D depth;
+layout(set = 0, binding = 1, std430) writeonly buffer Htile { uint words[]; } htile;
+
+// The place of a tile's word in bytes, by its first texel. Blocks of 32 KiB hold 1024x512 texels, row by row.
+uint WordOffset(uvec2 at, uint width) {
+	uint x = at.x, y = at.y;
+	uint place = ((y << 5) & 0x2f00) | ((y >> 1) & 0x28) | (y & 0x80) | ((x >> 1) & 0x44) | ((x >> 2) & 0x10);
+	place ^= ((x << 5) & 0x4300) ^ ((x << 4) & 0x1400) ^ ((x << 6) & 0x800);
+	return place + (((x >> 10) + ((width + 1023) >> 10) * (y >> 9)) << 15);
+}
+
+void main() {
+	ivec2 extent = textureSize(depth, 0);
+	uvec2 first  = gl_GlobalInvocationID.xy * 8;
+	if (any(greaterThanEqual(first, uvec2(extent)))) {
+		return;
+	}
+	float low = 1.0, high = 0.0;
+	for (int i = 0; i < 64; ++i) {
+		// At the border the last texels count again, which changes nothing.
+		float texel = texelFetch(depth, min(ivec2(first) + ivec2(i & 7, i >> 3), extent - 1), 0).x;
+		low  = min(low, texel);
+		high = max(high, texel);
+	}
+	uvec2 range = uvec2(clamp(vec2(low, high) * 16384.0, 0.0, 16383.0));
+	uint  word  = WordOffset(first, uint(extent.x)) >> 2;
+	if (word < htile.words.length()) {
+		htile.words[word] = range.y << 18 | range.x << 4 | 0xf;
+	}
+}

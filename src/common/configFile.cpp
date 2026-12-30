@@ -83,6 +83,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.imageHeapSlots", Kind::Number, "--gpu-image-heap-slots"},
     {"gpuBackend.lazyLinearReadback", Kind::Flag, "--gpu-lazy-linear-readback"},
     {"gpuBackend.imageFills", Kind::Flag, "--gpu-image-fills"},
+    {"gpuBackend.trueCardTimes", Kind::Flag, "--gpu-true-card-times"},
     {"gpuBackend.vmemLateCloses", Kind::Flag, "--gpu-vmem-late-closes"},
     {"gpuBackend.vmemProtectMaxGapPages", Kind::Number, "--gpu-vmem-protect-max-gap-pages"},
     {"gpuBackend.vmemLoadInPlace", Kind::Flag, "--gpu-vmem-load-in-place"},

@@ -37,6 +37,7 @@ struct NotedDraw {
 	// Registers of the draw. The context is that of an earlier draw while it does not change. A dispatch has
 	// only the compute part of the shaders: the rest is of whatever had the slot before, and the context null.
 	HW::Context*                              context = nullptr;
+	uint64_t                                  context_number = 0; // Draws with the same share a context. Never 0.
 	HW::UserConfig                            user_config;
 	HW::Shader                                shaders;
 	HW::Context                               own_context;
@@ -116,6 +117,7 @@ private:
 	uint64_t                                            m_added    = 0;
 	uint64_t                                            m_recorded = 0;
 	uint64_t                                            m_first    = 0; // Of this run.
+	uint64_t                                            m_contexts = 0; // Copied since the start.
 	bool                                                m_waking   = false; // In this run.
 	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.

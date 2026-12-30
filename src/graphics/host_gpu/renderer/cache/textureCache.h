@@ -145,6 +145,12 @@ public:
 	// Whether the range is whole known HTile slices, the first of them at the start of a surface.
 	[[nodiscard]] bool IsWholeMeta(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
+	// The depth hardware of the PS5 keeps the range of depths of each 8x8 tile in HTile, and shaders read it:
+	// Ghost of Yotei chooses by it the tiles that a cascade of the sun shadow falls on. Here draws leave the
+	// words alone. So whether those at the address, where a surface's HTile begins, are out of date, and
+	// what makes them from the depth image; before a shader that reads them.
+	[[nodiscard]] bool HasOldHtile(uint64_t address);
+	void               WriteHtile(uint64_t address);
 
 	void UnmapMemory(uint64_t address, uint64_t size);
 	// Images created before their memory was mapped hold zeros there and watch no page of it.
@@ -215,6 +221,7 @@ private:
 		uint64_t size       = 0; // Of the most slices a bind has shown.
 		uint64_t filled     = 0; // Bytes from the start that a fill cleared since the last bind.
 		bool     stencil_compressed = false;
+		bool     words_old          = false; // See HasOldHtile.
 	};
 
 	// A fill with an HTile clear value. The approach (keep the fills of two frames, drop them on
@@ -540,6 +547,7 @@ private:
 	bool     m_check_fills = false; // For tests: compares each cleared image with the loaded one.
 	// Images of BC blocks written back to the buffer, since the last print.
 	uint64_t m_tiled_together = 0, m_tiled_alone = 0;
+	uint64_t m_htile_writes = 0;
 	bool     m_check_tiled = false; // For tests: compares those of the first kind with the second.
 	std::atomic<uint64_t> m_tiled_checked {0}, m_tiled_wrong {0};
 	// Raw images that stayed valid as their texels went to the buffer, by serial.

@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "gpu_tiler_shaders/gpu_tiler_demote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_depth_spv.h"
+#include "gpu_tiler_shaders/gpu_tiler_htile_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_promote_d16_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_3d_spv.h"
 #include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
@@ -73,9 +74,11 @@ TileManager::~TileManager() {
 		m_graphics.device.destroyPipeline(pipeline, nullptr);
 	}
 	for (auto pipeline: {m_d16_to_d24, m_d16_to_d32, m_d24_to_d16, m_d32_to_d16, m_color_transform,
-	                     m_color_clear}) {
+	                     m_color_clear, m_htile}) {
 		m_graphics.device.destroyPipeline(pipeline, nullptr);
 	}
+	m_graphics.device.destroyPipelineLayout(m_htile_layout, nullptr);
+	m_graphics.device.destroyDescriptorSetLayout(m_htile_descriptors, nullptr);
 	m_graphics.device.destroyPipelineLayout(m_pipeline_layout, nullptr);
 	m_graphics.device.destroyDescriptorSetLayout(m_descriptor_layout, nullptr);
 }
@@ -795,6 +798,63 @@ vk::Buffer TileManager::CheckColorClear(Result metadata, uint64_t stride, uint32
 	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr,
 	                        0, nullptr);
 	return m_clear_predicates->Handle();
+}
+
+void TileManager::WriteHtile(Image& depth, Result words) {
+	const auto device = m_graphics.device;
+	if (m_htile == nullptr) {
+		const vk::DescriptorSetLayoutBinding bindings[] {
+		    {0, vk::DescriptorType::eSampledImage, 1, vk::ShaderStageFlagBits::eCompute},
+		    {1, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}};
+		const vk::DescriptorSetLayoutCreateInfo descriptors {
+		    .flags        = vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR,
+		    .bindingCount = 2,
+		    .pBindings    = bindings};
+		RequireVulkanSuccess(device.createDescriptorSetLayout(&descriptors, nullptr, &m_htile_descriptors),
+		                     "create HTile descriptor layout");
+		const vk::PipelineLayoutCreateInfo layout {.setLayoutCount = 1, .pSetLayouts = &m_htile_descriptors};
+		RequireVulkanSuccess(device.createPipelineLayout(&layout, nullptr, &m_htile_layout),
+		                     "create HTile pipeline layout");
+		m_htile = CreateComputePipeline(device, GPU_TILER_HTILE_SPV, m_htile_layout, "create HTile pipeline");
+	}
+	// HTile begins at a multiple of 32 KiB, and cached buffers at one of a caching page.
+	const auto target = BindStorage(words, words.size);
+	EXIT_IF(target.base != 0 || depth.backing.samples != 1);
+	const vk::DescriptorImageInfo source {
+	    nullptr,
+	    depth.FindView({.format = depth.backing.format, .aspect = vk::ImageAspectFlagBits::eDepth}),
+	    depth.ReadLayout()};
+	std::array<vk::WriteDescriptorSet, 2> writes {};
+	for (uint32_t index = 0; index < writes.size(); index++) {
+		writes[index].dstBinding      = index;
+		writes[index].descriptorCount = 1;
+	}
+	writes[0].descriptorType = vk::DescriptorType::eSampledImage;
+	writes[0].pImageInfo     = &source;
+	writes[1].descriptorType = vk::DescriptorType::eStorageBuffer;
+	writes[1].pBufferInfo    = &target.info;
+
+	m_scheduler.EndRendering();
+	const auto command = m_scheduler.Current().Handle();
+	depth.Transit(depth.ReadLayout(), vk::AccessFlagBits2::eShaderRead, {}, command);
+	// Orders those that read or wrote the words before.
+	vk::MemoryBarrier barrier {.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+	                           .dstAccessMask = vk::AccessFlagBits::eShaderWrite};
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+	                        vk::PipelineStageFlagBits::eComputeShader, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
+	command.bindPipeline(vk::PipelineBindPoint::eCompute, m_htile);
+	command.pushDescriptorSetKHR(vk::PipelineBindPoint::eCompute, m_htile_layout, 0,
+	                             static_cast<uint32_t>(writes.size()), writes.data());
+	GpuTimer::Note(GpuTimer::ImageReadback);
+	constexpr uint32_t GroupTexels = 64; // On a side.
+	command.dispatch((depth.backing.extent.width + GroupTexels - 1) / GroupTexels,
+	                 (depth.backing.extent.height + GroupTexels - 1) / GroupTexels, 1);
+	barrier.srcAccessMask = vk::AccessFlagBits::eShaderWrite;
+	barrier.dstAccessMask = vk::AccessFlagBits::eMemoryRead | vk::AccessFlagBits::eMemoryWrite;
+	command.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+	                        vk::PipelineStageFlagBits::eAllCommands, {}, 1, &barrier, 0, nullptr, 0,
+	                        nullptr);
 }
 
 } // namespace Libs::Graphics

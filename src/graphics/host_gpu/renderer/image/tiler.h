@@ -73,6 +73,9 @@ public:
 	// bit `keys` selects; a hit expands to 0xff when `expand` is set.
 	[[nodiscard]] vk::Buffer CheckColorClear(Result metadata, uint64_t stride, uint32_t slices,
 	                                         uint32_t keys, bool expand);
+	// Writes the HTile words, without stencil state, of a depth image with one layer and sample: the
+	// range of depths in each 8x8 tile.
+	void WriteHtile(Image& depth, Result words);
 
 private:
 	friend struct TileManagerTestAccess;
@@ -159,6 +162,9 @@ private:
 	vk::Pipeline                            m_color_transform = nullptr;
 	vk::Pipeline                            m_color_clear     = nullptr;
 	std::unique_ptr<Buffer>                 m_clear_predicates;
+	vk::DescriptorSetLayout                 m_htile_descriptors = nullptr;
+	vk::PipelineLayout                      m_htile_layout      = nullptr;
+	vk::Pipeline                            m_htile             = nullptr;
 };
 
 } // namespace Libs::Graphics

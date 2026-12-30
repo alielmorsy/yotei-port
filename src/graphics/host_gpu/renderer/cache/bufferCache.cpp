@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/dispatchFast.h"
+#include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -960,6 +961,11 @@ void BufferCache::CopyHostStores() {
 		}
 	});
 	PerfDiag::GetStats().host_store_copies.fetch_add(copies.size(), std::memory_order_relaxed);
+	if (g_front_copies != 0) [[likely]] {
+		// Their pages did not have to open, so nobody has noted them.
+		std::lock_guard lock(m_bda_sync_mutex);
+		stores.ForEach([&](uint64_t begin, uint64_t end) { m_section_stores.Add(begin, end - begin); });
+	}
 	UploadCopies(uploads, copies, total_size);
 	// Only now: an image read from a buffer before this copy lacks the stores.
 	stores.ForEach([&](uint64_t begin, uint64_t end) {
@@ -1330,7 +1336,7 @@ void BufferCache::HandleWriteFault(uint64_t vaddr, uint64_t size) {
 	}
 	InvalidateRange(page, bytes, [this, page, bytes](bool in_buffer) {
 		std::lock_guard lock(m_bda_sync_mutex);
-		m_bda_sync.Add(page, bytes);
+		NoteStorePages(page, bytes);
 		if (in_buffer) {
 			m_faulted_pages.Add(page, bytes);
 		}
@@ -1379,7 +1385,7 @@ bool BufferCache::TryOpenPageForWrites(uint64_t page) {
 	return m_memory_tracker.TryInvalidateCpuRegion(
 	    page, TRACKER_PAGE_SIZE, [this, page](bool in_buffer) {
 		    std::lock_guard lock(m_bda_sync_mutex);
-		    m_bda_sync.Add(page, TRACKER_PAGE_SIZE);
+		    NoteStorePages(page, TRACKER_PAGE_SIZE);
 		    if (in_buffer) {
 			    m_faulted_pages.Add(page, TRACKER_PAGE_SIZE);
 		    }
@@ -1390,6 +1396,9 @@ void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
 	if (size != 0) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		m_faulted_pages.Subtract(vaddr, size);
+		if (g_front_copies != 0) [[likely]] {
+			m_section_stores.Add(vaddr, size);
+		}
 	}
 	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 	ForgetKnownWrites();
@@ -2145,13 +2154,22 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 }
 
 void BufferCache::EnterFrontTick() {
-	if (const auto tick = m_scheduler.CurrentTick(); m_front_tick != tick) {
-		m_front_tick = tick;
+	const auto tick = m_scheduler.CurrentTick(), section = m_scheduler.SectionCount();
+	if (m_front_tick != tick || m_front_section != section) {
+		m_front_tick    = tick;
+		m_front_section = section;
 		m_in_place.Clear();
 		m_front_writes.Clear();
 		m_front_reads.Clear();
 		m_bound_bytes.clear();
+		std::lock_guard lock(m_bda_sync_mutex);
+		m_section_stores.Clear();
 	}
+}
+
+bool BufferCache::StoredInSection(uint64_t vaddr, uint64_t size) {
+	std::lock_guard lock(m_bda_sync_mutex);
+	return m_section_stores.Intersects(vaddr, size);
 }
 
 bool BufferCache::WrittenInBuffer(uint64_t vaddr, uint64_t size) {
@@ -2218,19 +2236,26 @@ bool BufferCache::UploadFirst(const Buffer& source, std::span<const BufferUpload
 			first = upload.end;
 		}
 	};
+	bool ordered = false;
 	if (m_scheduler.GuestSignalled()) {
-		stats.uploads_after_signal.fetch_add(1, std::memory_order_relaxed);
-		return false;
-	}
-	EnterFrontTick();
-	bool written = false, ordered = false;
-	for_all([&](uint64_t address, uint64_t size) {
-		written = written || WrittenInBuffer(address, size);
-		ordered = ordered || m_front_writes.Intersects(address, size) || m_front_reads.Intersects(address, size);
-	});
-	if (written) {
-		stats.uploads_over_writes.fetch_add(1, std::memory_order_relaxed);
-		return false;
+		// The guest may have stored these bytes once it knew what is recorded to be done, so they stay behind
+		// it. The uploads after this one join it.
+		m_scheduler.BeginSection();
+		stats.front_sections.fetch_add(1, std::memory_order_relaxed);
+		EnterFrontTick();
+	} else {
+		EnterFrontTick();
+		const bool later   = m_scheduler.InLaterSection();
+		bool       written = false, stored = false;
+		for_all([&](uint64_t address, uint64_t size) {
+			written = written || WrittenInBuffer(address, size);
+			stored  = stored || (later && StoredInSection(address, size));
+			ordered = ordered || m_front_writes.Intersects(address, size) || m_front_reads.Intersects(address, size);
+		});
+		if (written || stored) {
+			(written ? stats.uploads_over_writes : stats.uploads_after_signal).fetch_add(1, std::memory_order_relaxed);
+			return false;
+		}
 	}
 	if (ordered) {
 		m_front_writes.Clear();
@@ -2861,6 +2886,13 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 	auto [dst, dst_offset] = dst_memory ? ObtainBuffer(dst_vaddr, size, true, true, dst_id)
 	                                    : std::pair {&m_gds_buffer, dst_vaddr};
 	dst->CopyFrom(command, *src, src_offset, dst_offset, size);
+	if (PassProbe::s_active && (src_gds || dst_gds)) [[unlikely]] {
+		// With what follows: a count from GDS is mostly the first of the three of an indirect dispatch.
+		const auto shown = std::max<uint64_t>(size, std::min<uint64_t>(16, dst->Size() - dst_offset));
+		PassProbe::s_current->Data(fmt::format("copied {} bytes from {}0x{:x} to {}0x{:x}", size,
+		                                       src_gds ? "GDS " : "", src_vaddr, dst_gds ? "GDS " : "", dst_vaddr),
+		                           dst->Handle(), dst_offset, shown);
+	}
 }
 
 bool BufferCache::IsRegionRegistered(uint64_t vaddr, uint64_t size) {
@@ -3091,7 +3123,14 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 	m_fault_manager.NoteGuestMemory(begin, end - begin); // All that is mapped comes through here.
 	std::lock_guard lock(m_bda_sync_mutex);
-	m_bda_sync.Add(begin, end - begin);
+	NoteStorePages(begin, end - begin);
+}
+
+void BufferCache::NoteStorePages(uint64_t vaddr, uint64_t size) {
+	m_bda_sync.Add(vaddr, size);
+	if (g_front_copies != 0) [[likely]] {
+		m_section_stores.Add(vaddr, size);
+	}
 }
 
 bool BufferCache::HasQueuedBdaSync() {

@@ -325,7 +325,7 @@ struct Stats {
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	Counter                           compute_image_barriers {0};
 	// Uploads ahead of the command buffer (KYTY_FRONT_COPIES), and in place, by reason.
-	Counter uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0};
+	Counter uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0}, front_sections {0};
 	Counter words_first {0}; // Calls that copied shader words ahead.
 	std::atomic<uint64_t> front_wrong {0}; // Since the start.
 	// Copies of uploaded bytes (KYTY_UPLOAD_JOBS): jobs made by other threads, pieces and jobs made by the
@@ -370,6 +370,7 @@ struct Stats {
 	Counter                           run_wait_peak {0};
 	Counter                           draws_noted {0}; // See KYTY_WORKER_READS.
 	Counter                           draws_prepared {0};
+	Counter                           pipelines_kept {0}; // The last draw's, as nothing it follows from changed.
 	Counter                           indirect_noted {0}; // Of the noted ones.
 	Counter                           indirect_at_once {0};
 	Counter                           lookups_used {0}; // See BufferCache::m_lookups_used.
@@ -1216,9 +1217,10 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.compute_write_barriers.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_address_overlaps.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
-	             "\n  FRONT_COPIES per frame: uploads ahead=%.1f, in place after a signal=%.1f, over GPU "
-	             "writes=%.1f, word copies ahead=%.1f | changed under a binding %llu",
+	             "\n  FRONT_COPIES per frame: uploads ahead=%.1f, in %.1f sections after a signal, in place "
+	             "as stored later=%.1f, over GPU writes=%.1f, word copies ahead=%.1f | changed under a binding %llu",
 	             s.uploads_first.exchange(0, std::memory_order_relaxed) / frames,
+	             s.front_sections.exchange(0, std::memory_order_relaxed) / frames,
 	             s.uploads_after_signal.exchange(0, std::memory_order_relaxed) / frames,
 	             s.uploads_over_writes.exchange(0, std::memory_order_relaxed) / frames,
 	             s.words_first.exchange(0, std::memory_order_relaxed) / frames,
@@ -1336,11 +1338,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             static_cast<unsigned long long>(s.image_fills_checked.load(std::memory_order_relaxed)),
 	             static_cast<unsigned long long>(s.image_fills_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out,
-	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu | with "
+	             "  DRAW_RUNS per frame: noted %.1f, prepared by other threads %.1f, with the last draw's pipeline "
+	             "%.1f, wrong %llu | with "
 	             "dispatches: fetched ahead %.1f, waited for a thread %.1f times, %.3f ms, longest %.3f ms | "
 	             "indirect draws noted %.1f, done at once %.1f\n",
 	             s.draws_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.draws_prepared.exchange(0, std::memory_order_relaxed) / frames,
+	             s.pipelines_kept.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.draws_wrong.load(std::memory_order_relaxed)),
 	             s.fetched_ahead.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_waits.exchange(0, std::memory_order_relaxed) / frames,

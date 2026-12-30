@@ -29,7 +29,7 @@ public static class Config
         ("gpuKeepRenderTargets", "gpuBackend.keepRenderTargets"), ("gpuVramBudgetMb", "gpuBackend.vramBudgetMb"), ("gpuMemoryPriority", "gpuBackend.memoryPriority"),
         ("gpuPipeCapacityMb", "gpuBackend.pipeCapacityMb"), ("gpuPipeSpinUs", "gpuBackend.pipeSpinUs"), ("gpuAsyncCompute", "gpuBackend.asyncCompute"),
         ("gpuPushDescriptorMode", "gpuBackend.pushDescriptorMode"), ("gpuForceDescriptorPool", "gpuBackend.forceDescriptorPool"), ("gpuImageHeapSlots", "gpuBackend.imageHeapSlots"),
-        ("gpuLazyLinearReadback", "gpuBackend.lazyLinearReadback"), ("gpuImageFills", "gpuBackend.imageFills"),
+        ("gpuLazyLinearReadback", "gpuBackend.lazyLinearReadback"), ("gpuImageFills", "gpuBackend.imageFills"), ("gpuTrueCardTimes", "gpuBackend.trueCardTimes"),
         ("gpuVmemLateCloses", "gpuBackend.vmemLateCloses"), ("gpuVmemProtectMaxGapPages", "gpuBackend.vmemProtectMaxGapPages"), ("gpuVmemLoadInPlace", "gpuBackend.vmemLoadInPlace"),
         ("gpuVmemStoreInPlace", "gpuBackend.vmemStoreInPlace"), ("gpuVmemFastWrites", "gpuBackend.vmemFastWrites"), ("gpuProfileGroups", "gpuBackend.gpuProfileGroups"),
         ("gpuDebugLabels", "gpuBackend.gpuDebugLabels"), ("gpuCpuSampleStride", "gpuBackend.cpuSampleStride"),

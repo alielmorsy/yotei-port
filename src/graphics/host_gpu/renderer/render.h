@@ -583,6 +583,18 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them if they changed.
 	DrawTargets                           m_targets;
 	TargetRegisters                       m_target_registers;
+	uint64_t                              m_target_changes = 0; // Counts RememberTargets.
+	uint64_t                              m_draw_context   = 0; // NotedDraw::context_number, or 0.
+	// What the last draw took its fixed state from, besides its pipeline's own sources.
+	struct FixedState {
+		uint64_t                context = 0, targets = 0;
+		uint64_t                last_stage = 0; // Id of the module.
+		Prospero::PrimitiveType primitive {};
+		uint32_t                width = 0, height = 0;
+
+		bool operator==(const FixedState&) const = default;
+	};
+	FixedState                            m_fixed_state;
 	TargetPass                            m_pass;
 	uint64_t                              m_frame      = 0;
 	LeaveOut::Stats                       m_leave_out_stats;

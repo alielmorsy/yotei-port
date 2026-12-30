@@ -83,6 +83,9 @@ ShaderBuild g_shader_build {
         [](const ShaderModule& module) {
             return ShaderRecompiler::IR::DropsOverwrittenHalves(module.info.shader_hash);
         }, // Not broken, but slow.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::Frontend::FogReadsPc(module.info.shader_hash) != UINT32_MAX;
+        }, // The same.
     }};
 
 namespace {

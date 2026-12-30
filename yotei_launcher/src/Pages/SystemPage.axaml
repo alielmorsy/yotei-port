@@ -246,6 +246,9 @@
             <ui:Row x:Name="GpuImageFills" Title="Clear motion data as the console does" Help="Untested. Turn it off if the picture goes black or flickers.&#x0a;gpuBackend.imageFills">
               <CheckBox IsChecked="{Binding S.GpuImageFills}"/>
             </ui:Row>
+            <ui:Row x:Name="GpuTrueCardTimes" Title="Tell the game how busy the card is" Help="Faster in smoke and fire, which get softer, as on the console. The game may also lower its resolution.&#x0a;gpuBackend.trueCardTimes">
+              <CheckBox IsChecked="{Binding S.GpuTrueCardTimes}"/>
+            </ui:Row>
             <ui:Row x:Name="GpuVmemLateCloses" Title="Protect memory on another thread" Help="Several pages with one call.&#x0a;gpuBackend.vmemLateCloses">
               <CheckBox IsChecked="{Binding S.GpuVmemLateCloses}"/>
             </ui:Row>
