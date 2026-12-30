@@ -26,8 +26,6 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.device_block_mb   = std::clamp(gpu.device_block_mb, 4u, 64u);
 	gpu.pipe_capacity_mb  = std::bit_ceil(std::clamp(gpu.pipe_capacity_mb, 1u, 1024u));
 	gpu.pipe_spin_us      = std::min(gpu.pipe_spin_us, 10000u);
-	gpu.scalar_ring_slots = std::clamp(gpu.scalar_ring_slots, 1u, 65536u);
-	gpu.upload_ring_mb    = std::clamp(gpu.upload_ring_mb, 4u, 256u);
 	gpu.image_heap_slots  = std::clamp(gpu.image_heap_slots, 64u, 65536u);
 	gpu.vmem_protect_max_gap_pages = std::min(gpu.vmem_protect_max_gap_pages, 1024u);
 	gpu.draw_batch        = std::clamp(gpu.draw_batch, 1u, 8u);

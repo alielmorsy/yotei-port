@@ -39,11 +39,11 @@ static class LogicTests
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
             ("graphics.asyncCompute", "false"), ("graphics.tessellation", "false"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
             ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"), ("advanced.chunks", "0"),
-            ("gpuBackend.deviceBlockMb", "16"), ("gpuBackend.strictBudgetGc", "true"), ("gpuBackend.allowFullKeptCut", "true"),
-            ("gpuBackend.keepRenderTargets", "true"), ("gpuBackend.vramBudgetMb", "0"), ("gpuBackend.memoryPriority", "true"), ("gpuBackend.uploadRingMb", "32"),
+            ("gpuBackend.deviceBlockMb", "16"), ("gpuBackend.strictBudgetGc", "true"),
+            ("gpuBackend.keepRenderTargets", "true"), ("gpuBackend.vramBudgetMb", "0"), ("gpuBackend.memoryPriority", "true"),
             ("gpuBackend.pipeCapacityMb", "16"), ("gpuBackend.pipeSpinUs", "100"), ("gpuBackend.asyncCompute", "true"),
             ("gpuBackend.pushDescriptorMode", "\"off\""), ("gpuBackend.forceDescriptorPool", "false"), ("gpuBackend.imageHeapSlots", "1024"),
-            ("gpuBackend.lazyLinearReadback", "true"), ("gpuBackend.scalarPublishRing", "true"), ("gpuBackend.scalarRingSlots", "256"),
+            ("gpuBackend.lazyLinearReadback", "true"), ("gpuBackend.imageFills", "false"),
             ("gpuBackend.vmemLateCloses", "true"), ("gpuBackend.vmemProtectMaxGapPages", "64"), ("gpuBackend.vmemLoadInPlace", "true"),
             ("gpuBackend.vmemStoreInPlace", "true"), ("gpuBackend.vmemFastWrites", "true"), ("gpuBackend.gpuProfileGroups", "false"),
             ("gpuBackend.gpuDebugLabels", "false"), ("gpuBackend.cpuSampleStride", "64"),
@@ -59,24 +59,24 @@ static class LogicTests
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
             AsyncCompute = true, Tessellation = true, LastParticleCount = true, OcclusionQueries = false, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
             UpscaleGuard = 2, EmitterLoads = 1, DrawSpin = 250, ProtectGapPages = 0, UploadGapPages = 48, Chunks = 1,
-            GpuDeviceBlockMb = 8, GpuStrictBudgetGc = false, GpuAllowFullKeptCut = false, GpuKeepRenderTargets = false, GpuVramBudgetMb = 6144, GpuMemoryPriority = false, GpuUploadRingMb = 64,
+            GpuDeviceBlockMb = 8, GpuStrictBudgetGc = false, GpuKeepRenderTargets = false, GpuVramBudgetMb = 6144, GpuMemoryPriority = false,
             GpuPipeCapacityMb = 64, GpuPipeSpinUs = 0, GpuAsyncCompute = false, GpuPushDescriptorMode = "verify", GpuForceDescriptorPool = true, GpuImageHeapSlots = 2048,
-            GpuLazyLinearReadback = false, GpuScalarPublishRing = false, GpuScalarRingSlots = 512, GpuVmemLateCloses = false, GpuVmemProtectMaxGapPages = 0, GpuVmemLoadInPlace = false,
+            GpuLazyLinearReadback = false, GpuImageFills = true, GpuVmemLateCloses = false, GpuVmemProtectMaxGapPages = 0, GpuVmemLoadInPlace = false,
             GpuVmemStoreInPlace = false, GpuVmemFastWrites = false, GpuProfileGroups = true, GpuDebugLabels = true, GpuCpuSampleStride = 0,
         };
         full.Keys = new(full.Keys) { ["Cross"] = "=", ["L1"] = "" };
         full.PadKeys = new(full.PadKeys) { ["Cross"] = "East", ["Circle"] = "South" };
         Same(Config.Read(Written(full)).ToJson(), full.ToJson(), "round trip through config.json");
         var standard = new Settings().ToNode();
-        Yes(Settings.GpuBackend.Length == 24, "all GPU backend keys");
+        Yes(Settings.GpuBackend.Length == 21, "all GPU backend keys");
         foreach (var key in Settings.GpuBackend) Yes(!JsonNode.DeepEquals(full.ToNode()[key], standard[key]), "the round trip changes " + key);
         var older = Config.Read(Config.Parse("""{"graphics":{"asyncCompute":true}}""")!);
         foreach (var key in Settings.GpuBackend) Yes(JsonNode.DeepEquals(older.ToNode()[key], standard[key]), "a file without gpuBackend: " + key);
         Yes(older.AsyncCompute && older.GpuAsyncCompute, "the two async compute switches are apart");
-        var low = Config.Read(Config.Parse("""{"gpuBackend":{"deviceBlockMb":1,"vramBudgetMb":-5,"uploadRingMb":1,"pipeCapacityMb":0,"pipeSpinUs":-1,"imageHeapSlots":1,"scalarRingSlots":0,"vmemProtectMaxGapPages":-1,"cpuSampleStride":-1,"pushDescriptorMode":"Verify","asyncCompute":"no"}}""")!);
-        Yes(low is { GpuDeviceBlockMb: 4, GpuVramBudgetMb: 0, GpuUploadRingMb: 4, GpuPipeCapacityMb: 1, GpuPipeSpinUs: 0, GpuImageHeapSlots: 64, GpuScalarRingSlots: 1, GpuVmemProtectMaxGapPages: 0, GpuCpuSampleStride: 0, GpuPushDescriptorMode: "verify", GpuAsyncCompute: true }, "too low: " + low.ToJson());
-        var high = Config.Read(Config.Parse("""{"gpuBackend":{"deviceBlockMb":999,"uploadRingMb":999,"pipeCapacityMb":17,"pipeSpinUs":99999,"imageHeapSlots":999999,"scalarRingSlots":999999,"vmemProtectMaxGapPages":9999,"pushDescriptorMode":"sometimes"}}""")!);
-        Yes(high is { GpuDeviceBlockMb: 64, GpuUploadRingMb: 256, GpuPipeCapacityMb: 32, GpuPipeSpinUs: 10000, GpuImageHeapSlots: 65536, GpuScalarRingSlots: 65536, GpuVmemProtectMaxGapPages: 1024, GpuPushDescriptorMode: "off" }, "too high: " + high.ToJson());
+        var low = Config.Read(Config.Parse("""{"gpuBackend":{"deviceBlockMb":1,"vramBudgetMb":-5,"pipeCapacityMb":0,"pipeSpinUs":-1,"imageHeapSlots":1,"vmemProtectMaxGapPages":-1,"cpuSampleStride":-1,"pushDescriptorMode":"Verify","asyncCompute":"no"}}""")!);
+        Yes(low is { GpuDeviceBlockMb: 4, GpuVramBudgetMb: 0, GpuPipeCapacityMb: 1, GpuPipeSpinUs: 0, GpuImageHeapSlots: 64, GpuVmemProtectMaxGapPages: 0, GpuCpuSampleStride: 0, GpuPushDescriptorMode: "verify", GpuAsyncCompute: true }, "too low: " + low.ToJson());
+        var high = Config.Read(Config.Parse("""{"gpuBackend":{"deviceBlockMb":999,"pipeCapacityMb":17,"pipeSpinUs":99999,"imageHeapSlots":999999,"vmemProtectMaxGapPages":9999,"pushDescriptorMode":"sometimes"}}""")!);
+        Yes(high is { GpuDeviceBlockMb: 64, GpuPipeCapacityMb: 32, GpuPipeSpinUs: 10000, GpuImageHeapSlots: 65536, GpuVmemProtectMaxGapPages: 1024, GpuPushDescriptorMode: "off" }, "too high: " + high.ToJson());
         foreach (var key in Settings.Advanced) Yes(!JsonNode.DeepEquals(full.ToNode()[key], standard[key]), "the round trip changes " + key);
         foreach (var look in new[] { "auto", "always", "never" }) foreach (var pad in new[] { false, true })
             Same(Config.Read(Written(With(x => x.MouseLook = look), pad: pad)).MouseLook, look, "mouse look with a controller: " + pad);

@@ -23,6 +23,7 @@ struct Allocator {
 	VmaVulkanFunctions       functions {}; // The host's own ways to the driver. Null where it has none.
 	VmaDeviceMemoryCallbacks callbacks {};
 	bool                     budget_ext = false;
+	uint64_t                 max_budget = UINT64_MAX; // Of the card's memory, from the config.
 
 	PFN_vkGetDeviceImageMemoryRequirements image_requirements  = nullptr;
 	PFN_vkGetBufferMemoryRequirements2     buffer_requirements = nullptr;
@@ -127,6 +128,11 @@ SlabUsage GetSlabUsage(VmaAllocator allocator, bool device_local) {
 	                    : SlabUsage {stats.host_active_bytes, stats.host_bytes};
 }
 
+SlabUsage GetSharedUsage(VmaAllocator allocator, uint32_t memory_type) {
+	const auto stats = Get(allocator).slabs.QuerySharedStats(memory_type);
+	return {stats.active_bytes, stats.block_bytes};
+}
+
 void TrimSlabs(VmaAllocator allocator, bool over_budget) { Get(allocator).slabs.TrimOne(over_budget); }
 
 void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count) {
@@ -174,6 +180,9 @@ VkResult vmaCreateAllocator(const VmaAllocatorCreateInfo* info, VmaAllocator* al
 		self->callbacks = *info->pDeviceMemoryCallbacks;
 	}
 	self->budget_ext      = ext.supports_memory_budget;
+	if (cfg.vram_budget_mb != 0) {
+		self->max_budget = uint64_t {cfg.vram_budget_mb} << 20u;
+	}
 	const auto device_fn  = [&](const char* name) { return self->vk.Fn().vkGetDeviceProcAddr(info->device, name); };
 	self->image_requirements =
 	    reinterpret_cast<PFN_vkGetDeviceImageMemoryRequirements>(device_fn("vkGetDeviceImageMemoryRequirements"));
@@ -231,6 +240,9 @@ void vmaGetHeapBudgets(VmaAllocator allocator, VmaBudget* budgets) {
 		} else {
 			out.usage  = blocks;
 			out.budget = memory.memoryHeaps[heap].size / 10 * 8;
+		}
+		if (heap == memory.memoryTypes[self.vk.DeviceLocalMemType()].heapIndex) {
+			out.budget = std::min<uint64_t>(out.budget, self.max_budget);
 		}
 	}
 }

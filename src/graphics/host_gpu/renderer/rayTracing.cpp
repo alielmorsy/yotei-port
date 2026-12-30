@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/rayTracing.h"
 
 #include "common/alignment.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "gpu_blit_shaders/gpu_bvh_mirror_spv.h"
 #include "gpu_blit_shaders/gpu_bvh_walk_spv.h"
@@ -500,7 +501,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	// every area from it.
 	const auto busy = [&](const Area& area) { return area.tick != 0 && area.tlas == tlas; };
 	if (m_areas[m_next_area].tick != 0 && std::ranges::none_of(m_areas, busy)) {
-		m_scheduler.Wait(m_areas[m_next_area].tick);
+		{
+			const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::RayTracingArea);
+			m_scheduler.Wait(m_areas[m_next_area].tick);
+		}
 		Collect();
 	}
 	Area       unread;
@@ -848,6 +852,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 		}
 		const vk::BufferCopy copy {0, 0, layout.size};
 		command.copyBuffer(m_state->Handle(), area.buffer->Handle(), 1, &copy);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes,
+		                           layout.size + held_size);
 		StageBarrier(command,
 		             vk::PipelineStageFlagBits2::eTransfer,
 		             vk::AccessFlagBits2::eTransferWrite,

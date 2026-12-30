@@ -61,11 +61,10 @@ static void PrintUsage() {
 	::printf("  The next ones, up to --gpu-cpu-sample-stride, need a build with KYTY_GPU_BACKEND=V2:\n");
 	::printf("  --gpu-device-block-mb <4-64>         Size of a video memory block. Default: 16.\n");
 	::printf("  --no-gpu-strict-budget-gc            Do not free memory strictly by the budget.\n");
-	::printf("  --no-gpu-allow-full-kept-cut         Always keep some empty memory blocks.\n");
 	::printf("  --no-gpu-keep-render-targets         Free idle images the card drew into like others.\n");
-	::printf("  --gpu-vram-budget-mb <num>           Video memory to use; 0 asks the card. Default: 0.\n");
+	::printf("  --gpu-vram-budget-mb <num>           Video memory to use at most; 0 is all that the system\n"
+	         "                                       offers. Default: 0.\n");
 	::printf("  --no-gpu-memory-priority             Do not tell the driver which memory matters most.\n");
-	::printf("  --gpu-upload-ring-mb <4-256>         Size of the ring for uploads. Default: 32.\n");
 	::printf("  --gpu-pipe-capacity-mb <num>         Size of the command ring, rounded up to a power\n"
 	         "                                       of two. Default: 16.\n");
 	::printf("  --gpu-pipe-spin-us <0-10000>         Time its thread stays awake idle. Default: 100.\n");
@@ -74,8 +73,8 @@ static void PrintUsage() {
 	::printf("  --gpu-force-descriptor-pool          Do not use push descriptors.\n");
 	::printf("  --gpu-image-heap-slots <64-65536>    Images the shaders can pick from. Default: 1024.\n");
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
-	::printf("  --no-gpu-scalar-publish-ring         Read back single values like everything else.\n");
-	::printf("  --gpu-scalar-ring-slots <num>        Values that ring holds. Default: 256.\n");
+	::printf("  --gpu-image-fills                    Clear motion vectors as the console does, not from\n"
+	         "                                       memory. Experimental.\n");
 	::printf("  --no-gpu-vmem-late-closes            Close guest pages at once, each with its own call.\n");
 	::printf("  --gpu-vmem-protect-max-gap-pages <0-1024>  Closed pages between two others that one call\n"
 	         "                                       may cover. Default: 64.\n");
@@ -314,13 +313,12 @@ static constexpr Flag FLAGS[] = {
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
     {"--gpu-strict-budget-gc", nullptr, true, &GpuV2Config::strict_budget_gc},
-    {"--gpu-allow-full-kept-cut", nullptr, true, &GpuV2Config::allow_full_kept_cut},
     {"--gpu-keep-render-targets", nullptr, true, &GpuV2Config::keep_render_targets},
     {"--gpu-memory-priority", nullptr, true, &GpuV2Config::enable_memory_priority},
     {"--gpu-force-descriptor-pool", nullptr, true, &GpuV2Config::force_descriptor_pool},
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
-    {"--gpu-scalar-publish-ring", nullptr, true, &GpuV2Config::scalar_publish_ring},
+    {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
     {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
     {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
     {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},
@@ -341,11 +339,9 @@ struct GpuNumber {
 static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-device-block-mb", &GpuV2Config::device_block_mb},
     {"--gpu-vram-budget-mb", &GpuV2Config::vram_budget_mb},
-    {"--gpu-upload-ring-mb", &GpuV2Config::upload_ring_mb},
     {"--gpu-image-heap-slots", &GpuV2Config::image_heap_slots},
     {"--gpu-pipe-capacity-mb", &GpuV2Config::pipe_capacity_mb},
     {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
-    {"--gpu-scalar-ring-slots", &GpuV2Config::scalar_ring_slots},
     {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
     {"--gpu-draw-batch", &GpuV2Config::draw_batch},
     {"--gpu-draw-worth-waking", &GpuV2Config::draw_worth_waking},

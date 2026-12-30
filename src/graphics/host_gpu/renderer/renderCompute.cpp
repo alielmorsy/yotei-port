@@ -594,25 +594,48 @@ static void TraceDispatch(RenderContext& context, const ShaderComputeInputInfo& 
 	text += '\n';
 }
 
+// Why the dispatch of a guest compute queue cannot go to the card's compute queue, or None. What orders the
+// two (see CommandScheduler) covers only shaders that work on buffers. Images would have to change hands, and
+// GDS is one buffer for all.
+static PerfDiag::ComputeStay WhyOnGraphicsQueue(RenderContext& context, const ShaderComputeInputInfo& input,
+                                                uint32_t mode) {
+	using Kind            = ShaderRecompiler::IR::DescriptorBindingKind;
+	using Stay            = PerfDiag::ComputeStay;
+	const auto& program   = input.stage.module->info;
+	const auto& info      = program.info;
+	const auto& resources = *input.stage.resources;
+	if (!info.images.empty() || info.uses_image_heap) {
+		return Stay::Images;
+	}
+	if (info.uses_gds || (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0) {
+		return Stay::Gds;
+	}
+	if (program.has_address_writes ||
+	    program.bindings.descriptor_counts[static_cast<size_t>(Kind::SharedMemory)] != 0 ||
+	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
+		return Stay::Memory;
+	}
+	// The graphics queue may do without such a dispatch, see TryConsumeComputeFill.
+	if (resources.uniform_fill.kind != ShaderRecompiler::IR::UniformFillKind::None) {
+		return Stay::Fill;
+	}
+	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
+		if ((info.buffers[i].written || info.buffers[i].atomic) &&
+		    context.GetTextureCache().IsMeta(
+		        DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48())) {
+			return Stay::Fill;
+		}
+	}
+	return context.GetCommandScheduler().TakesCompute() ? Stay::None : Stay::OtherQueue;
+}
+
 // Whether the dispatch goes to the card's compute queue, where work of the graphics queue runs beside it.
-// What orders the two (see CommandScheduler) covers only shaders that work on buffers, as those listed do.
-// Others in the guest's async compute queues stay on the graphics queue.
 static bool RunsOnComputeQueue(RenderContext& context, const ShaderComputeInputInfo& input,
                                uint32_t mode) {
-	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
-	if (!context.GetGraphics().async_compute || !input.async_compute) [[likely]] {
-		return false;
-	}
-	const auto& program = input.stage.module->info;
-	const auto& info    = program.info;
-	return std::ranges::find(g_async_compute_shaders, program.shader_hash) !=
-	           g_async_compute_shaders.end() &&
-	       context.GetCommandScheduler().TakesCompute() && ComputeOverlapLevel() == 2 &&
-	       !GpuTimer::ProfileEnabled() && info.images.empty() && !info.uses_image_heap &&
-	       !info.uses_gds && (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) == 0 &&
-	       !program.has_address_writes &&
-	       program.bindings.descriptor_counts[static_cast<size_t>(Kind::SharedMemory)] == 0 &&
-	       program.bindings.ray_query_dword == ShaderRecompiler::IR::PushData::NoStart;
+	auto& scheduler = context.GetCommandScheduler();
+	return context.GetGraphics().async_compute && input.async_compute && ComputeOverlapLevel() == 2 &&
+	       !GpuTimer::ProfileEnabled() &&
+	       scheduler.GetComputeRuns().Moves(scheduler.GuestQueue(), WhyOnGraphicsQueue(context, input, mode));
 }
 
 void SetDispatchCounts(ShaderComputeInputInfo& input, const HW::ComputeShaderInfo& regs,
@@ -895,15 +918,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	laps.Lap(2);
 #endif
 	Enter(Part::Commands);
-	const auto span = async ? 0u : scheduler.GetGpuTimer().BeginSpan(
-	    program.shader_hash, true, uint64_t {thread_group_x} * thread_group_y * thread_group_z, joins);
-#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	const auto v2_queue = async ? Kyty::GpuV2::QueueKind::AsyncCompute : Kyty::GpuV2::QueueKind::Graphics;
-	const bool v2_spans = v2 != nullptr && v2->Spans();
-	const auto v2_span  = v2_spans ? v2->BeginSpan(v2_queue, static_cast<VkCommandBuffer>(vk_buffer), 0,
-	                                               program.shader_hash, "dispatch")
-	                               : 0u;
-#endif
+	const auto timed_on = async ? GpuTimer::Queue::Compute : GpuTimer::Queue::Graphics;
+	const auto span     = scheduler.GetGpuTimer().BeginSpan(
+	    program.shader_hash, true, uint64_t {thread_group_x} * thread_group_y * thread_group_z, joins, timed_on);
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -1001,13 +1018,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                        [](const auto& r) { return r.written || r.atomic; });
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(5);
-	if (v2_spans) {
-		v2->EndSpan(v2_queue, static_cast<VkCommandBuffer>(vk_buffer), v2_span);
-	}
 #endif
-	if (!async) [[likely]] {
-		scheduler.GetGpuTimer().EndSpan(span);
-	} else {
+	scheduler.GetGpuTimer().EndSpan(span, timed_on);
+	if (async) [[unlikely]] {
 		PerfDiag::GetStats().async_dispatches.fetch_add(1, std::memory_order_relaxed);
 	}
 	Enter(Part::Barriers);
@@ -1153,6 +1166,10 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		m_pass_probe.Begin(fmt::format("dispatch cs={:016x} indirect",
 		                               input_info.stage.module->info.shader_hash));
 	}
+	if (async_compute && m_context.GetGraphics().async_compute) {
+		auto& scheduler = m_context.GetCommandScheduler();
+		(void)scheduler.GetComputeRuns().Moves(scheduler.GuestQueue(), PerfDiag::ComputeStay::Indirect);
+	}
 	buffer.EndRendering();
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
@@ -1226,23 +1243,10 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span =
 	    m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true, 0, joins);
-#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	auto* const v2      = m_context.GetCommandScheduler().V2();
-	const bool  v2_spans = v2 != nullptr && v2->Spans();
-	const auto  v2_span  = v2_spans ? v2->BeginSpan(Kyty::GpuV2::QueueKind::Graphics,
-	                                                static_cast<VkCommandBuffer>(vk_buffer), 0, program.shader_hash,
-	                                                "dispatch indirect")
-	                                : 0u;
-#endif
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
 	vk_buffer.dispatchIndirect(counts_threads ? m_thread_counts->Handle() : args_buffer->Handle(),
 	                           counts_threads ? m_thread_counts_offset : args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
-#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	if (v2_spans) {
-		v2->EndSpan(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(vk_buffer), v2_span);
-	}
-#endif
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);
 	FinishDepthWrites();

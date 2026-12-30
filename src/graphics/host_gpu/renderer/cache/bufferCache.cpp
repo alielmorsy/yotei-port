@@ -98,6 +98,7 @@ int g_dedup_written = [] {
 void BufferCache::WriteDataBuffer(Buffer& buffer, uint64_t address, const void* source,
                                   uint64_t size) {
 	EXIT_IF(buffer.in_place);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, size);
 	auto* bytes = static_cast<const uint8_t*>(source);
 	while (size != 0) {
 		const auto chunk  = std::min(size, m_staging_buffer.Size());
@@ -774,6 +775,8 @@ BufferCache::GuestTransfer* BufferCache::RecordGuestTransfer(const Buffer& buffe
 		RequireVulkanSuccess(slot->command.begin(&begin), "begin guest readback commands");
 	}
 	batch->command.copyBuffer(buffer.Handle(), slot->staging->Handle(), 1, &copy);
+	// All of the span crosses, also what is not published.
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, span);
 	slot->fence = batch->own_fence;
 	slot->busy  = true;
 	return &*slot;
@@ -855,7 +858,6 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 		std::atomic_thread_fence(std::memory_order_release);
 		UnmarkGpuModified(first, last - first);
 	});
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, bytes);
 	PerfDiag::RecordDownload(PerfDiag::CurrentWaitReason(), bytes);
 }
 
@@ -1055,6 +1057,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
                                        uint64_t write_tick) {
 	std::vector<vk::BufferCopy> copies;
 	uint64_t                    total_size     = 0;
+	uint64_t                    copied         = 0; // Without the space between the ranges.
 	const auto                  buffer_address = buffer.CpuAddress();
 	const auto                  compute_tick   = PendingComputeTick(vaddr, size);
 	m_memory_tracker.ForEachDownloadRange<false>(
@@ -1065,6 +1068,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 			    copies.emplace_back(start - buffer_address, total_size, end - start);
 			    // Start each packed range on its own 64-byte cache line.
 			    total_size += Common::AlignUp(end - start, 64);
+			    copied += end - start;
 		    });
 		    // Ranges leave m_gpu_modified_ranges before PublishDownload and
 		    // UnmarkRegionAsGpuModified run. Safe with GpuRanges::Load Rule 2 only because whole
@@ -1078,7 +1082,7 @@ bool BufferCache::DownloadBufferMemory(Buffer& buffer, uint64_t vaddr, uint64_t 
 	if (copies.empty()) {
 		return false;
 	}
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, total_size);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferDownloadBytes, copied);
 	PerfDiag::RecordDownload(PerfDiag::CurrentWaitReason(), total_size);
 
 	auto download = m_download_buffer.MapDownload(total_size, 64);
@@ -2989,6 +2993,13 @@ void BufferCache::RunGarbageCollector() {
 	const auto uploaded = m_staging_buffer.Position() - std::exchange(m_upload_position,
 	                                                                  m_staging_buffer.Position());
 	PerfDiag::RecordPeak(PerfDiag::GetStats().upload_frame_peak, uploaded);
+	// Once per frame instead of per draw. In system memory the card reads the ring without a copy.
+	const auto streamed = m_stream_buffer.Position() - std::exchange(m_stream_position,
+	                                                                 m_stream_buffer.Position());
+	if (m_stream_buffer.IsOnCard()) {
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, streamed);
+		Common::LongFrames::AddUpload(streamed);
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
 	}

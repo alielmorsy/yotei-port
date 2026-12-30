@@ -367,8 +367,14 @@ bool GuestGpu::ReleaseHeldLabels() {
 bool GuestGpu::ReleaseIdleLabels() {
 	auto&      scheduler = m_renderer.GetCommandScheduler();
 	const auto held      = scheduler.HeldLabels();
-	if (held == 0 || !m_queues[scheduler.ComputeGuestQueue()].empty()) {
+	auto&      lists     = m_queues[scheduler.ComputeGuestQueue()];
+	// A list stopped before a store goes on with it: that is a label too, the next one behind the held ones.
+	const bool stopped = !lists.empty() && lists.front().stopped_store.size != 0;
+	if (!stopped && (held == 0 || !lists.empty())) {
 		return false;
+	}
+	if (stopped) {
+		lists.front().store_released = true;
 	}
 	PerfDiag::GetStats().async_idle_releases.fetch_add(held, std::memory_order_relaxed);
 	m_queue_mutex.Unlock();
@@ -625,7 +631,7 @@ void CommandProcessor::BufferInit() {
 void CommandProcessor::BufferFlush() {
 	GetScheduler().Flush();
 	// The occlusion counters reach a guest that polls them without waiting for a later fence.
-	m_renderer.GetOcclusionQueries().Publish();
+	m_renderer.PublishQueries();
 	m_needs_flush = false;
 }
 
@@ -635,7 +641,7 @@ void CommandProcessor::BufferFlushFrame() {
 	} else {
 		GetScheduler().Flush();
 	}
-	m_renderer.GetOcclusionQueries().Publish();
+	m_renderer.PublishQueries();
 	m_needs_flush = false;
 }
 
@@ -712,6 +718,16 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	}
 }
 
+// Labels are short. For more, one fault that opens the page costs less than these stores.
+constexpr uint32_t MaxOwnStores = 8;
+
+// Whether a store after a flush can wait like a label of RELEASE_MEM, while its list goes on.
+static bool CanHoldWrite(uint32_t write_control, uint32_t dw_num) {
+	const bool gds         = ((write_control >> 8u) & 0xfu) == 3u;
+	const bool one_address = ((write_control >> 16u) & 0x1u) != 0;
+	return g_async_order_labels != 0 && !gds && !one_address && dw_num != 0 && dw_num <= MaxOwnStores;
+}
+
 void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_num,
                                  uint32_t write_control) {
 	const uint32_t dst_sel = ((write_control >> 30u) & 0x1u) | ((write_control >> 7u) & 0x1eu);
@@ -734,8 +750,24 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		return;
 	}
 
-	// Labels are short. For more, one fault that opens the page costs less than these stores.
-	constexpr uint32_t MaxOwnStores = 8;
+	if (m_stops_for_compute && CanHoldWrite(write_control, dw_num) && GetScheduler().ComputeBehind())
+	    [[unlikely]] {
+		std::array<uint32_t, MaxOwnStores> words {};
+		std::copy_n(src, dw_num, words.begin());
+		std::optional<uint64_t> value;
+		if (dw_num <= 2u) {
+			value = words[0] | uint64_t {words[1]} << 32u;
+		}
+		GetScheduler().AfterCompute(
+		    [this, dst, dw_num, words] {
+			    GetScheduler().NoteGuestSignal();
+			    for (uint32_t i = 0; i < dw_num; i++) {
+				    m_renderer.StoreOwn(dst + i * sizeof(uint32_t), &words[i], sizeof(uint32_t));
+			    }
+		    },
+		    dst, dw_num * sizeof(uint32_t), {}, value);
+		return;
+	}
 	if (dw_num <= MaxOwnStores) {
 		for (uint32_t i = 0; i < dw_num; i++) {
 			m_renderer.StoreOwn(dst, &src[i], sizeof(src[i]));
@@ -1096,6 +1128,9 @@ bool GuestGpu::Process(Submission& submission) {
 			if (submission.read_ahead != nullptr) {
 				m_renderer.GetPipelineCache().GetReadAhead()->End(complete);
 			}
+			if (complete) {
+				m_renderer.GetCommandScheduler().GetComputeRuns().EndList(submission.queue_id);
+			}
 			if (submission.execution.MadeProgress()) {
 				const bool defer_complete =
 				    m_renderer.GetCommandScheduler().CoalesceSubmitEnabled() && complete;
@@ -1109,7 +1144,7 @@ bool GuestGpu::Process(Submission& submission) {
 					m_pending_flush_tick  = m_renderer.GetCommandScheduler().CurrentTick();
 				} else if (g_skip_empty_submits && !cp.NeedsFlush() &&
 				           !m_renderer.GetCommandScheduler().HoldsWork()) {
-					m_renderer.GetOcclusionQueries().Publish();
+					m_renderer.PublishQueries();
 					m_pending_flush = false;
 				} else {
 					cp.BufferFlush();
@@ -1493,7 +1528,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			DrainDrawPipe(opcode);
 			ProcessBetweenPackets();
 		}
-		if (m_stops_for_compute && StoresFromProcessor(opcode)) [[unlikely]] {
+		if (m_stops_for_compute && StoresFromProcessor(opcode) &&
+		    !(opcode == Pm4::IT_WRITE_DATA && CanHoldWrite(packet[1], KYTY_PM4_LEN(packet[0]) - 4u))) [[unlikely]] {
 			// Released: a queue waits for this very store, and the graphics queue for the dispatches.
 			const bool released = std::exchange(g_store_released, false);
 			if (!released && GetScheduler().ComputeBehind()) {
@@ -1952,7 +1988,7 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			return;
 		case 0x01: {
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
-			m_renderer.GetOcclusionQueries().Publish();
+			m_renderer.PublishQueries();
 			// One begin/end pair per DB; bit 63 marks each counter ready.
 			constexpr uint64_t ready_bit = 1ull << 63u;
 			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
@@ -2434,7 +2470,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 
 	// Dumped occlusion counters are written before any end-of-pipe signal reaches the guest.
-	m_renderer.GetOcclusionQueries().Publish();
+	m_renderer.PublishQueries();
 	StoreEndOfPipe(data_sel, address, data);
 
 	// GuestGpu::Process's end-of-slice flush submits the work this interrupt waits on.
@@ -2587,7 +2623,7 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
 	}
-	m_renderer.GetOcclusionQueries().Publish();
+	m_renderer.PublishQueries();
 
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);

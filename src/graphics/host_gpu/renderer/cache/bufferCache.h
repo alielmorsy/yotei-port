@@ -541,6 +541,7 @@ private:
 	// Pages whose unfinished writes made the GPU thread wait.
 	RangeSet                                          m_awaited_pages;
 	uint64_t                                          m_upload_position = 0; // At the last GC.
+	uint64_t                                          m_stream_position = 0; // Likewise.
 	// Memory behind each BDA_BACKING_SIZE of a sparse page table; empty if it is not sparse.
 	std::vector<VmaAllocation>                        m_bda_backing;
 	vk::Fence                                         m_bda_bind_fence = nullptr;

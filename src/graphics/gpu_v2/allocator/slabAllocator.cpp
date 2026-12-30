@@ -10,6 +10,7 @@ namespace {
 
 constexpr uint64_t CutPerFrame    = 8ull << 20u;
 constexpr uint64_t MaxEmptySlabs  = 3;
+constexpr uint32_t SparseShare    = 4; // Slabs in use for less than one part in so many are to get empty.
 constexpr uint32_t NvidiaId       = 0x10de;
 constexpr float    DevicePriority = 1.0f;
 constexpr float    HostPriority   = 0.5f; // Also the driver's default.
@@ -259,7 +260,6 @@ bool SlabAllocator::Initialize(VkDeviceContext& vk, const GpuV2Config& cfg, std:
 	m_slab_size           = static_cast<VkDeviceSize>(std::clamp(cfg.device_block_mb, 4u, 64u)) << 20u;
 	m_budget_override     = static_cast<uint64_t>(cfg.vram_budget_mb) << 20u;
 	m_strict              = cfg.strict_budget_gc;
-	m_allow_full_kept_cut = cfg.allow_full_kept_cut;
 	m_granularity         = std::max(VkDeviceSize {1}, limits.bufferImageGranularity);
 	m_stats        = {};
 	m_warmup       = true;
@@ -345,6 +345,7 @@ bool SlabAllocator::MakeMemory(VkDeviceSize size, uint32_t type, const VkMemoryD
 	out.type   = type;
 	out.host   = host;
 	out.mapped = static_cast<uint8_t*>(mapped);
+	out.idle_since = std::chrono::steady_clock::now();
 	return true;
 }
 
@@ -375,25 +376,39 @@ void SlabAllocator::Fill(const Slab& slab, uint32_t index, VkDeviceSize offset, 
 // The mutex is held, here and for the next two.
 bool SlabAllocator::TakeFromSlabs(uint32_t type, VkDeviceSize slab_size, uint32_t size, uint32_t alignment,
                                   SlabContent content, SlabAllocation& out) {
-	// Quickly at first. The thorough search takes longer, but far less than new memory. What is meant for a small
-	// slab goes into a large one with room before new memory is made.
-	for (const bool thorough: {false, true}) {
-		for (const bool own: {true, false}) {
-			for (uint32_t i = 0; i < m_slabs.size(); i++) { // In order, so that the last ones get empty.
-				auto& slab = m_slabs[i];
-				if (slab.memory == VK_NULL_HANDLE || slab.large || slab.type != type ||
-				    (own ? slab.size != slab_size : slab.size <= slab_size)) {
-					continue;
-				}
+	// The fullest slabs first. Those hardly in use come after them, so that they get empty and can go, and the
+	// empty ones last. What is meant for a small slab goes into a large one with room before new memory is made.
+	m_candidates.clear();
+	for (uint32_t i = 0; i < m_slabs.size(); i++) {
+		const auto& slab = m_slabs[i];
+		if (slab.memory == VK_NULL_HANDLE || slab.large || slab.type != type || slab.size < slab_size) {
+			continue;
+		}
+		const auto used = slab.UsedBytes();
+		if (slab.size - used < size) {
+			continue;
+		}
+		const uint32_t tier = used == 0 ? 2 : used < slab.size / SparseShare ? 1 : 0;
+		m_candidates.push_back({(slab.size == slab_size ? 0u : 3u) + tier, slab.size - used, i});
+	}
+	std::ranges::sort(m_candidates);
+	for (auto first = m_candidates.begin(); first != m_candidates.end();) {
+		const auto last = std::find_if(first, m_candidates.end(),
+		                               [&](const Candidate& other) { return other.group != first->group; });
+		// Quickly at first. The thorough search takes longer, but far less than new memory.
+		for (const bool thorough: {false, true}) {
+			for (auto at = first; at != last; ++at) {
+				auto&    slab   = m_slabs[at->index];
 				uint32_t offset = 0;
 				out.node        = slab.heap.Allocate(size, alignment, content, m_serial + 1, thorough, offset);
 				if (out.node != TlsfHeap::NONE) {
 					slab.count++;
-					Fill(slab, i, offset, ++m_serial, out);
+					Fill(slab, at->index, offset, ++m_serial, out);
 					return true;
 				}
 			}
 		}
+		first = last;
 	}
 	return false;
 }
@@ -615,8 +630,8 @@ void SlabAllocator::FreeDevice(const SlabAllocation& alloc) {
 		}
 		auto& slab = m_slabs[alloc.slab_index];
 		if (!slab.large) {
-			if (slab.heap.Free(alloc.node, alloc.serial)) {
-				slab.count--;
+			if (slab.heap.Free(alloc.node, alloc.serial) && --slab.count == 0) {
+				slab.idle_since = std::chrono::steady_clock::now();
 			}
 			return;
 		}
@@ -805,8 +820,7 @@ void SlabAllocator::RunBudgetGc(uint64_t current_usage_bytes) {
 
 		// A cut at once would free slabs that are made again soon, whenever the usage crosses the budget.
 		const uint64_t most    = MaxEmptySlabs * m_slab_size;
-		const uint64_t max_cut = m_allow_full_kept_cut ? most : most / 2;
-		m_kept_cut             = full ? std::min(m_kept_cut + CutPerFrame, max_cut)
+		m_kept_cut             = full ? std::min(m_kept_cut + CutPerFrame, most)
 		                              : m_kept_cut - std::min(m_kept_cut, CutPerFrame);
 		const uint64_t limit   = most - m_kept_cut;
 		// Not the last one: the next buffer or image would make it anew.
@@ -848,7 +862,8 @@ void SlabAllocator::TrimOne(bool over_budget) {
 			std::array<uint32_t, VK_MAX_MEMORY_TYPES> empty {};
 			for (auto& slab: m_slabs) {
 				if (slab.memory != VK_NULL_HANDLE && !slab.large && slab.UsedBytes() == 0 &&
-				    ++empty[slab.type] > (over_budget ? 1u : MaxEmptySlabs) && (over_budget || !slab.warm)) {
+				    ++empty[slab.type] > (over_budget ? 1u : MaxEmptySlabs) && (over_budget || !slab.warm) &&
+				    now - slab.idle_since >= KeptIdle) {
 					found = &slab;
 				}
 			}
@@ -883,6 +898,20 @@ void SlabAllocator::QueryHeapStats(std::array<SlabHeapStats, VK_MAX_MEMORY_HEAPS
 		heap.active_bytes += slab.UsedBytes();
 		heap.alloc_count += slab.large ? (slab.serial != 0 ? 1u : 0u) : slab.count;
 	}
+}
+
+SlabHeapStats SlabAllocator::QuerySharedStats(uint32_t type) const {
+	SlabHeapStats    stats;
+	std::scoped_lock lock(m_mutex);
+	for (const auto& slab: m_slabs) {
+		if (slab.memory != VK_NULL_HANDLE && !slab.large && slab.type == type) {
+			stats.block_count++;
+			stats.alloc_count += slab.count;
+			stats.active_bytes += slab.UsedBytes();
+			stats.block_bytes += slab.size;
+		}
+	}
+	return stats;
 }
 
 SlabStats SlabAllocator::GetStats() const {

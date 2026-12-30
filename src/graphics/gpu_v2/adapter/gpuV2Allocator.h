@@ -15,8 +15,10 @@ struct SlabUsage {
 	uint64_t blocks = 0;
 };
 
-// Of the shared slabs, in device-local memory or in other memory.
+// Of all blocks, in device-local memory or in other memory.
 [[nodiscard]] SlabUsage GetSlabUsage(VmaAllocator allocator, bool device_local);
+// Of those of one type of memory, without blocks for a single buffer or image, such as the rings.
+[[nodiscard]] SlabUsage GetSharedUsage(VmaAllocator allocator, uint32_t memory_type);
 // Gives back at most one unused block of memory, see SlabAllocator::TrimOne.
 void TrimSlabs(VmaAllocator allocator, bool over_budget);
 // Makes slabs of 64 MiB ahead.

@@ -695,8 +695,15 @@ std::pair<uint64_t, uint64_t> GraphicContext::GetBlocks() {
 
 std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	const auto slabs = Kyty::GpuV2::GetSlabUsage(allocator, false); // Those in system memory.
-	return {slabs.used, slabs.blocks};
+	uint64_t used = 0, blocks = 0;
+	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
+		if (!IsDeviceLocal(type) && m_texture_pools[type] != nullptr) { // Those on the card share its slabs.
+			const auto slabs = Kyty::GpuV2::GetSharedUsage(allocator, type);
+			used += slabs.used;
+			blocks += slabs.blocks;
+		}
+	}
+	return {used, blocks};
 #else
 	uint64_t used = 0, blocks = 0;
 	for (const auto& pool: m_texture_pools) {
@@ -1177,10 +1184,11 @@ void GraphicContext::SaveTextures() {
 		return static_cast<uint32_t>((used + MemoryBlockSize - 1) / MemoryBlockSize);
 	};
 	last.others = blocks_for(Kyty::GpuV2::GetSlabUsage(allocator, true).used);
-	last.textures = blocks_for(Kyty::GpuV2::GetSlabUsage(allocator, false).used);
 	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
 		if (!IsDeviceLocal(type) && m_texture_pools[type] != nullptr) {
+			// Only what is there: the rings lie in other types. An eighth is lost between textures.
 			last.texture_type = type;
+			last.textures     = blocks_for(Kyty::GpuV2::GetSharedUsage(allocator, type).used / 8 * 9);
 		}
 	}
 	VmaAllocationCreateInfo local {};

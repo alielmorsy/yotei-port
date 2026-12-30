@@ -78,12 +78,12 @@ void GpuV2Adapter::LogStartupBanner(std::FILE* out) const {
 	                                                                                 : "verify";
 	fmt::print(out,
 	           "GPU: backend V2 active ({}; asyncCompute={} ({} compute queue) pushDescriptorMode={} deviceBlockMb={} "
-	           "strictBudgetGc={} allowFullKeptCut={} memoryPriority={} gpuProfileGroups={} gpuDebugLabels={} "
+	           "strictBudgetGc={} vramBudgetMb={} memoryPriority={} "
 	           "cpuSampleStride={} vmem: lateCloses={} protectMaxGapPages={} loadInPlace={} storeInPlace={} "
 	           "fastWrites={})\n",
 	           m_impl->vk.DeviceName(), cfg.async_compute, m_impl->vk.HasDedicatedCompute() ? "separate" : "no separate",
-	           push, cfg.device_block_mb, cfg.strict_budget_gc, cfg.allow_full_kept_cut, cfg.enable_memory_priority,
-	           cfg.gpu_profile_groups, cfg.gpu_debug_labels, cfg.cpu_sample_stride, cfg.vmem_late_closes,
+	           push, cfg.device_block_mb, cfg.strict_budget_gc, cfg.vram_budget_mb, cfg.enable_memory_priority,
+	           cfg.cpu_sample_stride, cfg.vmem_late_closes,
 	           cfg.vmem_protect_max_gap_pages, cfg.vmem_load_in_place, cfg.vmem_store_in_place, cfg.vmem_fast_writes);
 }
 
@@ -143,20 +143,22 @@ void GpuV2Adapter::PrintReport(std::FILE* out, uint64_t frames) {
 	if (!IsReady()) {
 		return;
 	}
-	const auto totals = m_impl->timeline.GetTotals();
-	const auto per    = static_cast<double>(std::max<uint64_t>(
-        totals.frames_collected != 0 ? totals.frames_collected : frames, 1));
-	fmt::print(out,
-	           "GPU_V2_TIMELINE: frames={} gfx={:.3f} async={:.3f} overlap={:.3f} union={:.3f} idle={:.3f} ms/frame "
-	           "droppedCommandBuffers={} droppedSpans={}\n",
-	           totals.frames_collected, totals.graphics_busy_ms / per, totals.async_busy_ms / per,
-	           totals.overlap_ms / per, totals.union_busy_ms / per, totals.idle_gap_ms / per,
-	           totals.dropped_command_buffers, totals.dropped_spans);
-	for (size_t i = 0; i < std::min<size_t>(totals.top_passes.size(), 8); i++) {
-		const auto& pass = totals.top_passes[i];
-		fmt::print(out, "GPU_V2_TIMELINE:   {} pass={:x} shader={:016x} count={} {:.3f} ms/frame avg={:.1f} us\n",
-		           pass.queue == QueueKind::Graphics ? "gfx  " : "async", pass.pass_id, pass.shader_hash,
-		           pass.invocations, pass.total_ms / per, pass.avg_us);
+	if (m_impl->cfg.gpu_profile_groups) { // Not in the emulator, which has GpuTimer.
+		const auto totals = m_impl->timeline.GetTotals();
+		const auto per    = static_cast<double>(std::max<uint64_t>(
+		    totals.frames_collected != 0 ? totals.frames_collected : frames, 1));
+		fmt::print(out,
+		           "GPU_V2_TIMELINE: frames={} gfx={:.3f} async={:.3f} overlap={:.3f} union={:.3f} idle={:.3f} ms/frame "
+		           "droppedCommandBuffers={} droppedSpans={}\n",
+		           totals.frames_collected, totals.graphics_busy_ms / per, totals.async_busy_ms / per,
+		           totals.overlap_ms / per, totals.union_busy_ms / per, totals.idle_gap_ms / per,
+		           totals.dropped_command_buffers, totals.dropped_spans);
+		for (size_t i = 0; i < std::min<size_t>(totals.top_passes.size(), 8); i++) {
+			const auto& pass = totals.top_passes[i];
+			fmt::print(out, "GPU_V2_TIMELINE:   {} pass={:x} shader={:016x} count={} {:.3f} ms/frame avg={:.1f} us\n",
+			           pass.queue == QueueKind::Graphics ? "gfx  " : "async", pass.pass_id, pass.shader_hash,
+			           pass.invocations, pass.total_ms / per, pass.avg_us);
+		}
 	}
 
 	constexpr const char* Stages[] {"CleanLookup",    "SlowLookupUpload", "BarrierTransition",

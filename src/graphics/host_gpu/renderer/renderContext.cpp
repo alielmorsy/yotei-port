@@ -57,7 +57,10 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 		gfx_done     = master.KnownGraphicsTick();
 		compute_done = master.KnownComputeTick();
 	};
-	if (v2->Initialize(graphics, Config::GetGpuBackendConfig(), &error, host_ticks)) {
+	// GpuTimer times and names the work of the card.
+	auto config               = Config::GetGpuBackendConfig();
+	config.gpu_profile_groups = config.gpu_debug_labels = false;
+	if (v2->Initialize(graphics, config, &error, host_ticks)) {
 		v2->LogStartupBanner();
 		m_v2_adapter = std::move(v2);
 	} else {
@@ -853,7 +856,10 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			return value == nullptr || value[0] != '0';
 		}();
 		if (m_command_scheduler.Active()) {
-			m_occlusion_queries.Publish(vaddr, size);
+			{
+				const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::OcclusionQuery);
+				m_occlusion_queries.Publish(vaddr, size);
+			}
 			if (fast) [[likely]] {
 				m_texture_cache.WaitImageDownloads(vaddr, size);
 				// What the guest stores once it maps the range anew must not be uploaded ahead of the work
@@ -959,9 +965,6 @@ void RenderContext::RunGarbageCollector() {
 		m_command_scheduler.GetGpuTimer().Print(out, diag_sec, diag_frames);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		if (m_v2_adapter != nullptr) {
-			auto& master = m_command_scheduler.GetMasterSemaphore();
-			master.Refresh();
-			m_v2_adapter->CollectTimeline(master.KnownGraphicsTick(), master.KnownComputeTick());
 			m_v2_adapter->PrintReport(out, diag_frames);
 		}
 #endif

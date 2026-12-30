@@ -2083,18 +2083,12 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
 	auto&         gpu_timer         = m_context.GetCommandScheduler().GetGpuTimer();
-	const auto    span              = gpu_timer.BeginSpan(
-	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
-	                                  : state.vertex_info[0].stage.module->info.shader_hash, false, buffer.OpenPass());
-#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	const bool v2_spans = v2 != nullptr && v2->Spans();
-	const auto v2_span  = v2_spans
-	    ? v2->BeginSpan(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(vk_buffer), buffer.OpenPass(),
-	                    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
-	                                    : state.vertex_info[0].stage.module->info.shader_hash,
-	                    "draw")
-	    : 0u;
-#endif
+	const auto    timed_as          = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+	                                                  : state.vertex_info[0].stage.module->info.shader_hash;
+	const auto    span              = gpu_timer.BeginSpan(timed_as, false, buffer.OpenPass());
+	const auto    patches           = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch
+	                                      ? gpu_timer.BeginPatches(vk_buffer, timed_as)
+	                                      : GpuTimer::NoQuery;
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
@@ -2124,12 +2118,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(5);
 #endif
+	gpu_timer.EndPatches(vk_buffer, patches);
 	gpu_timer.EndSpan(span);
-#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	if (v2_spans) {
-		v2->EndSpan(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(vk_buffer), v2_span);
-	}
-#endif
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

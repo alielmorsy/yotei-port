@@ -119,6 +119,7 @@ public:
 		frame->paced     = false;
 		m_mutex.Unlock();
 
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Present);
 		m_scheduler.Wait(frame->present_tick);
 		return frame;
 	}
@@ -645,7 +646,10 @@ static bool PresentAcquireTimeoutEnabled() noexcept {
 Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	// Repeated frames can wrap the semaphore ring without acquiring a new source frame.
 	// Wait for the submission that consumed this slot before signaling it again.
-	scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	{
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Present);
+		scheduler.Wait(m_image_acquired_ticks[m_frame_index]);
+	}
 	const bool     bounded = PresentAcquireTimeoutEnabled();
 	const uint64_t timeout = bounded ? uint64_t {250'000'000} : std::numeric_limits<uint64_t>::max();
 	const auto     result  = m_window.graphic_ctx.device.acquireNextImageKHR(
@@ -1216,6 +1220,7 @@ void Presenter::Impl::Generate(FrameGenerator& generator, Frame& frame) {
 	if (target->image.image != nullptr &&
 	    (target->image.extent.width != extent.width ||
 	     target->image.extent.height != extent.height || target->image.format != format)) {
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Upscaler);
 		scheduler.Wait(target->recorded_tick); // Configure destroys the image.
 	}
 	target->storage      = true;

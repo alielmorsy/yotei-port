@@ -15,12 +15,11 @@ struct GpuV2Config {
 	// Video memory slabs.
 	uint32_t device_block_mb        = 16; // 4..64 MiB.
 	bool     strict_budget_gc       = true;
-	bool     allow_full_kept_cut    = true;
-	uint32_t vram_budget_mb         = 0;    // 0 asks the device for its heap budget.
+	uint32_t vram_budget_mb         = 0;    // At most; 0 is as much as the system offers.
 	// GPU-written images stay until their memory is unmapped or the card is full.
 	bool     keep_render_targets    = true;
 	bool     enable_memory_priority = true; // VK_EXT_memory_priority, where the driver has it.
-	uint32_t upload_ring_mb         = 32;   // 4..256 MiB, shared by all frames in flight.
+	uint32_t upload_ring_mb         = 32;   // 4..256 MiB. Only of the demo's executor, no setting.
 
 	// Stage A -> Stage B CommandPipe.
 	uint32_t pipe_capacity_mb  = 16;  // Power of two, 1..1024 MiB.
@@ -42,7 +41,8 @@ struct GpuV2Config {
 	// Memory coherence and readbacks.
 	uint32_t fault_window_kb      = 0; // Read back around a page fault, 4..256 KiB; 0 is only the page.
 	bool     lazy_linear_readback = true;
-	bool     scalar_publish_ring  = true;
+	bool     image_fills          = false; // Clears motion vectors by their DCC, as the console does.
+	bool     scalar_publish_ring  = true; // These two are the demo's too.
 	uint32_t scalar_ring_slots    = 256;
 
 	// Page protection and page faults of guest memory.

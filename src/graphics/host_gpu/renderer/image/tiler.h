@@ -51,6 +51,14 @@ public:
 	          uint32_t levels = 0);
 	void TileImage(Image& image, std::span<const vk::BufferImageCopy> regions, vk::Buffer tiled,
 	               uint64_t tiled_offset, uint64_t tiled_capacity, uint32_t levels = 0);
+	struct TiledImage {
+		Image*        image  = nullptr;
+		const Buffer* buffer = nullptr;
+		uint64_t      offset = 0;
+	};
+	// TileImage for all levels of each of them, with one barrier before, between and after all. Their
+	// places in the buffers must not overlap.
+	void TileImages(std::span<const TiledImage> images);
 	[[nodiscard]] Result GetScratchBuffer(uint64_t size, vk::Buffer input = nullptr);
 	// At a suspend point: frees scratch no frame used for a while. Returns the bytes kept.
 	uint64_t EndFrame();
@@ -126,6 +134,10 @@ private:
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	                            const Tiling& tiling);
+	// The dispatch of Record without its barriers.
+	void                 Dispatch(vk::CommandBuffer command, vk::Buffer source, uint64_t source_offset,
+	                              uint64_t source_capacity, vk::Buffer target, uint64_t target_offset,
+	                              uint64_t target_capacity, const Tiling& tiling);
 	[[nodiscard]] vk::Pipeline GetPipeline(uint32_t slot);
 	[[nodiscard]] vk::Pipeline CreatePipeline(std::span<const uint32_t>     code,
 	                                          const vk::SpecializationInfo* specialization) const;

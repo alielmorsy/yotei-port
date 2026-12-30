@@ -8,7 +8,6 @@
 
 #include <cstdint>
 #include <cstdlib>
-#include <vector>
 
 namespace Libs::Graphics {
 
@@ -210,9 +209,9 @@ inline int g_submit_in_pass = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
-// Dispatches of the shaders below that the guest sends to its async compute queues run on a compute queue
-// of the card, beside graphics work, with KYTY_ASYNC_COMPUTE=1. 0 and unset leave everything on the
-// graphics queue. Read when the device is created. Neither is constant for the tests.
+// Lists that the guest sends to its async compute queues run on a compute queue of the card, beside graphics
+// work, with KYTY_ASYNC_COMPUTE=1, if ComputeRuns takes them. 0 and unset leave everything on the graphics
+// queue. Read when the device is created. Not constant for the tests.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 // From gpuBackend.async_compute, read when used: the config is loaded after static initialization. Tests
 // may assign it.
@@ -244,9 +243,10 @@ inline int g_async_early_labels = [] {
 }();
 
 // For held labels that the guest needs only for the order of work. KYTY_ASYNC_ORDER_LABELS=1: a list that waits
-// for its own one gets a barrier on the compute queue instead of a stop. 2 and unset: also, once the command
-// processor has nothing to run, the graphics queue waits for the dispatches and the guest gets the held labels
-// at once. 0 does neither. Not constant for the tests.
+// for its own one gets a barrier on the compute queue instead of a stop, and its short stores of the command
+// processor are held like labels. 2 and unset: also, once the command processor has nothing to run, the graphics
+// queue waits for the dispatches and the guest gets the held labels at once. 0 does neither. Not constant for
+// the tests.
 inline int g_async_order_labels = [] {
 	const char* value = std::getenv("KYTY_ASYNC_ORDER_LABELS");
 	return value == nullptr ? 2 : std::atoi(value);
@@ -258,13 +258,6 @@ inline bool g_skip_empty_submits = [] {
 	const char* value = std::getenv("KYTY_SKIP_EMPTY_SUBMITS");
 	return value == nullptr || value[0] != '0';
 }();
-
-// The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
-// Those of 1.512, then those of 02.002.000 in the same order.
-inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
-                                                      0x45901a54018384eaull, 0x666c48a90778606cull,
-                                                      0xfa1d388fee13854bull, 0x954024f4f04f71f9ull,
-                                                      0x6540d35b864ba0a8ull, 0x9343b120cf56a68cull};
 
 } // namespace Libs::Graphics
 

@@ -119,6 +119,11 @@ public:
 	// Null without threads for it, or when nothing reads the tables ahead.
 	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+	// GPU thread, before the guest can see that the card ran the dumps of queries.
+	void                PublishQueries() {
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::OcclusionQuery);
+		m_occlusion_queries.Publish();
+	}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	// Null if it could not start, and after its shutdown.
 	[[nodiscard]] Kyty::GpuV2::GpuV2Adapter* GetV2Adapter() const noexcept { return m_v2_adapter.get(); }

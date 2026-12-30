@@ -666,6 +666,7 @@ void ImageHeap::Reclaim(bool wait) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: image heap full, {} images in use, waits for the GPU to free {}\n",
 		    m_elements.size() - m_retired.size(), m_retired.size()));
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ImageHeapFull);
 		scheduler.Wait(m_retired.back().first);
 	}
 	while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {

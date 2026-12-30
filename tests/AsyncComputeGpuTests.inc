@@ -1,8 +1,10 @@
-  // Dispatches of listed shaders in the guest's async compute lists run on the card's compute queue. Each
+  // Dispatches of the guest's async compute lists that touch only buffers run on the card's compute queue. Each
   // case gives the same result there as on the graphics queue. A closed gate holds the compute queue still,
-  // which shows what waits for it and what does not.
-  void CheckAsyncCompute(bool async) {
-    const char *name = async ? "AsyncCompute" : "AsyncComputeOff";
+  // which shows what waits for it and what does not. The timer's modes must change nothing of that.
+  void CheckAsyncCompute(bool async, GpuTimer::Mode timing = GpuTimer::Mode::Submissions) {
+    const bool timed = timing != GpuTimer::Mode::Submissions;
+    const char *name = timed ? (async ? "AsyncComputeTimed" : "AsyncComputeOffTimed")
+                             : (async ? "AsyncCompute" : "AsyncComputeOff");
     constexpr uint64_t base = 0x0000000207b00000ull;
     constexpr uint64_t size = 0x200000, block = 0x8000, code_base = base + size - 0x10000;
     constexpr u32 queue = 0x25;
@@ -12,6 +14,10 @@
       return;
     }
     m_runtime_context.async_compute = async;
+    const auto old_timing = std::exchange(GpuTimer::Setting(), timing);
+    // The first list goes there at once, however short.
+    const auto old_lists = std::exchange(ComputeRuns::s_lists_before, 0u);
+    const auto old_least = std::exchange(ComputeRuns::s_least_dispatches, 1u);
     auto &stats = PerfDiag::GetStats();
     stats.async_dispatches = 0;
     for (auto &waits : stats.async_waits) waits = 0;
@@ -75,22 +81,21 @@
     std::memset(mapped, 0, size);
 
     uint64_t next_code = code_base;
-    const auto old_shaders = g_async_compute_shaders;
-    const auto place = [&](const std::vector<u32> &code, bool listed) {
+    const auto place = [&](const std::vector<u32> &code) {
       const auto at = next_code;
       const auto bytes = code.size() * sizeof(u32);
       std::memcpy(reinterpret_cast<void *>(at), code.data(), bytes);
       ShaderMapUserData(at, {.type = Prospero::ShaderBinaryType::kCs,
                              .code_size_bytes = static_cast<u32>(bytes)});
-      if (listed) g_async_compute_shaders.push_back(XXH3_64bits(code.data(), bytes));
       next_code += Common::AlignUp(bytes, uint64_t{256});
       return at;
     };
-    const auto plain = place(adds(1), false);
-    const auto cloth = place(adds(10), true);
-    const auto cloth_by_address = place(by_address, true);
-    const auto long_cloth = place(walk(1, 14000), true);
-    const auto wide = place(walk(2, 900), false);
+    // The first is for lists of the graphics queue, the next two for those of the compute queue.
+    const auto plain = place(adds(1));
+    const auto cloth = place(adds(10));
+    const auto cloth_by_address = place(by_address);
+    const auto long_cloth = place(walk(1, 14000));
+    const auto wide = place(walk(2, 900));
     LibKernel::Memory::InstallGpuResources(&context);
     gpu.SendCommandSync([&] {
       CommandProcessor processor(context, 0);
@@ -283,13 +288,15 @@
       finish();
     }
     {
-      // The same guest queue goes on with work that stays on the graphics queue, and again.
+      // The same guest queue goes on with work that stays on the graphics queue, as its waves are to run in
+      // order. So does the rest of the list, and the next one moves again.
       volatile u32 done = 0;
       store(1, 40);
       List list;
       dispatch(list, cloth, 1, 7);
       flush(list);
       dispatch(list, plain, 7, 8);
+      list.back() |= 1u << 3u; // ORDERED_APPEND_ENABLE
       flush(list);
       dispatch(list, cloth, 8, 9);
       release(list, &done, 1);
@@ -301,6 +308,16 @@
       open();
       Require(name, "same queue label", reaches(done, 1, Long), "a label was lost");
       check(9, 61, "one guest queue on two queues");
+      const auto before = stats.async_dispatches.load();
+      volatile u32 done_again = 0;
+      List again;
+      dispatch(again, cloth, 9, 10);
+      release(again, &done_again, 1);
+      gpu.SubmitCompute(queue, again);
+      Require(name, "label behind a mixed list", reaches(done_again, 1, Long), "a label was lost");
+      check(10, 71, "list behind a mixed one");
+      Require(name, "mixed list", stats.async_dispatches.load() == before + (async ? 1 : 0),
+              "the queue did not move again");
     }
     {
       // A thread reads what the compute queue still has to write, without any label.
@@ -548,7 +565,7 @@
       // writes what is read. A busy card may not be that far, then another round tries it.
       constexpr u32 Dispatches = 17;
       dispatch(list, cloth, 1, 2);
-      dispatch(list, place(adds(11 + round), true), 1, 3);
+      dispatch(list, place(adds(11 + round)), 1, 3);
       for (u32 i = 2; i < Dispatches; ++i) dispatch(list, cloth, 1, i + 1 == Dispatches ? 6 : 2);
       dispatch(list, cloth, 1, 2, 0); // Without groups it is not noted, and ends the run.
       close();
@@ -676,8 +693,8 @@
       check(4, 230, "order between groups of dispatches");
     }
     {
-      // The word is used again, with a store of the command processor between: that one waits for the label
-      // before it, as after a flush.
+      // The word is used again, with a store of the command processor between: that one is held as well, and
+      // the list goes on. The wait behind both asks for the last of them.
       volatile u32 word = 0, done = 0;
       store(1, 300);
       List list;
@@ -696,12 +713,12 @@
       gpu.SubmitCompute(queue, list);
       if (async) {
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
-        while (stats.async_dispatches.load() < recorded + 2 && std::chrono::steady_clock::now() < end) {
+        while (stats.async_dispatches.load() < recorded + 4 && std::chrono::steady_clock::now() < end) {
           std::this_thread::yield();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(Short));
-        Require(name, "reused word", stats.async_dispatches.load() == recorded + 2 && word == 0,
-                "a store overtook the held label of the same word, or the list stopped before it");
+        Require(name, "reused word", stats.async_dispatches.load() == recorded + 4 && word == 0 && done == 0,
+                "a store or label came early, or the list stopped at one");
       }
       open();
       Require(name, "reused word done", reaches(done, 1, Long) && word == 1, "a label was lost or stored late");
@@ -757,6 +774,85 @@
       g_async_order_labels = 0;
     }
     {
+      // 1: a store after a flush is held like a label, and what comes behind it on that queue is recorded.
+      g_async_order_labels = 1;
+      volatile u32 done = 0, last = 0;
+      store(1, 470);
+      List first, second;
+      dispatch(first, cloth, 1, 2);
+      flush(first);
+      first.insert(first.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&done), high(&done), 5});
+      dispatch(second, cloth, 2, 3);
+      release(second, &last, 1);
+      const auto recorded = stats.async_dispatches.load();
+      close();
+      gpu.SubmitCompute(queue, first);
+      gpu.SubmitCompute(queue, second);
+      if (async) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (stats.async_dispatches.load() < recorded + 2 && std::chrono::steady_clock::now() < end) {
+          std::this_thread::yield();
+        }
+        Require(name, "held store", stats.async_dispatches.load() == recorded + 2 && !reaches(done, 5, Short) &&
+                                        last == 0,
+                "a store after a flush stopped its list, or came before the dispatches were done");
+      }
+      open();
+      Require(name, "held store done", reaches(last, 1, Long) && done == 5, "a store was lost or came late");
+      check(3, 490, "list behind a held store");
+      finish();
+      g_async_order_labels = 0;
+    }
+    for (const bool dma : {false, true}) {
+      // 2: only the guest's threads wait for the store, and nothing else can run. They get it at once, held or
+      // with a list stopped before it. Graphics work right behind reads the result, and so does the CPU.
+      g_async_order_labels = 2;
+      auto *const label = reinterpret_cast<volatile u32 *>(slot(33));
+      volatile u32 after = 0, returned = 0;
+      const u32 start = dma ? 520 : 500;
+      store(1, start);
+      *label = 0;
+      List list, next;
+      dispatch(list, cloth, 1, 2);
+      flush(list);
+      if (dma) {
+        list.insert(list.end(), {KYTY_PM4(7, Pm4::IT_DMA_DATA, 0), 2u << 29u, 5, 0,
+                                 static_cast<u32>(slot(33)), static_cast<u32>(slot(33) >> 32u), 4});
+      } else {
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(label), high(label), 5});
+      }
+      dispatch(next, plain, 2, 3);
+      release(next, &after, 1);
+      close();
+      gpu.SubmitCompute(queue, list);
+      const bool early = reaches(*label, 5, Long);
+      store(1, start + 50); // The guest may reuse it now.
+      gpu.Submit(next);
+      const bool went_on = reaches(after, 1, Long);
+      bool finished = false;
+      gpu.SendCommandSync([&] {
+        scheduler.Flush();
+        finished = scheduler.IsFinished(scheduler.CurrentTick() - 1);
+      });
+      u32 value = 0;
+      std::jthread reader([&] {
+        value = read(2);
+        returned = 1;
+      });
+      const bool waited = !async || !reaches(returned, 1, Short);
+      open();
+      reader.join();
+      Require(name, dma ? "idle fill" : "idle store", early && went_on,
+              "a store waited for the card while nothing could run");
+      Require(name, "idle store order", !async || !finished,
+              "graphics work behind an idle store did not wait for the compute queue");
+      Require(name, "idle store readback", waited && value == start + 10,
+              "a readback behind an idle store did not get the finished data: " + std::to_string(value));
+      check(3, start + 11, "graphics work behind an idle store");
+      finish();
+      g_async_order_labels = 0;
+    }
+    {
       // Memory goes away, and the renderer with it, while dispatches still use it.
       store(1, 7);
       List list;
@@ -780,8 +876,34 @@
             "dispatches ran on the wrong queue");
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
-    scheduler.GetGpuTimer().Print(stdout, 1.0, 1);
-    g_async_compute_shaders = old_shaders;
+    {
+      auto &timer = scheduler.GetGpuTimer();
+      (void)timer.CardBusyMs(); // Reads what is done.
+      const auto text = timer.Profile().Text(1.0, 1000);
+      const auto lists = [&](uint64_t shader, const char *on) {
+        std::istringstream lines(text);
+        const auto hash = std::format("0x{:016x}:", shader);
+        for (std::string line; std::getline(lines, line);) {
+          if (line.find(hash) != std::string::npos && line.find(on) != std::string::npos) return true;
+        }
+        return false;
+      };
+      const auto hash_of = [](const std::vector<u32> &code) {
+        return XXH3_64bits(code.data(), code.size() * sizeof(u32));
+      };
+      const auto plain_hash = hash_of(adds(1)), cloth_hash = hash_of(adds(10));
+      Require(name, "profile", timer.Profile().Empty() == !timed, "shaders were timed without the mode, or not with it");
+      if (timed) {
+        Require(name, "profile of the graphics queue", lists(plain_hash, "graphics queue"), text);
+        Require(name, "profile of dispatches moved aside", lists(cloth_hash, async ? "compute queue" : "graphics queue"),
+                text);
+        Require(name, "profile of one queue", async || text.find("compute queue") == std::string::npos, text);
+      }
+      timer.Print(stdout, 1.0, 1);
+      GpuTimer::Setting() = old_timing;
+    }
+    ComputeRuns::s_lists_before = old_lists;
+    ComputeRuns::s_least_dispatches = old_least;
     g_async_early_labels = old_early_labels;
     g_async_order_labels = old_order_labels;
     m_runtime_context.async_compute = false;

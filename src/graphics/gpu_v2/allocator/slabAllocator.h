@@ -5,6 +5,7 @@
 
 #include <array>
 #include <chrono>
+#include <compare>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -154,13 +155,15 @@ public:
 	uint32_t              FindMemoryType(uint32_t bits, SlabMemoryClass mem_class) const;
 	VkMemoryPropertyFlags MemoryTypeProperties(uint32_t type) const;
 	void                  QueryHeapStats(std::array<SlabHeapStats, VK_MAX_MEMORY_HEAPS>& heaps) const;
+	// Of the shared slabs of one type of memory: without blocks for a single allocation.
+	SlabHeapStats         QuerySharedStats(uint32_t type) const;
 	// Live VkDeviceMemory objects.
 	uint32_t              BlockCount() const;
 	// Makes slabs ahead: of `slab_bytes` of a type of memory. False if the driver has no more.
 	bool                  Warmup(uint32_t type, uint32_t count, VkDeviceSize slab_bytes);
 	// Gives back at most one unused block or slab, not more often than every 250 ms, or 50 ms over the budget with
 	// strict_budget_gc. Three empty slabs of each type of memory may stay, over the budget one; warmed ones stay
-	// until then.
+	// until then. None goes before it was empty for 5 s, or the next textures would make it anew.
 	void                  TrimOne(bool over_budget);
 	// Frees memory of any kind. What is not allocated, or no longer, is ignored.
 	void FreeDevice(const SlabAllocation& alloc);
@@ -180,7 +183,7 @@ public:
 
 	// Once per frame. Gives back at most one empty slab or kept block, as each costs a slow step of the driver,
 	// and not more often than every 250 ms, or 50 ms over the budget with strict_budget_gc. Three empty slabs may
-	// stay. Over the budget each call lowers that by 8 MiB, to one slab with allow_full_kept_cut and else to half.
+	// stay. Over the budget each call lowers that by 8 MiB, down to one slab.
 	// Kept blocks go when unused for 5 s, or 250 ms over the budget.
 	void RunBudgetGc(uint64_t current_usage_bytes);
 
@@ -202,9 +205,18 @@ private:
 		// Of large blocks. A kept one has the serial 0.
 		uint64_t                              serial = 0;
 		VkDeviceSize                          used   = 0;
-		std::chrono::steady_clock::time_point idle_since;
+		std::chrono::steady_clock::time_point idle_since; // Of all, while nothing is in use.
 
 		VkDeviceSize UsedBytes() const { return large ? used : heap.UsedBytes(); }
+	};
+
+	// Where to look for a place in a slab, the lowest first.
+	struct Candidate {
+		uint32_t     group = 0;
+		VkDeviceSize room  = 0;
+		uint32_t     index = 0;
+
+		auto operator<=>(const Candidate&) const = default;
 	};
 
 	bool     Allocate(const VkMemoryRequirements& requirements, uint32_t type, SlabContent content,
@@ -230,11 +242,11 @@ private:
 	VkDeviceSize     m_granularity         = 1;
 	uint64_t         m_budget_override     = 0;
 	bool             m_strict              = true;
-	bool             m_allow_full_kept_cut = true;
 
 	mutable std::mutex                    m_mutex; // Not held over calls that make or free memory.
 	std::vector<Slab>                     m_slabs;
 	std::vector<uint32_t>                 m_kept;       // Large blocks without a user, the longest unused first.
+	std::vector<Candidate>                m_candidates; // Of TakeFromSlabs, for its memory.
 	uint64_t                              m_serial = 0; // Goes on over Shutdown.
 	SlabStats                             m_stats;
 	bool                                  m_warmup       = true;

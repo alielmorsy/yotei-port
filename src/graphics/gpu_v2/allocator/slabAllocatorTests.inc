@@ -431,6 +431,110 @@ TEST_F(GpuV2SlabAllocator, SlabsBySize) {
 	EXPECT_EQ(heaps[heap].active_bytes, 0u);
 }
 
+// Textures in system memory: those of a loading screen leave holes in many slabs.
+class GpuV2SlabPacking: public GpuV2SlabAllocator {
+protected:
+	static constexpr uint32_t PER_SLAB = 64;
+
+	void SetUp() override {
+		GpuV2SlabAllocator::SetUp();
+		if (IsSkipped() || HasFatalFailure()) {
+			return;
+		}
+		for (auto& slab: users) { // Each fills a slab.
+			for (uint32_t i = 0; i < PER_SLAB; i++) {
+				ASSERT_NO_FATAL_FAILURE(slab.push_back(Take()));
+			}
+		}
+		slabs.EndWarmup();
+		type = users[0][0].memory_type;
+		ASSERT_EQ(slabs.QuerySharedStats(type).block_count, users.size());
+	}
+	void TearDown() override {
+		for (const auto& slab: users) {
+			for (const auto& alloc: slab) {
+				slabs.FreeDevice(alloc);
+			}
+		}
+		GpuV2SlabAllocator::TearDown();
+	}
+
+	SlabAllocation Take() {
+		SlabAllocation alloc;
+		EXPECT_TRUE(slabs.AllocateRequirements({.size = MIB, .alignment = 1024, .memoryTypeBits = ~0u},
+		                                       SlabMemoryClass::HostTexture, SlabContent::Optimal, nullptr, alloc));
+		return alloc;
+	}
+	// The last ones of a slab.
+	void Give(uint32_t slab, uint32_t count) {
+		for (uint32_t i = 0; i < count; i++) {
+			slabs.FreeDevice(users[slab].back());
+			users[slab].pop_back();
+		}
+	}
+
+	std::array<std::vector<SlabAllocation>, 4> users;
+	uint32_t                                   type = 0;
+};
+
+TEST_F(GpuV2SlabPacking, FullSlabsFillFirstAndSparseOnesGetEmpty) {
+	Give(0, 60); // Hardly in use, though the first.
+	Give(1, 30);
+	Give(2, 4);
+	Give(3, 64);
+	const auto expect = [&](uint32_t slab, uint32_t count, VkDeviceMemory memory) {
+		for (uint32_t i = 0; i < count; i++) {
+			users[slab].push_back(Take());
+			ASSERT_EQ(users[slab].back().memory, memory) << slab << " " << i;
+		}
+	};
+	const auto sparse = users[0][0].memory;
+	const auto empty  = slabs.QuerySharedStats(type).block_count;
+	ASSERT_NO_FATAL_FAILURE(expect(2, 4, users[2][0].memory));
+	ASSERT_NO_FATAL_FAILURE(expect(1, 30, users[1][0].memory));
+	ASSERT_NO_FATAL_FAILURE(expect(0, 60, sparse)); // Still before the empty one.
+	users[3].push_back(Take());
+	EXPECT_NE(users[3].back().memory, sparse);
+	EXPECT_EQ(slabs.QuerySharedStats(type).block_count, empty);
+	EXPECT_EQ(slabs.GetStats().runtime_vk_allocs, 0u);
+}
+
+TEST_F(GpuV2SlabPacking, EmptySlabsWaitBeforeTheyGo) {
+	for (uint32_t slab = 0; slab < 3; slab++) {
+		Give(slab, PER_SLAB);
+	}
+	std::this_thread::sleep_for(std::chrono::milliseconds(300));
+	slabs.TrimOne(true);
+	EXPECT_EQ(slabs.QuerySharedStats(type).block_count, 4u); // The next textures may want them.
+	std::this_thread::sleep_for(std::chrono::milliseconds(5000));
+	for (uint32_t i = 0; i < 5; i++) {
+		slabs.TrimOne(true);
+		std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	}
+	const auto stats = slabs.QuerySharedStats(type);
+	EXPECT_EQ(stats.block_count, 2u); // One in use, and one empty for the next.
+	EXPECT_EQ(stats.alloc_count, PER_SLAB);
+	EXPECT_EQ(stats.active_bytes, uint64_t {PER_SLAB} * MIB);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 2u);
+}
+
+TEST_F(GpuV2SlabAllocator, SharedUsageLeavesOutTheRings) {
+	SlabAllocation ring;
+	SlabAllocation small;
+	const auto     take = [&](VkDeviceSize size, SlabAllocation& out) {
+		ASSERT_TRUE(slabs.AllocateRequirements({.size = size, .alignment = 256, .memoryTypeBits = ~0u},
+		                                       SlabMemoryClass::HostUpload, SlabContent::Linear, nullptr, out));
+	};
+	ASSERT_NO_FATAL_FAILURE(take(64 * MIB, ring));
+	ASSERT_NO_FATAL_FAILURE(take(MIB, small));
+	const auto stats = slabs.QuerySharedStats(small.memory_type);
+	EXPECT_EQ(stats.active_bytes, MIB);
+	EXPECT_EQ(stats.block_bytes, 64u * MIB);
+	EXPECT_EQ(slabs.GetStats().host_active_bytes, 65u * MIB);
+	slabs.FreeDevice(ring);
+	slabs.FreeDevice(small);
+}
+
 TEST_F(GpuV2SlabAllocator, HostMemoryByUse) {
 	const VkMemoryRequirements requirements {.size = 1000, .alignment = 16, .memoryTypeBits = ~0u};
 	for (const auto mem_class: {SlabMemoryClass::HostUpload, SlabMemoryClass::HostDownload}) {

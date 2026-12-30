@@ -41,6 +41,12 @@ enum class WaitReason : uint8_t {
 	GuestCopyOffGpuThread,
 	CommandProcessorRead,
 	HotPageCopy,
+	OcclusionQuery,
+	RayTracingArea,
+	CommandPool,
+	ImageHeapFull,
+	Present,
+	Upscaler,
 	Count
 };
 
@@ -66,6 +72,12 @@ inline constexpr const char* WaitReasonName(WaitReason r) noexcept {
 		case WaitReason::GuestCopyOffGpuThread: return "GuestCopyOffGpu";
 		case WaitReason::CommandProcessorRead: return "CommandProcRead";
 		case WaitReason::HotPageCopy: return "HotPageCopy";
+		case WaitReason::OcclusionQuery: return "OcclusionQuery";
+		case WaitReason::RayTracingArea: return "RayTracingArea";
+		case WaitReason::CommandPool: return "CommandPool";
+		case WaitReason::ImageHeapFull: return "ImageHeapFull";
+		case WaitReason::Present: return "Present";
+		case WaitReason::Upscaler: return "Upscaler";
 		case WaitReason::Count: break;
 	}
 	return "?";
@@ -109,6 +121,23 @@ enum class AsyncWait : uint8_t {
 	Copy,  // A copy back on the graphics queue.
 	Count
 };
+
+// Why a list of the guest's compute queues stayed on the graphics queue, see ComputeRuns.
+enum class ComputeStay : uint8_t {
+	None,       // It moved.
+	Images,     // Samples or stores to an image, or uses the image heap.
+	Gds,        // GDS, or the order of its waves.
+	Memory,     // Stores by address, ray queries, or shared memory in a buffer.
+	Fill,       // Taken as a clear or fill, or writes the metadata of an image.
+	Indirect,   // Its group counts are in memory.
+	Unproven,   // It could, but its queue has not sent enough such lists yet.
+	OtherQueue, // Dispatches of another guest queue are not done, and one queue's order is kept at a time.
+	Count
+};
+
+inline constexpr std::array<const char*, static_cast<size_t>(ComputeStay::Count)>
+    kComputeStayNames {"moved",    "images",   "GDS",         "memory", "fills",
+                       "indirect", "unproven", "other queue"};
 
 // What the GPU thread does when it does not record.
 enum class GpuThreadTime : uint8_t {
@@ -188,6 +217,7 @@ struct Stats {
 	// go with the one before them.
 	Counter bda_close_ns {0}, bda_upload_bytes {0}, bda_upload_copies {0}, bda_buffers_joined {0};
 	Counter                           async_submits {0};
+	std::array<Counter, static_cast<size_t>(ComputeStay::Count)> compute_lists {};
 	Counter                           async_dispatches {0};
 	Counter                           async_signals {0}; // Held back until the work is done.
 	Counter                           async_signal_ns {0};
@@ -593,6 +623,12 @@ inline Common::LongFrames::Part CardPart() noexcept {
 		case WaitReason::PriorityThread:
 		case WaitReason::Finish:
 		case WaitReason::FaultManager:
+		case WaitReason::OcclusionQuery:
+		case WaitReason::RayTracingArea:
+		case WaitReason::CommandPool:
+		case WaitReason::ImageHeapFull:
+		case WaitReason::Present:
+		case WaitReason::Upscaler:
 		case WaitReason::Count: return Card;
 		case WaitReason::BufferGc: return Eviction;
 		case WaitReason::StreamWrap: return Ring;
@@ -704,7 +740,7 @@ inline ImageFrees& GetImageFrees() {
 
 inline void PrintImageFrees(FILE* out, double seconds, uint64_t frame) {
 	auto& frees = GetImageFrees();
-	std::fprintf(out, "    image frees by textureCache.cpp line (uploads %.1f MB/s):",
+	std::fprintf(out, "    image frees by textureCache.cpp line (image loads %.1f MB/s):",
 	             GetStats().texture_upload_bytes.exchange(0, std::memory_order_relaxed) /
 	                 (1024.0 * 1024.0) / seconds);
 	for (const auto& [line, site]: frees.sites) {

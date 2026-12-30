@@ -2,6 +2,7 @@
 #include "common/assert.h"
 #include "common/compileLimit.h"
 #include "common/config.h"
+#include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/hostException.h"
@@ -466,6 +467,17 @@ TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 
 using Common::LongFrames::Part;
 using Common::LongFrames::Who;
+
+TEST(DebugCounters, CopiesCountByWhereTheirEndsAre) {
+	using namespace Common::DebugCounters;
+	EXPECT_EQ(CopyCounter(true, false, true), Counter::TextureUploadBytes);
+	EXPECT_EQ(CopyCounter(false, false, true), Counter::BufferUploadBytes);
+	EXPECT_EQ(CopyCounter(true, true, false), Counter::TextureDownloadBytes);
+	EXPECT_EQ(CopyCounter(false, true, false), Counter::BufferDownloadBytes);
+	// A render target loaded from a buffer that a shader wrote never leaves the card.
+	EXPECT_EQ(CopyCounter(true, true, true), Counter::CardCopyBytes);
+	EXPECT_EQ(CopyCounter(false, true, true), Counter::CardCopyBytes);
+}
 
 TEST(LongFrames, OnlyLongOnesCount) {
 	using Common::LongFrames::IsLong;

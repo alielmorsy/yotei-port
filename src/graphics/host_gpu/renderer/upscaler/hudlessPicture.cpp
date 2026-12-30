@@ -170,7 +170,10 @@ const Dlss::Resource* HudlessPicture::Finish(CommandScheduler&     scheduler,
 
 	const auto index = m_finished++ % m_ticks.size();
 	if (auto& tick = m_ticks[index]; tick != 0) {
-		scheduler.Wait(tick);
+		{
+			const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Upscaler);
+			scheduler.Wait(tick);
+		}
 		uint32_t   differing = 0;
 		const auto offset    = index * sizeof(uint32_t);
 		m_counts->Invalidate(offset, sizeof(uint32_t));

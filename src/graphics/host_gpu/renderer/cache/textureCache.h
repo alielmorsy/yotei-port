@@ -15,14 +15,17 @@
 #include "graphics/host_gpu/renderer/image/tiler.h"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <chrono>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <source_location>
 #include <span>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -109,7 +112,7 @@ public:
 	// whether there is one. See Image::Fill for value and head_bytes.
 	bool NoteImageFill(uint64_t address, uint64_t size, uint64_t value, uint32_t head_bytes);
 	// A shader may write to any address.
-	void ForgetImageFills() noexcept { m_fill_epoch++; }
+	void ForgetImageFills();
 	// The images that overlap a range, as text, or nothing if none begins at its address.
 	[[nodiscard]] std::string DescribeImagesAt(uint64_t address, uint64_t size);
 	void               InvalidateMemory(uint64_t address, uint64_t size);
@@ -224,6 +227,23 @@ private:
 		uint64_t tick      = 0;
 		uint32_t value     = 0;
 		bool     in_memory = false;
+	};
+
+	// Why an image that replaces another between depth and color needs what that one holds, or None.
+	enum class DepthCopy : uint8_t {
+		None,
+		Sampled,
+		Stored,
+		ColorTarget,
+		Shown,
+		InUse,
+		ReadBack,
+		Merged,
+		NoHtile,
+		Layers,
+		NoClear,
+		SomeCleared,
+		Count
 	};
 
 	struct OverlapResult {
@@ -391,13 +411,18 @@ private:
 	[[nodiscard]] OverlapResult ResolveOverlap(const ImageInfo& requested, BindingType binding,
 	                                           ImageId cached, ImageId merged, bool exact_format);
 	[[nodiscard]] ImageId       ResolveDepthOverlap(const ImageInfo& requested, BindingType binding,
-	                                                ImageId cached);
+	                                                ImageId cached, bool merged);
+	// info is that of the replacement. merged: requested is another image's, not the binding's own.
+	[[nodiscard]] DepthCopy     WhyCopyDepth(const ImageInfo& info, const ImageInfo& requested,
+	                                         BindingType binding, ImageId cached, bool merged);
 	[[nodiscard]] ImageId       ExpandImage(const ImageInfo& info, ImageId source);
 	void                        RefreshImage(ImageId id);
 	void                        ClearMetaLayer(ImageId id, uint32_t layer);
 	void                        ApplyMetaClears(ImageId id, uint32_t first, uint32_t count);
 	[[nodiscard]] bool          ClearFilledImage(ImageId id);
-	void                        CheckFill(const Image& image, const Image::Fill& fill);
+	// Records a copy of the texels, as ImageInfo::BufferCopies lays them out.
+	[[nodiscard]] std::shared_ptr<Buffer> ReadTexels(Image& image);
+	void CheckFill(Image& image, const Image::Fill& fill, std::shared_ptr<Buffer> loaded);
 	[[nodiscard]] bool          TakeMetaFill(GuestRange range, uint32_t value);
 	uint64_t                    m_fill_epoch = 0; // GPU thread.
 	void                        ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta);
@@ -405,10 +430,22 @@ private:
 	void                        MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	                                                uint32_t metadata_base_layer);
 	void                        InitializeImage(ImageId id);
-	// Calls func for each image over the same memory whose texels are the other's blocks.
+	// Calls func for each image over the same memory whose texels are the other's blocks, and for the
+	// other raw images there (V2). A write to one of them makes the others load again.
 	template <typename Func>
-	void ForEachBlockAlias(const ImageInfo& info, Func&& func);
+	void ForEachBlockAlias(const Image& image, Func&& func);
+	// Two images of single texels over the same memory, of the same tiling and texel size.
+	[[nodiscard]] static bool AreRawTwins(const Image& image, const Image& other);
+	// Whether an image over the memory of this raw one takes no part in the above.
+	[[nodiscard]] bool        HasUnlikeTwin(const Image& image);
 	void PublishBlockAliases(const Image& image);
+	// The published images that nothing wrote to since have to load again. Caller holds m_lock.
+	void ForgetPublished();
+	// For the check mode: what the tiled bytes of each image are when it is tiled alone.
+	[[nodiscard]] std::vector<std::shared_ptr<Buffer>>
+	     TileAlone(std::span<const TileManager::TiledImage> images);
+	void CheckTiled(std::span<const TileManager::TiledImage> images,
+	                std::vector<std::shared_ptr<Buffer>>     alone);
 	void SupersedeBlockAliases(const Image& image);
 	[[nodiscard]] bool          CanDownload(const Image& image) const;
 	void UploadImage(Image& image, Buffer& source, uint64_t source_offset);
@@ -442,7 +479,9 @@ private:
 	                 Image& destination, uint32_t destination_layer);
 	// Moves an attached plane with its contents from the single-sample depth image to an image of
 	// its own.
-	[[nodiscard]] ImageId ReleaseStencil(ImageId plane);
+	[[nodiscard]] ImageId ReleaseStencil(ImageId plane, const char* cause);
+	// For the statistics, of the pass being prepared. for_target: it binds the depth image.
+	void NoteStencilCopy(const Image& depth, uint64_t stencil, const char* cause, bool for_target);
 	void CopyImageMip(ImageId destination, ImageId source, uint32_t mip, uint32_t layer);
 	void ValidateImageDesc(const ImageDesc& desc) const;
 	// Whether a new image can be made of a texture and filled. With other, an image over its whole range
@@ -464,6 +503,7 @@ private:
 	// Without m_lock. `queue` has those not copied back yet go with the next queued downloads.
 	template <typename Pred>
 	void ReleaseLazyReadbacks(Pred&& pred, bool queue);
+	[[nodiscard]] bool HasLazyReadback(ImageId id);
 	void MoveReadback(ImageId source, ImageId destination);
 	void (*m_download_read_hook)(uint64_t address, bool read) = nullptr; // For tests.
 	[[nodiscard]] bool DownloadQueuedImages();
@@ -496,6 +536,16 @@ private:
 	// Of GPU-written images, since the last print. See KYTY_KEEP_TARGETS.
 	uint64_t m_parked_reused = 0, m_target_refills = 0, m_target_refill_bytes = 0;
 	uint64_t m_keep_checked = 0, m_keep_wrong = 0; // Of the whole session.
+	std::array<uint64_t, static_cast<size_t>(DepthCopy::Count)> m_depth_copies {}; // Since the last print.
+	bool     m_check_fills = false; // For tests: compares each cleared image with the loaded one.
+	// Images of BC blocks written back to the buffer, since the last print.
+	uint64_t m_tiled_together = 0, m_tiled_alone = 0;
+	bool     m_check_tiled = false; // For tests: compares those of the first kind with the second.
+	std::atomic<uint64_t> m_tiled_checked {0}, m_tiled_wrong {0};
+	// Raw images that stayed valid as their texels went to the buffer, by serial.
+	std::unordered_map<uint64_t, GuestRange> m_published;
+	uint64_t m_address_write_window = UINT64_MAX; // The draw window of the last ForgetImageFills.
+	std::map<std::string, uint64_t> m_stencil_copies; // By what caused them, since the last print.
 	bool     m_targets_released = false;           // Whether a full card was reported.
 	std::unordered_set<ImageId>                       m_download_images;
 	std::mutex                                        m_write_back_mutex;

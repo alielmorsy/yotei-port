@@ -146,7 +146,10 @@ template <typename Call>
 bool FrameGenerator::Record(CommandScheduler& scheduler, Call&& call) {
 	// At the end of this call AMD's backend destroys the image views of the third one before it.
 	auto& tick = m_ticks[m_calls++ % m_ticks.size()];
-	scheduler.Wait(tick);
+	{
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Upscaler);
+		scheduler.Wait(tick);
+	}
 	tick = scheduler.CurrentTick();
 
 	auto& buffer = scheduler.Current();

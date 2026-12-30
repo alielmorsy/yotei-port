@@ -213,20 +213,14 @@
             <ui:Row x:Name="GpuStrictBudgetGc" Title="Free memory by the budget" Help="Keeps video memory inside what the card offers.&#x0a;gpuBackend.strictBudgetGc">
               <CheckBox IsChecked="{Binding S.GpuStrictBudgetGc}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuAllowFullKeptCut" Title="Give up all spare memory when full" Help="Turn it off if the game stutters on a full card.&#x0a;gpuBackend.allowFullKeptCut">
-              <CheckBox IsChecked="{Binding S.GpuAllowFullKeptCut}"/>
-            </ui:Row>
             <ui:Row x:Name="GpuKeepRenderTargets" Title="Keep drawn pictures on the card" Help="Until the game gives their memory back, or the card is full.&#x0a;gpuBackend.keepRenderTargets">
               <CheckBox IsChecked="{Binding S.GpuKeepRenderTargets}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVramBudgetMb" Title="Video memory to use" Help="0 asks the card.&#x0a;gpuBackend.vramBudgetMb">
+            <ui:Row x:Name="GpuVramBudgetMb" Title="Video memory to use at most" Help="0 is all that Windows offers.&#x0a;gpuBackend.vramBudgetMb">
               <ui:Slide Minimum="0" Maximum="65536" Step="256" Unit=" MiB" Value="{Binding S.GpuVramBudgetMb}"/>
             </ui:Row>
             <ui:Row x:Name="GpuMemoryPriority" Title="Tell the driver what matters most" Help="So that important memory stays on the card.&#x0a;gpuBackend.memoryPriority">
               <CheckBox IsChecked="{Binding S.GpuMemoryPriority}"/>
-            </ui:Row>
-            <ui:Row x:Name="GpuUploadRingMb" Title="Room for uploads to the card" Help="Shared by all pictures being made.&#x0a;gpuBackend.uploadRingMb">
-              <ui:Slide Minimum="4" Maximum="256" Step="4" Unit=" MiB" Value="{Binding S.GpuUploadRingMb}"/>
             </ui:Row>
             <ui:Row x:Name="GpuPipeCapacityMb" Title="Room for waiting commands" Help="Between the two processor threads that feed the card.&#x0a;gpuBackend.pipeCapacityMb">
               <ComboBox ItemsSource="{x:Static ui:SystemPage.PipeSizes}" ui:Pick.Value="{Binding S.GpuPipeCapacityMb}"/>
@@ -249,11 +243,8 @@
             <ui:Row x:Name="GpuLazyLinearReadback" Title="Copy plain images back only when read" Help="Turn it off if something the processor reads looks wrong.&#x0a;gpuBackend.lazyLinearReadback">
               <CheckBox IsChecked="{Binding S.GpuLazyLinearReadback}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuScalarPublishRing" Title="Quick way back for single values" Help="Turn it off to read them back like everything else.&#x0a;gpuBackend.scalarPublishRing">
-              <CheckBox IsChecked="{Binding S.GpuScalarPublishRing}"/>
-            </ui:Row>
-            <ui:Row x:Name="GpuScalarRingSlots" Title="Single values held at once" Help="gpuBackend.scalarRingSlots">
-              <ui:Slide Minimum="1" Maximum="65536" Step="1" Value="{Binding S.GpuScalarRingSlots}"/>
+            <ui:Row x:Name="GpuImageFills" Title="Clear motion data as the console does" Help="Untested. Turn it off if the picture goes black or flickers.&#x0a;gpuBackend.imageFills">
+              <CheckBox IsChecked="{Binding S.GpuImageFills}"/>
             </ui:Row>
             <ui:Row x:Name="GpuVmemLateCloses" Title="Protect memory on another thread" Help="Several pages with one call.&#x0a;gpuBackend.vmemLateCloses">
               <CheckBox IsChecked="{Binding S.GpuVmemLateCloses}"/>
