@@ -184,7 +184,8 @@ struct GraphicContext {
 	// The first copy-only queue family, or -1. KYTY_TRANSFER_READBACK=0 hides it.
 	[[nodiscard]] static uint32_t FindTransferQueueFamily(vk::PhysicalDevice device);
 	// Whether `family` can bind sparse buffers whose unbound ranges read zero.
-	// KYTY_SPARSE_BDA=0 turns them off.
+	// Off on AMD cards, whose driver loses the device with them. KYTY_SPARSE_BDA=0 turns them off
+	// on any card, 1 turns them on.
 	[[nodiscard]] static bool SupportsSparseBuffers(vk::PhysicalDevice device, uint32_t family);
 
 	struct HeapUsage {

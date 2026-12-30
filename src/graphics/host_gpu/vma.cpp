@@ -67,6 +67,7 @@ static bool MakesBlocksAhead() {
 }
 
 constexpr uint32_t NvidiaId = 0x10de;
+constexpr uint32_t AmdId    = 0x1002;
 
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
@@ -358,12 +359,21 @@ uint32_t GraphicContext::TransferQueueCount(vk::PhysicalDevice device, uint32_t 
 }
 
 bool GraphicContext::SupportsSparseBuffers(vk::PhysicalDevice device, uint32_t family) {
+	const auto  properties = device.getProperties();
+	const auto* value      = std::getenv("KYTY_SPARSE_BDA");
+	// AMD's driver loses the device while the game loads if the page table is sparse, although it
+	// reports all that is needed.
+	const bool enabled =
+	    value != nullptr && value[0] != '\0' ? value[0] != '0' : properties.vendorID != AmdId;
+	if (!enabled) {
+		return false;
+	}
 	const auto families = device.getQueueFamilyProperties();
 	const auto features = device.getFeatures();
-	return !DisabledByEnvironment("KYTY_SPARSE_BDA") && family < families.size() &&
+	return family < families.size() &&
 	       (families[family].queueFlags & vk::QueueFlagBits::eSparseBinding) &&
 	       features.sparseBinding && features.sparseResidencyBuffer &&
-	       device.getProperties().sparseProperties.residencyNonResidentStrict;
+	       properties.sparseProperties.residencyNonResidentStrict;
 }
 
 uint64_t GraphicContext::GetTotalMemoryBudget() const {
