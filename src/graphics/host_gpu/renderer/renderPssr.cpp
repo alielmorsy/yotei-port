@@ -510,10 +510,11 @@ void RenderExecutor::KeepClearedInputs(const ShaderStageRuntime& stage) {
 }
 
 bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer) {
-	const bool dlss =
-	    Config::Fsr3ToDlssEnabled() && Dlss::Capabilities() != nullptr && !Fsr::Enabled();
+	const bool upscales =
+	    Fsr::ReplacesFsr3() ||
+	    (Config::Fsr3ToDlssEnabled() && Dlss::Capabilities() != nullptr && !Fsr::Enabled());
 	const auto& info = input.stage.module->info;
-	if (!dlss && (info.shader_hash != Fsr3::PREPARE_INPUTS || !FrameGeneration::Enabled())) {
+	if (!upscales && (info.shader_hash != Fsr3::PREPARE_INPUTS || !FrameGeneration::Enabled())) {
 		return false;
 	}
 	const auto& resources = *input.stage.resources;
@@ -583,7 +584,7 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 			static bool warned = false;
 			if (!m_fsr3_replaced && !std::exchange(warned, true)) {
 				Log::WriteToConsoleAndLog(
-				    "WARNING: DLSS did not take the game's FSR3 pass; FSR3 runs.\n");
+				    "WARNING: The upscaler did not take the game's FSR3 pass; FSR3 runs.\n");
 			}
 			return m_fsr3_replaced;
 		}
