@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -25,7 +26,7 @@ public sealed class Settings : INotifyPropertyChanged
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
-    int fps = 60, textureSkip = 1, gpu = -1, language = 1, upscaleGuard = 1, emitterLoads = 3, chunks;
+    int fps = 60, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks;
     double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
     bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuImageFills, gpuTrueCardTimes, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
     double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
@@ -204,9 +205,9 @@ public sealed class Settings : INotifyPropertyChanged
                 if (key == "gpuPushDescriptorMode") word = word.ToLowerInvariant(); // the emulator takes any case
                 if (Allowed.TryGetValue(key, out var words) ? words.Contains(word) : !word.Contains('\0')) merged[key] = word;
             }
-            else if (kind == JsonValueKind.Number && normal.GetValueKind() == JsonValueKind.Number)
+            else if (kind == JsonValueKind.Number && normal.GetValueKind() == JsonValueKind.Number &&
+                     double.TryParse(value.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && double.IsFinite(number))
             {
-                var number = value.GetValue<double>();
                 if (key == "fps") { if (number is 30 or 60) merged[key] = (int)number; }
                 else if (Ranges.TryGetValue(key, out var range))
                 {
