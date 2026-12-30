@@ -662,6 +662,7 @@ protected:
 		GpuV2Config config;
 		config.enable_validation    = true;
 		config.push_descriptor_mode = PushDescriptorMode::Verify;
+		config.gpu_profile_groups   = true;
 		return config;
 	}
 	void TearDown() override {

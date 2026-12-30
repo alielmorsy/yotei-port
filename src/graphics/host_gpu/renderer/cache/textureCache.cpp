@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/config.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
@@ -712,15 +713,31 @@ void TextureCache::UnparkImage(ImageId id, Image& image) {
 	image.lru_id      = m_lru_cache.Insert(id, m_gc_tick);
 }
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// How far a full card lowers the limit of the kept textures.
+static uint64_t MaxKeptCut(uint64_t max_kept) noexcept {
+	return Config::GetGpuBackendConfig().allow_full_kept_cut ? max_kept : max_kept / 2;
+}
+#endif
+
 uint64_t TextureCache::KeptLimit() const noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return m_max_kept_bytes - std::min(m_kept_cut, MaxKeptCut(m_max_kept_bytes));
+#else
 	return m_max_kept_bytes - std::min(m_kept_cut, m_max_kept_bytes / 2);
+#endif
 }
 
 void TextureCache::TrimKeptTextures() {
 	// Halved at once, the limit freed hundreds of textures in a few frames that the game then loaded again,
 	// whenever the card's usage crossed its budget.
 	constexpr uint64_t CutPerFrame = 8ull << 20u;
-	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, m_max_kept_bytes / 2)
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const uint64_t max_cut = MaxKeptCut(m_max_kept_bytes);
+#else
+	const uint64_t max_cut = m_max_kept_bytes / 2;
+#endif
+	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, max_cut)
 	                         : m_kept_cut - std::min(m_kept_cut, CutPerFrame);
 	const uint64_t limit = KeptLimit();
 	if (m_kept_bytes <= limit) [[likely]] {

@@ -119,7 +119,7 @@ TEST_F(ConfigFile, FullExample) {
   "gpuBackend": {
     "deviceBlockMb": 32, "strictBudgetGc": false, "allowFullKeptCut": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
     "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "scalarPublishRing": false, "scalarRingSlots": 128,
-    "gpuProfileGroups": false, "gpuDebugLabels": true, "cpuSampleStride": 0,
+    "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "uploadRingMb": 64, "forceDescriptorPool": true, "imageHeapSlots": 2048,
     "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false
   },
@@ -163,7 +163,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.async_compute);
 	EXPECT_FALSE(gpu.lazy_linear_readback);
 	EXPECT_FALSE(gpu.scalar_publish_ring);
-	EXPECT_FALSE(gpu.gpu_profile_groups);
+	EXPECT_TRUE(gpu.gpu_profile_groups);
 	EXPECT_TRUE(gpu.gpu_debug_labels);
 	EXPECT_FALSE(gpu.enable_memory_priority);
 	EXPECT_TRUE(gpu.force_descriptor_pool);
@@ -265,9 +265,11 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	                     {"--gpu-pipe-spin-us", "99999", "--gpu-pipe-capacity-mb", "9",
 	                      "--gpu-scalar-ring-slots", "0", "--gpu-upload-ring-mb", "1",
 	                      "--gpu-image-heap-slots", "99999", "--gpu-vmem-protect-max-gap-pages", "5000",
-	                      "--no-gpu-vmem-fast-writes", "--gpu-push-descriptor-mode", "Off"}),
+	                      "--no-gpu-vmem-fast-writes", "--gpu-push-descriptor-mode", "Incremental"}),
 	          0);
-	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
+	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Incremental);
+	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
+	EXPECT_FALSE(g_run->config.gpu_backend.gpu_profile_groups);
 	EXPECT_TRUE(g_run->config.gpu_backend.async_compute && !g_run->config.gpu_backend.gpu_debug_labels);
 	EXPECT_EQ(g_run->config.gpu_backend.upload_ring_mb, 1u);
 	EXPECT_TRUE(g_run->config.gpu_backend.enable_memory_priority &&

@@ -94,6 +94,7 @@ void GpuTimelineProfiler::Shutdown() {
 	}
 	m_vk     = nullptr;
 	m_labels = false;
+	m_host_completed = {};
 	m_frames.clear();
 	m_passes.clear();
 	m_first_frame      = 0;
@@ -123,6 +124,7 @@ void GpuTimelineProfiler::Release(Slot& slot) {
 	slot.state = SlotState::Free;
 	slot.cmd   = VK_NULL_HANDLE;
 	slot.spans.clear();
+	slot.group = NoSpan;
 	if (slot.frame >= m_first_frame) {
 		m_frames[slot.frame - m_first_frame].outstanding--;
 	}
@@ -168,6 +170,10 @@ void GpuTimelineProfiler::BeginCommandBuffer(QueueKind queue, VkCommandBuffer cm
 	}
 	auto* slot = FindSlot(*timed, VK_NULL_HANDLE, SlotState::Free);
 	if (slot == nullptr) {
+		// What the host told last can be old.
+		if (uint64_t gfx = 0, compute = 0; m_vk->QueryHostTicks(gfx, compute)) {
+			m_host_completed = {std::max(m_host_completed[0], gfx), std::max(m_host_completed[1], compute)};
+		}
 		Collect();
 		slot = FindSlot(*timed, VK_NULL_HANDLE, SlotState::Free);
 	}
@@ -189,13 +195,54 @@ void GpuTimelineProfiler::BeginCommandBuffer(QueueKind queue, VkCommandBuffer cm
 	m_vk->Fn().vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, timed->pool, first);
 }
 
-uint32_t GpuTimelineProfiler::BeginSpan(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id,
-                                        uint64_t shader_hash, const char* label) {
+void GpuTimelineProfiler::BeginLabel(VkCommandBuffer cmd, const char* label) {
 	if (m_labels) {
 		const VkDebugUtilsLabelEXT info {.sType      = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
 		                                 .pLabelName = label != nullptr ? label : "span"};
 		m_vk->Fn().vkCmdBeginDebugUtilsLabelEXT(cmd, &info);
 	}
+}
+
+void GpuTimelineProfiler::CloseGroup(Queue& queue, Slot& slot) {
+	if (slot.group != NoSpan) {
+		m_vk->Fn().vkCmdWriteTimestamp(
+		    slot.cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queue.pool,
+		    FirstQuery(static_cast<uint32_t>(&slot - queue.slots.data())) + 3 + slot.group * 2);
+		slot.group = NoSpan;
+	}
+}
+
+uint32_t GpuTimelineProfiler::BeginGroup(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id,
+                                         uint64_t shader_hash, const char* label) {
+	BeginLabel(cmd, label);
+	std::scoped_lock lock(m_mutex);
+	auto*            timed = TimedQueue(queue);
+	if (timed == nullptr) {
+		return NoSpan;
+	}
+	auto* slot = FindSlot(*timed, cmd, SlotState::Recording);
+	if (slot == nullptr) {
+		m_dropped_spans++;
+		return NoSpan;
+	}
+	if (slot->group != NoSpan && slot->spans[slot->group].pass_id == pass_id) {
+		return NoSpan;
+	}
+	CloseGroup(*timed, *slot);
+	if (slot->spans.size() == MaxSpans) {
+		m_dropped_spans++;
+		return NoSpan;
+	}
+	slot->group = static_cast<uint32_t>(slot->spans.size());
+	slot->spans.push_back({pass_id, shader_hash});
+	m_vk->Fn().vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timed->pool,
+	                               FirstQuery(static_cast<uint32_t>(slot - timed->slots.data())) + 2 + slot->group * 2);
+	return NoSpan;
+}
+
+uint32_t GpuTimelineProfiler::BeginSpan(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id,
+                                        uint64_t shader_hash, const char* label) {
+	BeginLabel(cmd, label);
 	std::scoped_lock lock(m_mutex);
 	auto*            timed = TimedQueue(queue);
 	if (timed == nullptr) {
@@ -238,6 +285,7 @@ void GpuTimelineProfiler::EndCommandBuffer(QueueKind queue, VkCommandBuffer cmd,
 	if (slot == nullptr) {
 		return;
 	}
+	CloseGroup(*timed, *slot);
 	m_vk->Fn().vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timed->pool,
 	                               FirstQuery(static_cast<uint32_t>(slot - timed->slots.data())) + 1);
 	slot->tick  = submitted_tick;
@@ -265,6 +313,12 @@ void GpuTimelineProfiler::CollectCompleted() {
 	Collect();
 }
 
+void GpuTimelineProfiler::CollectCompleted(uint64_t completed_gfx_tick, uint64_t completed_compute_tick) {
+	std::scoped_lock lock(m_mutex);
+	m_host_completed = {completed_gfx_tick, completed_compute_tick};
+	Collect();
+}
+
 void GpuTimelineProfiler::Collect() {
 	if (m_vk == nullptr) {
 		return;
@@ -275,7 +329,8 @@ void GpuTimelineProfiler::Collect() {
 		if (queue.pool == VK_NULL_HANDLE) {
 			continue;
 		}
-		const uint64_t completed = m_vk->CompletedTimeline(kind);
+		// Of one device only one of the two is ever set: the host submits, or the device does.
+		const uint64_t completed = std::max(m_vk->CompletedTimeline(kind), m_host_completed[i]);
 		for (uint32_t slot = 0; slot < SlotCount; slot++) {
 			if (queue.slots[slot].state == SlotState::Submitted && queue.slots[slot].tick <= completed) {
 				CollectSlot(kind, queue, slot);

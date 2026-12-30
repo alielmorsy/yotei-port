@@ -458,6 +458,10 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/emulator.h"
 	"${KYTY_SOURCE_DIR}/emulator.cpp"
 )
+# The half of the V2 adapter that sees the emulator; the other half is in kyty_gpu_v2.
+if(KYTY_GPU_BACKEND STREQUAL "V2")
+	list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/gpu_v2/adapter/gpuV2Adapter.cpp")
+endif()
 list(REMOVE_DUPLICATES kyty_emulator_src)
 
 if (KYTY_CLANG_CL)
@@ -475,6 +479,10 @@ add_library(kyty_spatial_audio STATIC ${spatial_renderer_src})
 target_link_libraries(kyty_spatial_audio PRIVATE common OpenAL::OpenAL)
 
 set(kyty_emulator_link_libraries common Vulkan::Headers SPIRV-Tools-static SDL3::SDL3-static kyty_spatial_audio imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
+
+if(KYTY_GPU_BACKEND STREQUAL "V2")
+	list(APPEND kyty_emulator_link_libraries kyty_gpu_v2)
+endif()
 
 # Linux system libraries.
 if(LINUX)
@@ -659,7 +667,7 @@ add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 )
-target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak)
+target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak common)
 target_include_directories(resource_materialization_tests PRIVATE ${inc_headers})
 
 add_executable(resource_tracking_tests EXCLUDE_FROM_ALL
@@ -982,6 +990,11 @@ file(GLOB kyty_gpu_v2_src CONFIGURE_DEPENDS
 	"${gpu_v2_dir}/exec/*.cpp"
 )
 add_library(kyty_gpu_v2 STATIC EXCLUDE_FROM_ALL ${kyty_gpu_v2_src})
+if(KYTY_GPU_BACKEND STREQUAL "V2")
+	target_sources(kyty_gpu_v2 PRIVATE "${gpu_v2_dir}/adapter/gpuV2AdapterImpl.cpp")
+	add_kyty_full_emulator_test(gpu_v2_adapter_tests "${KYTY_TESTS_DIR}/GpuV2AdapterTests.cpp")
+	target_link_libraries(gpu_v2_adapter_tests kyty_test_gtest)
+endif()
 target_link_libraries(kyty_gpu_v2 PUBLIC Vulkan::Headers fmt::fmt)
 target_include_directories(kyty_gpu_v2 PUBLIC ${KYTY_SOURCE_DIR})
 if(KYTY_CLANG_CL)

@@ -1,5 +1,9 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Adapter.h"
+#endif
+
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/guestPause.h"
@@ -922,6 +926,11 @@ void CommandScheduler::QueueBuffer() {
 	}
 	EXIT_IF(m_command.IsInvalid());
 	m_gpu_timer.EndBuffer();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->EndCommandBuffer(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(m_command.m_buffer));
+	}
+#endif
 	m_command.End();
 	m_pending_buffers.push_back(m_command.m_buffer);
 	m_command.m_buffer = nullptr;
@@ -1084,6 +1093,11 @@ void CommandScheduler::PopPendingOperations() {
 		m_master.Refresh();
 		TakeOperations(m_master.KnownGpuTick());
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->CollectTimeline(m_master.KnownGraphicsTick(), m_master.KnownComputeTick());
+	}
+#endif
 	RunTakenOperations();
 }
 
@@ -1113,6 +1127,11 @@ void CommandScheduler::PopBeforeWork() {
 	const CommandRecorder::FinishedWork finished(m_recorded);
 	std::lock_guard                     retire_lock(m_retire_mutex);
 	TakeOperations(tick);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->CollectTimeline(m_master.KnownGraphicsTick(), m_master.KnownComputeTick());
+	}
+#endif
 	RunTakenOperations();
 }
 
@@ -1271,6 +1290,12 @@ void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
 }
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+Kyty::GpuV2::GpuV2Adapter* CommandScheduler::V2() const noexcept {
+	return this == &m_context.GetCommandScheduler() ? m_context.GetV2Adapter() : nullptr;
+}
+#endif
+
 CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
 	if (m_follows && !m_hoists) [[unlikely]] {
@@ -1303,6 +1328,11 @@ void CommandScheduler::PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffer
 	// A buffer without commands stays open and goes behind these. The first of a submission may hold the
 	// timer's start, which has to stay ahead of them.
 	if (m_command.m_touched || (m_pending_buffers.empty() && m_gpu_timer.Timing())) {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->EndCommandBuffer(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(m_command.m_buffer));
+	}
+#endif
 		m_command.End();
 		m_pending_buffers.push_back(std::exchange(m_command.m_buffer, nullptr));
 		OpenBuffer(false);
@@ -1353,6 +1383,13 @@ CommandBuffer& CommandScheduler::OpenCompute() {
 		CommandRecorder::RouteBeside(m_async_command.m_buffer);
 	}
 	m_async_command.Begin();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		const auto native = static_cast<VkCommandBuffer>(m_async_command.m_buffer);
+		v2->OnCommandBufferBegin(native);
+		v2->BeginCommandBuffer(Kyty::GpuV2::QueueKind::AsyncCompute, native);
+	}
+#endif
 	m_gpu_timer.BeginAsync(m_async_command.m_buffer);
 	m_async_command.m_touched = false;
 	m_async_queue             = m_guest_queue;
@@ -1525,6 +1562,13 @@ void CommandScheduler::OpenBuffer(bool times) {
 		CommandRecorder::Route(m_command.m_buffer);
 	}
 	m_command.Begin();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		const auto native = static_cast<VkCommandBuffer>(m_command.m_buffer);
+		v2->OnCommandBufferBegin(native);
+		v2->BeginCommandBuffer(Kyty::GpuV2::QueueKind::Graphics, native);
+	}
+#endif
 	m_dynamic_state.Invalidate();
 	if (times) {
 		m_gpu_timer.BeginBuffer();
@@ -1538,6 +1582,14 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		// One without a dispatch is dropped.
 		m_gpu_timer.EndAsync(m_async_command.Handle(PerfDiag::ComputeBarrier::Submit),
 		                     async ? CurrentTick() : 0);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		if (auto* v2 = V2()) {
+			v2->EndCommandBuffer(Kyty::GpuV2::QueueKind::AsyncCompute, static_cast<VkCommandBuffer>(m_async_command.m_buffer));
+			if (!async) {
+				v2->SetSubmittedTick(Kyty::GpuV2::QueueKind::AsyncCompute, static_cast<VkCommandBuffer>(m_async_command.m_buffer), 0); // Dropped.
+			}
+		}
+#endif
 		m_async_command.End();
 		m_async_open = false;
 	}
@@ -1567,6 +1619,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			BurnCard();
 		}
 		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait));
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->EndCommandBuffer(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(m_command.m_buffer));
+	}
+#endif
 		m_command.End();
 		m_pending_buffers.push_back(m_command.m_buffer);
 		m_command.m_buffer = nullptr;
@@ -1589,6 +1646,16 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		}
 	}
 	submit.AddSignal(m_master.Handle(), tick);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		for (const auto buffer: m_pending_buffers) {
+			v2->SetSubmittedTick(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(buffer), tick);
+		}
+		if (async) {
+			v2->SetSubmittedTick(Kyty::GpuV2::QueueKind::AsyncCompute, static_cast<VkCommandBuffer>(m_async_command.m_buffer), tick);
+		}
+	}
+#endif
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::Submit(tick, PerfDiag::WaitReasonName(PerfDiag::CurrentWaitReason()),
 		                   PerfDiag::g_cp_opcode);

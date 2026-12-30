@@ -581,7 +581,7 @@ void OsGuestMemory::FastMemmove(void* dst, const void* src, uint64_t size) {
 		std::memmove(dst, src, size);
 		return;
 	}
-	alignas(32) std::array<uint8_t, PAGE> stage;
+	alignas(32) std::array<uint8_t, PAGE> stage{};
 	bool                                  met_closed = false;
 	const auto                            part       = [&](uint64_t begin, uint64_t end) {
         const Place source = FindPlace(from + begin);

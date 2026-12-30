@@ -3,6 +3,9 @@
 #include "graphics/host_gpu/dispatchFast.h"
 
 #include "common/assert.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#endif
 #include "common/emitterCount.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
@@ -44,6 +47,22 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (LibKernel::Memory::g_memory_map_seconds != 0 || LibKernel::Memory::g_trims_textures) {
 		m_memory_map = std::make_unique<MemoryMap>(graphics, m_texture_cache, m_page_manager);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto        v2 = std::make_unique<Kyty::GpuV2::GpuV2Adapter>();
+	std::string error;
+	const auto  host_ticks = [this](uint64_t& gfx_done, uint64_t& compute_done) {
+		auto& master = m_command_scheduler.GetMasterSemaphore();
+		master.Refresh();
+		gfx_done     = master.KnownGraphicsTick();
+		compute_done = master.KnownComputeTick();
+	};
+	if (v2->Initialize(graphics, Config::GetGpuBackendConfig(), &error, host_ticks)) {
+		v2->LogStartupBanner();
+		m_v2_adapter = std::move(v2);
+	} else {
+		std::fprintf(stderr, "GPU: backend V2 did not start: %s\n", error.c_str());
+	}
+#endif
 }
 
 void RenderContext::WarmUpShaders(std::stop_token stop) {
@@ -71,6 +90,9 @@ RenderContext::~RenderContext() {
 		DrawStats::Shutdown();
 	}
 	m_command_scheduler.Shutdown();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	m_v2_adapter.reset(); // The card is idle now.
+#endif
 }
 
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
@@ -128,6 +150,11 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (WaitWriteBacks(fault_vaddr, fault_size, access == PageFaultAccess::Write)) {
 		return true;
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (access == PageFaultAccess::Write && m_v2_adapter != nullptr) {
+		m_v2_adapter->OnCpuWrite(fault_vaddr, fault_size);
+	}
+#endif
 	if (WaitLog::g_touch) [[unlikely]] {
 		// Only the faulting byte is known.
 		WaitLog::Touch(access == PageFaultAccess::Write, fault_vaddr, nullptr).Done(fault_size);
@@ -152,10 +179,14 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 }
 
 static bool StoresInPlace() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool enabled = Config::GetGpuBackendConfig().vmem_store_in_place;
+#else
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_STORE_IN_PLACE");
 		return value == nullptr || value[0] != '0';
 	}();
+#endif
 	return enabled;
 }
 
@@ -263,6 +294,12 @@ bool RenderContext::FindsRepeatedFaults() noexcept {
 
 bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	using enum MemoryTracker::StorePastResult;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// A store that fails here is reported again by the fault path; the mirror only counts ranges.
+	if (m_v2_adapter != nullptr) {
+		m_v2_adapter->OnCpuWrite(vaddr, size);
+	}
+#endif
 	if (WaitLog::g_touch && !WaitLog::t_touching[1]) [[unlikely]] {
 		const WaitLog::Touch touch(true, vaddr, data);
 		const bool           done = StoreInPlace(vaddr, data, size);
@@ -305,7 +342,11 @@ bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size
 size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte,
                                           bool is_fill, uint64_t size,
                                           LibKernel::Memory::GuestWriteSource source) noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const int mode = Config::GetGpuBackendConfig().vmem_fast_writes ? 1 : 0;
+#else
 	const int mode = LibKernel::Memory::FastWritesMode();
+#endif
 	if (mode == 0 || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
 	    GuestGpu::IsGpuThread() || size == 0) [[unlikely]] {
 		return 0;
@@ -554,10 +595,14 @@ size_t RenderContext::TryFillGuest(uint64_t vaddr, uint8_t value, uint64_t size,
 }
 
 static int LoadInPlaceMode() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const int mode = Config::GetGpuBackendConfig().vmem_load_in_place ? 1 : 0;
+#else
 	static const int mode = [] {
 		const char* value = std::getenv("KYTY_LOAD_IN_PLACE");
 		return value == nullptr ? 1 : std::atoi(value);
 	}();
+#endif
 	return mode;
 }
 
@@ -766,6 +811,11 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 		m_mapped_ranges.Add(vaddr, size);
 		m_buffer_cache.QueueBdaSync(vaddr, size);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (m_v2_adapter != nullptr) {
+		m_v2_adapter->OnMapMemory(vaddr, size);
+	}
+#endif
 	// The idea is that of 9094e7ec7a by TheBlenDed (AnyPS5).
 	if (m_texture_cache.IsRegionRegistered(vaddr, size)) {
 		const auto map = [this, vaddr, size] { m_texture_cache.MapMemory(vaddr, size); };
@@ -813,6 +863,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		m_buffer_cache.ForgetAddressReads(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		if (m_v2_adapter != nullptr) {
+			m_v2_adapter->OnUnmapMemory(vaddr, size);
+		}
+#endif
 		{
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Subtract(vaddr, size);
@@ -844,6 +899,11 @@ void RenderContext::RunGarbageCollector() {
 	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
 	m_render_executor.EndFrame();
 	m_command_scheduler.EndTrialFrame();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (m_v2_adapter != nullptr) {
+		m_v2_adapter->BeginFrame(PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed));
+	}
+#endif
 	// In every frame, also beside the compute queue: until a page is reported, all shaders that read it by
 	// address get zeros.
 	if (m_fault_process_pending) {
@@ -889,6 +949,14 @@ void RenderContext::RunGarbageCollector() {
 		if (m_draw_runs) m_draw_runs->CollectCounts();
 		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);
 		m_command_scheduler.GetGpuTimer().Print(out, diag_sec, diag_frames);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		if (m_v2_adapter != nullptr) {
+			auto& master = m_command_scheduler.GetMasterSemaphore();
+			master.Refresh();
+			m_v2_adapter->CollectTimeline(master.KnownGraphicsTick(), master.KnownComputeTick());
+			m_v2_adapter->PrintReport(out, diag_frames);
+		}
+#endif
 		if (g_submit_in_pass == 3) [[unlikely]] {
 			m_command_scheduler.GetTrial().Print(out);
 		}

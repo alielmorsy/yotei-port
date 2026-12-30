@@ -154,6 +154,7 @@ GpuV2Config MakeConfig(const Options& options) {
 	config.async_compute        = options.async.value_or(true);
 	config.scalar_publish_ring  = options.ring.value_or(true);
 	config.force_descriptor_pool = options.pool;
+	config.gpu_profile_groups    = true; // The demo reports the card's times.
 	return config;
 }
 

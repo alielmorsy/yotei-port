@@ -1,6 +1,11 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_
 
+#include "common/config.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#endif
+
 #include <cstdint>
 #include <cstdlib>
 #include <vector>
@@ -193,10 +198,26 @@ inline int g_submit_in_pass = [] {
 // Dispatches of the shaders below that the guest sends to its async compute queues run on a compute queue
 // of the card, beside graphics work, with KYTY_ASYNC_COMPUTE=1. 0 and unset leave everything on the
 // graphics queue. Read when the device is created. Neither is constant for the tests.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// From gpuBackend.async_compute, read when used: the config is loaded after static initialization. Tests
+// may assign it.
+struct AsyncComputeSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().async_compute);
+	}
+	AsyncComputeSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline AsyncComputeSetting g_async_compute;
+#else
 inline int g_async_compute = [] {
 	const char* value = std::getenv("KYTY_ASYNC_COMPUTE");
 	return value == nullptr ? 0 : std::atoi(value);
 }();
+#endif
 
 // Once every guest queue is stopped and one of them waits for a label held for the compute queue, or for the
 // store before which a list is stopped after a CS_PARTIAL_FLUSH, have the graphics queue wait for those

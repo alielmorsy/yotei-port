@@ -1838,6 +1838,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto* const v2 = m_context.GetCommandScheduler().V2();
+	V2StageLaps laps(v2, m_context.GetCommandScheduler().WorkCount());
+#endif
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
 		const auto& stage                = state.vertex_info[i].stage;
 		descriptor_stages[stage_count++] = &BindingsOf(stage, bindings.vertex[i]);
@@ -1850,6 +1854,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
 	PrepareGraphicsBindings(stages, m_targets);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(3);
+#endif
 	PreparedVertexBuffers        vertex_bindings;
 	PreparedIndexBuffer          index_binding;
 	vk::DeviceAddress            mesh_indices = 0;
@@ -1904,9 +1911,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			RebindBuffers(*stage);
 		}
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(0);
+#endif
 	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Skip(); // The pipeline lookup is none of the stages.
+#endif
 	vk::ImageAspectFlags feedback_aspects;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool continues = ContinuesPass(buffer);
+	// Between passes, others (blits, the overlay) may push to set 0 past the filter.
+	if (v2 != nullptr && !continues &&
+	    v2->Config().push_descriptor_mode != Kyty::GpuV2::PushDescriptorMode::Off) {
+		v2->InvalidatePushState(static_cast<VkCommandBuffer>(buffer.Native()), false);
+	}
+	if (!continues) {
+#else
 	if (!ContinuesPass(buffer)) {
+#endif
 		m_pass.rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 		                                        m_targets.depth, feedback_aspects, stages);
 		// shortcut: loading a target can make a buffer as well, and binding again here could change layouts
@@ -1951,7 +1974,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (!mesh_active) {
 		CommitVertexBuffers(vk_buffer, vertex_bindings);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(2);
+#endif
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(4);
+#endif
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		TraceDraw(m_context.GetTextureCache(), state, stages, m_targets, draw, emit, index_source);
 	}
@@ -1992,6 +2021,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(5);
+#endif
 	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
 		if (HasShaderBufferWrites(stage.stage)) {
@@ -2022,6 +2054,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 	buffer.BeginRendering(rendering);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(2);
+#endif
 	if (DrawStats::Enabled()) [[unlikely]] {
 		RecordDrawStatsCold(buffer, m_context, draw, state, emit, index_source, pipeline,
 		                    rendering, dynamic_state, stages, vertex_bindings, index_binding,
@@ -2038,6 +2073,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			if (PassProbe::s_active) [[unlikely]] {
 				m_pass_probe.Note("draw left out: its pipeline is not ready");
 			}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+			laps.Lap(5);
+#endif
 			return;
 		}
 	}
@@ -2048,6 +2086,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const auto    span              = gpu_timer.BeginSpan(
 	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
 	                                  : state.vertex_info[0].stage.module->info.shader_hash, false, buffer.OpenPass());
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool v2_spans = v2 != nullptr && v2->Spans();
+	const auto v2_span  = v2_spans
+	    ? v2->BeginSpan(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(vk_buffer), buffer.OpenPass(),
+	                    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+	                                    : state.vertex_info[0].stage.module->info.shader_hash,
+	                    "draw")
+	    : 0u;
+#endif
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
@@ -2074,7 +2121,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(5);
+#endif
 	gpu_timer.EndSpan(span);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (v2_spans) {
+		v2->EndSpan(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(vk_buffer), v2_span);
+	}
+#endif
 	occlusion_queries.End(vk_buffer, occlusion_query);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);

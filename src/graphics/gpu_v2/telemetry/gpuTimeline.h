@@ -42,7 +42,7 @@ struct TimelineTotals {
 	double   union_busy_ms    = 0.0;
 	double   idle_gap_ms      = 0.0; // Between the first and the last command buffer, also between frames.
 	uint64_t frames_collected = 0;
-	// Not timed: beyond the 64 command buffers in flight for each queue or the 256 spans in one of them, or
+	// Not timed: beyond the 256 command buffers in flight for each queue or the 1024 spans in one of them, or
 	// without a result.
 	uint64_t dropped_command_buffers = 0;
 	uint64_t dropped_spans           = 0;
@@ -76,6 +76,11 @@ public:
 	uint32_t BeginSpan(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id, uint64_t shader_hash,
 	                   const char* label);
 	void     EndSpan(QueueKind queue, VkCommandBuffer cmd, uint32_t span_id);
+	// For a host with thousands of draws and dispatches: one span for each run of calls with the same
+	// pass_id, from the first of them to the next run or the end of the command buffer. Returns NoSpan; its
+	// EndSpan closes only the label. Not to be mixed with BeginSpan in one command buffer.
+	uint32_t BeginGroup(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id, uint64_t shader_hash,
+	                    const char* label);
 	// Right before vkEndCommandBuffer. The tick exists only after the submission: pass 0 here and call
 	// SetSubmittedTick then. One known ahead (SubmittedTimeline + 1, with a single submitting thread) also does.
 	void EndCommandBuffer(QueueKind queue, VkCommandBuffer cmd, uint64_t submitted_tick);
@@ -84,11 +89,14 @@ public:
 
 	// Never waits. After WaitIdle it collects everything submitted.
 	void           CollectCompleted();
+	// The same for command buffers that the host submits: the completed ticks of its own timelines, which
+	// SetSubmittedTick named.
+	void CollectCompleted(uint64_t completed_gfx_tick, uint64_t completed_compute_tick);
 	TimelineTotals GetTotals() const;
 
 private:
-	static constexpr uint32_t SlotCount   = 64;
-	static constexpr uint32_t MaxSpans    = 256;
+	static constexpr uint32_t SlotCount   = 256;
+	static constexpr uint32_t MaxSpans    = 1024;
 	static constexpr uint32_t SlotQueries = 2 + 2 * MaxSpans;
 	static constexpr size_t   TopPasses   = 32;
 
@@ -103,6 +111,7 @@ private:
 		uint64_t          tick  = 0;
 		uint64_t          frame = 0; // Counted by BeginFrame.
 		std::vector<Span> spans;
+		uint32_t          group = NoSpan; // The span of BeginGroup that is open.
 	};
 	struct Queue {
 		VkQueryPool                 pool = VK_NULL_HANDLE; // Null: this queue is not timed.
@@ -124,6 +133,8 @@ private:
 	Queue* TimedQueue(QueueKind queue);
 	Slot*  FindSlot(Queue& queue, VkCommandBuffer cmd, SlotState state);
 	void   Release(Slot& slot);
+	void   BeginLabel(VkCommandBuffer cmd, const char* label);
+	void   CloseGroup(Queue& queue, Slot& slot);
 	void   Collect();
 	void   CollectSlot(QueueKind kind, Queue& queue, uint32_t index);
 	void   CountFrames();
@@ -139,6 +150,7 @@ private:
 
 	mutable std::mutex    m_mutex;
 	std::array<Queue, 2>  m_queues;
+	std::array<uint64_t, 2> m_host_completed {};
 	std::vector<uint64_t> m_results;
 
 	std::deque<Frame> m_frames; // Not counted yet, and the current one.

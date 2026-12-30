@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <tuple>
+#include <utility>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -51,25 +53,162 @@ bool VkDeviceContext::Initialize(const GpuV2Config& cfg, std::string* err) {
 	return true;
 }
 
+bool VkDeviceContext::InitializeFromExternal(const ExternalVkDevice& ext, const GpuV2Config& cfg,
+                                             std::string* err) {
+	if (m_library != nullptr) {
+		return Fail(err, "the Vulkan device is already initialized");
+	}
+	if (ext.instance == VK_NULL_HANDLE || ext.physical_device == VK_NULL_HANDLE || ext.device == VK_NULL_HANDLE ||
+	    ext.graphics_queue == VK_NULL_HANDLE) {
+		return Fail(err, "the external device lacks an instance, a device or a graphics queue");
+	}
+	// Before anything can fail: Shutdown must leave the host's objects alone.
+	m_owns_device     = false;
+	m_external_lock   = ext.external_queue_lock;
+	m_host_ticks      = ext.host_completed_ticks;
+	m_budget_override = static_cast<uint64_t>(cfg.vram_budget_mb) << 20u;
+	if (!LoadLoader(err)) {
+		Shutdown();
+		return false;
+	}
+	m_instance        = ext.instance;
+	m_physical_device = ext.physical_device;
+	m_device          = ext.device;
+
+	const auto fail = [&](const char* text) {
+		Fail(err, text);
+		Shutdown();
+		return false;
+	};
+#define KYTY_GPU_V2_LOAD_OPTIONAL(name)                                                                      \
+	m_fn.name = reinterpret_cast<PFN_##name>(m_fn.vkGetInstanceProcAddr(m_instance, #name));
+#define KYTY_GPU_V2_LOAD(name)                                                                               \
+	KYTY_GPU_V2_LOAD_OPTIONAL(name)                                                                          \
+	if (m_fn.name == nullptr) {                                                                              \
+		return fail("the Vulkan instance has no " #name);                                                    \
+	}
+	KYTY_GPU_V2_VK_INSTANCE_FUNCTIONS(KYTY_GPU_V2_LOAD)
+	if (ext.supports_debug_utils) {
+		KYTY_GPU_V2_VK_OPTIONAL_INSTANCE_FUNCTIONS(KYTY_GPU_V2_LOAD_OPTIONAL)
+	}
+#undef KYTY_GPU_V2_LOAD
+#undef KYTY_GPU_V2_LOAD_OPTIONAL
+#define KYTY_GPU_V2_LOAD_OPTIONAL(name)                                                                      \
+	m_fn.name = reinterpret_cast<PFN_##name>(m_fn.vkGetDeviceProcAddr(m_device, #name));
+#define KYTY_GPU_V2_LOAD(name)                                                                               \
+	KYTY_GPU_V2_LOAD_OPTIONAL(name)                                                                          \
+	if (m_fn.name == nullptr) {                                                                              \
+		return fail("the Vulkan device has no " #name);                                                      \
+	}
+	KYTY_GPU_V2_VK_DEVICE_FUNCTIONS(KYTY_GPU_V2_LOAD)
+	KYTY_GPU_V2_VK_OPTIONAL_DEVICE_FUNCTIONS(KYTY_GPU_V2_LOAD_OPTIONAL)
+#undef KYTY_GPU_V2_LOAD
+#undef KYTY_GPU_V2_LOAD_OPTIONAL
+
+	const auto take = [](auto& entry, auto host) {
+		if (host != nullptr) {
+			entry = host;
+		}
+	};
+	take(m_fn.vkCmdWriteTimestamp, ext.cmd_write_timestamp);
+	take(m_fn.vkCmdResetQueryPool, ext.cmd_reset_query_pool);
+	take(m_fn.vkCmdBeginDebugUtilsLabelEXT, ext.cmd_begin_label);
+	take(m_fn.vkCmdEndDebugUtilsLabelEXT, ext.cmd_end_label);
+	take(m_fn.vkDestroyQueryPool, ext.destroy_query_pool);
+	if (!ext.supports_push_descriptors) {
+		m_fn.vkCmdPushDescriptorSetKHR = nullptr;
+	}
+	if (!ext.supports_draw_indirect_count) {
+		m_fn.vkCmdDrawIndirectCount = nullptr;
+	}
+	m_max_push_descriptors = ext.supports_push_descriptors ? ext.max_push_descriptors : 0;
+	m_memory_priority      = cfg.enable_memory_priority && ext.supports_memory_priority;
+	m_memory_budget        = ext.supports_memory_budget;
+	m_descriptor_indexing  = ext.supports_descriptor_indexing;
+	m_multi_draw_indirect  = ext.supports_multi_draw_indirect;
+	m_draw_indirect_count  = ext.supports_draw_indirect_count;
+
+	m_fn.vkGetPhysicalDeviceProperties(m_physical_device, &m_properties);
+	m_fn.vkGetPhysicalDeviceMemoryProperties(m_physical_device, &m_memory);
+	uint32_t count = 0;
+	m_fn.vkGetPhysicalDeviceQueueFamilyProperties(m_physical_device, &count, nullptr);
+	std::vector<VkQueueFamilyProperties> families(count);
+	m_fn.vkGetPhysicalDeviceQueueFamilyProperties(m_physical_device, &count, families.data());
+	families.resize(count);
+
+	const bool dedicated = cfg.async_compute && ext.has_dedicated_compute && ext.compute_queue != VK_NULL_HANDLE;
+	const bool transfer  = ext.transfer_queue != VK_NULL_HANDLE;
+	const std::array<std::pair<VkQueue, uint32_t>, 3> queues {{
+	    {ext.graphics_queue, ext.graphics_family},
+	    {dedicated ? ext.compute_queue : ext.graphics_queue, dedicated ? ext.compute_family : ext.graphics_family},
+	    {transfer ? ext.transfer_queue : ext.graphics_queue, transfer ? ext.transfer_family : ext.graphics_family},
+	}};
+	for (size_t kind = 0; kind < queues.size(); kind++) {
+		auto& queue = m_queues[kind];
+		std::tie(queue.queue, queue.family) = queues[kind];
+		if (queue.family >= families.size()) {
+			return fail("the external device names a queue family the card does not have");
+		}
+		queue.timestamp_bits = families[queue.family].timestampValidBits;
+		size_t first         = 0;
+		while (queues[first].first != queue.queue) {
+			first++;
+		}
+		queue.mutex = &m_queue_mutexes[first];
+		if (std::ranges::find(m_unique_families, queue.family) == m_unique_families.end()) {
+			m_unique_families.push_back(queue.family);
+		}
+	}
+	if (!PickMemoryTypes(err)) {
+		Shutdown();
+		return false;
+	}
+	return true;
+}
+
+bool VkDeviceContext::CreateTimelines(std::string* err) {
+	const VkSemaphoreTypeCreateInfo timeline {.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+	                                          .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+	const VkSemaphoreCreateInfo     semaphore {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+	                                           .pNext = &timeline};
+	for (auto& t: m_timelines) {
+		if (const auto result = m_fn.vkCreateSemaphore(m_device, &semaphore, nullptr, &t.semaphore);
+		    result != VK_SUCCESS) {
+			t.semaphore = VK_NULL_HANDLE;
+			return Fail(err, "vkCreateSemaphore", result);
+		}
+	}
+	return true;
+}
+
 void VkDeviceContext::Shutdown() {
 	if (m_device != VK_NULL_HANDLE) {
 		// They are null when loading the functions of the device failed.
-		if (m_fn.vkDeviceWaitIdle != nullptr) {
-			WaitIdle();
+		if (m_owns_device) {
+			if (m_fn.vkDeviceWaitIdle != nullptr) {
+				WaitIdle();
+			}
+		} else {
+			// The host's queues are not ours to drain: only for what was submitted here.
+			for (const auto kind: {QueueKind::Graphics, QueueKind::AsyncCompute}) {
+				if (const auto tick = SubmittedTimeline(kind); tick != 0) {
+					WaitTimeline(kind, tick);
+				}
+			}
 		}
 		for (auto& timeline: m_timelines) {
 			if (timeline.semaphore != VK_NULL_HANDLE) {
 				m_fn.vkDestroySemaphore(m_device, timeline.semaphore, nullptr);
 			}
 		}
-		if (m_fn.vkDestroyDevice != nullptr) {
+		if (m_owns_device && m_fn.vkDestroyDevice != nullptr) {
 			m_fn.vkDestroyDevice(m_device, nullptr);
 		}
 	}
 	if (m_messenger != VK_NULL_HANDLE) {
 		m_fn.vkDestroyDebugUtilsMessengerEXT(m_instance, m_messenger, nullptr);
 	}
-	if (m_instance != VK_NULL_HANDLE && m_fn.vkDestroyInstance != nullptr) {
+	if (m_owns_device && m_instance != VK_NULL_HANDLE && m_fn.vkDestroyInstance != nullptr) {
 		m_fn.vkDestroyInstance(m_instance, nullptr);
 	}
 	if (m_library != nullptr) {
@@ -83,6 +222,9 @@ void VkDeviceContext::Shutdown() {
 		timeline.semaphore = VK_NULL_HANDLE;
 		timeline.submitted = 0;
 	}
+	m_owns_device          = true;
+	m_external_lock        = nullptr;
+	m_host_ticks           = nullptr;
 	m_library              = nullptr;
 	m_fn                   = {};
 	m_instance             = VK_NULL_HANDLE;
@@ -422,18 +564,7 @@ bool VkDeviceContext::CreateDevice(const GpuV2Config& cfg, std::string* err) {
 		m_fn.vkGetDeviceQueue(m_device, queue.family, 0, &queue.queue);
 	}
 
-	const VkSemaphoreTypeCreateInfo timeline {.sType         = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-	                                          .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
-	const VkSemaphoreCreateInfo     semaphore {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-	                                           .pNext = &timeline};
-	for (auto& t: m_timelines) {
-		if (const auto result = m_fn.vkCreateSemaphore(m_device, &semaphore, nullptr, &t.semaphore);
-		    result != VK_SUCCESS) {
-			t.semaphore = VK_NULL_HANDLE;
-			return Fail(err, "vkCreateSemaphore", result);
-		}
-	}
-	return true;
+	return CreateTimelines(err);
 }
 
 bool VkDeviceContext::PickMemoryTypes(std::string* err) {
@@ -522,7 +653,13 @@ bool VkDeviceContext::Submit(QueueKind kind, VkCommandBuffer cmd, uint64_t wait_
 	                         .pCommandBuffers      = &cmd,
 	                         .signalSemaphoreCount = signal != VK_NULL_HANDLE ? 1u : 0u,
 	                         .pSignalSemaphores    = &signal};
-	const auto         result = m_fn.vkQueueSubmit(m_queues[Index(kind)].queue, 1, &info, fence);
+	if (m_external_lock) {
+		m_external_lock(kind, true);
+	}
+	const auto result = m_fn.vkQueueSubmit(m_queues[Index(kind)].queue, 1, &info, fence);
+	if (m_external_lock) {
+		m_external_lock(kind, false);
+	}
 	if (result == VK_ERROR_DEVICE_LOST) [[unlikely]] {
 		m_device_lost = true;
 	}
@@ -532,6 +669,9 @@ bool VkDeviceContext::Submit(QueueKind kind, VkCommandBuffer cmd, uint64_t wait_
 uint64_t VkDeviceContext::SubmitTicked(QueueKind kind, VkCommandBuffer cmd, uint64_t wait_gfx,
                                        uint64_t wait_compute) {
 	auto&            timeline = m_timelines[Index(kind)];
+	if (timeline.semaphore == VK_NULL_HANDLE) [[unlikely]] {
+		return 0; // On the host's device.
+	}
 	std::scoped_lock lock(*m_queues[Index(kind)].mutex);
 	const uint64_t   tick = timeline.submitted.load(std::memory_order_relaxed) + 1;
 	if (!Submit(kind, cmd, wait_gfx, wait_compute, timeline.semaphore, tick, VK_NULL_HANDLE)) [[unlikely]] {
@@ -556,7 +696,7 @@ bool VkDeviceContext::SubmitTransfer(VkCommandBuffer cmd, uint64_t wait_gfx_tick
 }
 
 bool VkDeviceContext::WaitTimeline(QueueKind queue, uint64_t tick, uint64_t timeout_ns) const {
-	if (queue == QueueKind::Transfer) {
+	if (queue == QueueKind::Transfer || m_timelines[Index(queue)].semaphore == VK_NULL_HANDLE) {
 		return false;
 	}
 	const VkSemaphoreWaitInfo info {.sType          = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
@@ -572,7 +712,7 @@ bool VkDeviceContext::WaitTimeline(QueueKind queue, uint64_t tick, uint64_t time
 
 uint64_t VkDeviceContext::CompletedTimeline(QueueKind queue) const {
 	uint64_t value = 0;
-	if (queue == QueueKind::Transfer ||
+	if (queue == QueueKind::Transfer || m_timelines[Index(queue)].semaphore == VK_NULL_HANDLE ||
 	    m_fn.vkGetSemaphoreCounterValue(m_device, m_timelines[Index(queue)].semaphore, &value) != VK_SUCCESS) {
 		return 0;
 	}
@@ -586,7 +726,20 @@ uint64_t VkDeviceContext::SubmittedTimeline(QueueKind queue) const {
 
 void VkDeviceContext::WaitIdle() const {
 	std::scoped_lock lock(m_queue_mutexes[0], m_queue_mutexes[1], m_queue_mutexes[2]);
-	m_fn.vkDeviceWaitIdle(m_device);
+	if (m_owns_device) {
+		m_fn.vkDeviceWaitIdle(m_device);
+		return;
+	}
+	// The host has queues and locks that are unknown here, so only the queues of this object.
+	for (const auto kind: {QueueKind::Graphics, QueueKind::AsyncCompute, QueueKind::Transfer}) {
+		if (m_external_lock) {
+			m_external_lock(kind, true);
+		}
+		m_fn.vkQueueWaitIdle(Queue(kind));
+		if (m_external_lock) {
+			m_external_lock(kind, false);
+		}
+	}
 }
 
 VkCommandPool VkDeviceContext::CreateCommandPool(QueueKind queue, VkCommandPoolCreateFlags flags) const {

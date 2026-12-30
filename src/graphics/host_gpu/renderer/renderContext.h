@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/config.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
@@ -20,6 +21,12 @@
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Adapter.h"
+#endif
+
+#include <array>
+#include <chrono>
 #include <memory>
 #include <shared_mutex>
 #include <stop_token>
@@ -34,6 +41,49 @@ namespace Libs::Graphics {
 class DrawRuns;
 class GuestGpu;
 struct RenderContextTestAccess;
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// Times the CPU stages of one in N draws and dispatches: each Lap counts the time since the one before for
+// its stage. The sums of one operation are one sample each, recorded at its end however it ends.
+class V2StageLaps {
+public:
+	V2StageLaps(Kyty::GpuV2::GpuV2Adapter* adapter, uint64_t op)
+	    : m_adapter(adapter != nullptr && adapter->ShouldSampleCpu(op) ? adapter : nullptr) {
+		if (m_adapter != nullptr) [[unlikely]] {
+			m_since = std::chrono::steady_clock::now();
+		}
+	}
+	~V2StageLaps() {
+		if (m_adapter != nullptr) [[unlikely]] {
+			for (uint32_t stage = 0; stage < m_ns.size(); stage++) {
+				if (m_ns[stage] != 0) {
+					m_adapter->RecordCpuStageNs(stage, m_ns[stage]);
+				}
+			}
+		}
+	}
+	KYTY_CLASS_NO_COPY(V2StageLaps);
+	// stage: see GpuV2Adapter::RecordCpuStageNs.
+	void Lap(uint32_t stage) {
+		if (m_adapter != nullptr) [[unlikely]] {
+			const auto now = std::chrono::steady_clock::now();
+			m_ns[stage] += static_cast<uint64_t>(std::chrono::nanoseconds(now - m_since).count());
+			m_since = now;
+		}
+	}
+	// Leaves out the time since the last Lap.
+	void Skip() {
+		if (m_adapter != nullptr) [[unlikely]] {
+			m_since = std::chrono::steady_clock::now();
+		}
+	}
+
+private:
+	Kyty::GpuV2::GpuV2Adapter*            m_adapter;
+	std::chrono::steady_clock::time_point m_since;
+	std::array<uint64_t, 6>               m_ns {};
+};
+#endif
 
 class RenderContext {
 public:
@@ -69,6 +119,10 @@ public:
 	// Null without threads for it, or when nothing reads the tables ahead.
 	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Null if it could not start, and after its shutdown.
+	[[nodiscard]] Kyty::GpuV2::GpuV2Adapter* GetV2Adapter() const noexcept { return m_v2_adapter.get(); }
+#endif
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
@@ -138,6 +192,10 @@ private:
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
 	CommandScheduler          m_command_scheduler;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Right after the scheduler: it asks for it, and members after this one may record.
+	std::unique_ptr<Kyty::GpuV2::GpuV2Adapter> m_v2_adapter;
+#endif
 	DescriptorHeap            m_descriptor_heap;
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;

@@ -12,6 +12,11 @@ namespace Libs::Graphics {
 
 enum class PageFaultAccess { Read, Write, Execute };
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// For tests: mode 2 of the late closes, which the config cannot ask for. -1: as the config says.
+void ForceLateCloseMode(int mode);
+#endif
+
 class PageManager final {
 public:
 	PageManager();

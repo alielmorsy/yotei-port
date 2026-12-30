@@ -821,7 +821,14 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	auto& bindings = BindingsOf(input_info.stage, m_compute_bindings);
 	m_draw_kind    = noted != nullptr ? "dispatch of a run" : "dispatch";
 	Enter(Part::Images);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto* const v2 = scheduler.V2();
+	V2StageLaps laps(v2, scheduler.WorkCount());
+#endif
 	PrepareBindings(input_info.stage, bindings);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(3);
+#endif
 	if (program.bindings.dispatch_thread_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		std::copy(std::begin(input_info.dispatch_threads_num), std::end(input_info.dispatch_threads_num),
 		          bindings.shader_data.begin() + program.bindings.dispatch_thread_dword);
@@ -848,6 +855,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 #endif
 	RebindBuffers(bindings);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(0);
+#endif
 	if (PassProbe::s_active) [[unlikely]] {
 		if (async) {
 			m_pass_probe.Note("not examined: runs on the compute queue");
@@ -868,16 +878,32 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	TraceDispatch(m_context, input_info, access, joins, async ? 'A' : 'D');
 	Enter(Part::Commands);
 	bindings.gds_ordered = !joins;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(2);
+#endif
 	CommitBindings(target, vk::PipelineBindPoint::eCompute, pipeline,
 	               std::span {&descriptor_stage, 1u});
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(4);
+#endif
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::NoteBindings(m_context.GetTextureCache(), bindings);
 	}
 	Enter(Part::Barriers);
 	target.BeginCompute(access, storage_writes, joins);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(2);
+#endif
 	Enter(Part::Commands);
 	const auto span = async ? 0u : scheduler.GetGpuTimer().BeginSpan(
 	    program.shader_hash, true, uint64_t {thread_group_x} * thread_group_y * thread_group_z, joins);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const auto v2_queue = async ? Kyty::GpuV2::QueueKind::AsyncCompute : Kyty::GpuV2::QueueKind::Graphics;
+	const bool v2_spans = v2 != nullptr && v2->Spans();
+	const auto v2_span  = v2_spans ? v2->BeginSpan(v2_queue, static_cast<VkCommandBuffer>(vk_buffer), 0,
+	                                               program.shader_hash, "dispatch")
+	                               : 0u;
+#endif
 	if (Config::GraphicsDebugDumpEnabled()) {
 		const auto sampled_images = std::count_if(
 		    program.info.images.begin(), program.info.images.end(), [](const auto& image) {
@@ -973,6 +999,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	                        [](const auto& r) { return r.written || r.atomic; }) ||
 	    std::ranges::any_of(program.info.images,
 	                        [](const auto& r) { return r.written || r.atomic; });
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(5);
+	if (v2_spans) {
+		v2->EndSpan(v2_queue, static_cast<VkCommandBuffer>(vk_buffer), v2_span);
+	}
+#endif
 	if (!async) [[likely]] {
 		scheduler.GetGpuTimer().EndSpan(span);
 	} else {
@@ -1194,10 +1226,23 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	buffer.BeginCompute(access, storage_writes, joins);
 	const auto span =
 	    m_context.GetCommandScheduler().GetGpuTimer().BeginSpan(program.shader_hash, true, 0, joins);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto* const v2      = m_context.GetCommandScheduler().V2();
+	const bool  v2_spans = v2 != nullptr && v2->Spans();
+	const auto  v2_span  = v2_spans ? v2->BeginSpan(Kyty::GpuV2::QueueKind::Graphics,
+	                                                static_cast<VkCommandBuffer>(vk_buffer), 0, program.shader_hash,
+	                                                "dispatch indirect")
+	                                : 0u;
+#endif
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eCompute);
 	vk_buffer.dispatchIndirect(counts_threads ? m_thread_counts->Handle() : args_buffer->Handle(),
 	                           counts_threads ? m_thread_counts_offset : args_offset);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (v2_spans) {
+		v2->EndSpan(Kyty::GpuV2::QueueKind::Graphics, static_cast<VkCommandBuffer>(vk_buffer), v2_span);
+	}
+#endif
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);
 	FinishDepthWrites();

@@ -4,6 +4,9 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Adapter.h"
+#endif
 #include "common/file.h"
 #include "common/logging/log.h"
 #include "common/particleCounts.h"
@@ -2430,7 +2433,27 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		expected = m_descriptor_writes;
 	}
 	const BoundStages bound {m_context.GetBufferCache(), prepared_bindings};
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto* const v2            = m_context.GetCommandScheduler().V2();
+	const auto  native        = static_cast<VkCommandBuffer>(vk_buffer);
+	const bool  compute_point = pipeline_bind_point == vk::PipelineBindPoint::eCompute;
+	bool        filtered      = false;
+	if (v2 != nullptr && !compute_point &&
+	    v2->Config().push_descriptor_mode != Kyty::GpuV2::PushDescriptorMode::Off) {
+		// A set bound with another layout can disturb set 0, and a bound set replaces it.
+		static thread_local std::pair<VkCommandBuffer, VkPipelineLayout> last;
+		const std::pair now {native, static_cast<VkPipelineLayout>(pipeline.pipeline_layout)};
+		if (last != now || !pipeline.uses_push_descriptors) {
+			v2->InvalidatePushState(native, false);
+			last = now;
+		}
+		// Graphics pushes go through the filter, which needs the writes here, not on the recorder's thread.
+		filtered = pipeline.uses_push_descriptors;
+	}
+	if (!filtered && mode != 0 &&
+#else
 	if (mode != 0 &&
+#endif
 	    CommandRecorder::BuildAndBindSet(device, vk_buffer, pipeline_bind_point, pipeline.pipeline_layout, set,
 	                                     pipeline.set_writes, &FillDescriptorInfos, &bound, expected))
 	    [[likely]] {
@@ -2439,6 +2462,19 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	if (mode != 2) {
 		DescribeWrites(prepared_bindings, set, address_buffers);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (filtered) {
+		static thread_local std::vector<VkWriteDescriptorSet> writes;
+		if (v2->FilterPushWrites(native, false, static_cast<VkPipelineLayout>(pipeline.pipeline_layout),
+		                         reinterpret_cast<const VkWriteDescriptorSet*>(m_descriptor_writes.data()),
+		                         static_cast<uint32_t>(m_descriptor_writes.size()), writes)) {
+			vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
+			                               static_cast<uint32_t>(writes.size()),
+			                               reinterpret_cast<const vk::WriteDescriptorSet*>(writes.data()));
+		}
+		return;
+	}
+#endif
 	if (pipeline.uses_push_descriptors) {
 		vk_buffer.pushDescriptorSetKHR(pipeline_bind_point, pipeline.pipeline_layout, 0,
 		                               static_cast<uint32_t>(m_descriptor_writes.size()),

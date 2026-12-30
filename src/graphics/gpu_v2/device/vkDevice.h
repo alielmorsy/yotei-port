@@ -81,6 +81,42 @@ struct VkFnTable {
 #undef KYTY_GPU_V2_DECLARE
 };
 
+// A device that the host made and keeps, at least Vulkan 1.2 with timeline semaphores enabled.
+struct ExternalVkDevice {
+	VkInstance       instance            = VK_NULL_HANDLE;
+	VkPhysicalDevice physical_device     = VK_NULL_HANDLE;
+	VkDevice         device              = VK_NULL_HANDLE;
+	VkQueue          graphics_queue      = VK_NULL_HANDLE;
+	uint32_t         graphics_family     = 0;
+	VkQueue          compute_queue       = VK_NULL_HANDLE; // Used with has_dedicated_compute.
+	uint32_t         compute_family      = 0;
+	bool             has_dedicated_compute = false;
+	VkQueue          transfer_queue      = VK_NULL_HANDLE; // Null: the graphics queue.
+	uint32_t         transfer_family     = 0;
+
+	// What the host enabled, not what the card could do.
+	bool     supports_push_descriptors    = false;
+	uint32_t max_push_descriptors         = 0;
+	bool     supports_debug_utils         = false;
+	bool     supports_memory_priority     = false;
+	bool     supports_memory_budget       = false;
+	bool     supports_descriptor_indexing = false;
+	bool     supports_multi_draw_indirect = false;
+	bool     supports_draw_indirect_count = false;
+
+	// Where the host has its own way into the driver for these, as a command recorder does. Null: the driver's.
+	PFN_vkCmdWriteTimestamp        cmd_write_timestamp = nullptr;
+	PFN_vkCmdResetQueryPool        cmd_reset_query_pool = nullptr;
+	PFN_vkCmdBeginDebugUtilsLabelEXT cmd_begin_label   = nullptr;
+	PFN_vkCmdEndDebugUtilsLabelEXT   cmd_end_label     = nullptr;
+	PFN_vkDestroyQueryPool         destroy_query_pool  = nullptr;
+
+	// Taken around every use of the queue of `kind`. Kinds that share a queue must get the same lock.
+	std::function<void(QueueKind kind, bool lock)> external_queue_lock;
+	// The ticks of the host's two timelines that are done by now. Called from any thread. May be empty.
+	std::function<void(uint64_t& gfx_done, uint64_t& compute_done)> host_completed_ticks;
+};
+
 // A headless Vulkan 1.2 device with a graphics, a compute and a transfer queue. Queues the card does not
 // have fall back to the graphics queue. Initialize and Shutdown belong to one thread, the rest to any.
 class VkDeviceContext {
@@ -91,6 +127,10 @@ public:
 	VkDeviceContext& operator=(const VkDeviceContext&) = delete;
 
 	bool Initialize(const GpuV2Config& cfg, std::string* err);
+	// Uses the host's device: Shutdown destroys only what this object made, and the GPU has to be done with
+	// whatever of that the host put into its command buffers. The host submits and has its own timelines:
+	// there are none here, so SubmitGraphics and SubmitCompute fail.
+	bool InitializeFromExternal(const ExternalVkDevice& ext, const GpuV2Config& cfg, std::string* err);
 	void Shutdown();
 
 	const VkFnTable& Fn() const { return m_fn; }
@@ -112,6 +152,14 @@ public:
 	const std::vector<uint32_t>& UniqueFamilies() const { return m_unique_families; }
 	// 0: the queue cannot write timestamps.
 	uint32_t TimestampValidBits(QueueKind kind) const { return m_queues[Index(kind)].timestamp_bits; }
+	// False without ExternalVkDevice::host_completed_ticks.
+	bool QueryHostTicks(uint64_t& gfx_done, uint64_t& compute_done) const {
+		if (!m_host_ticks) {
+			return false;
+		}
+		m_host_ticks(gfx_done, compute_done);
+		return true;
+	}
 
 	VkSemaphore GraphicsTimeline() const { return m_timelines[0].semaphore; }
 	VkSemaphore ComputeTimeline() const { return m_timelines[1].semaphore; }
@@ -186,6 +234,7 @@ private:
 	bool     PickPhysicalDevice(std::string* err);
 	bool     CreateDevice(const GpuV2Config& cfg, std::string* err);
 	bool     PickMemoryTypes(std::string* err);
+	bool     CreateTimelines(std::string* err);
 	void     QueryOptional(const GpuV2Config& cfg, bool push, bool priority);
 	bool     Submit(QueueKind kind, VkCommandBuffer cmd, uint64_t wait_gfx, uint64_t wait_compute,
 	                VkSemaphore signal, uint64_t signal_tick, VkFence fence);
@@ -196,6 +245,10 @@ private:
 	                                                     VkDebugUtilsMessageTypeFlagsEXT        types,
 	                                                     const VkDebugUtilsMessengerCallbackDataEXT* data,
 	                                                     void*                                       user);
+
+	bool                                 m_owns_device = true;
+	std::function<void(QueueKind, bool)> m_external_lock;
+	std::function<void(uint64_t&, uint64_t&)> m_host_ticks;
 
 	void*                            m_library         = nullptr;
 	VkFnTable                        m_fn              = {};

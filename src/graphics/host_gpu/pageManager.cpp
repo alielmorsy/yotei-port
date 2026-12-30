@@ -1,5 +1,10 @@
 #include "graphics/host_gpu/pageManager.h"
 
+#include "common/config.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#endif
+
 #include "common/alignment.h"
 #include "common/longFrames.h"
 #include "common/threads.h"
@@ -90,11 +95,20 @@ void Pause() {
 #endif
 }
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+std::atomic<int> g_forced_late_close_mode {-1};
+#endif
+
 int LateCloseMode() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const int forced = g_forced_late_close_mode.load(std::memory_order_relaxed);
+	const int mode   = forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().vmem_late_closes);
+#else
 	static const int mode = [] {
 		const char* value = std::getenv("KYTY_LATE_CLOSES");
 		return value == nullptr ? 1 : std::atoi(value);
 	}();
+#endif
 	return mode;
 }
 
@@ -106,11 +120,18 @@ const bool g_close_unlocked = [] {
 
 // Pages between two ranges that one closing call may pass over though they are right already. A
 // call costs about 1.7 us and each page it covers 0.03 us. KYTY_PROTECT_MAX_GAP_PAGES=0: any number.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+uint64_t MaxProtectGap() {
+	const auto pages = Config::GetGpuBackendConfig().vmem_protect_max_gap_pages;
+	return pages == 0 ? UINT64_MAX : uint64_t {pages} * PAGE_SIZE;
+}
+#else
 const uint64_t g_max_protect_gap = [] {
 	const char* value = std::getenv("KYTY_PROTECT_MAX_GAP_PAGES");
 	const int   pages = value == nullptr ? 64 : std::atoi(value);
 	return pages <= 0 ? UINT64_MAX : static_cast<uint64_t>(pages) * PAGE_SIZE;
 }();
+#endif
 
 // The manager whose pages the calling thread closes late.
 thread_local const PageManager* t_closes_late = nullptr;
@@ -122,6 +143,12 @@ void ValidateRange(uint64_t vaddr, uint64_t size) {
 }
 
 } // namespace
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+void ForceLateCloseMode(int mode) {
+	g_forced_late_close_mode.store(mode, std::memory_order_relaxed);
+}
+#endif
 
 struct PageManager::Impl {
 	struct PageState {
@@ -356,7 +383,11 @@ struct PageManager::Impl {
 			const bool overdue = track && is_read && !late && region.queued && region.late.Get(page_index);
 			if ((watcher_edge && old_perms != new_perms) || overdue) {
 				if (track && range_bytes != 0 &&
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+				    potential_range_bytes - range_bytes - PAGE_SIZE > MaxProtectGap()) {
+#else
 				    potential_range_bytes - range_bytes - PAGE_SIZE > g_max_protect_gap) {
+#endif
 					release_pending();
 				}
 				// Stores must trap as soon as the state says so. They do already on a watched page.
@@ -381,7 +412,9 @@ struct PageManager::Impl {
 	};
 
 	static constexpr uint32_t WakeAfter = 8; // Closes. Fewer are left to FinishCloses.
+#if KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2
 	static constexpr size_t   MaxGap    = 16; // Closed pages between two late ranges.
+#endif
 	static constexpr auto     SpinTime  = std::chrono::microseconds(150);
 
 	// With the region's lock held.
@@ -406,6 +439,9 @@ struct PageManager::Impl {
 	// Closes everything late of the region, giving its locks back in between.
 	void CloseRegion(const LateRegion& entry, bool own_thread) {
 		auto& region = *entry.region;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		const uint64_t max_gap = MaxProtectGap() / PAGE_SIZE;
+#endif
 		for (;;) {
 			SpinGuard protect(region.protect);
 			size_t    first = 0;
@@ -419,7 +455,15 @@ struct PageManager::Impl {
 				}
 				for (;;) {
 					const auto next = region.late.FirstRangeFrom(last);
-					if (next.first == next.second || next.first - last > MaxGap ||
+					if (next.first == next.second) {
+						break;
+					}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+					const bool too_far = next.first - last > max_gap;
+#else
+					const bool too_far = next.first - last > MaxGap;
+#endif
+					if (too_far ||
 					    !std::all_of(region.pages.begin() + static_cast<ptrdiff_t>(last),
 					                 region.pages.begin() + static_cast<ptrdiff_t>(next.first),
 					                 [](const PageState& page) { return page.access_watchers != 0; })) {
@@ -492,7 +536,30 @@ struct PageManager::Impl {
 				continue;
 			}
 			CloseRegion(entry, own_thread);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+			{
+				std::lock_guard lock(late_mutex);
+				active->store(0, std::memory_order_release);
+				uint64_t open = late_queue.empty() ? late_added.load(std::memory_order_relaxed) + 1u
+				                                   : late_queue.front().number;
+				for (const auto& number: late_active) {
+					const auto n = number.load(std::memory_order_relaxed);
+					if (n != 0) {
+						open = std::min(open, n);
+					}
+				}
+				if (open > 0) {
+					const auto done     = open - 1u;
+					auto       finished = late_finished.load(std::memory_order_relaxed);
+					while (finished < done &&
+					       !late_finished.compare_exchange_weak(finished, done, std::memory_order_release,
+					                                            std::memory_order_relaxed)) {
+					}
+				}
+			}
+#else
 			active->store(0, std::memory_order_release);
+#endif
 		}
 	}
 

@@ -1071,7 +1071,9 @@ int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
   }
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  Libs::Graphics::ForceLateCloseMode(2);
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   _putenv_s("KYTY_LATE_CLOSES", "2");
 #else
   setenv("KYTY_LATE_CLOSES", "2", 1);

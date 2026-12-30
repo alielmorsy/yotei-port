@@ -27,7 +27,7 @@ struct GpuV2Config {
 
 	// Execution and scheduling.
 	bool               async_compute         = true;
-	PushDescriptorMode push_descriptor_mode  = PushDescriptorMode::Incremental;
+	PushDescriptorMode push_descriptor_mode  = PushDescriptorMode::Off;
 	bool               force_descriptor_pool = false; // Even where push descriptors work.
 	uint32_t           image_heap_slots      = 1024;  // Of the image heap in set 1, 64..65536.
 
@@ -44,7 +44,7 @@ struct GpuV2Config {
 	bool     vmem_fast_writes           = true; // Copies and fills of the guest's libraries cause no faults.
 
 	// Correlated CPU/GPU profiling.
-	bool     gpu_profile_groups = true;
+	bool     gpu_profile_groups = false;
 	bool     gpu_debug_labels   = false;
 	uint32_t cpu_sample_stride  = 64; // Samples 1 in N draws and dispatches; 0 is off.
 	bool     enable_validation  = false;

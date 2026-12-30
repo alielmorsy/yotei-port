@@ -24,6 +24,11 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 
+#include "common/config.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cinttypes>
@@ -68,6 +73,15 @@ static bool MakesBlocksAhead() {
 
 constexpr uint32_t NvidiaId = 0x10de;
 
+// The size of a shared block of video memory.
+static uint64_t DeviceBlockSize() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return uint64_t {std::clamp(Config::GetGpuBackendConfig().device_block_mb, 4u, 64u)} << 20u;
+#else
+	return GraphicContext::MemoryBlockSize;
+#endif
+}
+
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(instance == nullptr || physical_device == nullptr || device == nullptr ||
@@ -77,7 +91,11 @@ bool GraphicContext::CreateAllocator() {
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
 	// Windows makes one or two more of its slow steps for it with every allocation.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (memory_priority_enabled && Config::GetGpuBackendConfig().enable_memory_priority) {
+#else
 	if (memory_priority_enabled && !DisabledByEnvironment("KYTY_MEMORY_PRIORITY")) {
+#endif
 		g_device_local_types = 0;
 		for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
 			g_device_local_types |= static_cast<uint32_t>(IsDeviceLocal(type)) << type;
@@ -268,6 +286,12 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 	usage -= MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
 	// Holes in shared blocks: collecting makes more of them, but seldom gives a block back.
 	uint64_t   unused = m_freeing_device_bytes;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Over budget, the holes in the blocks count as used, so that collecting goes on.
+	if (Config::GetGpuBackendConfig().strict_budget_gc && budgets[device].usage > budgets[device].budget) {
+		return usage - std::min(usage, unused);
+	}
+#endif
 	const auto add    = [&](VmaPool pool) {
 		VmaStatistics statistics {};
 		vmaGetPoolStatistics(allocator, pool, &statistics);
@@ -431,7 +455,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	static const bool targets_in_blocks = !DisabledByEnvironment("KYTY_TARGET_BLOCKS");
 	const bool        prefers_own = own.prefersDedicatedAllocation &&
 	                         !(targets_in_blocks && target_blocks && physical_device_properties.vendorID == NvidiaId);
-	const bool in_block = !texture && size <= MemoryBlockSize / 2 && !prefers_own &&
+	const bool in_block = !texture && size <= DeviceBlockSize() / 2 && !prefers_own &&
 	                      !own.requiresDedicatedAllocation;
 	if (!texture && !in_block && alloc_info.flags != 0) {
 		WaitForRoom(size);
@@ -525,7 +549,7 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 	VmaAllocationCreateInfo info {};
 	info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	uint32_t type      = 0;
-	if (!enabled || requirements.size > MemoryBlockSize / 2 ||
+	if (!enabled || requirements.size > DeviceBlockSize() / 2 ||
 	    vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &info, &type) != VK_SUCCESS) {
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
@@ -539,10 +563,10 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 			}
 		}
 	}
-	WaitForRoom(MemoryBlockSize); // Without the lock, as the thread that frees takes it too.
+	WaitForRoom(DeviceBlockSize()); // Without the lock, as the thread that frees takes it too.
 	VmaPoolCreateInfo pool_info {};
 	pool_info.memoryTypeIndex = type;
-	pool_info.blockSize       = MemoryBlockSize;
+	pool_info.blockSize       = DeviceBlockSize();
 	pool_info.minBlockCount   = 1;
 	pool_info.maxBlockCount   = 1;
 	info.pool                 = nullptr;
@@ -558,7 +582,7 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuffer& buffer,
                                          VmaAllocation& allocation, VmaAllocationInfo& allocated) {
 	vk::Buffer native = nullptr;
-	if (info.size > MemoryBlockSize / 2 ||
+	if (info.size > DeviceBlockSize() / 2 ||
 	    device.createBuffer(&info, nullptr, &native) != vk::Result::eSuccess) {
 		return false;
 	}
@@ -577,12 +601,25 @@ bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuf
 void GraphicContext::TrimBlocks() {
 	// One at a time: many of those made ahead can be empty when the card gets full, and it stands still while
 	// Windows takes them back.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool strict = Config::GetGpuBackendConfig().strict_budget_gc;
+	const auto now    = std::chrono::steady_clock::now();
+	// The shortest pause first: asking whether the card is full costs more than the clock.
+	if (now - m_last_trim < std::chrono::milliseconds(strict ? 50 : 250)) {
+		return;
+	}
+	const bool full = IsCardFull();
+	if (!full && now - m_last_trim < std::chrono::milliseconds(250)) {
+		return;
+	}
+#else
 	constexpr auto Pause = std::chrono::milliseconds(250);
 	const auto     now   = std::chrono::steady_clock::now();
 	if (now - m_last_trim < Pause) {
 		return;
 	}
 	const bool   full      = IsCardFull();
+#endif
 	const size_t max_empty = full ? 1 : 3;
 	size_t       empty     = 0;
 	VmaPool      unused    = nullptr;
@@ -1060,6 +1097,7 @@ void GraphicContext::ReserveBlocks(LastBlocks last) {
 	}
 	std::scoped_lock lock(m_blocks_mutex);
 	info.memoryTypeIndex = last.other_type;
+	info.blockSize       = DeviceBlockSize();
 	info.minBlockCount   = 1;
 	info.maxBlockCount   = 1;
 	while (m_blocks.size() < last.others) {

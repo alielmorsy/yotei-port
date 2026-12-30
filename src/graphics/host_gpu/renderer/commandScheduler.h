@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 
 #include "common/common.h"
+#include "common/config.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
 #include "graphics/host_gpu/renderer/chunkBuffers.h"
@@ -31,6 +32,13 @@
 namespace Libs::Graphics {
 
 class CardBurn;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+} // namespace Libs::Graphics
+namespace Kyty::GpuV2 {
+class GpuV2Adapter;
+}
+namespace Libs::Graphics {
+#endif
 
 // Times submissions on the GPU and, with KYTY_GPU_PROFILE=1, each draw and dispatch by shader and
 // the work between them. A span runs from the end of everything before it to its own end, so the
@@ -289,6 +297,10 @@ public:
 	// what is recorded next waits for them: only uploads and the preparation of such a dispatch, in a
 	// HoistScope, are recorded ahead of them.
 	CommandBuffer&                 Current();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// The adapter, on the renderer's own scheduler only, or null.
+	[[nodiscard]] Kyty::GpuV2::GpuV2Adapter* V2() const noexcept;
+#endif
 	// The same without that order, for looking at the buffer or handing it on.
 	[[nodiscard]] CommandBuffer&   Buffer();
 

@@ -350,7 +350,9 @@ bool RedZoneProtectionEnabled() {
 #endif
 
 const Kyty::GpuV2::GpuV2Config& GetGpuBackendConfig() {
-	return g_config->gpu_backend;
+	// Tests of single modules run without a config.
+	static const Kyty::GpuV2::GpuV2Config k_default {};
+	return g_config != nullptr ? g_config->gpu_backend : k_default;
 }
 
 const Keymap& GetKeymap() {
