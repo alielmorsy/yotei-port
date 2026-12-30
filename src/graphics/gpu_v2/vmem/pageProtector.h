@@ -43,7 +43,7 @@ namespace Kyty::GpuV2
         struct Options
         {
             bool late_closes = true;
-            uint32_t max_gap_pages = 64; // Pages that are right already, between two that one call changes.
+            uint32_t max_gap_pages = 64; // Pages that are right already, between two that one call changes; 0: any.
         };
 
         explicit PageProtector(Options options);

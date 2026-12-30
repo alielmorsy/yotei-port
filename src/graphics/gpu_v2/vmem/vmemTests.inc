@@ -130,7 +130,8 @@ TEST(GpuV2PageProtector, OneLateCallCoversUpTo64ClosedPages) {
 	EXPECT_EQ(CallsOverGap(1, 64), 1u);
 	EXPECT_EQ(CallsOverGap(64, 64), 1u);
 	EXPECT_EQ(CallsOverGap(65, 64), 2u);
-	EXPECT_EQ(CallsOverGap(1, 0), 2u);
+	EXPECT_EQ(CallsOverGap(1, 0), 1u); // 0 is no limit.
+	EXPECT_EQ(CallsOverGap(200, 0), 1u);
 	EXPECT_EQ(CallsOverGap(200, 1024), 1u);
 }
 

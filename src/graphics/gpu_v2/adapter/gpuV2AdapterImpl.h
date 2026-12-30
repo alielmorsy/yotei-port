@@ -35,6 +35,8 @@ struct GpuV2Adapter::Impl {
 	std::atomic<uint64_t> unmaps     = 0;
 	std::atomic<uint64_t> cpu_writes = 0;
 	std::atomic<uint64_t> gpu_writes = 0;
+	// Until the first GPU write there is nothing to track, and the guest's threads take no lock.
+	std::atomic<bool> has_gpu_writes = false;
 
 	// What gpuV2Adapter.cpp, which sees the emulator's device, hands over.
 	bool Initialize(const ExternalVkDevice& ext, const GpuV2Config& config, std::string* err);

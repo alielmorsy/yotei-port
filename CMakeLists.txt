@@ -460,7 +460,8 @@ list(APPEND kyty_emulator_src
 )
 # The half of the V2 adapter that sees the emulator; the other half is in kyty_gpu_v2.
 if(KYTY_GPU_BACKEND STREQUAL "V2")
-	list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/gpu_v2/adapter/gpuV2Adapter.cpp")
+	list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/gpu_v2/adapter/gpuV2Adapter.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/gpu_v2/adapter/gpuV2Allocator.cpp")
 endif()
 list(REMOVE_DUPLICATES kyty_emulator_src)
 

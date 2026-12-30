@@ -141,7 +141,7 @@ std::pair<uint32_t, uint32_t> PageProtector::NextRun(const Region& region, uint3
 	}
 	const uint32_t begin = first;
 	uint32_t       end   = first;
-	for (uint32_t page = begin; page < last && page - end <= m_options.max_gap_pages; ++page) {
+	for (uint32_t page = begin; page < last && (m_options.max_gap_pages == 0 || page - end <= m_options.max_gap_pages); ++page) {
 		if (region.Wanted(page) != region.Wanted(begin)) {
 			break;
 		}

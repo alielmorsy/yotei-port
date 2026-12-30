@@ -73,6 +73,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.deviceBlockMb", Kind::Number, "--gpu-device-block-mb"},
     {"gpuBackend.strictBudgetGc", Kind::Flag, "--gpu-strict-budget-gc"},
     {"gpuBackend.allowFullKeptCut", Kind::Flag, "--gpu-allow-full-kept-cut"},
+    {"gpuBackend.keepRenderTargets", Kind::Flag, "--gpu-keep-render-targets"},
     {"gpuBackend.vramBudgetMb", Kind::Number, "--gpu-vram-budget-mb"},
     {"gpuBackend.memoryPriority", Kind::Flag, "--gpu-memory-priority"},
     {"gpuBackend.uploadRingMb", Kind::Number, "--gpu-upload-ring-mb"},

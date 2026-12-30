@@ -40,6 +40,7 @@ bool GpuV2Adapter::Impl::Initialize(const ExternalVkDevice& ext, const GpuV2Conf
 	}
 	cpu.Initialize(cfg);
 	readback.Configure(cfg);
+	has_gpu_writes = false;
 	ready = true;
 	return true;
 }
@@ -254,7 +255,7 @@ bool GpuV2Adapter::FilterPushWrites(VkCommandBuffer cmd, bool is_compute, VkPipe
 }
 
 void GpuV2Adapter::OnMapMemory(uint64_t vaddr, uint64_t size) {
-	if (IsReady()) {
+	if (IsReady() && m_impl->has_gpu_writes.load(std::memory_order_acquire)) {
 		// Whatever was known there is of an older mapping.
 		m_impl->coherence.HandleUnmap({vaddr, size});
 		m_impl->readback.HandleUnmap({vaddr, size});
@@ -263,7 +264,7 @@ void GpuV2Adapter::OnMapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void GpuV2Adapter::OnUnmapMemory(uint64_t vaddr, uint64_t size) {
-	if (IsReady()) {
+	if (IsReady() && m_impl->has_gpu_writes.load(std::memory_order_acquire)) {
 		m_impl->coherence.HandleUnmap({vaddr, size});
 		m_impl->readback.HandleUnmap({vaddr, size});
 		m_impl->unmaps++;
@@ -271,7 +272,7 @@ void GpuV2Adapter::OnUnmapMemory(uint64_t vaddr, uint64_t size) {
 }
 
 void GpuV2Adapter::OnCpuWrite(uint64_t vaddr, uint64_t size) {
-	if (IsReady()) {
+	if (IsReady() && m_impl->has_gpu_writes.load(std::memory_order_acquire)) {
 		m_impl->coherence.HandleCpuWrite({vaddr, size}, MappingGen);
 		m_impl->readback.NotifyCpuStoreRange({vaddr, size}, MappingGen);
 		m_impl->cpu_writes++;
@@ -282,6 +283,9 @@ void GpuV2Adapter::OnGpuWrite(uint64_t vaddr, uint64_t size, QueueKind queue, ui
 	if (!IsReady()) {
 		return;
 	}
+	if (!m_impl->has_gpu_writes.load(std::memory_order_relaxed)) {
+		m_impl->has_gpu_writes.store(true, std::memory_order_release);
+	}
 	if (const auto seq = m_impl->coherence.RegisterPreparedWrite({vaddr, size}, MappingGen, 1); seq != 0) {
 		m_impl->coherence.CommitWrite(seq);
 		m_impl->coherence.MarkSubmitted(seq, queue, tick);
@@ -290,7 +294,7 @@ void GpuV2Adapter::OnGpuWrite(uint64_t vaddr, uint64_t size, QueueKind queue, ui
 }
 
 void GpuV2Adapter::OnGpuComplete(QueueKind queue, uint64_t completed_tick) {
-	if (IsReady()) {
+	if (IsReady() && m_impl->has_gpu_writes.load(std::memory_order_acquire)) {
 		m_impl->coherence.AdvanceCompleted(queue, completed_tick);
 	}
 }

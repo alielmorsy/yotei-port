@@ -117,7 +117,7 @@ TEST_F(ConfigFile, FullExample) {
     "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
   },
   "gpuBackend": {
-    "deviceBlockMb": 32, "strictBudgetGc": false, "allowFullKeptCut": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
+    "deviceBlockMb": 32, "strictBudgetGc": false, "allowFullKeptCut": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
     "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "scalarPublishRing": false, "scalarRingSlots": 128,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "uploadRingMb": 64, "forceDescriptorPool": true, "imageHeapSlots": 2048,
@@ -160,6 +160,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(gpu.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Verify);
 	EXPECT_FALSE(gpu.strict_budget_gc);
 	EXPECT_FALSE(gpu.allow_full_kept_cut);
+	EXPECT_FALSE(gpu.keep_render_targets);
 	EXPECT_FALSE(gpu.async_compute);
 	EXPECT_FALSE(gpu.lazy_linear_readback);
 	EXPECT_FALSE(gpu.scalar_publish_ring);

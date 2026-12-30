@@ -320,31 +320,31 @@ TEST_F(GpuV2SlabAllocator, BuffersAndImagesShareSlabs) {
 TEST_F(GpuV2SlabAllocator, LargeBlocksAreUsedAgain) {
 	VkBuffer       buffer = VK_NULL_HANDLE;
 	SlabAllocation alloc;
-	ASSERT_TRUE(slabs.CreateBuffer(12 * MIB, COPY, false, buffer, alloc));
+	ASSERT_TRUE(slabs.CreateBuffer(48 * MIB, COPY, false, buffer, alloc));
 	const auto memory = alloc.memory;
 	slabs.DestroyBuffer(buffer, alloc);
 	slabs.EndWarmup();
 	for (uint32_t i = 0; i < 1000; i++) {
 		// Up to an eighth smaller is close enough.
-		ASSERT_TRUE(slabs.CreateBuffer((12 * 1024 - i % 1300) * uint64_t {KIB}, COPY, false, buffer, alloc));
+		ASSERT_TRUE(slabs.CreateBuffer((48 * 1024 - i % 1300) * uint64_t {KIB}, COPY, false, buffer, alloc));
 		ASSERT_EQ(alloc.memory, memory);
 		slabs.DestroyBuffer(buffer, alloc);
 		slabs.RunBudgetGc(OVER); // Not even now, as it was in use just before.
 	}
 	VkImage image = VK_NULL_HANDLE;
-	ASSERT_TRUE(slabs.CreateImage2D(1920, 1500, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, image, alloc));
+	ASSERT_TRUE(slabs.CreateImage2D(4096, 3072, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_SAMPLED_BIT, image, alloc));
 	const bool shared = alloc.memory == memory; // Not where images of this size need their own memory.
 	slabs.DestroyImage(image, alloc);
 	auto stats = slabs.GetStats();
 	EXPECT_EQ(stats.runtime_vk_allocs, shared ? 0u : 1u);
 	EXPECT_EQ(stats.recycled_large_hits, shared ? 1001u : 1000u);
-	EXPECT_GE(stats.recycled_large_bytes, 1000 * 12ull * MIB);
-	EXPECT_EQ(stats.slab_bytes, 12u * MIB);
-	EXPECT_EQ(stats.slack_bytes, 12u * MIB);
+	EXPECT_GE(stats.recycled_large_bytes, 1000 * 46ull * MIB);
+	EXPECT_EQ(stats.slab_bytes, 48u * MIB);
+	EXPECT_EQ(stats.slack_bytes, 48u * MIB);
 	EXPECT_EQ(stats.kept_slabs, 1u);
 
 	SlabAllocation smaller;
-	ASSERT_TRUE(slabs.AllocateDevice(10 * MIB, 1, smaller)); // Too much would be wasted.
+	ASSERT_TRUE(slabs.AllocateDevice(40 * MIB, 1, smaller)); // Too much would be wasted.
 	EXPECT_NE(smaller.memory, memory);
 	slabs.FreeDevice(smaller);
 }
@@ -352,7 +352,7 @@ TEST_F(GpuV2SlabAllocator, LargeBlocksAreUsedAgain) {
 TEST_F(GpuV2SlabAllocator, UnusedLargeBlocksGoOneAtATime) {
 	std::vector<SlabAllocation> allocs(4);
 	for (auto& alloc: allocs) {
-		ASSERT_TRUE(slabs.AllocateDevice(12 * MIB, 1, alloc));
+		ASSERT_TRUE(slabs.AllocateDevice(48 * MIB, 1, alloc));
 	}
 	for (const auto& alloc: allocs) {
 		slabs.FreeDevice(alloc);
@@ -366,7 +366,7 @@ TEST_F(GpuV2SlabAllocator, UnusedLargeBlocksGoOneAtATime) {
 		slabs.RunBudgetGc(OVER); // Too soon for another.
 		const auto stats = slabs.GetStats();
 		EXPECT_EQ(stats.kept_slabs, left);
-		EXPECT_EQ(stats.slab_bytes, left * 12 * MIB);
+		EXPECT_EQ(stats.slab_bytes, left * 48 * MIB);
 		EXPECT_EQ(stats.trimmed_slabs, 4 - left);
 		std::this_thread::sleep_for(std::chrono::milliseconds(60));
 	}
@@ -381,9 +381,78 @@ TEST_F(GpuV2SlabAllocator, UnusedLargeBlocksGoOneAtATime) {
 	EXPECT_EQ(slabs.GetStats().slab_bytes, 240u * MIB);
 }
 
+TEST_F(GpuV2SlabAllocator, SmallHostAllocationsShareLargeSlabs) {
+	std::vector<SlabAllocation> allocs(12000);
+	for (size_t i = 0; i < allocs.size(); i++) {
+		const auto mem_class = i % 2 == 0 ? SlabMemoryClass::HostUpload : SlabMemoryClass::HostTexture;
+		ASSERT_TRUE(slabs.AllocateRequirements({.size = 64 * KIB, .alignment = 256, .memoryTypeBits = ~0u}, mem_class,
+		                                       SlabContent::Linear, nullptr, allocs[i]));
+		EXPECT_FALSE(allocs[i].dedicated);
+	}
+	const auto stats = slabs.GetStats();
+	EXPECT_LT(stats.runtime_vk_allocs + stats.warmup_vk_allocs, 32u);
+	EXPECT_EQ(slabs.BlockCount(), stats.runtime_vk_allocs + stats.warmup_vk_allocs);
+	for (const auto& alloc: allocs) {
+		slabs.FreeDevice(alloc);
+	}
+}
+
+TEST_F(GpuV2SlabAllocator, SlabsBySize) {
+	std::array<SlabHeapStats, VK_MAX_MEMORY_HEAPS> heaps;
+	const uint32_t heap = vk.MemoryProperties().memoryTypes[vk.DeviceLocalMemType()].heapIndex;
+	SlabAllocation small;
+	ASSERT_TRUE(slabs.AllocateDevice(1 * MIB, 1, small));
+	slabs.QueryHeapStats(heaps);
+	EXPECT_EQ(heaps[heap].block_bytes, slabs.SlabSize());
+	// Targets of 14 to 28 MiB share large slabs.
+	SlabAllocation first;
+	SlabAllocation second;
+	ASSERT_TRUE(slabs.AllocateDevice(28 * MIB, 1, first));
+	ASSERT_TRUE(slabs.AllocateDevice(14 * MIB, 1, second));
+	EXPECT_EQ(first.memory, second.memory);
+	EXPECT_NE(first.memory, small.memory);
+	EXPECT_FALSE(first.dedicated);
+	SlabAllocation large;
+	ASSERT_TRUE(slabs.AllocateDevice(40 * MIB, 1, large));
+	EXPECT_TRUE(large.dedicated);
+	slabs.QueryHeapStats(heaps);
+	EXPECT_EQ(heaps[heap].block_count, 3u);
+	EXPECT_EQ(heaps[heap].alloc_count, 4u);
+	EXPECT_EQ(heaps[heap].active_bytes, 83 * MIB);
+	EXPECT_EQ(heaps[heap].block_bytes, slabs.SlabSize() + 104 * MIB);
+	slabs.FreeDevice(large);
+	ASSERT_TRUE(slabs.AllocateDevice(40 * MIB, 1, large)); // Used again.
+	EXPECT_EQ(slabs.GetStats().recycled_large_hits, 1u);
+	for (const auto& alloc: {small, first, second, large}) {
+		slabs.FreeDevice(alloc);
+	}
+	slabs.QueryHeapStats(heaps);
+	EXPECT_EQ(heaps[heap].alloc_count, 0u);
+	EXPECT_EQ(heaps[heap].active_bytes, 0u);
+}
+
+TEST_F(GpuV2SlabAllocator, HostMemoryByUse) {
+	const VkMemoryRequirements requirements {.size = 1000, .alignment = 16, .memoryTypeBits = ~0u};
+	for (const auto mem_class: {SlabMemoryClass::HostUpload, SlabMemoryClass::HostDownload}) {
+		SlabAllocation alloc;
+		ASSERT_TRUE(slabs.AllocateRequirements(requirements, mem_class, SlabContent::Linear, nullptr, alloc));
+		const auto flags = slabs.MemoryTypeProperties(alloc.memory_type);
+		ASSERT_NE(alloc.mapped, nullptr);
+		if (mem_class == SlabMemoryClass::HostUpload) {
+			EXPECT_NE(flags & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0u);
+		} else {
+			EXPECT_EQ(alloc.memory_type, vk.HostCachedMemType());
+		}
+		std::memset(alloc.mapped, 1, 1000);
+		slabs.FlushHostRange(alloc, 0, VK_WHOLE_SIZE);
+		slabs.InvalidateHostRange(alloc, 0, VK_WHOLE_SIZE);
+		slabs.FreeDevice(alloc);
+	}
+}
+
 TEST_F(GpuV2SlabAllocator, OldCopiesFreeNothing) {
 	slabs.FreeDevice({});
-	for (const VkDeviceSize size: {VkDeviceSize {4096}, VkDeviceSize {12 * MIB}}) {
+	for (const VkDeviceSize size: {VkDeviceSize {4096}, VkDeviceSize {48 * MIB}}) {
 		SlabAllocation old;
 		SlabAllocation now;
 		ASSERT_TRUE(slabs.AllocateDevice(size, 1, old));
@@ -454,7 +523,7 @@ TEST_F(GpuV2SlabAllocatorUnchecked, NoMemoryLeftGivesBackWhatIsKept) {
 	SlabAllocation used;
 	SlabAllocation kept;
 	ASSERT_TRUE(slabs.AllocateDevice(4096, 1, used));
-	ASSERT_TRUE(slabs.AllocateDevice(12 * MIB, 1, kept));
+	ASSERT_TRUE(slabs.AllocateDevice(48 * MIB, 1, kept));
 	slabs.FreeDevice(kept);
 	EXPECT_EQ(slabs.GetStats().kept_slabs, 1u);
 	SlabAllocation alloc;

@@ -87,6 +87,8 @@ struct ExternalVkDevice {
 	VkPhysicalDevice physical_device     = VK_NULL_HANDLE;
 	VkDevice         device              = VK_NULL_HANDLE;
 	VkQueue          graphics_queue      = VK_NULL_HANDLE;
+	// Only for memory and resources: no queue is needed, and none may be used.
+	bool             memory_only         = false;
 	uint32_t         graphics_family     = 0;
 	VkQueue          compute_queue       = VK_NULL_HANDLE; // Used with has_dedicated_compute.
 	uint32_t         compute_family      = 0;

@@ -352,6 +352,8 @@ private:
 	               std::source_location from = std::source_location::current());
 	// Whether only the card holds contents of the image or of one of its stencil planes.
 	[[nodiscard]] bool        HoldsCardContents(const Image& image) const;
+	// What the collector leaves on a card with room, with g_keep_targets.
+	[[nodiscard]] bool IsKeptTarget(const Image& image) const;
 	void                      TouchImage(Image& image);
 	// Textures of the guest's memory that no frame used for a while stay in a list of their own until
 	// they take too much together.

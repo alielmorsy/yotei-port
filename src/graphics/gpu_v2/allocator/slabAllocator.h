@@ -6,6 +6,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -21,6 +22,8 @@ struct SlabAllocation {
 	void*          mapped       = nullptr; // Of this allocation, not of the slab.
 	uint32_t       node         = UINT32_MAX;
 	uint64_t       serial       = 0; // Never given out twice, so an old copy cannot free what came after it.
+	uint32_t       memory_type  = 0;
+	bool           dedicated    = false; // A block of its own.
 
 	bool Valid() const { return memory != VK_NULL_HANDLE; }
 };
@@ -35,9 +38,35 @@ struct SlabStats {
 	uint64_t kept_slabs        = 0; // Empty ones that wait for their next use, and kept large blocks.
 	uint64_t trimmed_slabs     = 0; // Given back to the driver since the start.
 	uint64_t host_bytes        = 0;
+	uint64_t host_active_bytes = 0; // In use of those.
 	// Since the start: large blocks that came from the kept ones instead of the driver.
 	uint64_t recycled_large_hits  = 0;
 	uint64_t recycled_large_bytes = 0;
+};
+
+// Where memory should be. Each falls back to what the resource allows.
+enum class SlabMemoryClass : uint8_t {
+	DeviceLocal,
+	Stream,       // Written by the host, read by the card: device-local and mapped where there is such memory.
+	HostUpload,   // Mapped and coherent.
+	HostDownload, // Mapped and cached, for reading back.
+	HostTexture,  // Images in system memory. Mapped only if the type happens to be mappable.
+};
+
+// Of one memory heap. Blocks are the VkDeviceMemory objects.
+struct SlabHeapStats {
+	uint32_t block_count  = 0;
+	uint32_t alloc_count  = 0; // Allocations in them.
+	uint64_t active_bytes = 0;
+	uint64_t block_bytes  = 0;
+};
+
+// The host's own ways to the driver, and what it wants to hear about. All may be empty.
+struct SlabHooks {
+	PFN_vkAllocateMemory allocate = nullptr;
+	PFN_vkFreeMemory     free     = nullptr;
+	// Each VkDeviceMemory object, when it is made and when it goes. Called without the lock.
+	std::function<void(uint32_t type, VkDeviceSize size, bool freed, VkDeviceMemory memory)> on_memory;
 };
 
 // Buffers are linear, images optimal. Vulkan wants different ones bufferImageGranularity apart.
@@ -94,8 +123,10 @@ private:
 };
 
 // Suballocates buffers and images from slabs that stay when they get empty, as the driver takes long to give
-// and take memory. What is larger than half a slab gets a block of its own. Up to 256 MiB of those stay too, for
-// the next of about the same size, but not host memory or memory that Vulkan ties to one image. Thread-safe.
+// and take memory. Device memory up to half a slab goes into slabs of the configured size, up to 32 MiB into
+// slabs of 64 MiB, as all host memory up to there does. What is larger gets a block of its own. Up to 256 MiB of
+// those stay too, for the next of about the same size, but not host memory or memory that Vulkan ties to one
+// image. Thread-safe.
 // Frees do not wait: the GPU must be done with the resource.
 class SlabAllocator {
 public:
@@ -104,7 +135,9 @@ public:
 	SlabAllocator(const SlabAllocator&)            = delete;
 	SlabAllocator& operator=(const SlabAllocator&) = delete;
 
-	bool Initialize(VkDeviceContext& vk, const GpuV2Config& cfg, std::string* err);
+	// With `device_address` all memory can back buffers with shader device addresses.
+	bool Initialize(VkDeviceContext& vk, const GpuV2Config& cfg, std::string* err, bool device_address = false,
+	                SlabHooks hooks = {});
 	// Before the device's. Buffers and images must be destroyed already.
 	void Shutdown();
 
@@ -113,6 +146,22 @@ public:
 	void EndWarmup();
 
 	bool AllocateDevice(VkDeviceSize size, VkDeviceSize alignment, SlabAllocation& out);
+	// `min_slab` above the usual slab size picks the large slabs. `dedicated` ties the memory to its resource.
+	bool AllocateRequirements(const VkMemoryRequirements& requirements, SlabMemoryClass mem_class,
+	                          SlabContent content, const VkMemoryDedicatedAllocateInfo* dedicated,
+	                          SlabAllocation& out, VkDeviceSize min_slab = 0);
+	// The type that AllocateRequirements takes first, or UINT32_MAX.
+	uint32_t              FindMemoryType(uint32_t bits, SlabMemoryClass mem_class) const;
+	VkMemoryPropertyFlags MemoryTypeProperties(uint32_t type) const;
+	void                  QueryHeapStats(std::array<SlabHeapStats, VK_MAX_MEMORY_HEAPS>& heaps) const;
+	// Live VkDeviceMemory objects.
+	uint32_t              BlockCount() const;
+	// Makes slabs ahead: of `slab_bytes` of a type of memory. False if the driver has no more.
+	bool                  Warmup(uint32_t type, uint32_t count, VkDeviceSize slab_bytes);
+	// Gives back at most one unused block or slab, not more often than every 250 ms, or 50 ms over the budget with
+	// strict_budget_gc. Three empty slabs of each type of memory may stay, over the budget one; warmed ones stay
+	// until then.
+	void                  TrimOne(bool over_budget);
 	// Frees memory of any kind. What is not allocated, or no longer, is ignored.
 	void FreeDevice(const SlabAllocation& alloc);
 
@@ -143,7 +192,9 @@ private:
 		VkDeviceMemory memory = VK_NULL_HANDLE; // Null: the place is free.
 		VkDeviceSize   size   = 0;
 		uint32_t       type   = 0;
-		bool           host   = false;
+		bool           host   = false; // Not device-local.
+		bool           warm   = false; // Made ahead.
+		uint32_t       count  = 0;     // Allocations in the heap.
 		bool           large  = false; // A block for one allocation. The heap is not used.
 		bool           owned  = false; // Tied to one image, so useless for others.
 		uint8_t*       mapped = nullptr;
@@ -156,24 +207,25 @@ private:
 		VkDeviceSize UsedBytes() const { return large ? used : heap.UsedBytes(); }
 	};
 
-	bool     Allocate(const VkMemoryRequirements& requirements, bool host, SlabContent content,
-	                  const VkMemoryDedicatedAllocateInfo* owner, SlabAllocation& out);
-	bool     TakeFromSlabs(uint32_t type, bool host, uint32_t size, uint32_t alignment, SlabContent content,
-	                       SlabAllocation& out);
+	bool     Allocate(const VkMemoryRequirements& requirements, uint32_t type, SlabContent content,
+	                  const VkMemoryDedicatedAllocateInfo* owner, SlabAllocation& out, VkDeviceSize min_slab = 0);
+	bool     TakeFromSlabs(uint32_t type, VkDeviceSize slab_size, uint32_t size, uint32_t alignment,
+	                       SlabContent content, SlabAllocation& out);
 	bool     TakeKept(uint32_t type, VkDeviceSize size, SlabAllocation& out);
 	void     TakeLarge(uint32_t index, VkDeviceSize size, SlabAllocation& out);
-	bool     MakeMemory(VkDeviceSize size, uint32_t type, bool host, const VkMemoryDedicatedAllocateInfo* owner,
-	                    Slab& out);
+	bool     MakeMemory(VkDeviceSize size, uint32_t type, const VkMemoryDedicatedAllocateInfo* owner, Slab& out);
 	bool     GiveBackUnused();
 	uint32_t AddSlab(Slab&& slab);
-	void     FreeMemory(VkDeviceMemory memory) const;
-	uint32_t PickType(uint32_t bits, bool host) const;
+	void     FreeMemory(VkDeviceMemory memory, uint32_t type, VkDeviceSize size) const;
+	bool     IsHostType(uint32_t type) const;
 	bool     HostRange(const SlabAllocation& alloc, VkDeviceSize offset, VkDeviceSize size,
 	                   VkMappedMemoryRange& range) const;
 
 	static void Fill(const Slab& slab, uint32_t index, VkDeviceSize offset, uint64_t serial, SlabAllocation& out);
 
 	VkDeviceContext* m_vk                  = nullptr;
+	SlabHooks        m_hooks;
+	bool             m_device_address      = false;
 	VkDeviceSize     m_slab_size           = 16ull << 20u;
 	VkDeviceSize     m_granularity         = 1;
 	uint64_t         m_budget_override     = 0;

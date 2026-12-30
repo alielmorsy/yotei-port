@@ -145,6 +145,7 @@ private:
 
 	VkDeviceContext* m_vk     = nullptr;
 	bool             m_labels = false;
+	bool             m_timed  = false; // Set before other threads call: without it nothing takes m_mutex.
 	double           m_ms     = 0.0; // Of one tick.
 	uint64_t         m_mask   = 0;   // Valid bits of the timestamps of both queues.
 

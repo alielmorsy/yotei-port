@@ -59,7 +59,7 @@ bool VkDeviceContext::InitializeFromExternal(const ExternalVkDevice& ext, const 
 		return Fail(err, "the Vulkan device is already initialized");
 	}
 	if (ext.instance == VK_NULL_HANDLE || ext.physical_device == VK_NULL_HANDLE || ext.device == VK_NULL_HANDLE ||
-	    ext.graphics_queue == VK_NULL_HANDLE) {
+	    (ext.graphics_queue == VK_NULL_HANDLE && !ext.memory_only)) {
 		return Fail(err, "the external device lacks an instance, a device or a graphics queue");
 	}
 	// Before anything can fail: Shutdown must leave the host's objects alone.

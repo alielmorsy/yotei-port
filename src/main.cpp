@@ -62,6 +62,7 @@ static void PrintUsage() {
 	::printf("  --gpu-device-block-mb <4-64>         Size of a video memory block. Default: 16.\n");
 	::printf("  --no-gpu-strict-budget-gc            Do not free memory strictly by the budget.\n");
 	::printf("  --no-gpu-allow-full-kept-cut         Always keep some empty memory blocks.\n");
+	::printf("  --no-gpu-keep-render-targets         Free idle images the card drew into like others.\n");
 	::printf("  --gpu-vram-budget-mb <num>           Video memory to use; 0 asks the card. Default: 0.\n");
 	::printf("  --no-gpu-memory-priority             Do not tell the driver which memory matters most.\n");
 	::printf("  --gpu-upload-ring-mb <4-256>         Size of the ring for uploads. Default: 32.\n");
@@ -69,7 +70,7 @@ static void PrintUsage() {
 	         "                                       of two. Default: 16.\n");
 	::printf("  --gpu-pipe-spin-us <0-10000>         Time its thread stays awake idle. Default: 100.\n");
 	::printf("  --no-gpu-async-compute               Do not use the separate compute queue.\n");
-	::printf("  --gpu-push-descriptor-mode <value>   Off, Incremental, or Verify. Default: Incremental.\n");
+	::printf("  --gpu-push-descriptor-mode <value>   Off, Incremental, or Verify. Default: Off.\n");
 	::printf("  --gpu-force-descriptor-pool          Do not use push descriptors.\n");
 	::printf("  --gpu-image-heap-slots <64-65536>    Images the shaders can pick from. Default: 1024.\n");
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
@@ -309,6 +310,7 @@ static constexpr Flag FLAGS[] = {
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
     {"--gpu-strict-budget-gc", nullptr, true, &GpuV2Config::strict_budget_gc},
     {"--gpu-allow-full-kept-cut", nullptr, true, &GpuV2Config::allow_full_kept_cut},
+    {"--gpu-keep-render-targets", nullptr, true, &GpuV2Config::keep_render_targets},
     {"--gpu-memory-priority", nullptr, true, &GpuV2Config::enable_memory_priority},
     {"--gpu-force-descriptor-pool", nullptr, true, &GpuV2Config::force_descriptor_pool},
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},

@@ -79,7 +79,8 @@ bool GpuTimelineProfiler::Initialize(VkDeviceContext& vk, const GpuV2Config& cfg
 			return false;
 		}
 	}
-	m_mask = UINT64_MAX >> (64 - bits);
+	m_mask  = UINT64_MAX >> (64 - bits);
+	m_timed = true;
 	return true;
 }
 
@@ -94,6 +95,7 @@ void GpuTimelineProfiler::Shutdown() {
 	}
 	m_vk     = nullptr;
 	m_labels = false;
+	m_timed  = false;
 	m_host_completed = {};
 	m_frames.clear();
 	m_passes.clear();
@@ -131,6 +133,9 @@ void GpuTimelineProfiler::Release(Slot& slot) {
 }
 
 void GpuTimelineProfiler::BeginFrame(uint64_t /*frame_index*/) {
+	if (!m_timed) {
+		return;
+	}
 	std::scoped_lock lock(m_mutex);
 	m_frames.emplace_back();
 	CountFrames();
@@ -157,6 +162,9 @@ void GpuTimelineProfiler::CountFrames() {
 }
 
 void GpuTimelineProfiler::BeginCommandBuffer(QueueKind queue, VkCommandBuffer cmd) {
+	if (!m_timed) {
+		return;
+	}
 	std::scoped_lock lock(m_mutex);
 	auto*            timed = TimedQueue(queue);
 	if (timed == nullptr) {
@@ -215,6 +223,9 @@ void GpuTimelineProfiler::CloseGroup(Queue& queue, Slot& slot) {
 uint32_t GpuTimelineProfiler::BeginGroup(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id,
                                          uint64_t shader_hash, const char* label) {
 	BeginLabel(cmd, label);
+	if (!m_timed) {
+		return NoSpan;
+	}
 	std::scoped_lock lock(m_mutex);
 	auto*            timed = TimedQueue(queue);
 	if (timed == nullptr) {
@@ -243,6 +254,9 @@ uint32_t GpuTimelineProfiler::BeginGroup(QueueKind queue, VkCommandBuffer cmd, u
 uint32_t GpuTimelineProfiler::BeginSpan(QueueKind queue, VkCommandBuffer cmd, uint64_t pass_id,
                                         uint64_t shader_hash, const char* label) {
 	BeginLabel(cmd, label);
+	if (!m_timed) {
+		return NoSpan;
+	}
 	std::scoped_lock lock(m_mutex);
 	auto*            timed = TimedQueue(queue);
 	if (timed == nullptr) {
@@ -263,7 +277,7 @@ uint32_t GpuTimelineProfiler::BeginSpan(QueueKind queue, VkCommandBuffer cmd, ui
 }
 
 void GpuTimelineProfiler::EndSpan(QueueKind queue, VkCommandBuffer cmd, uint32_t span_id) {
-	if (span_id != NoSpan) {
+	if (span_id != NoSpan && m_timed) {
 		std::scoped_lock lock(m_mutex);
 		auto*            timed = TimedQueue(queue);
 		auto*            slot  = timed != nullptr ? FindSlot(*timed, cmd, SlotState::Recording) : nullptr;
@@ -279,6 +293,9 @@ void GpuTimelineProfiler::EndSpan(QueueKind queue, VkCommandBuffer cmd, uint32_t
 }
 
 void GpuTimelineProfiler::EndCommandBuffer(QueueKind queue, VkCommandBuffer cmd, uint64_t submitted_tick) {
+	if (!m_timed) {
+		return;
+	}
 	std::scoped_lock lock(m_mutex);
 	auto*            timed = TimedQueue(queue);
 	auto*            slot  = timed != nullptr ? FindSlot(*timed, cmd, SlotState::Recording) : nullptr;
@@ -293,6 +310,9 @@ void GpuTimelineProfiler::EndCommandBuffer(QueueKind queue, VkCommandBuffer cmd,
 }
 
 void GpuTimelineProfiler::SetSubmittedTick(QueueKind queue, VkCommandBuffer cmd, uint64_t tick) {
+	if (!m_timed) {
+		return;
+	}
 	std::scoped_lock lock(m_mutex);
 	auto*            timed = TimedQueue(queue);
 	auto*            slot  = timed != nullptr ? FindSlot(*timed, cmd, SlotState::Ended) : nullptr;
@@ -309,11 +329,17 @@ void GpuTimelineProfiler::SetSubmittedTick(QueueKind queue, VkCommandBuffer cmd,
 }
 
 void GpuTimelineProfiler::CollectCompleted() {
+	if (!m_timed) {
+		return;
+	}
 	std::scoped_lock lock(m_mutex);
 	Collect();
 }
 
 void GpuTimelineProfiler::CollectCompleted(uint64_t completed_gfx_tick, uint64_t completed_compute_tick) {
+	if (!m_timed) {
+		return;
+	}
 	std::scoped_lock lock(m_mutex);
 	m_host_completed = {completed_gfx_tick, completed_compute_tick};
 	Collect();

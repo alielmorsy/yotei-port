@@ -159,10 +159,25 @@ inline int g_image_fills = [] {
 // contents only they hold until the card is full, and one that another use of its address replaces stays
 // for the next turn. 2 also checks and counts what is wrong. 0 and unset collect and free them as other
 // images. Not constant for the tests.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// From gpuBackend.keep_render_targets, like g_async_compute below.
+struct KeepTargetsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().keep_render_targets);
+	}
+	KeepTargetsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline KeepTargetsSetting g_keep_targets;
+#else
 inline int g_keep_targets = [] {
 	const char* value = std::getenv("KYTY_KEEP_TARGETS");
 	return value == nullptr ? 0 : std::atoi(value);
 }();
+#endif
 
 // Skip the pre-copy SyncAll barrier in CopyWordsToStream when the command buffer is already synced
 // and no pending compute dispatch writes any of the source words. KYTY_SKIP_WORD_SYNC=0 restores

@@ -2920,6 +2920,12 @@ public:
       return bytes;
     };
     graphics.WaitForFrees();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    // Up to 32 MiB shares slabs, what is larger has a block of its own that stays for the next.
+    constexpr bool own_blocks = true;
+#else
+    constexpr bool own_blocks = false;
+#endif
     // Those with memory of their own. The others follow below.
     graphics.texture_blocks = false;
     std::array<VulkanImage, 5> images;
@@ -2937,13 +2943,13 @@ public:
               graphics.CreateImage(create, images[3], true);
     Require(name, "large images",
             created && memory(images[0]) == memory(images[1]) &&
-                memory(images[2]) != memory(images[3]) && memory(images[2]) != memory(images[0]) &&
-                blocks() >= before + (2u << 20u),
+                (own_blocks || (memory(images[2]) != memory(images[3]) && memory(images[2]) != memory(images[0]) &&
+                                blocks() >= before + (2u << 20u))),
             "large images share memory, or small ones do not");
     graphics.DeleteImage(images[2]);
     graphics.DeleteImage(images[3]);
     graphics.WaitForFrees();
-    Require(name, "large image retirement", blocks() == before,
+    Require(name, "large image retirement", own_blocks || blocks() == before,
             "deleted large images kept their memory");
     // Together three of 64 MiB are more than may wait to be freed. While the first cannot be freed, as
     // its bind is not done, the thread that deletes them has to wait.
@@ -2968,7 +2974,7 @@ public:
               "vkSignalSemaphore");
     deleted.get();
     graphics.WaitForFrees();
-    Require(name, "huge image retirement", blocks() == before,
+    Require(name, "huge image retirement", own_blocks || blocks() == before,
             "deleted huge images kept their memory");
     create.extent = {1024, 1024, 1};
     // Near the device's limit of memory objects, large images share blocks too.
@@ -2990,14 +2996,16 @@ public:
     const auto shared = memory(images[1]);
     Require(name, "texture block", created && memory(images[0]) == shared && memory(images[2]) == shared,
             "large textures do not share a block of memory");
-    const auto [used, held] = graphics.GetTextureBlocks();
+    // Textures on the card share the slabs of everything else in V2.
+    const auto in_blocks = [&] { return own_blocks ? graphics.GetBlocks() : graphics.GetTextureBlocks(); };
+    const auto [used, held] = in_blocks();
     graphics.DeleteImage(images[1]);
     graphics.WaitForFrees();
-    const auto left = graphics.GetTextureBlocks();
+    const auto left = in_blocks();
     created = graphics.CreateImage(create, images[1], true);
     Require(name, "place in a texture block",
             created && memory(images[1]) == shared && left.first < used && left.second == held &&
-                graphics.GetTextureBlocks() == std::pair{used, held},
+                in_blocks() == std::pair{used, held},
             "a texture did not get the place of one that left");
     for (size_t i = 0; i < 3; ++i) graphics.DeleteImage(images[i]);
     // Buffers in blocks that stay when all of them are gone, but not in any number.
@@ -13781,6 +13789,7 @@ public:
       Require(name, "raw D16 8_8 texture bytes",
               ReadBuffer(name, raw_d16_rg8_readback, 1)[0] == 0x40004000u,
               "D16 sampled as 8_8 UNORM lost the depth bytes");
+      DestroyBuffer(&raw_d16_rg8_readback);
 
       constexpr uint64_t layered_raw_d16_offset = raw_d16_offset + 0x1000;
       constexpr std::array<uint16_t, 12> layered_raw_d16_values{
@@ -17990,8 +17999,14 @@ public:
     graphics->PrepareTextures(path, {});
     constexpr auto Block = GraphicContext::MemoryBlockSize;
     const auto made = graphics->memories_made.load();
-    Require(name, "next run", made == 5 && graphics->GetTextureBlocks() == std::pair{uint64_t{0}, 2 * Block} &&
-                graphics->GetBlocks() == std::pair{uint64_t{0}, 3 * Block},
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    constexpr uint64_t texture_blocks = 0, other_blocks = 5; // All are the card's here.
+#else
+    constexpr uint64_t texture_blocks = 2, other_blocks = 3;
+#endif
+    Require(name, "next run",
+            made == 5 && graphics->GetTextureBlocks() == std::pair{uint64_t{0}, texture_blocks * Block} &&
+                graphics->GetBlocks() == std::pair{uint64_t{0}, other_blocks * Block},
             "the blocks of the last run were not made ahead: " + std::to_string(made));
     const vk::BufferCreateInfo info{.size = 2u << 20u, .usage = vk::BufferUsageFlagBits::eStorageBuffer};
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -18002,7 +18017,7 @@ public:
             "a buffer got new memory though blocks were made ahead");
     if (graphics->physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu &&
         !off("KYTY_CACHE_BUDGET_FIX")) {
-      const auto holes = 5 * Block - graphics->GetBlocks().first;
+      const auto holes = other_blocks * Block - graphics->GetBlocks().first;
       const auto all = graphics->GetDeviceMemoryUsage();
       Require(name, "holes", all >= holes && graphics->GetCacheMemoryUsage() <= all - holes,
               "unused parts of blocks count as used");
@@ -18010,7 +18025,7 @@ public:
     graphics->DeleteBuffer(buffer, allocation);
     graphics->WaitForFrees();
     Require(name, "kept blocks", graphics->IsCardFull() ||
-                graphics->GetBlocks() == std::pair{uint64_t{0}, 3 * Block},
+                graphics->GetBlocks() == std::pair{uint64_t{0}, other_blocks * Block},
             "blocks made ahead left with the last buffer");
     graphics->DestroyAllocator();
     std::filesystem::remove(path);
@@ -18080,6 +18095,13 @@ public:
 
   // On a full card, block textures no frame used for 3 s go before the 80 frames others get.
   void CheckFullCardTextures(RenderContext &context, uint8_t *memory, uint64_t base) {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    // The halved limit below is not the default of V2.
+    Config::ConfigOptions halved;
+    halved.printf_direction = Config::LogDirection::Silent;
+    halved.gpu_backend.allow_full_kept_cut = false;
+    Config::Load(halved);
+#endif
     constexpr const char *name = "FullCardTextures";
     auto &cache = context.GetTextureCache();
     std::memset(memory, 0, 0x8000);
@@ -33581,6 +33603,16 @@ private:
                                 available_features.multiDrawIndirect &&
                                 available_features.depthBounds &&
                                 available_features.fragmentStoresAndAtomics &&
+                                available_features.depthClamp &&
+                                available_features.independentBlend &&
+                                available_features.dualSrcBlend &&
+                                available_features.samplerAnisotropy &&
+                                available_features.depthBiasClamp &&
+                                available_features.shaderClipDistance &&
+                                available_features.shaderCullDistance &&
+                                available_features.largePoints &&
+                                available_features.multiViewport &&
+                                available_features.vertexPipelineStoresAndAtomics &&
                                 available_depth_clip.depthClipEnable &&
                                 available_clip_control.depthClipControl &&
                                 available_feedback_layout.attachmentFeedbackLoopLayout &&
@@ -33741,6 +33773,17 @@ private:
     device_features.multiDrawIndirect = m_rasterization_supported;
     device_features.depthBounds = m_rasterization_supported;
     device_features.fragmentStoresAndAtomics = m_rasterization_supported;
+    // The renderer uses these too, so the emulator's device has them.
+    device_features.depthClamp = m_rasterization_supported;
+    device_features.independentBlend = m_rasterization_supported;
+    device_features.dualSrcBlend = m_rasterization_supported;
+    device_features.samplerAnisotropy = m_rasterization_supported;
+    device_features.depthBiasClamp = m_rasterization_supported;
+    device_features.shaderClipDistance = m_rasterization_supported;
+    device_features.shaderCullDistance = m_rasterization_supported;
+    device_features.largePoints = m_rasterization_supported;
+    device_features.multiViewport = m_rasterization_supported;
+    device_features.vertexPipelineStoresAndAtomics = m_rasterization_supported;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -40714,7 +40757,7 @@ TestCase VectorReadlaneFromInactiveWrittenLane() {
   test.expected = {0x12345678u};
   test.opcodes = {O::S_MOV_B32, O::V_WRITELANE_B32,    O::V_READLANE_B32,
                   O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  test.forbidden_spirv = {"OpGroupNonUniformShuffle"};
+  test.forbidden_spirv = {"OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -40742,7 +40785,8 @@ TestCase VectorLaneWave32RuntimeSelectorWraps() {
   test.opcodes = {O::S_ADD_U32,      O::S_MOV_B32, O::V_WRITELANE_B32,
                   O::V_READLANE_B32, O::V_MOV_B32, O::BUFFER_STORE_DWORD,
                   O::S_ENDPGM};
-  test.required_spirv = {"OpGroupNonUniformShuffle"};
+  // V_READLANE names a constant lane; only V_WRITELANE has the runtime selector.
+  test.required_spirv = {"OpGroupNonUniformBroadcast "};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -40781,7 +40825,7 @@ TestCase VectorReadlaneSelectsTwoKeysWithinWave() {
                   O::V_CMP_EQ_U32, O::V_CNDMASK_B32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.decoded_counts = {{"V_READLANE_B32", 2}};
-  test.required_spirv = {"OpGroupNonUniformShuffle"};
+  test.required_spirv = {"OpGroupNonUniformBroadcast "};
   test.compute_info.threads_num[0] = 32;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -69900,6 +69944,8 @@ void CheckPm4RewindResume(RenderContext &renderer) {
 } // namespace Libs::Graphics
 
 int main(int argc, char **argv) {
+  // The collector tests expect GPU-written images to leave; CheckKeptTargets sets its own.
+  Libs::Graphics::g_keep_targets = 0;
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);

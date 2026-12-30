@@ -653,6 +653,21 @@ bool TextureCache::HoldsCardContents(const Image& image) const {
 	       });
 }
 
+bool TextureCache::IsKeptTarget(const Image& image) const {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Every image the card ever wrote, also one that waits for a reload after a buffer write, unless the
+	// guest's processor wrote its memory since.
+	const auto kept = [](const Image& owner) {
+		return owner.gpu_written && !owner.IsDefinitelyCpuDirty();
+	};
+	return kept(image) || std::ranges::any_of(image.stencil_ids, [&](ImageId id) {
+		       return kept(m_slot_images[id]);
+	       });
+#else
+	return HoldsCardContents(image);
+#endif
+}
+
 // KYTY_LAZY_LRU=0 moves an image to the end of the collector's list in every frame that uses it.
 static const bool g_lazy_lru = [] {
 	const char* value = std::getenv("KYTY_LAZY_LRU");
@@ -3576,7 +3591,7 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	             "    KYTY_KEEP_TARGETS %d: GPU-written idle>=80 %llu (%.1f MB), parked %llu (%.1f MB), "
 	             "reused from parking %.1f/s | GPU-written images refilled %.1f/s %.1f MB/s | checked %llu, "
 	             "wrong %llu\n",
-	             g_keep_targets, static_cast<unsigned long long>(held), held_bytes / (1024.0 * 1024.0),
+	             static_cast<int>(g_keep_targets), static_cast<unsigned long long>(held), held_bytes / (1024.0 * 1024.0),
 	             static_cast<unsigned long long>(parked), parked_bytes / (1024.0 * 1024.0),
 	             std::exchange(m_parked_reused, 0) / seconds,
 	             std::exchange(m_target_refills, 0) / seconds,
@@ -3675,7 +3690,7 @@ void TextureCache::RunGarbageCollector() {
 		});
 		if (g_keep_targets != 0) { // Those last.
 			std::ranges::stable_partition(candidates, [&](ImageId id) {
-				return !HoldsCardContents(m_slot_images[id]);
+				return !IsKeptTarget(m_slot_images[id]);
 			});
 		}
 	}
@@ -3697,7 +3712,7 @@ void TextureCache::RunGarbageCollector() {
 			continue;
 		}
 		// Before the edges are hashed below, as these come every frame.
-		if (g_keep_targets != 0 && HoldsCardContents(*owner)) {
+		if (g_keep_targets != 0 && IsKeptTarget(*owner)) {
 			if (!exhausted) [[likely]] {
 				if (g_keep_targets == 2) [[unlikely]] { // Unmapping should have freed it.
 					m_keep_checked++;

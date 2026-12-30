@@ -17,6 +17,8 @@ struct GpuV2Config {
 	bool     strict_budget_gc       = true;
 	bool     allow_full_kept_cut    = true;
 	uint32_t vram_budget_mb         = 0;    // 0 asks the device for its heap budget.
+	// GPU-written images stay until their memory is unmapped or the card is full.
+	bool     keep_render_targets    = true;
 	bool     enable_memory_priority = true; // VK_EXT_memory_priority, where the driver has it.
 	uint32_t upload_ring_mb         = 32;   // 4..256 MiB, shared by all frames in flight.
 
