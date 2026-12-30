@@ -700,6 +700,10 @@ struct TextureCacheTestAccess {
     cache.m_lazy_linear_readback = enabled;
   }
 
+  static void SetPromptReadback(TextureCache &cache, bool enabled) {
+    cache.m_prompt_image_readback = enabled;
+  }
+
   static void SetStorageReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_storage_images = enabled;
   }
@@ -3906,6 +3910,35 @@ public:
     shows("0x000000000000000d: from one draw to the next its size changed 0.25 times per second\n");
     Require(name, "one size", text.find("0x000000000000000c: from") == std::string::npos, text);
     Require(name, "no patches", GpuProfile{}.Text(0.01).find("GPU_PATCHES") == std::string::npos, "has patches");
+    GpuProfile loads;
+    const GpuProfile::TargetLoad load{.vertex_shader = 0xe, .address = 0x5000, .size = {8, 4}, .fault = {}};
+    loads.AddTargetLoad(0xf, load, 32);
+    loads.AddTargetLoad(0xf, load, 30);
+    loads.AddTargetLoad(0xf, load, {}); // Within a query of the guest.
+    loads.AddFrames(2, 1.0);
+    const auto listed = loads.Text(0.01);
+    Require(name, "target loads",
+            listed.find("pixel shader 0x000000000000000f, vertex shader 0x000000000000000e, image 0x5000 8x4: 1.50 "
+                        "per frame, proven; 2 counted, texels left 2 at most, 2 in all\n") != std::string::npos,
+            listed);
+    const TargetWrite all{.one_shape = true, .corners_known = true, .written = 0x7u, .channels = 3u};
+    Require(name, "writes all", all.WhyNotAll() == nullptr, "a full write is refused");
+    const auto refused = [&](auto change) {
+      auto write = all;
+      change(write);
+      return write.WhyNotAll() != nullptr;
+    };
+    Require(name, "may leave texels",
+            refused([](TargetWrite &write) { write.one_shape = false; }) &&
+                refused([](TargetWrite &write) { write.tested = true; }) &&
+                refused([](TargetWrite &write) { write.discards = true; }) &&
+                refused([](TargetWrite &write) { write.blends = true; }) &&
+                refused([](TargetWrite &write) { write.reads_target = true; }) &&
+                refused([](TargetWrite &write) { write.corners_known = false; }) &&
+                refused([](TargetWrite &write) { write.written = 0x5u; }) &&
+                refused([](TargetWrite &write) { write.subresources = 6u; }) &&
+                refused([](TargetWrite &write) { write.samples = 4u; }),
+            "a draw counts as a full write though it may leave texels");
     Require(name, "nothing recorded", text.find("ray tracing") == std::string::npos, text);
     const auto shorter = profile.Text(0.01, 1);
     Require(name, "not listed",
@@ -3944,20 +3977,70 @@ public:
       PreparesItself();
       pass(Some);
       Lap(Step::State);
+      EndSteps();
+      for (uint32_t i = 2; i < Times::StepInterval; ++i) EnterDraw();
+      Require(name, "not timed", !TimesSteps(), "a draw too many");
+      EnterDraw();
+      PreparesItself();
+      pass(Some);
+      Lap(Step::State);
+      NoteSame(true, true, true, false, false);
+      EndSteps();
     }
+    // One round of packets in a few is timed, without what has a part of its own.
+    constexpr uint32_t Rounds = 2 * Times::PacketInterval;
+    {
+      const Scope packets(Part::Packets);
+      for (uint32_t i = 0; i < Rounds; ++i) {
+        EnterPacket(BeforePacket);
+        EnterPacket(0x2d);
+        pass(Some / 10);
+        const Scope draw(Part::Submit);
+        pass(Some);
+      }
+      EnterPacket(BeforePacket);
+    }
+    const auto &kind = times.kinds[0x2d];
+    Require(name, "packets", kind.count == Rounds && kind.timed == 2 && kind.ticks >= 2 * (Some / 10) &&
+                                 times.kinds[BeforePacket].count == Rounds + 1 &&
+                                 times.kinds[BeforePacket].timed == 3 &&
+                                 kind.ticks + times.kinds[BeforePacket].ticks <= of(Part::Packets), "wrong");
     (void)Enter(Part::Packets);
     uint64_t sum = 0;
     for (const auto ticks : times.ticks) sum += ticks;
     Require(name, "sum", sum == times.since - times.first_ticks, "a moment belongs to no part or to two");
     Require(name, "parts", of(Part::List) >= Some && of(Part::Draw) >= Some &&
                                of(Part::Submit) >= 5 * Some && of(Part::OwnDraw) >= Some &&
-                               times.begun[static_cast<size_t>(Part::Draw)] == 1 &&
-                               times.begun[static_cast<size_t>(Part::OwnDraw)] == 1, "wrong");
-    Require(name, "steps", times.stepped == 1 && times.steps[static_cast<size_t>(Step::Tables)] >= Some &&
-                               times.steps[static_cast<size_t>(Step::Emit)] >= 5 * Some &&
-                               times.steps[static_cast<size_t>(Step::State)] == 0, "wrong");
+                               times.begun[static_cast<size_t>(Part::Draw)] == Times::StepInterval - 1 &&
+                               times.begun[static_cast<size_t>(Part::OwnDraw)] == 2, "wrong");
+    const auto step = [&](size_t own, Step which) { return times.steps[own][static_cast<size_t>(which)]; };
+    // The submission is none of the draw's steps.
+    Require(name, "steps", times.stepped[0] == 1 && step(0, Step::Tables) >= Some && step(0, Step::State) == 0 &&
+                               step(0, Step::Tables) + step(0, Step::Emit) <= of(Part::Draw), "wrong");
+    Require(name, "own steps", times.stepped[1] == 1 && step(1, Step::State) >= Some && step(1, Step::Tables) == 0 &&
+                                   step(1, Step::State) <= of(Part::OwnDraw), "wrong");
+    Require(name, "same", times.compared[0] == 0 && times.compared[1] == 1 &&
+                              times.same[1][static_cast<size_t>(Same::Buffers)] == 1 &&
+                              times.same[1][static_cast<size_t>(Same::Tables)] == 0, "wrong");
+    {
+      // Draws that no thread prepared are not compared, and a stage counts as a whole only if all of it is the same.
+      const auto draw = std::make_unique<NotedDraw>(), before = std::make_unique<NotedDraw>();
+      times.compared = {};
+      times.same     = {};
+      DrawRuns::CountSame(*draw, *before);
+      draw->ready = before->ready = true;
+      draw->tables.vertex.resources.flattened_srt = {1, 2};
+      before->tables.vertex.resources.flattened_srt = {1, 3};
+      DrawRuns::CountSame(*draw, *before);
+      before->tables.vertex.resources.flattened_srt = {1, 2};
+      DrawRuns::CountSame(*draw, *before);
+      Require(name, "neighbours", times.compared == std::array<uint32_t, 2>{2, 0} &&
+                                      times.same[0] == std::array<uint32_t, 4>{2, 2, 1, 1}, "wrong");
+    }
     Watch(last);
     (void)Enter(Part::Draw); // Nothing may happen without a watch.
+    EnterPacket(BeforePacket);
+    Require(name, "no watch", !TimesSteps(), "times without a watch");
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -5804,9 +5887,12 @@ public:
     auto &cache = resources.GetTextureCache();
     auto &scheduler = resources.GetCommandScheduler();
     auto &gpu = resources.GetGpu();
-    const auto write_image = [&](uint64_t address, uint32_t height = 8) {
+    const auto write_image = [&](uint64_t address, uint32_t height = 8, float add = 0,
+                                 uint64_t *label = nullptr, uint32_t queue = 0) {
       ImageId id{};
       gpu.SendCommandSync([&] {
+        const auto before = scheduler.GuestQueue();
+        if (label != nullptr) scheduler.BeginList(queue);
         auto desc = MakeLinearDesc(address, 0, vk::Format::eR32G32B32A32Sfloat,
                                    Prospero::BufferFormat::k32_32_32_32Float,
                                    Prospero::ImageType::kColor2D,
@@ -5821,7 +5907,19 @@ public:
         TextureCacheTestAccess::ClearImage(
             cache, scheduler.Current(), id,
             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
-            vk::ClearValue{vk::ClearColorValue{texel}});
+            vk::ClearValue{vk::ClearColorValue{std::array{texel[0] + add, texel[1], texel[2], texel[3]}}});
+        if (label != nullptr) {
+          const auto to = reinterpret_cast<uint64_t>(label);
+          const std::array<uint32_t, 8> packet{
+              KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | (5u << 8u), 2u << 29u, static_cast<uint32_t>(to),
+              static_cast<uint32_t>(to >> 32u), 1, 0, 0};
+          CommandProcessor processor(resources, queue != 0 ? 0x20 : 0);
+          processor.BufferInit();
+          Pm4Execution execution;
+          Require(name, "label", processor.Process(execution, packet) == Pm4ProcessResult::Complete && *label == 1,
+                  "the label did not come at once");
+          scheduler.BeginList(before);
+        }
       });
       return id;
     };
@@ -5873,6 +5971,39 @@ public:
     const auto rewritten = write_image(first);
     Require(name, "rewrite of a read image", queued(rewritten) && !closed(first),
             "an image that the CPU reads was closed again");
+
+    // Ghost of Yotei moves the last frame's depth to the new camera on a compute queue and tests boxes against
+    // it as soon as the label comes. Without a prompt copy it finds the image of an earlier frame.
+    for (const bool prompt : {false, true}) {
+      gpu.SendCommandSync([&] {
+        cache.ProcessDownloadImages();
+        scheduler.Flush();
+        TextureCacheTestAccess::SetPromptReadback(cache, prompt);
+      });
+      scheduler.DrainPriorityOperations();
+      const auto old = read(first);
+      const float add = prompt ? 2.0f : 1.0f;
+      auto fresh = written;
+      fresh[0] = std::bit_cast<uint32_t>(texel[0] + add);
+      static uint64_t label;
+      label = 0;
+      const auto told = write_image(first, 8, add, &label, 1);
+      Require(name, "read after a label", ends([=] { got = read(first); }) && old != fresh &&
+                  got == (prompt ? fresh : old),
+              prompt ? "the CPU saw an old image after the label" : "the image came although it is not copied yet");
+      Require(name, "copies for a label", queued(told) == !prompt && !closed(first),
+              "an image was copied twice, or its pages stayed closed");
+      // Those of the graphics queue have time until the frame ends.
+      label = 0;
+      const auto drawn = write_image(first, 8, add + 4, &label);
+      Require(name, "label of the graphics queue", queued(drawn) && !closed(first),
+              "a label of the graphics queue had an image copied");
+    }
+    gpu.SendCommandSync([&] {
+      cache.ProcessDownloadImages();
+      scheduler.Flush();
+    });
+    scheduler.DrainPriorityOperations();
 
     // A store beside an image keeps the image's bytes, also with a buffer that the GPU wrote in the page.
     const uint64_t second = base + 0x1400;
@@ -66719,12 +66850,14 @@ void CheckImageTransitionState(RenderContext &renderer) {
           image.backing.state.access_mask == vk::AccessFlagBits2::eShaderRead &&
           image.backing.state.pl_stage == graphics_stage,
       "initial transition did not record or retain pinned state");
+  Require(name, "first use of the section", image.CouldGoFirst(), "a new image counts as used");
   Require(name, "repeat read elision",
           image
               .GetBarriers(vk::ImageLayout::eShaderReadOnlyOptimal,
                            vk::AccessFlagBits2::eShaderRead, graphics_stage, {})
               .empty(),
           "identical read-only transition emitted a barrier");
+  Require(name, "second use of the section", !image.CouldGoFirst(), "an image that was used counts as unused");
   barriers = image.GetBarriers(vk::ImageLayout::eShaderReadOnlyOptimal,
                                vk::AccessFlagBits2::eShaderRead |
                                    vk::AccessFlagBits2::eTransferRead,
@@ -72128,6 +72261,10 @@ int main(int argc, char **argv) {
   if ((argc == 2 || argc == 3) && std::strcmp(argv[1], "--shader-gaps") == 0) {
     CheckShaderGaps();
     return argc == 2 || ReportShaderGaps(argv[2]) ? 0 : 1; // The path of a shader list, which is only read.
+  }
+  if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "--why-whole-waves") == 0) {
+    // The path of a shader list, which is only read, and the hash of one shader.
+    return ReportWholeWaves(argv[2], argc == 4 ? std::strtoull(argv[3], nullptr, 16) : 0u) ? 0 : 1;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
     VulkanHarness vulkan;

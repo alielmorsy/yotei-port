@@ -91,7 +91,7 @@ bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& in
 		    resource.indirect_root != ShaderRecompiler::IR::BufferResource::NoIndirectBuffer) {
 			continue;
 		}
-		const bool  meta       = cache.IsMeta(descriptor.Base48());
+		const bool  meta       = cache.FindsMeta(descriptor.Base48());
 		// Only write-only metadata becomes a clear: metadata that is also read is not proven to be
 		// fully overwritten, and writes to other memory must still happen.
 		if (resource.written != meta || (meta && resource.read)) {
@@ -379,15 +379,26 @@ static void ReportMissedImageClear(TextureCache& cache, const ShaderComputeInput
 
 // Global loads read pages without a buffer as zero. Cache the 32 KiB after each base the shader
 // takes from user data or scalar loads before the dispatch reads it.
-static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage) {
-	const auto back = [&context](uint32_t low, uint32_t high) {
+static void CacheDmaBases(RenderContext& context, const ShaderStageRuntime& stage, KeptPages& kept,
+                          uint64_t frame) {
+	const auto& info = stage.module->info.info;
+	if (info.address_bases.empty() && info.user_address_bases.empty()) [[likely]] {
+		return;
+	}
+	auto&      cache = context.GetBufferCache();
+	const auto back  = [&, mappings = LibKernel::Memory::MappingEpoch()](uint32_t low, uint32_t high) {
 		const auto base = low | uint64_t {high} << 32u;
 		for (uint64_t index = 0; index <= 2; ++index) {
-			const auto page = base + index * BufferCache::CACHING_PAGESIZE;
-			if (context.IsMapped(page, 1)) context.GetBufferCache().KeepForAddressReads(page, 1);
+			const auto page  = base + index * BufferCache::CACHING_PAGESIZE;
+			const auto place = page / BufferCache::CACHING_PAGESIZE;
+			// Dispatches in a row name the same pages.
+			if (kept.Holds(place, {cache.PageTableChanges(), frame, mappings})) [[likely]] continue;
+			if (context.IsMapped(page, 1)) {
+				cache.KeepForAddressReads(page, 1);
+				kept.Note(place, {cache.PageTableChanges(), frame, mappings});
+			}
 		}
 	};
-	const auto& info = stage.module->info.info;
 	const auto& flat = stage.resources->flattened_srt;
 	const auto& user = stage.resources->user_data;
 	for (const auto [low, high]: info.address_bases) back(flat[low], flat[high]);
@@ -621,7 +632,7 @@ static PerfDiag::ComputeStay WhyOnGraphicsQueue(RenderContext& context, const Sh
 	}
 	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
 		const auto address = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48();
-		if (((info.buffers[i].written || info.buffers[i].atomic) && context.GetTextureCache().IsMeta(address)) ||
+		if (((info.buffers[i].written || info.buffers[i].atomic) && context.GetTextureCache().FindsMeta(address)) ||
 		    // Its words are first made from the depth image.
 		    (info.buffers[i].read && context.GetTextureCache().HasOldHtile(address))) {
 			return Stay::Fill;
@@ -717,6 +728,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		PerfDiag::GetStats().dispatches_prepared.fetch_add(1, std::memory_order_relaxed);
 		input_info = noted->compute;
 		read       = &noted->tables.vertex.read;
+		DispatchRepeats::g_timer.prepared = true;
 		if (ChunkTrace::g_enabled) [[unlikely]] {
 			ChunkTrace::NotePrepared();
 		}
@@ -864,7 +876,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	PreparedBindings* descriptor_stage = &bindings;
 	Enter(Part::Buffers);
-	CacheDmaBases(m_context, input_info.stage);
+	CacheDmaBases(m_context, input_info.stage, m_kept_pages, m_frame);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
 		Enter(Part::PageTable);
@@ -903,8 +915,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	const auto  vk_buffer = target.Native();
 	const auto* access    = DescribeAccess(input_info, bindings, mode);
 	// An overlapping dispatch gets no GDS barrier, so GDS use needs the full barrier like a write.
-	const bool storage_writes =
-	    HasStorageWrites(input_info, bindings) || (access && access->gds);
+	const bool stores         = HasStorageWrites(input_info, bindings);
+	const bool storage_writes = stores || (access && access->gds);
 	const bool joins     = target.JoinsCompute(access, storage_writes);
 	TraceDispatch(m_context, input_info, access, joins, async ? 'A' : 'D');
 	Enter(Part::Commands);
@@ -1019,7 +1031,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// The removed host fence also ordered read-only dispatches before later writers. A read-only
 	// dispatch needs the ordering only, so skip the memory-visibility operation then.
 	const bool writes_memory =
-	    HasStorageWrites(input_info, bindings) || program.info.uses_dma || program.info.uses_gds ||
+	    stores || program.info.uses_dma || program.info.uses_gds ||
 	    std::ranges::any_of(program.info.buffers,
 	                        [](const auto& r) { return r.written || r.atomic; }) ||
 	    std::ranges::any_of(program.info.images,
@@ -1126,7 +1138,7 @@ static bool NeedsKnownCounts(RenderContext& context, const ShaderComputeInputInf
 	}
 	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
 		if (info.buffers[i].written &&
-		    context.GetTextureCache().IsMeta(
+		    context.GetTextureCache().FindsMeta(
 		        DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[i]).Base48())) {
 			return true;
 		}
@@ -1184,7 +1196,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	m_draw_kind    = "indirect dispatch";
 	PrepareBindings(input_info.stage, bindings);
 	PreparedBindings* descriptor_stage = &bindings;
-	CacheDmaBases(m_context, input_info.stage);
+	CacheDmaBases(m_context, input_info.stage, m_kept_pages, m_frame);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = input_info.stage.module->info;
 	if (program.info.uses_dma) {

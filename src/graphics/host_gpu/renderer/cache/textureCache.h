@@ -88,6 +88,8 @@ public:
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
+	// How many images were filled from guest memory so far. GPU thread.
+	[[nodiscard]] uint64_t      ImageLoads() const noexcept { return m_image_loads; }
 	// uses_stencil: whether the draw tests, writes or clears stencil. If not, its plane need not be the one
 	// that the image holds.
 	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc, bool uses_stencil = true);
@@ -126,6 +128,13 @@ public:
 	// returns false for any other copy.
 	[[nodiscard]] bool CopyToImage(uint64_t address, uint64_t source, uint64_t size);
 	[[nodiscard]] bool IsRegionRegistered(uint64_t address, uint64_t size);
+	// This and IsMeta without the lock, for the GPU thread: nothing else changes the tables of images and HTile.
+	[[nodiscard]] bool FindsImage(uint64_t address, uint64_t size) {
+		bool found = false;
+		ForEachImageInRegion(address, size, [&](ImageId, Image&) { return found = true; });
+		return found;
+	}
+	[[nodiscard]] bool FindsMeta(uint64_t address) const { return m_surface_metas.contains(address); }
 
 	// At the end of a session.
 	void PrintCreatedTextures();
@@ -155,7 +164,7 @@ public:
 	// The depth hardware of the PS5 keeps the range of depths of each 8x8 tile in HTile, and shaders read it:
 	// Ghost of Yotei chooses by it the tiles that a cascade of the sun shadow falls on. Here draws leave the
 	// words alone. So whether those at the address, where a surface's HTile begins, are out of date, and
-	// what makes them from the depth image; before a shader that reads them.
+	// what makes them from the depth image; before a shader that reads them. GPU thread.
 	[[nodiscard]] bool HasOldHtile(uint64_t address);
 	void               WriteHtile(uint64_t address);
 
@@ -166,6 +175,11 @@ public:
 	// With storage readback, a GL2 writeback makes GPU-written images visible to the CPU; returns
 	// whether a download was recorded.
 	[[nodiscard]] bool WriteBackImages();
+	// Before a label of a guest compute queue: copies back what that queue wrote to linear images that the CPU
+	// has read before. The guest gets the label at once, so the pages stay closed until the bytes are there.
+	// Returns whether a copy was recorded, which should be submitted soon.
+	// shortcut: other queues' images still follow at the end of the frame; include them if a game reads those.
+	[[nodiscard]] bool CopyReadImages();
 	// The tick of the latest write-back pending over the range's pages, or 0 when none is.
 	[[nodiscard]] uint64_t WriteBackTick(uint64_t address, uint64_t size);
 	// Lock-free hints; nonzero callers still verify under m_write_back_mutex / m_lock.
@@ -185,13 +199,23 @@ public:
 		if ((s0 & 1u) != 0) [[unlikely]] {
 			return true;
 		}
-		const auto begin = m_meta_fill_begin.load(std::memory_order_relaxed);
-		const auto end   = m_meta_fill_end.load(std::memory_order_relaxed);
+		// The last fill that begins before the end of the range: they are in order and do not overlap.
+		size_t first = 0;
+		for (size_t left = m_listed_fill_count.load(std::memory_order_relaxed); left != 0;) {
+			const auto half = left / 2;
+			if (m_listed_fills[first + half].begin.load(std::memory_order_relaxed) < address + size) {
+				first += half + 1;
+				left -= half + 1;
+			} else {
+				left = half;
+			}
+		}
+		const bool overlaps = first != 0 && address < m_listed_fills[first - 1].end.load(std::memory_order_relaxed);
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (m_meta_fill_seq.load(std::memory_order_relaxed) != s0) [[unlikely]] {
 			return true;
 		}
-		return begin < end && address < end && begin < address + size;
+		return overlaps;
 	}
 	[[nodiscard]] uint64_t TrackEpoch() const noexcept {
 		return m_track_epoch.load(std::memory_order_acquire);
@@ -512,9 +536,10 @@ private:
 
 	// Caller holds m_lock. With unlocked_copy, m_lock is released while the guest bytes are copied
 	// and the download is dropped if the image changed meanwhile, so the caller must not keep
-	// references or iterators into the cache across the call.
+	// references or iterators into the cache across the call. close: the CPU's accesses wait for the bytes,
+	// as they always do with storage readback.
 	[[nodiscard]] bool DownloadImageMemory(ImageId id, bool unlocked_copy = false,
-	                                       bool collected = false);
+	                                       bool collected = false, bool close = false);
 	[[nodiscard]] bool HasLazyReadbacks() const noexcept {
 		return m_pending_lazy_readbacks.load(std::memory_order_acquire) != 0;
 	}
@@ -558,6 +583,7 @@ private:
 	uint64_t m_parked_reused = 0, m_target_refills = 0, m_target_refill_bytes = 0;
 	uint64_t m_keep_checked = 0, m_keep_wrong = 0; // Of the whole session.
 	std::array<uint64_t, static_cast<size_t>(DepthCopy::Count)> m_depth_copies {}; // Since the last print.
+	uint64_t m_image_loads = 0;
 	bool     m_check_fills = false; // For tests: compares each cleared image with the loaded one.
 	// Images of BC blocks written back to the buffer, since the last print.
 	uint64_t m_tiled_together = 0, m_tiled_alone = 0;
@@ -569,7 +595,7 @@ private:
 	uint64_t m_address_write_window = UINT64_MAX; // The draw window of the last ForgetImageFills.
 	std::map<std::string, uint64_t> m_stencil_copies; // By what caused them, since the last print.
 	bool     m_targets_released = false;           // Whether a full card was reported.
-	std::unordered_set<ImageId>                       m_download_images;
+	std::unordered_map<ImageId, uint32_t>             m_download_images; // And the guest queue that wrote them.
 	std::mutex                                        m_write_back_mutex;
 	std::vector<WriteBack>                            m_write_backs;
 	std::vector<WriteBack>                            m_image_downloads; // Not yet published.
@@ -585,10 +611,26 @@ private:
 	uint64_t                                          m_lazy_bytes  = 0;
 	std::atomic<uint32_t>                             m_pending_lazy_readbacks {0};
 	// Addresses, as the images over them come and go every frame.
-	std::unordered_set<uint64_t>                      m_cpu_read_images;
+	struct ReadImage {
+		uint64_t written = 0; // The frame of the last write by the card,
+		uint64_t copied  = 0; // of the one whose bytes the CPU has,
+		uint64_t told    = 0; // and of the one a label told of.
+	};
+	std::unordered_map<uint64_t, ReadImage>           m_cpu_read_images;
+	bool                                              m_prompt_image_readback = false;
+	// Since the last print: labels for such images, the ages in frames of what the CPU had then, and copies
+	// that closed pages, with the time until they were there.
+	uint64_t                                          m_read_labels = 0, m_read_ages = 0;
+	std::atomic<uint64_t>                             m_prompt_copies {0}, m_prompt_copy_ns {0};
 	std::atomic<uint64_t>                             m_meta_fill_seq {0};
-	std::atomic<uint64_t>                             m_meta_fill_begin {UINT64_MAX};
-	std::atomic<uint64_t>                             m_meta_fill_end {0};
+	// m_meta_fills for MayOverlapMetaFills, by address. The last one reaches to the end of those that find no
+	// place. Fills last two frames, and most writes of the game's heavy scenes lie somewhere between two.
+	struct ListedFill {
+		std::atomic<uint64_t> begin {0};
+		std::atomic<uint64_t> end {0};
+	};
+	std::array<ListedFill, 64>                        m_listed_fills;
+	std::atomic<uint32_t>                             m_listed_fill_count {0};
 	std::atomic<uint64_t>                             m_track_epoch {0};
 	std::map<uint64_t, MetaDataInfo>                  m_surface_metas;
 	std::map<uint64_t, MetaFill>                      m_meta_fills;

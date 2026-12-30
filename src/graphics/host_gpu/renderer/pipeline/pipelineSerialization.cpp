@@ -100,6 +100,8 @@ ShaderBuild g_shader_build {
             return module.info.shader_hash == 0x2211c15da7130540ull ||
                    module.info.shader_hash == 0xbb4c3ce38b4ced69ull;
         }, // Not broken, but slow.
+        [](const ShaderModule& module) { return module.info.shader_hash == 0x2211c15da7130540ull; },
+        // The clouds again, whose halves the entry above left together.
     }};
 
 namespace {

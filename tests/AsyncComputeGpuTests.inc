@@ -571,6 +571,36 @@
       Require(name, "turn behind a run", g_dispatch_runs == 0 || stats.run_yields.load() == yields + (moves ? 1 : 0),
               "a ready compute list did not begin right behind a noted run, or one without a hurry did");
     }
+    {
+      // A ready compute list ends a run at the next label, so that it is not passed over for as long as there are
+      // dispatches: once while nobody has noticed yet that its label came, then as one that has to wait for its time.
+      volatile u32 label = 0, begun = 0, last = 0;
+      finish();
+      List waiting, list;
+      wait(waiting, &label, 1);
+      release(waiting, &begun, 1);
+      gpu.SubmitCompute(queue, waiting);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      const auto writes = [&](volatile u32 *to, u32 value) {
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(to), high(to), value});
+      };
+      writes(&label, 1);
+      for (u32 i = 0; i < 100; ++i) dispatch(list, plain, 0, 1 + i % 20);
+      writes(&last, 1);
+      for (u32 i = 0; i < 10; ++i) dispatch(list, plain, 0, 1 + i);
+      writes(&last, 2);
+      dispatch(list, plain, 0, 1);
+      const auto awaited = stats.run_stores_awaited.load();
+      const auto old_labels = std::exchange(g_async_order_labels, 1); // Else no store of a packet is noted.
+      gpu.Submit(list);
+      Require(name, "labels behind a ready list", reaches(begun, 1, Long) && reaches(last, 2, Long), "a list was lost");
+      finish();
+      g_async_order_labels = old_labels;
+      const bool moves = scheduler.GetComputeRuns().Expects(queue - 0x20u + 1u);
+      const auto ended = stats.run_stores_awaited.load() - awaited;
+      Require(name, "run beside a ready list", g_dispatch_runs == 0 || !DrawRuns::s_notes_stores || ended >= (moves ? 1u : 2u),
+              "a run went on past a label though a compute list was ready, ended " + std::to_string(ended));
+    }
     bool cut = false;
     for (u32 round = 0; round < 20 && !cut; ++round) {
       // The submission that CountWork makes right after a run of noted dispatches does not take over

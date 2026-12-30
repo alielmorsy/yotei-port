@@ -390,6 +390,29 @@ private:
 	friend struct RenderExecutorTestAccess;
 };
 
+// Pages whose buffers were kept for shaders that read by address, as long as nothing changes.
+class KeptPages {
+public:
+	struct State {
+		uint64_t buffers  = 0; // BufferCache::PageTableChanges
+		uint64_t frame    = 0; // The collector asks for a use in each.
+		uint32_t mappings = 0; // LibKernel::Memory::MappingEpoch
+		bool operator==(const State&) const = default;
+	};
+	[[nodiscard]] bool Holds(uint64_t page, const State& state) const noexcept {
+		const auto& known = m_known[page % m_known.size()];
+		return known.page == page && known.state == state;
+	}
+	void Note(uint64_t page, const State& state) noexcept { m_known[page % m_known.size()] = {page, state}; }
+
+private:
+	struct Known {
+		uint64_t page = UINT64_MAX;
+		State    state;
+	};
+	std::array<Known, 256> m_known {};
+};
+
 class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context)
@@ -583,6 +606,7 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them if they changed.
 	DrawTargets                           m_targets;
 	TargetRegisters                       m_target_registers;
+	uint32_t                              m_loaded_colors  = 0; // By AcquireRenderTargets, from memory. By index.
 	uint64_t                              m_target_changes = 0; // Counts RememberTargets.
 	uint64_t                              m_draw_context   = 0; // NotedDraw::context_number, or 0.
 	// What the last draw took its fixed state from, besides its pipeline's own sources.
@@ -600,6 +624,7 @@ private:
 	LeaveOut::Stats                       m_leave_out_stats;
 	ShadowProbes                          m_shadow_probes;
 	PreparedBindings                     m_compute_bindings;
+	KeptPages                            m_kept_pages;
 	std::vector<ImageId>                  m_bound_images;
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.
 	std::optional<Refusal>                m_refused;      // Of the last ResolveTexture.

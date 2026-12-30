@@ -228,6 +228,14 @@ public:
 		}
 	}
 
+	// Notes that a command of the current section of the submission uses the image. GetBarriers does it.
+	void               NoteUse() noexcept;
+	// Whether the barriers that GetBarriers just gave could go before the section (CommandScheduler::BarrierFirst)
+	// and part no dispatches there: nothing in it had used the image. Heaps sample images without a note.
+	[[nodiscard]] bool CouldGoFirst() const noexcept {
+		return m_used_before != m_used_section && heap_refs.load(std::memory_order_relaxed) == 0u;
+	}
+
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
 	static inline std::atomic<bool>       heap_has_changes {false};
@@ -295,6 +303,8 @@ private:
 	bool              m_filled          = false;
 	static constexpr uint8_t GeneralTurns = 2;
 	uint8_t           m_general_turns   = 0;
+	uint64_t          m_used_section    = UINT64_MAX; // CommandScheduler::SectionCount of the last use.
+	uint64_t          m_used_before     = UINT64_MAX; // The same of the use before.
 	std::optional<Fill> m_fill;
 };
 

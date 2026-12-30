@@ -41,6 +41,9 @@ struct GpuV2Config {
 	// Memory coherence and readbacks.
 	uint32_t fault_window_kb      = 0; // Read back around a page fault, 4..256 KiB; 0 is only the page.
 	bool     lazy_linear_readback = true;
+	// Images that the CPU reads are copied back before a compute queue's label tells of them, and its reads wait
+	// for that. Otherwise at the end of the frame, and the CPU sees old ones.
+	bool     prompt_image_readback = true;
 	bool     image_fills          = false; // Clears motion vectors by their DCC, as the console does.
 	// Storage images that shaders also sample keep one layout, so fewer barriers part the dispatches.
 	bool     general_layouts      = false;

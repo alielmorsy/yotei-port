@@ -187,11 +187,27 @@ bool PassProbe::TakesCut() {
 }
 
 void PassProbe::EndFrame(uint64_t next) {
+	if (m_cull) {
+		if (!m_cull->NextFrame()) {
+			Log::WriteToConsoleAndLog(m_cull->Text() + "\n");
+			m_cull.reset();
+			s_active  = false;
+			s_current = nullptr;
+		}
+		return;
+	}
 	if (s_active) {
 		EndPass();
 		Finish();
 	}
 	std::error_code error;
+	if (std::filesystem::remove("_cull", error)) [[unlikely]] {
+		m_cull.emplace();
+		s_active  = true;
+		s_current = this;
+		Log::WriteToConsoleAndLog("Culling test: runs for 540 frames, in which the scene should stand still\n");
+		return;
+	}
 	if (!std::filesystem::remove("_probe", error)) [[likely]] {
 		return;
 	}
@@ -282,16 +298,25 @@ void PassProbe::Write(const Frame& frame) {
 }
 
 void PassProbe::Note(std::string text) {
+	if (m_cull) {
+		return;
+	}
 	m_frame->items.push_back({.text = fmt::format("{:4} {} | {}", m_step, m_name, text)});
 }
 
 void PassProbe::Begin(std::string name) {
+	if (m_cull) {
+		return;
+	}
 	EndPass();
 	m_step++;
 	m_name = std::move(name);
 }
 
 void PassProbe::BeforeDraw(const HW::Context& hw) {
+	if (m_cull) {
+		return;
+	}
 	std::vector<std::byte> registers;
 	const auto             add = [&](const auto& value) {
 		const auto bytes = std::as_bytes(std::span {&value, 1});
@@ -308,6 +333,9 @@ void PassProbe::BeforeDraw(const HW::Context& hw) {
 }
 
 void PassProbe::BeginDraw(std::string name, const DrawTargets& targets, bool alone) {
+	if (m_cull) {
+		return;
+	}
 	const auto& images = m_context.GetTextureCache().m_slot_images;
 	const auto  colors = std::span {targets.colors, targets.color_count};
 	const bool  same   = std::ranges::equal(
@@ -326,6 +354,11 @@ void PassProbe::BeginDraw(std::string name, const DrawTargets& targets, bool alo
 
 void PassProbe::EndDraw(const DrawTargets& targets, std::span<PreparedBindings* const> stages,
                         bool alone) {
+	if (m_cull) {
+		const auto& extent = targets.depth.desc.info.extent;
+		m_cull->CountDraw(targets.color_count == 0 && targets.depth.image_id && extent.width == extent.height);
+		return;
+	}
 	const auto& images = m_context.GetTextureCache().m_slot_images;
 	m_targets.clear();
 	for (const auto& color: std::span {targets.colors, targets.color_count}) {
@@ -357,6 +390,9 @@ void PassProbe::EndPass() {
 }
 
 void PassProbe::Inputs(std::span<PreparedBindings* const> stages) {
+	if (m_cull) {
+		return;
+	}
 	namespace IR = ShaderRecompiler::IR;
 	for (const auto* stage: stages) {
 		const auto& info = stage->runtime->module->info.info;
@@ -405,7 +441,61 @@ void PassProbe::AddressReads(const PreparedBindings& stage) {
 	}
 }
 
+void PassProbe::ReplaceAnswers(const PreparedBindings& stage) {
+	// The same in 1.512 and 2.002. The first writes a bit for each of a cascade's 16 x 16 cells that the
+	// camera can see, the second the last frame's depth as the new camera would see it, in units of the world.
+	constexpr uint64_t SunGrid = 0xa33826183ba78631ull, CameraDepth = 0x04e3efa2626a3d83ull;
+	constexpr float    Sky = 1e7f;
+	const auto&        program = stage.runtime->module->info;
+	const auto         shown   = m_cull->Current();
+	auto&              buffer  = m_context.GetCommandScheduler().Current();
+	if (program.shader_hash == SunGrid && shown != CullTest::AsCulled) {
+		for (const auto& resource: program.info.buffers) {
+			if ((!resource.written && !resource.atomic) || resource.descriptor_index == UINT32_MAX) {
+				continue;
+			}
+			const auto& source = stage.buffer_sources[resource.descriptor_index];
+			if (source.address == 0 || source.size == 0) {
+				continue;
+			}
+			const auto& bound = stage.buffers[resource.descriptor_index]; // As in Outputs.
+			buffer.EndRendering();
+			Sync(buffer).fillBuffer(bound.buffer, bound.offset + bound.range - source.size, source.size,
+			                        UINT32_MAX);
+			(void)Sync(buffer);
+		}
+	} else if (program.shader_hash == CameraDepth && shown == CullTest::Everything) {
+		for (size_t i = 0; i < program.info.images.size(); ++i) {
+			const auto& binding = stage.images[i];
+			if (!program.info.images[i].written || !binding.image_id) {
+				continue;
+			}
+			auto&       image  = m_context.GetTextureCache().m_slot_images[binding.image_id];
+			const auto& view   = binding.desc.view_info;
+			const auto& states = image.backing.subresource_states;
+			const auto  layout = states.empty() ? image.backing.state.layout
+			                                    : states[view.base_level * image.info.resources.layers + view.base_layer].layout;
+			if (layout != vk::ImageLayout::eGeneral || image.info.IsDepth()) {
+				continue; // Not as the dispatch leaves it.
+			}
+			vk::ClearColorValue sky {};
+			sky.float32[0] = Sky; // The image has one channel.
+			const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, view.base_level, view.level_count,
+			                                       view.base_layer, view.layer_count};
+			buffer.EndRendering();
+			Sync(buffer).clearColorImage(image.backing.image, layout, &sky, 1, &range);
+			(void)Sync(buffer);
+		}
+	}
+}
+
 void PassProbe::Outputs(std::span<PreparedBindings* const> stages) {
+	if (m_cull) {
+		for (const auto* stage: stages) {
+			ReplaceAnswers(*stage);
+		}
+		return;
+	}
 	for (const auto* stage: stages) {
 		const auto& program = stage->runtime->module->info;
 		if (program.has_address_writes) {
@@ -442,6 +532,9 @@ void PassProbe::Outputs(std::span<PreparedBindings* const> stages) {
 }
 
 void PassProbe::Data(std::string text, vk::Buffer source, uint64_t offset, uint64_t size) {
+	if (m_cull) {
+		return;
+	}
 	auto& scheduler = m_context.GetCommandScheduler();
 	auto& frame     = *m_frame;
 	uint32_t whole = 0, whole_index = 0;
@@ -524,6 +617,9 @@ uint32_t PassProbe::NewRecord() {
 }
 
 void PassProbe::Examine(Common::SlotId id, ImageViewInfo view, bool written) {
+	if (m_cull) {
+		return;
+	}
 	auto&      image  = m_context.GetTextureCache().m_slot_images[id];
 	const auto way    = written ? "out" : "in ";
 	const auto native = image.backing.image;

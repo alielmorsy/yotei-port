@@ -967,6 +967,7 @@ void RenderContext::FinishFrame() {
 		ParticleCounts::EndFrame();
 	}
 	if (PerfDiag::g_enabled && PerfDiag::TakePrintInterval(diag_sec)) {
+		const CommandTimes::Scope timed(CommandTimes::Part::Log);
 		FILE* const out = PerfLog::BeginPage();
 		m_page_manager.PrintLateCloses(out, PerfDiag::GetStats().gc_calls.load());
 		if (EmitterCount::Enabled()) [[unlikely]] {
@@ -979,6 +980,7 @@ void RenderContext::FinishFrame() {
 		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);
 		m_command_scheduler.GetGpuTimer().Print(out, diag_sec, diag_frames);
 		CommandTimes::Print(out, static_cast<double>(diag_frames));
+		DispatchRepeats::PrintCosts(out, static_cast<double>(diag_frames));
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		if (m_v2_adapter != nullptr) {
 			m_v2_adapter->PrintReport(out, diag_frames);

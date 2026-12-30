@@ -73,6 +73,7 @@ static void PrintUsage() {
 	::printf("  --gpu-force-descriptor-pool          Do not use push descriptors.\n");
 	::printf("  --gpu-image-heap-slots <64-65536>    Images the shaders can pick from. Default: 1024.\n");
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
+	::printf("  --no-gpu-prompt-image-readback       Give the CPU the card's images only after the frame.\n");
 	::printf("  --gpu-image-fills                    Clear motion vectors as the console does, not from\n"
 	         "                                       memory. Experimental.\n");
 	::printf("  --gpu-true-card-times                Tell the game how long the card really works. It may then\n"
@@ -320,6 +321,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-force-descriptor-pool", nullptr, true, &GpuV2Config::force_descriptor_pool},
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
+    {"--gpu-prompt-image-readback", nullptr, true, &GpuV2Config::prompt_image_readback},
     {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
     {"--gpu-general-layouts", nullptr, true, &GpuV2Config::general_layouts},
     {"--gpu-true-card-times", nullptr, true, &GpuV2Config::true_card_times},

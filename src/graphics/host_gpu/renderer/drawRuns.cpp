@@ -6,6 +6,7 @@
 #include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -138,8 +139,11 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	const bool dispatch = std::holds_alternative<DispatchArgs>(args);
 	slot.progress.store(Progress::Waiting, std::memory_order_relaxed);
 	if (Empty()) {
-		m_first      = m_added;
-		m_dispatches = dispatch;
+		EXIT_IF(m_stores_done != m_stores.size());
+		m_stores.clear();
+		m_stores_done = 0;
+		m_first       = m_added;
+		m_dispatches  = dispatch;
 	}
 	EXIT_IF(m_dispatches != dispatch); // A draw may take its context from the one before it.
 	draw.ready       = false;
@@ -199,7 +203,89 @@ void DrawRuns::NoteFlush(bool compute) {
 }
 
 uint64_t DrawRuns::Window() const {
-	return m_context.GetBufferCache().DrawWindow() + m_open_flushes;
+	return m_context.GetBufferCache().DrawWindow() + m_open_flushes + (m_stores.size() - m_stores_done);
+}
+
+static bool Touch(const GuestRange& a, const GuestRange& b) noexcept {
+	return a.size != 0 && b.size != 0 && a.address < b.End() && b.address < a.End();
+}
+
+bool DrawRuns::NoteStore(const uint32_t* packet, const GuestRange& range) {
+	EXIT_IF(Empty());
+	if (m_stores.size() == MaxStores) [[unlikely]] {
+		// Those that no waiting draw can have missed.
+		const auto old = std::find_if(m_stores.begin(), m_stores.begin() + static_cast<std::ptrdiff_t>(m_stores_done),
+		                              [this](const auto& store) { return store.until > m_recorded; });
+		m_stores_done -= static_cast<size_t>(old - m_stores.begin());
+		m_stores.erase(m_stores.begin(), old);
+		if (m_stores.size() == MaxStores) {
+			return false;
+		}
+	}
+	m_stores.push_back({.packet = packet, .range = range, .flushes = TakeFlushes(), .before = m_added});
+	m_stores_noted++;
+	PerfDiag::GetStats().run_stores.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
+EarlyList& DrawRuns::AddEarlyList() {
+	EXIT_IF(Empty() || !m_dispatches);
+	if (!HasEarlyLists()) {
+		m_early.clear();
+		m_early_checked = 0;
+	}
+	auto& list   = m_early.emplace_back();
+	list.flushes = m_flushes;
+	list.before  = m_added;
+	list.stores  = m_stores_noted;
+	PerfDiag::GetStats().run_early_lists.fetch_add(1, std::memory_order_relaxed);
+	return list;
+}
+
+void DrawRuns::DropFromEarlyList() {
+	const auto* list = NextEarlyList();
+	EXIT_IF(list == nullptr || list->before != m_recorded || list->stores != m_stores_made);
+	// No thread may begin another one, and those at work have to finish before the slots are used again.
+	auto claimed = m_claimed.load(std::memory_order_relaxed);
+	while (claimed < m_added &&
+	       !m_claimed.compare_exchange_weak(claimed, m_added, std::memory_order_acquire)) {
+	}
+	for (auto dropped = m_recorded; dropped < std::min(claimed, m_added); ++dropped) {
+		while (At(dropped).progress.load(std::memory_order_acquire) == Progress::Waiting) Pause();
+	}
+	m_recorded = m_added;
+	m_waking   = false;
+	m_stores.resize(m_stores_done);
+	m_stores_noted  = m_stores_made;
+	m_flushes       = list->flushes;
+	m_open_flushes  = m_flushes.count;
+	m_early.clear();
+	m_early_checked = 0;
+	PerfDiag::GetStats().run_drops.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool DrawRuns::StoresTo(const GuestRange& range) const noexcept {
+	return std::any_of(m_stores.begin() + static_cast<std::ptrdiff_t>(m_stores_done), m_stores.end(),
+	                   [&](const auto& store) { return Touch(store.range, range); });
+}
+
+bool DrawRuns::HasOldVertexTables(const NotedDraw& draw) const noexcept {
+	return !m_dispatches && draw.ready &&
+	       std::any_of(m_stores.begin(), m_stores.begin() + static_cast<std::ptrdiff_t>(m_stores_done),
+	                   [&](const auto& store) { return store.until > m_recorded && ReadsVertexTables(draw, store.range); });
+}
+
+bool DrawRuns::ReadsVertexTables(const NotedDraw& draw, const GuestRange& range) noexcept {
+	const auto& info = draw.state.vertex_info[0];
+	if (!info.has_dynamic_vertex_fetch) {
+		return false;
+	}
+	// As ShaderApplyAttribSemantics reads them, up to the last entry that its indices can name.
+	const auto& words   = draw.shaders.GetVs().gs_user_sgpr.value;
+	const auto  address = [&](int reg) { return words[reg] | uint64_t {words[reg + 1]} << 32u; };
+	const GuestRange attributes {address(info.fetch_attrib_reg), 256u * sizeof(uint32_t)};
+	const GuestRange buffers {address(info.fetch_buffer_reg), 32u * sizeof(ShaderBufferResource)};
+	return Touch(range, attributes) || Touch(range, buffers);
 }
 
 NotedDraw& DrawRuns::Next() {
@@ -209,8 +295,7 @@ NotedDraw& DrawRuns::Next() {
 	m_at.store(first, std::memory_order_relaxed);
 	if (m_claimed.load(std::memory_order_relaxed) == first &&
 	    m_claimed.compare_exchange_strong(first, first + 1u, std::memory_order_acquire)) {
-		PerfDiag::RecordRunMiss(m_dispatches, m_added - m_first < m_worth_waking ? PerfDiag::RunMiss::OwnShort
-		                                                                         : PerfDiag::RunMiss::Own);
+		PerfDiag::RecordRunMiss(m_dispatches, IsShort() ? PerfDiag::RunMiss::OwnShort : PerfDiag::RunMiss::Own);
 		return slot.draw;
 	}
 	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
@@ -226,6 +311,26 @@ NotedDraw& DrawRuns::Next() {
 		PerfDiag::RecordPeak(stats.run_wait_peak, waited);
 	}
 	return slot.draw;
+}
+
+void DrawRuns::CountSame(const NotedDraw& draw, const NotedDraw& before) {
+	if (!draw.ready || !before.ready) {
+		return;
+	}
+	const auto count = [](bool pixel, const PipelineCache::DrawTables::Stage& stage,
+	                      const PipelineCache::DrawTables::Stage& last) {
+		const auto &a = stage.resources, &b = last.resources;
+		const bool shader  = stage.module == last.module;
+		const bool buffers = shader && a.buffers == b.buffers;
+		const bool tables  = shader && a.flattened_srt == b.flattened_srt && a.gpu_srt_words == b.gpu_srt_words;
+		CommandTimes::NoteSame(pixel, shader, buffers, tables,
+		                       buffers && tables && a.images == b.images && a.samplers == b.samplers &&
+		                           a.user_data == b.user_data);
+	};
+	count(false, draw.tables.vertex, before.tables.vertex);
+	if (draw.state.ps_active && before.state.ps_active) {
+		count(true, draw.tables.pixel, before.tables.pixel);
+	}
 }
 
 void DrawRuns::CollectCounts() {

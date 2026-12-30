@@ -40,10 +40,9 @@ struct ListedRegisters {
 };
 
 // Translated as PipelineCache::RebuildModule does it, but for the default profile: no gap depends on it.
-ShaderGaps FindListedGaps(const PipelineCacheTestAccess::ModuleInputs &inputs) {
-  constexpr std::array<u32, 40> user_data{};
-  auto gaps = GapSet(ShaderGap::Registers, ShaderGap::NotAnalysed);
-  if (inputs.code.empty() || inputs.user_data_count > user_data.size()) return gaps;
+std::optional<ShaderRecompiler::CompileOptions> ListedOptions(const PipelineCacheTestAccess::ModuleInputs &inputs) {
+  static constexpr std::array<u32, 40> user_data{};
+  if (inputs.code.empty() || inputs.user_data_count > user_data.size()) return {};
   ShaderRecompiler::CompileOptions options{.stage = inputs.stage,
                                            .shader_hash = inputs.hash,
                                            .dump_ir = false,
@@ -61,6 +60,14 @@ ShaderGaps FindListedGaps(const PipelineCacheTestAccess::ModuleInputs &inputs) {
     options.user_data_base = mesh || inputs.stage == ShaderType::TessellationControl ? 0 : 8;
     options.input_info.vertex = &inputs.vertex;
   }
+  return options;
+}
+
+ShaderGaps FindListedGaps(const PipelineCacheTestAccess::ModuleInputs &inputs) {
+  auto gaps = GapSet(ShaderGap::Registers, ShaderGap::NotAnalysed);
+  const auto listed = ListedOptions(inputs);
+  if (!listed) return gaps;
+  const auto &options = *listed;
   (void)Common::FailedCheck([&] {
     const auto source = ShaderRecompiler::PrepareShaderSource(inputs.code, options);
     if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
@@ -111,9 +118,8 @@ std::optional<std::vector<u32>> ReadListedInputs(std::span<const uint8_t> record
   return registers;
 }
 
-// Prints which guest shaders of a shader list are full, and what the others lack. Only reads the file.
-// False if a shader that counts as full has more than one version.
-bool ReportShaderGaps(const char *path) {
+// Calls each with the inputs and registers of every module in a shader list, which is only read.
+bool ForEachListed(const char *path, const auto &each) {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     std::printf("cannot read %s\n", path);
@@ -125,8 +131,6 @@ bool ReportShaderGaps(const char *path) {
     uint64_t checksum;
   };
   constexpr uint8_t module_inputs = 3; // Record::ModuleInputs
-  using Shader = std::map<std::vector<u32>, ListedRegisters>; // By registers.
-  std::map<std::pair<ShaderType, uint64_t>, Shader> shaders;
   size_t modules = 0, skipped = 0;
   std::vector<uint8_t> raw;
   auto records = std::span(bytes);
@@ -149,13 +153,58 @@ bool ReportShaderGaps(const char *path) {
       skipped++;
       continue;
     }
-    auto &listed = shaders[{inputs.stage, inputs.hash}][*registers];
-    listed.variants[ShaderRecompiler::IR::HashSpecialization(inputs.specialization)].insert(
-        uint64_t{inputs.push_data.begin} << 32u | inputs.push_data.end);
-    listed.inputs = std::move(inputs);
+    each(std::move(inputs), *registers);
   }
   std::printf("%s: %zu records of modules, %zu not readable, %zu damaged bytes at the end\n", path, modules, skipped,
               records.size());
+  return true;
+}
+
+// Prints what keeps compute shaders of a shader list from running the halves of their waves apart: of one
+// shader for each of its variants, or for hash 0 how many shaders each reason keeps.
+bool ReportWholeWaves(const char *path, uint64_t hash) {
+  std::vector<PipelineCacheTestAccess::ModuleInputs> modules;
+  std::set<uint64_t> seen;
+  if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &) {
+        if (inputs.stage != ShaderType::Compute || inputs.compute.wave_size != 64u) return;
+        if (hash != 0 ? inputs.hash != hash : !seen.insert(inputs.hash).second) return;
+        modules.push_back(std::move(inputs));
+      })) return false;
+  std::vector<std::string> reasons(modules.size(), "not compiled");
+  Common::ParallelFor(modules.size(), [&](size_t i) {
+    const auto options = ListedOptions(modules[i]);
+    if (!options) return;
+    (void)Common::FailedCheck([&] {
+      auto source = ShaderRecompiler::PrepareShaderSource(modules[i].code, *options);
+      if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return;
+      const auto compiled = ShaderRecompiler::CompileProgram(
+          ShaderRecompiler::TranslateProgram(source.decoded, *options), *options, modules[i].specialization,
+          modules[i].push_data);
+      reasons[i] = ShaderRecompiler::Spirv::WhyWholeWaves(compiled.program, &modules[i].compute);
+      if (reasons[i].empty()) reasons[i] = "none, they run apart";
+    });
+  });
+  std::map<std::string, size_t> counts;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    // The place in the code differs for each shader.
+    const auto &reason = reasons[i];
+    counts[hash != 0 || !reason.starts_with("guest code") ? reason : reason.substr(reason.find(": ") + 2)]++;
+  }
+  for (const auto &[reason, count] : counts) std::printf("  %4zu %s\n", count, reason.c_str());
+  return !modules.empty();
+}
+
+// Prints which guest shaders of a shader list are full, and what the others lack. Only reads the file.
+// False if a shader that counts as full has more than one version.
+bool ReportShaderGaps(const char *path) {
+  using Shader = std::map<std::vector<u32>, ListedRegisters>; // By registers.
+  std::map<std::pair<ShaderType, uint64_t>, Shader> shaders;
+  if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &registers) {
+        auto &listed = shaders[{inputs.stage, inputs.hash}][registers];
+        listed.variants[ShaderRecompiler::IR::HashSpecialization(inputs.specialization)].insert(
+            uint64_t{inputs.push_data.begin} << 32u | inputs.push_data.end);
+        listed.inputs = std::move(inputs);
+      })) return false;
 
   std::vector<ListedRegisters *> all;
   for (auto &[key, shader] : shaders)

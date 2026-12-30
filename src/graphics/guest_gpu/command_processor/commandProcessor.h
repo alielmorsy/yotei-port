@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -21,6 +22,7 @@ namespace Libs::Graphics {
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
+struct EarlyList;
 struct NotedFlushes;
 
 enum class Pm4ProcessResult { Complete, Blocked };
@@ -124,6 +126,9 @@ public:
 	void StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data);
 	// Does what the packets of these flushes do, behind the draws that were noted before them.
 	void RepeatFlushes(const NotedFlushes& flushes);
+	// Makes the noted stores whose draws are all recorded, each as if its packet were read now. Before that, looks
+	// at the lists that were read early there, and goes back to the first one that changed, see m_rewound.
+	void RepeatStores();
 	void StoreLabel(uint64_t vaddr, const void* value, uint64_t size);
 	// Gives time stamps of the guest that are still in memory the times of the card, see CardClock.
 	void CorrectStamps();
@@ -182,6 +187,15 @@ private:
 	// What the GPU thread does between two packets, or two draws of a run.
 	void ProcessBetweenPackets();
 	void FinishCloses(const uint32_t* packet, uint32_t opcode);
+	// Notes the packet behind the noted draws if it is a label or short store that can wait there. The guest
+	// sees it once they are recorded, as without a run. Returns false if it has to end the run.
+	bool NotesStore(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);
+	// Whether a list of registers behind a flush can be read before the dispatches ahead of it are recorded, see
+	// EarlyList. Notes what there is before it.
+	bool ReadsEarly(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);
+	void GoBackTo(const EarlyList& list);
+	// Whether a list of another queue waits for a store to these bytes, or is ready to take its turn.
+	[[nodiscard]] bool OthersWait(const GuestRange& range);
 	// Notes the draw for other threads to prepare, or returns false: then it has to be done now, with
 	// no draw left noted.
 	bool NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args);
@@ -240,6 +254,8 @@ private:
 	bool           m_stops_for_compute           = false; // After a CS_PARTIAL_FLUSH, see ProcessPm4.
 	bool           m_resumes_after_compute       = false; // Its list is stopped and will be tried again.
 	bool            m_context_changed             = true; // Since the last noted draw.
+	// RecordNotedDraws went back to an earlier packet: the one at hand is not done, and will be read again.
+	bool            m_rewound                     = false;
 	uint8_t         m_pipe_dirty                  = PipeDirtyAll;
 	bool            m_pipe_active                 = false;
 	const uint32_t* m_current_packet              = nullptr;

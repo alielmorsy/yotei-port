@@ -338,6 +338,8 @@ struct Stats {
 	Counter                           compute_address_overlaps {0};
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	Counter                           compute_image_barriers {0};
+	Counter                           compute_image_barriers_early {0}; // See NoteImageBarrier.
+	Counter                           image_barriers {0}, image_barriers_early {0};
 	// Uploads ahead of the command buffer (KYTY_FRONT_COPIES), and in place, by reason.
 	Counter uploads_first {0}, uploads_over_writes {0};
 	Counter front_sections {0}; // Begun within a submission, for uploads or word copies.
@@ -357,6 +359,11 @@ struct Stats {
 	Counter                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
 	Counter                           dispatches_prepared {0};
 	Counter                           run_flushes {0}; // That did not end a run of noted draws or dispatches.
+	Counter                           run_stores {0};  // The same of labels and short stores.
+	Counter                           run_stores_awaited {0}; // That did, as another guest queue waits.
+	Counter                           run_early_lists {0}; // Register lists read ahead of what is noted, see EarlyList.
+	Counter                           run_drops {0};       // Of those the ones that did not hold.
+	Counter                           old_vertex_tables {0}; // Draws prepared before a noted store to those.
 	std::atomic<uint64_t>                           dispatches_wrong {0};
 	// Dispatches of programs that once waited for GPU-written words (KYTY_NOTE_READBACKS): noted, prepared by
 	// the GPU thread itself after all, and those of them that waited for unfinished GPU work.
@@ -490,6 +497,14 @@ struct WriteHistory {
 	uint32_t                            bda_packet = 0; // The last one that ended a draw window.
 	std::array<BdaSyncs, BdaCauseCount> bda_syncs {};
 	std::map<uint32_t, BdaSyncs>        bda_packets; // Those of cause Packet, by opcode.
+	// Runs of draws and of dispatches (DrawRuns) by the opcode of the packet that nothing noted can wait behind.
+	struct RunEnds {
+		uint32_t runs       = 0;
+		uint32_t short_runs = 0; // Too short to wake a thread for.
+		uint32_t in_short   = 0; // Draws or dispatches in those.
+		uint32_t alone      = 0; // Runs of a single one.
+	};
+	std::array<std::map<uint32_t, RunEnds>, 2> run_ends;
 };
 
 struct Reader {
@@ -516,6 +531,21 @@ inline void NoteBdaCause(WriteHistory::BdaCause cause, uint32_t opcode = 0) {
 }
 
 inline Stats& GetStats() noexcept;
+// GPU thread: image barriers were recorded in place. could_go_first: nothing in the section had used the images,
+// so they could go before it. Only counted.
+inline void NoteImageBarrier(bool parts_dispatches, bool could_go_first);
+// GPU thread: a packet ends a run of so many.
+inline void RecordRunEnd(bool dispatches, uint32_t opcode, uint32_t length, bool is_short) {
+	if (!g_enabled) [[likely]] {
+		return;
+	}
+	auto& ends = GetWriteHistory().run_ends[dispatches ? 1u : 0u][opcode];
+	ends.runs++;
+	ends.short_runs += is_short ? 1u : 0u;
+	ends.in_short += is_short ? length : 0u;
+	ends.alone += length == 1u ? 1u : 0u;
+}
+
 inline void RecordRunMiss(bool dispatch, RunMiss why) noexcept {
 	GetStats().run_misses[dispatch ? 1 : 0][static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
 }
@@ -575,6 +605,17 @@ inline void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept {
 inline Stats& GetStats() noexcept {
 	static Stats s;
 	return s;
+}
+
+inline void NoteImageBarrier(bool parts_dispatches, bool could_go_first) {
+	auto&          stats = GetStats();
+	const uint64_t early = could_go_first ? 1 : 0;
+	stats.image_barriers.fetch_add(1, std::memory_order_relaxed);
+	stats.image_barriers_early.fetch_add(early, std::memory_order_relaxed);
+	if (parts_dispatches) {
+		stats.compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
+		stats.compute_image_barriers_early.fetch_add(early, std::memory_order_relaxed);
+	}
 }
 
 inline thread_local WaitReason g_current_reason = WaitReason::Unknown;
@@ -1219,13 +1260,16 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	history.cp_reads.clear();
 	std::fprintf(out,
 	             "\n  COMPUTE per frame: dispatches=%.1f (not ordered by the guest %.1f) overlapped=%.1f "
-	             "(only the guest's order allowed %.1f), image barriers among them=%.1f | barriers by "
-	             "cause:",
+	             "(only the guest's order allowed %.1f), image barriers among them=%.1f (before the section "
+	             "could go %.1f; of all %.1f outside of heaps %.1f) | barriers by cause:",
 	             s.compute_dispatches.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_unordered.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_overlaps.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_guest_overlaps.exchange(0, std::memory_order_relaxed) / frames,
-	             s.compute_image_barriers.exchange(0, std::memory_order_relaxed) / frames);
+	             s.compute_image_barriers.exchange(0, std::memory_order_relaxed) / frames,
+	             s.compute_image_barriers_early.exchange(0, std::memory_order_relaxed) / frames,
+	             s.image_barriers.exchange(0, std::memory_order_relaxed) / frames,
+	             s.image_barriers_early.exchange(0, std::memory_order_relaxed) / frames);
 	for (size_t i = 0; i < kComputeBarrierNames.size(); ++i) {
 		std::fprintf(out, " %s=%.1f", kComputeBarrierNames[i],
 		             s.compute_barriers[i].exchange(0, std::memory_order_relaxed) / frames);
@@ -1405,7 +1449,27 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 			             s.run_misses[kind][why].exchange(0, std::memory_order_relaxed) / frames);
 		}
 		std::fprintf(out, "\n");
+		auto& by_opcode = GetWriteHistory().run_ends[kind];
+		std::vector<std::pair<uint32_t, WriteHistory::RunEnds>> ends(by_opcode.begin(), by_opcode.end());
+		std::ranges::sort(ends, std::greater {}, [](const auto& entry) { return entry.second.in_short; });
+		ends.resize(std::min<size_t>(ends.size(), 6));
+		std::fprintf(out, "    runs of %s, per frame, by the packet that ended them:", kind == 0 ? "draws" : "dispatches");
+		for (const auto& [opcode, end]: ends) {
+			std::fprintf(out, " [op 0x%02x x%.1f, short ones %.1f with %.1f in them, of a single one %.1f]", opcode,
+			             end.runs / frames, end.short_runs / frames, end.in_short / frames, end.alone / frames);
+		}
+		std::fprintf(out, "\n");
+		by_opcode.clear();
 	}
+	std::fprintf(out,
+	             "    labels and short stores within runs, per frame: %.1f, ended a run for a queue that waits %.1f, "
+	             "draws prepared again as one went to their vertex tables %.1f | register lists read early %.1f, of "
+	             "them changed %.1f\n",
+	             s.run_stores.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_stores_awaited.exchange(0, std::memory_order_relaxed) / frames,
+	             s.old_vertex_tables.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_early_lists.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_drops.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
 	             "  BUFFER_LOOKUPS of reads per frame: by a noted one %.1f, without %.1f, of them with the place "
 	             "taken by another page %.1f\n",

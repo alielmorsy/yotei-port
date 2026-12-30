@@ -320,21 +320,56 @@ static std::span<const BufferCache::Part> FindWrittenParts(uint64_t shader,
 	return {};
 }
 
+// Returns the steps it took. The shader that culls proxy sets has thousands, for which comparing takes longer
+// than looking at the digits.
+static uint64_t SortByAddress(std::span<JoinedWrite> writes) {
+	constexpr size_t   Few       = 64;
+	constexpr uint32_t DigitBits = 11;
+	uint64_t           steps     = 0;
+	if (writes.size() <= Few) {
+		std::ranges::sort(writes, [&](const auto& a, const auto& b) {
+			steps++;
+			return a.address < b.address;
+		});
+		return steps;
+	}
+	const auto lowest = std::ranges::min(writes, {}, &JoinedWrite::address).address;
+	uint64_t   differ = 0;
+	for (const auto& write: writes) differ |= write.address - lowest;
+	static std::vector<JoinedWrite> others; // GPU thread.
+	others.resize(writes.size());
+	std::span<JoinedWrite> from = writes, to = others;
+	for (auto shift = differ == 0 ? 64 : std::countr_zero(differ); shift < std::bit_width(differ);
+	     shift += static_cast<int>(DigitBits)) {
+		std::array<uint32_t, 1u << DigitBits> places {};
+		const auto digit = [&](const JoinedWrite& write) {
+			return static_cast<size_t>((write.address - lowest) >> shift & (places.size() - 1));
+		};
+		for (const auto& write: from) places[digit(write)]++;
+		uint32_t next = 0;
+		for (auto& place: places) next += std::exchange(place, next);
+		for (const auto& write: from) to[places[digit(write)]++] = write;
+		std::swap(from, to);
+		steps += 2 * writes.size();
+	}
+	if (from.data() != writes.data()) std::ranges::copy(from, writes.begin());
+	return steps;
+}
+
 uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::span<Buffer*> buffers) {
 	if (g_dedup_written == 0) [[unlikely]] {
 		return 0;
 	}
-	uint64_t steps = writes.size();
-	auto&    cache = context.GetBufferCache();
-	std::ranges::sort(writes, [&](const auto& a, const auto& b) {
-		steps++;
-		return a.address < b.address;
-	});
+	uint64_t steps    = writes.size() + SortByAddress(writes);
+	auto&    cache    = context.GetBufferCache();
+	auto&    textures = context.GetTextureCache();
 	for (size_t first = 0, next = 0; first < writes.size(); first = next) {
 		const auto begin = writes[first].address;
 		const auto id    = cache.OwnerOf(begin);
 		auto       end   = begin + writes[first].size;
-		for (next = first + 1; id && next < writes.size() && writes[next].address <= end; ++next) {
+		// With no page between them, the pages are the same as one by one.
+		const auto next_page = [&] { return Common::AlignUp(end, TRACKER_PAGE_SIZE) + TRACKER_PAGE_SIZE; };
+		for (next = first + 1; id && next < writes.size() && writes[next].address < next_page(); ++next) {
 			const auto longer = std::max(end, writes[next].address + writes[next].size);
 			if (!cache.GetBuffer(id).IsInBounds(begin, longer - begin)) {
 				break;
@@ -342,11 +377,29 @@ uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::
 			end = longer;
 		}
 		const auto joined = writes.subspan(first, next - first);
-		if (joined.size() < 2 || context.GetTextureCache().IsRegionRegistered(begin, end - begin)) {
+		if (joined.size() < 2 || textures.FindsImage(begin, end - begin)) {
 			continue;
 		}
-		auto* const buffer = cache.ObtainBuffer(begin, end - begin, true).first;
-		cache.NoteWriteToImages(begin, end - begin);
+		static std::vector<BufferCache::Part> parts; // Without holes. GPU thread.
+		parts.clear();
+		for (const auto& write: joined) {
+			const auto offset = static_cast<uint32_t>(write.address - begin);
+			const auto last   = offset + static_cast<uint32_t>(write.size);
+			if (!parts.empty() && offset <= parts.back().offset + parts.back().size) {
+				parts.back().size = std::max(parts.back().size, last - parts.back().offset);
+			} else {
+				parts.push_back({offset, last - offset});
+			}
+		}
+		const bool  holes  = parts.size() > 1;
+		auto* const buffer = cache.ObtainBuffer(begin, end - begin, true, false, id,
+		                                        holes ? std::span<const BufferCache::Part> {parts}
+		                                              : std::span<const BufferCache::Part> {})
+		                         .first;
+		// No image lies there, see above, so only a noted fill has to hear of it. The check mode looks at both.
+		if (g_dedup_written == 2 || textures.MayOverlapMetaFills(begin, end - begin)) [[unlikely]] {
+			for (const auto& part: parts) cache.NoteWriteToImages(begin + part.offset, part.size);
+		}
 		for (const auto& write: joined) {
 			buffers[write.index] = buffer;
 		}
@@ -363,7 +416,12 @@ uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::
 				        cache.ObtainBuffer(write.address, write.size, true) ==
 				            std::pair {buffer, buffer->Offset(write.address)};
 			}
-			if ((!same || !noted.Contains(begin, end - begin)) &&
+			size_t part = 0;
+			noted.ForEach([&](uint64_t from, uint64_t to) {
+				same &= part < parts.size() && from == begin + parts[part].offset && to - from == parts[part].size;
+				part++;
+			});
+			if ((!same || part != parts.size()) &&
 			    stats.joins_wrong.fetch_add(1, std::memory_order_relaxed) < 8) {
 				std::fprintf(stderr, "KYTY_DEDUP_WRITTEN WRONG: %zu writes joined at 0x%016" PRIx64 "+0x%" PRIx64 "\n",
 				             joined.size(), begin, end - begin);
@@ -2441,6 +2499,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	const auto image_dst_stage = vk::PipelineStageFlagBits2::eAllGraphics |
 	                             vk::PipelineStageFlagBits2::eComputeShader;
 	const bool is_current_cmd  = vk_buffer == m_context.GetCommandScheduler().Current().Native();
+	bool       could_go_first  = is_current_cmd; // All in s_image_barriers, only counted.
 	const auto flush_barriers  = [&]() {
 		if (s_image_barriers.empty()) {
 			return;
@@ -2453,9 +2512,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		if (DescriptorStatsEnabled()) {
 			GetDescriptorStats().transit_barriers.fetch_add(1, std::memory_order_relaxed);
 		}
-		if (buffer.ComputePending()) {
-			PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
-		}
+		PerfDiag::NoteImageBarrier(buffer.ComputePending(), could_go_first);
+		could_go_first = is_current_cmd;
 		if (GpuTimer::TimesGroups()) [[unlikely]] {
 			GpuTimer::NoteImageBarrier();
 		}
@@ -2487,6 +2545,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		    })) {
 			flush_barriers();
 		}
+		could_go_first &= image.CouldGoFirst();
 		if (GpuTimer::TimesGroups()) [[unlikely]] {
 			GpuTimer::Describe(std::format(" bind:{:x}:{}/{:x}>{}/{:x}", image.info.data.address,
 			                               vk::to_string(barriers[0].oldLayout),
@@ -2559,6 +2618,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				    state.layout == read_layout &&
 				    state.access_mask == vk::AccessFlagBits2::eShaderRead) [[likely]] {
 					binding.layout = read_layout;
+					if (PerfDiag::g_enabled) [[unlikely]] image.NoteUse();
 					continue;
 				}
 				queue_image_barriers(image, read_layout, vk::AccessFlagBits2::eShaderRead, range);

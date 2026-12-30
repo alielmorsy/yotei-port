@@ -188,6 +188,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 	// Linear images that the CPU never touches are not copied back.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	m_lazy_linear_readback = Config::GetGpuBackendConfig().lazy_linear_readback;
+	m_prompt_image_readback = Config::GetGpuBackendConfig().prompt_image_readback;
 	m_general_layouts      = Config::GetGpuBackendConfig().general_layouts;
 	if (Config::GetGpuBackendConfig().image_fills && g_image_fills == 0) {
 		g_image_fills = 3; // KYTY_IMAGE_FILLS goes first.
@@ -1058,7 +1059,7 @@ void TextureCache::RecordLazyReadbacks(uint64_t address, uint64_t size) {
 			ReleaseLazyReadback(id);
 			continue;
 		}
-		m_cpu_read_images.insert(image->info.data.address);
+		m_cpu_read_images.try_emplace(image->info.data.address, ReadImage {m_gc_tick, m_gc_tick, m_gc_tick});
 		if (!DownloadImageMemory(id, true)) {
 			ReleaseLazyReadback(id); // Its bytes are in guest memory or in a buffer.
 			continue;
@@ -1084,16 +1085,21 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto& info   = image.info;
 	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
 	                     info.extent.depth * info.resources.layers;
-	// Those the CPU read before are copied back ahead of the next read, which then never waits.
+	// Those the CPU read before are copied back before a label tells of them (CopyReadImages), or at the end
+	// of the frame.
+	const auto known = m_cpu_read_images.find(info.data.address);
+	if (known != m_cpu_read_images.end()) {
+		known->second.written = m_gc_tick;
+	}
 	if (m_lazy_linear_readback && m_readback_linear_images && !m_readback_storage_images &&
 	    !info.IsTiled() && !image.depth_id && image.SafeToDownload() && CanDownload(image) &&
-	    !m_cpu_read_images.contains(info.data.address)) {
+	    known == m_cpu_read_images.end()) {
 		ArmLazyReadback(id, image);
 		return;
 	}
 	if (info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
 	                   : m_readback_linear_images) {
-		m_download_images.insert(id);
+		m_download_images.insert_or_assign(id, m_scheduler.GuestQueue());
 	}
 }
 
@@ -1300,8 +1306,9 @@ bool TextureCache::HasLazyReadback(ImageId id) {
 }
 
 void TextureCache::MoveReadback(ImageId source, ImageId destination) {
-	if (m_download_images.contains(source)) {
-		m_download_images.insert(destination);
+	if (const auto queued = m_download_images.find(source); queued != m_download_images.end()) {
+		const auto queue = queued->second; // The map may move.
+		m_download_images.insert_or_assign(destination, queue);
 	}
 	if (HasLazyReadback(source)) {
 		TrackImageDownload(destination, m_slot_images[destination]);
@@ -2038,6 +2045,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	if (upload) {
+		m_image_loads++;
 		if (ChunkTrace::g_enabled) [[unlikely]] {
 			ChunkTrace::UploadImage(image.serial, image.info.data.address, image.info.data.size,
 			                        image.IsCpuDirty());
@@ -2742,7 +2750,7 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 			CommitGpuWrite(image);
 			TrackImageDownload(id, image);
 			if (first_write) {
-				m_download_images.insert(id);
+				m_download_images.insert_or_assign(id, m_scheduler.GuestQueue());
 			}
 			break;
 		default: EXIT("TextureCache: invalid texture binding\n");
@@ -2751,6 +2759,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 }
 
 bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
+	if (textures.empty()) {
+		return true; // Without the lock: most dispatches of a heavy scene have none.
+	}
 	std::scoped_lock lock {m_lock};
 	for (const auto& texture: textures) {
 		if (!texture.image_id) {
@@ -3375,7 +3386,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool collected) {
+bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool collected, bool close) {
 	auto* image = &m_slot_images[id];
 	if (image->depth_id) {
 		return false;
@@ -3458,8 +3469,13 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool coll
 		std::scoped_lock write_back_lock {m_write_back_mutex};
 		m_image_downloads.back().tick = m_scheduler.CurrentTick();
 	}
-	// With storage readback, guest accesses to its pages wait until the stored data lands.
-	if (m_readback_storage_images) {
+	if (const auto known = m_cpu_read_images.find(range.address); known != m_cpu_read_images.end()) {
+		known->second.copied = known->second.written;
+	}
+	// Guest accesses to its pages wait until the stored data lands.
+	const bool trapped = m_readback_storage_images || close;
+	const auto closed  = std::chrono::steady_clock::now();
+	if (trapped) {
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_write_backs.push_back({range, m_scheduler.CurrentTick()});
@@ -3468,8 +3484,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool coll
 		}
 		m_page_manager.UpdatePageWatchers<true, true>(range.address, range.size);
 	}
-	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range,
-	                                    trapped = m_readback_storage_images] {
+	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, trapped, close, closed] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
 		{
@@ -3486,13 +3501,17 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool coll
 			m_pending_write_backs.store(static_cast<uint32_t>(m_write_backs.size()),
 			                            std::memory_order_release);
 		}
+		if (close) {
+			const std::chrono::nanoseconds taken = std::chrono::steady_clock::now() - closed;
+			m_prompt_copies.fetch_add(1, std::memory_order_relaxed);
+			m_prompt_copy_ns.fetch_add(static_cast<uint64_t>(taken.count()), std::memory_order_relaxed);
+		}
 	});
 	return true;
 }
 
 uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
-	if (!m_readback_storage_images || m_pending_write_backs.load(std::memory_order_acquire) == 0)
-	    [[likely]] {
+	if (m_pending_write_backs.load(std::memory_order_acquire) == 0) [[likely]] {
 		return 0;
 	}
 	const auto begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -3727,20 +3746,20 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 }
 
 void TextureCache::UpdateMetaFillRangeLocked() {
-	uint64_t lo = UINT64_MAX;
-	uint64_t hi = 0;
-	if (!m_meta_fills.empty()) {
-		lo              = m_meta_fills.begin()->first;
-		const auto last = std::prev(m_meta_fills.end());
-		hi              = last->first + last->second.size;
-	}
 	auto seq = m_meta_fill_seq.load(std::memory_order_relaxed);
 	if ((seq & 1u) == 0) {
 		seq += 1u;
-		m_meta_fill_seq.store(seq, std::memory_order_release);
+		m_meta_fill_seq.store(seq, std::memory_order_relaxed);
 	}
-	m_meta_fill_begin.store(lo, std::memory_order_relaxed);
-	m_meta_fill_end.store(hi, std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_release);
+	uint32_t count = 0;
+	for (const auto& [begin, fill]: m_meta_fills) {
+		if (count < m_listed_fills.size()) {
+			m_listed_fills[count++].begin.store(begin, std::memory_order_relaxed);
+		}
+		m_listed_fills[count - 1].end.store(begin + fill.size, std::memory_order_relaxed);
+	}
+	m_listed_fill_count.store(count, std::memory_order_relaxed);
 	m_meta_fill_seq.store(seq + 1u, std::memory_order_seq_cst);
 }
 
@@ -3793,7 +3812,9 @@ bool TextureCache::DropMetaFills(uint64_t address, uint64_t size) {
 			break;
 		}
 	}
-	UpdateMetaFillRangeLocked();
+	if (found) {
+		UpdateMetaFillRangeLocked();
+	}
 	return found;
 }
 
@@ -3927,8 +3948,7 @@ bool TextureCache::HasOldHtile(uint64_t address) {
 	if (KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2 || address % Alignment != 0) [[likely]] {
 		return false;
 	}
-	std::scoped_lock lock {m_lock};
-	const auto       found = m_surface_metas.find(address);
+	const auto found = m_surface_metas.find(address);
 	return found != m_surface_metas.end() && found->second.words_old;
 }
 
@@ -4214,6 +4234,15 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 		             static_cast<unsigned long long>(std::exchange(m_lazy_faults, 0)),
 		             std::exchange(m_lazy_bytes, 0) / (1024.0 * 1024.0), m_cpu_read_images.size());
 	}
+	const auto labels = std::exchange(m_read_labels, 0), read_ages = std::exchange(m_read_ages, 0);
+	const auto copies = m_prompt_copies.exchange(0), copy_ns = m_prompt_copy_ns.exchange(0);
+	std::fprintf(out,
+	             "    READ_IMAGES: labels of compute queues for images the CPU reads %.1f/s, which it then has %.2f "
+	             "frames old | copied for the label %.1f/s, pages closed %.2f ms each (see WriteBackWait)\n",
+	             static_cast<double>(labels) / seconds,
+	             static_cast<double>(read_ages) / static_cast<double>(std::max<uint64_t>(labels, 1)),
+	             static_cast<double>(copies) / seconds,
+	             static_cast<double>(copy_ns) / 1e6 / static_cast<double>(std::max<uint64_t>(copies, 1)));
 	PerfDiag::PrintImageFrees(out, seconds, m_gc_tick);
 	PerfDiag::PrintImageUploads(out);
 }
@@ -4403,6 +4432,41 @@ bool TextureCache::WriteBackImages() {
 	return m_readback_storage_images && DownloadQueuedImages();
 }
 
+bool TextureCache::CopyReadImages() {
+	std::scoped_lock lock {m_lock};
+	if (m_download_images.empty() || m_cpu_read_images.empty()) {
+		return false;
+	}
+	struct Found {
+		ImageId    id;
+		ReadImage* read;
+	};
+	Common::SmallVector<Found, 4> found;
+	for (const auto& [id, queue]: m_download_images) {
+		const auto* image = queue == m_scheduler.GuestQueue() ? m_slot_images.try_get(id) : nullptr;
+		if (image == nullptr || image->info.IsTiled() || !image->IsGpuModified()) {
+			continue;
+		}
+		if (const auto known = m_cpu_read_images.find(image->info.data.address); known != m_cpu_read_images.end()) {
+			found.push_back({id, &known->second});
+		}
+	}
+	bool copied = false;
+	for (const auto& [id, read]: found) {
+		// DownloadImageMemory drops m_lock, but only this thread changes what the CPU reads.
+		if (m_prompt_image_readback && DownloadImageMemory(id, true, false, true)) {
+			m_download_images.erase(id);
+			copied = true;
+		}
+		if (read->told != read->written) { // Once for a frame's labels.
+			read->told = read->written;
+			m_read_labels++;
+			m_read_ages += read->written - read->copied;
+		}
+	}
+	return copied;
+}
+
 bool TextureCache::DownloadQueuedImages() {
 	std::scoped_lock     lock {m_lock};
 	std::vector<ImageId> queued;
@@ -4412,12 +4476,15 @@ bool TextureCache::DownloadQueuedImages() {
 	}
 	for (const auto id: queued) {
 		if (const auto* image = m_slot_images.try_get(id); image != nullptr) {
-			m_cpu_read_images.insert(image->info.data.address);
-			m_download_images.insert(id);
+			m_cpu_read_images.try_emplace(image->info.data.address, ReadImage {m_gc_tick, m_gc_tick, m_gc_tick});
+			m_download_images.insert_or_assign(id, m_scheduler.GuestQueue());
 		}
 	}
 	// DownloadImageMemory drops m_lock.
-	queued.assign(m_download_images.begin(), m_download_images.end());
+	queued.clear();
+	for (const auto& [id, queue]: m_download_images) {
+		queued.push_back(id);
+	}
 	m_download_images.clear();
 	bool downloaded = false;
 	for (const auto id: queued) {

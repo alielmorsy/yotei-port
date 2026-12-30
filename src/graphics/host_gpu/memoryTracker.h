@@ -12,6 +12,7 @@
 #include <memory>
 #include <mutex>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -88,7 +89,9 @@ public:
 		std::unique_lock<TrackingSpinLock> upper_lock;
 		if (upper != nullptr) [[unlikely]] {
 			upper_lock = std::unique_lock(upper->lock);
+			upper->lock.HoldFor(LockUse::Store);
 		}
+		lower->lock.HoldFor(LockUse::Store);
 		if (lower->IsModified<DirtySource::Gpu>(offset, first) ||
 		    (upper != nullptr && upper->IsModified<DirtySource::Gpu>(0, size - first))) [[unlikely]] {
 			return StorePastResult::BlockedByGpu;
@@ -118,6 +121,7 @@ public:
 			auto*      manager = m_regions[index].load(std::memory_order_acquire);
 			if (manager != nullptr) {
 				std::scoped_lock lock(manager->lock);
+				manager->lock.HoldFor(LockUse::Open);
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) [[unlikely]] {
 					return false;
 				}
@@ -143,6 +147,7 @@ public:
 				// case the GPU thread is racing to mark the page modified. If a flush is needed,
 				// on_flush performs the CPU state change.
 				std::scoped_lock lock(manager->lock);
+				manager->lock.HoldFor(LockUse::Open);
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
@@ -208,6 +213,25 @@ public:
 				               manager->lock.unlock();
 			               });
 		}
+	}
+
+	// As ForEachUploadRange for a read, but passes over what lies in regions that another thread has
+	// locked, and calls busy(vaddr, size) for it. That stays dirty, and the caller must still upload it.
+	template <typename RangeFunc, typename BusyFunc>
+	void ForEachFreeUploadRange(uint64_t vaddr, uint64_t size, RangeFunc&& range_func, BusyFunc&& busy) {
+		static_assert(std::is_nothrow_invocable_v<RangeFunc&, uint64_t, uint64_t>);
+		uint64_t start = vaddr;
+		Iterate<true>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			const auto address = std::exchange(start, start + bytes);
+			if (!manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
+				return;
+			}
+			if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
+				return;
+			}
+			busy(address, bytes);
+		});
 	}
 
 private:

@@ -90,6 +90,7 @@ void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 void MemoryTracker::CloseCpuModified(uint64_t vaddr, uint64_t size) {
 	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
 		if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+			manager->lock.HoldFor(LockUse::CloseAhead);
 			manager->CloseDirty(offset, bytes);
 		}
 	});

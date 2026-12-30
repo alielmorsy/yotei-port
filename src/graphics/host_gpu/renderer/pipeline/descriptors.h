@@ -48,9 +48,10 @@ struct JoinedWrite {
 	uint64_t size    = 0;
 	uint32_t index   = 0;
 };
-// Obtains and notes writes that lie back to back or overlap as one, with the bytes that they have one by one.
-// Leaves alone those of several buffers and those with an image among them, which has to hear of each. Sorts
-// them. buffers: by index, gets the buffer of each write that is noted. A dispatch can have thousands, so the
+// Obtains writes to the same or neighbouring pages at once, and notes those that lie back to back or overlap as
+// one, with the bytes that they have one by one: holes between them stay the guest's. Leaves alone those of
+// several buffers and those with an image among them, which has to hear of each. Sorts them.
+// buffers: by index, gets the buffer of each write that is noted. A dispatch can have thousands, so the
 // work has to stay close to their number; returns the comparisons and steps for the test of that. GPU thread.
 // Off with KYTY_DEDUP_WRITTEN=0; 2 also does each alone and compares.
 uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::span<Buffer*> buffers);

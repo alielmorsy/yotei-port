@@ -31,6 +31,7 @@
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
+#include "libs/agc.h"
 #include "libs/errno.h"
 
 #include <algorithm>
@@ -1336,9 +1337,24 @@ void CommandProcessor::ProcessBetweenPackets() {
 	m_renderer.GetBufferCache().ApplyHostStores();
 }
 
-// Whether nothing the packet does can wait for or be seen by the draws noted before it, or by the
-// dispatches if those are noted. flushed: a flush lies behind one of them, so what it writes counts from there on.
-static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatches, bool flushed) {
+// Whether a SET_UCONFIG_REG is a flip, a wait for one, a workload or a reset of the queue. The library also
+// marks its own packets that way, such as both ends of each indirect draw, and those marks do nothing.
+static bool OperatesQueue(const uint32_t* packet) {
+	return packet[1] == Pm4::SQ_THREAD_TRACE_USERDATA_2 && !Agc::AgcIsInternalDataPacket(packet[0] & ~1u, packet + 1);
+}
+
+// The memory from which such a packet reads registers, or the packets of a called list.
+static GuestRange ListOf(const uint32_t* packet, uint32_t opcode) {
+	const auto address = (packet[1] & ~3u) | uint64_t {packet[2]} << 32u;
+	return {address, opcode == Pm4::IT_INDIRECT_BUFFER ? uint64_t {packet[3] & 0xfffffu} * sizeof(uint32_t)
+	                                                  : uint64_t {packet[4] & 0x3fffu} * 2u * sizeof(uint32_t)};
+}
+
+// Whether nothing the packet does can wait for or be seen by the draws noted before it, or by the dispatches if
+// those are noted. A flush behind one of them makes what it writes count from there on, a noted store at once.
+static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, const DrawRuns& runs) {
+	const bool dispatches = runs.HoldsDispatches();
+	const auto readable   = [&] { return !runs.HasOpenFlushes() && !runs.StoresTo(ListOf(packet, opcode)); };
 	switch (opcode) {
 		case Pm4::IT_DISPATCH_DIRECT: return dispatches;
 		case Pm4::IT_DRAW_INDEX_2:
@@ -1358,13 +1374,12 @@ static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatche
 		}
 		case Pm4::IT_PRIME_UTCL2: return true; // Fetches ahead.
 		// Read here, and a noted dispatch may have to write it first. The long form branches on memory.
-		case Pm4::IT_INDIRECT_BUFFER: return !flushed && KYTY_PM4_LEN(packet[0]) == 4u;
+		case Pm4::IT_INDIRECT_BUFFER: return KYTY_PM4_LEN(packet[0]) == 4u && readable();
 		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
 		case Pm4::IT_SET_SH_REG_INDIRECT:
-		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return !flushed;
-		// Also flips, waits for them and resets of the queue.
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return readable();
 		case Pm4::IT_SET_UCONFIG_REG:
-		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] != Pm4::SQ_THREAD_TRACE_USERDATA_2;
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: return !OperatesQueue(packet);
 		default: return g_cp_op_keeps_draw_run[opcode];
 	}
 }
@@ -1424,9 +1439,8 @@ static bool StoresOrSignals(const uint32_t* packet, uint32_t opcode) {
 		return true;
 	}
 	switch (opcode) {
-		// Also flips and others, see SQ_THREAD_TRACE_USERDATA_2.
 		case Pm4::IT_SET_UCONFIG_REG:
-		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] == Pm4::SQ_THREAD_TRACE_USERDATA_2;
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: return OperatesQueue(packet);
 		// The dump of the occlusion counters has an address.
 		case Pm4::IT_EVENT_WRITE: return (packet[1] & 0x3fu) == 0x39u;
 		default: return false;
@@ -1435,12 +1449,12 @@ static bool StoresOrSignals(const uint32_t* packet, uint32_t opcode) {
 
 // Before a packet: closes the pages it could give the guest a signal for, and those it reads itself.
 void CommandProcessor::FinishCloses(const uint32_t* packet, uint32_t opcode) {
-	auto& pages = m_renderer.GetPageManager();
-	bool  now   = !g_cp_op_keeps_draw_window[opcode];
+	auto&      pages        = m_renderer.GetPageManager();
+	bool       now          = !g_cp_op_keeps_draw_window[opcode];
+	const auto awaits_close = [&](const GuestRange& list) { return pages.AwaitsClose(list.address, list.size); };
 	switch (opcode) {
-		// Also flips.
 		case Pm4::IT_SET_UCONFIG_REG:
-		case Pm4::IT_SET_UCONFIG_REG_INDEX: now = packet[1] == Pm4::SQ_THREAD_TRACE_USERDATA_2; break;
+		case Pm4::IT_SET_UCONFIG_REG_INDEX: now = OperatesQueue(packet); break;
 		// Read their arguments, and the lists below their words, with plain loads. Those get GPU-written
 		// bytes only from a page that is closed.
 		case Pm4::IT_DRAW_INDIRECT:
@@ -1448,21 +1462,154 @@ void CommandProcessor::FinishCloses(const uint32_t* packet, uint32_t opcode) {
 		case Pm4::IT_DRAW_INDIRECT_MULTI:
 		case Pm4::IT_DRAW_INDEX_INDIRECT_MULTI: now = true; break;
 		case Pm4::IT_INDIRECT_BUFFER:
-			now = KYTY_PM4_LEN(packet[0]) != 4u ||
-			      pages.AwaitsClose((packet[1] & ~3u) | uint64_t {packet[2]} << 32u,
-			                        uint64_t {packet[3] & 0xfffffu} * sizeof(uint32_t));
+			now = KYTY_PM4_LEN(packet[0]) != 4u || awaits_close(ListOf(packet, opcode));
 			break;
 		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
 		case Pm4::IT_SET_SH_REG_INDIRECT:
 		case Pm4::IT_SET_UCONFIG_REG_INDIRECT:
-			now = pages.AwaitsClose((packet[1] & ~3u) | uint64_t {packet[2]} << 32u,
-			                        uint64_t {packet[4] & 0x3fffu} * 2u * sizeof(uint32_t));
+			now = awaits_close(ListOf(packet, opcode));
 			break;
 		default: break;
 	}
 	if (now) {
 		pages.FinishCloses();
 	}
+}
+
+// The registers of compute shaders that a SET_SH_REG may name.
+static bool IsComputeRegister(uint32_t offset) {
+	return offset >= Pm4::COMPUTE_START_X && offset < Pm4::COMPUTE_USER_DATA_0 + 16u &&
+	       g_hw_sh_indirect_func[offset] != nullptr;
+}
+
+// Whether a packet that keeps a run of dispatches changes nothing but the compute shader's registers, so that
+// GoBackTo can take it back.
+static bool OnlySetsCompute(const uint32_t* packet, uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_DISPATCH_DIRECT:
+		case Pm4::IT_PRIME_UTCL2:
+		case Pm4::IT_NOP: return true; // Of the markers only those that nobody follows keep a run.
+		case Pm4::IT_SET_UCONFIG_REG: return Agc::AgcIsInternalDataPacket(packet[0] & ~1u, packet + 1);
+		case Pm4::IT_SET_SH_REG: {
+			const auto count = KYTY_PM4_LEN(packet[0]) - 2u;
+			return IsComputeRegister(packet[1]) && packet[1] + count <= Pm4::COMPUTE_USER_DATA_0 + 16u;
+		}
+		default: return false;
+	}
+}
+
+bool CommandProcessor::ReadsEarly(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode) {
+	auto& runs = *m_renderer.GetDrawRuns();
+	if (!DrawRuns::s_reads_early || opcode != Pm4::IT_SET_SH_REG_INDIRECT || KYTY_PM4_LEN(packet[0]) != 5u ||
+	    !runs.TakesEarlyLists() || execution.m_buffer_stack.size() > EarlyList::MaxBuffers) {
+		return false;
+	}
+	const auto range = ListOf(packet, opcode);
+	// Without a wait: the card has written nothing there that is not in memory yet. Noted stores come first.
+	if (range.size > EarlyList::MaxWords * sizeof(uint32_t) || !range.Valid() || runs.StoresTo(range) ||
+	    m_renderer.GetBufferCache().IsRegionGpuModified(range.address, range.size)) {
+		return false;
+	}
+	std::array<uint32_t, EarlyList::MaxWords> words {};
+	std::memcpy(words.data(), reinterpret_cast<const void*>(range.address), range.size);
+	// What it holds may still be anything, and it must not set what cannot be taken back.
+	for (size_t i = 0; i < range.size / sizeof(uint32_t); i += 2) {
+		const auto offset = words[i] & ~0x70000000u; // As NormalizeRegisterOffset.
+		if (words[i] != UINT32_MAX && offset != Pm4::SH_NOP && !IsComputeRegister(offset)) {
+			return false;
+		}
+	}
+	auto& list  = runs.AddEarlyList();
+	list.range  = range;
+	list.words  = words;
+	list.shader = m_sh_ctx.GetCs();
+	list.place  = m_renderer.GetPipelineCache().GetReadAhead()->Here();
+	for (const auto& cursor: execution.m_buffer_stack) {
+		list.buffers[list.buffer_count++] = {cursor.commands, cursor.offset_dw};
+	}
+	return true;
+}
+
+void CommandProcessor::GoBackTo(const EarlyList& list) {
+	m_sh_ctx.SetCs(list.shader);
+	auto& buffers = g_current_execution->m_buffer_stack;
+	buffers.clear();
+	for (uint32_t i = 0; i < list.buffer_count; ++i) {
+		buffers.push_back({list.buffers[i].commands, list.buffers[i].offset});
+	}
+	m_rewound = true;
+}
+
+bool CommandProcessor::NotesStore(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode) {
+	const auto dwords = KYTY_PM4_LEN(packet[0]);
+	GuestRange range;
+	if (opcode == Pm4::IT_RELEASE_MEM) {
+		// See CpOpReleaseMem. The value of GDS waits for the card.
+		const auto kind = packet[2] >> 29u;
+		if (dwords != 8u || kind == 5u) {
+			return false;
+		}
+		range = {(packet[3] & ~3u) | uint64_t {packet[4]} << 32u, kind == 0u ? 0u : kind == 1u ? 4u : 8u};
+	} else if (opcode == Pm4::IT_WRITE_DATA) {
+		// Any other could stop the list here, see m_stops_for_compute.
+		if (dwords <= 4u || !CanHoldWrite(packet[1], dwords - 4u)) {
+			return false;
+		}
+		range = StoreOf(packet, opcode);
+	} else {
+		return false;
+	}
+	if (range.size != 0 && range.address != 0 && !range.Valid()) [[unlikely]] {
+		return false;
+	}
+	// Packets that are still to be read could be changed by it.
+	const bool changes_list = std::ranges::any_of(execution.m_buffer_stack, [&](const auto& cursor) {
+		const auto rest  = cursor.commands.subspan(cursor.offset_dw);
+		const auto begin = reinterpret_cast<uint64_t>(rest.data());
+		return range.size != 0 && range.address < begin + rest.size_bytes() && begin < range.End();
+	});
+	if (changes_list) {
+		return false;
+	}
+	if (OthersWait(range)) {
+		PerfDiag::GetStats().run_stores_awaited.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	return m_renderer.GetDrawRuns()->NoteStore(packet, range);
+}
+
+bool CommandProcessor::OthersWait(const GuestRange& range) {
+	if (g_gpu_state == nullptr) {
+		return false;
+	}
+	// Only a graphics list lets others take their turn, and is asked for it only while nothing is noted.
+	const auto own    = GetScheduler().GuestQueue();
+	const bool yields = own == 0;
+	std::array<Pm4Execution::Wait, GuestGpu::QueueCount> waits;
+	size_t                                               count = 0;
+	{
+		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
+		for (uint32_t id = 0; id < GuestGpu::QueueCount; id++) {
+			const auto& queue = g_gpu_state->m_queues[id];
+			if (id == own || queue.empty()) {
+				continue;
+			}
+			const auto& list = queue.front();
+			const auto& wait = list.execution.m_wait;
+			if (!list.blocked) {
+				if (yields) return true;
+			} else if (wait.size != 0) {
+				if (range.size != 0 && wait.address < range.End() && range.address < wait.address + wait.size) {
+					return true;
+				}
+				if (yields) waits[count++] = wait;
+			}
+		}
+	}
+	// One whose label came since is ready too, which only FindReadyList would notice. Without the mutex, as there.
+	return std::ranges::any_of(std::span(waits).first(count), [](const auto& wait) {
+		return HasLabelValue(wait.address, wait.ref, wait.mask, wait.func, wait.size);
+	});
 }
 
 CommandProcessor::ReadyList CommandProcessor::FindReadyList() {
@@ -1559,7 +1706,17 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		stats.list_yields.fetch_add(1, std::memory_order_relaxed);
 		return true;
 	};
-	while (!execution.m_buffer_stack.empty()) {
+	// At the end of the list: whether what is still noted leads back to an earlier packet.
+	const auto goes_back = [&] {
+		if (draw_runs == nullptr || draw_runs->Empty()) {
+			return false;
+		}
+		RecordNotedDraws();
+		ProcessBetweenPackets(); // Stamps what they wrote before the list is submitted.
+		return std::exchange(m_rewound, false);
+	};
+	while (!execution.m_buffer_stack.empty() || goes_back()) {
+		CommandTimes::EnterPacket(CommandTimes::BeforePacket);
 		// With draws noted or Stage B active, Stage A does not touch caches directly.
 		const bool noted = draw_runs != nullptr && !draw_runs->Empty();
 		if (m_pipe_active) {
@@ -1588,6 +1745,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto        remaining_dw  = total_dw - cursor.offset_dw;
 		const auto        packet_header = packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
+		CommandTimes::EnterPacket(opcode);
 
 		if (packet_header == 0x80000000u || Pm4::PacketSizeDw(packet_header) == 1u) {
 			cursor.offset_dw++;
@@ -1653,9 +1811,28 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			execution.m_made_progress = true;
 			continue;
 		}
-		if (noted && !KeepsDrawRun(packet, opcode, draw_runs->HoldsDispatches(), draw_runs->HasOpenFlushes())) {
+		if (noted && DrawRuns::s_notes_stores && NotesStore(execution, packet, opcode)) {
+			if (BurnProbe::Enabled()) [[unlikely]] {
+				BurnProbe::OnPacket(opcode);
+			}
+			EXIT_IF(KYTY_PM4_LEN(packet_header) > remaining_dw);
+			cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+			execution.m_made_progress = true;
+			continue;
+		}
+		bool keeps_run = !noted || KeepsDrawRun(packet, opcode, *draw_runs);
+		if (noted && draw_runs->HoldsDispatches()) {
+			const bool early = !keeps_run || (draw_runs->HasEarlyLists() && opcode == Pm4::IT_SET_SH_REG_INDIRECT);
+			keeps_run        = early ? ReadsEarly(execution, packet, opcode)
+			                         : !draw_runs->HasEarlyLists() || OnlySetsCompute(packet, opcode);
+		}
+		if (!keeps_run) {
+			PerfDiag::RecordRunEnd(draw_runs->HoldsDispatches(), opcode, draw_runs->Length(), draw_runs->IsShort());
 			RecordNotedDraws();
 			ProcessBetweenPackets();
+			if (std::exchange(m_rewound, false)) [[unlikely]] {
+				continue;
+			}
 			// This packet may begin the next run, and that a long pass. Then the loop does not come to ask.
 			if (yields()) {
 				PerfDiag::GetStats().run_yields.fetch_add(1, std::memory_order_relaxed);
@@ -1717,6 +1894,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto packet_dw =
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		m_current_packet = nullptr;
+		if (std::exchange(m_rewound, false)) [[unlikely]] {
+			continue; // A dispatch that needed those before it to be recorded.
+		}
 		if (signals) {
 			GetScheduler().NoteGuestSignal(); // The packet may have submitted before.
 		}
@@ -1780,10 +1960,6 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	if (m_pipe_active) {
 		DrainDrawPipe(DrawPipe::ReasonSubmissionEnd);
 		ProcessBetweenPackets();
-	}
-	if (draw_runs != nullptr && !draw_runs->Empty()) {
-		RecordNotedDraws();
-		ProcessBetweenPackets(); // Stamps what they wrote before the list is submitted.
 	}
 }
 
@@ -1948,8 +2124,10 @@ bool CommandProcessor::NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>&
 	    [[unlikely]] {
 		return false;
 	}
-	if (runs->Full()) [[unlikely]] {
-		RecordNotedDraws(DrawRuns::MaxDraws - DrawRuns::DrawsPerPart);
+	// The guest may be waiting for a label, so that does not wait for a full run.
+	const auto behind = runs->BehindStore();
+	if (runs->Full() || behind >= DrawRuns::DrawsPerPart) [[unlikely]] {
+		RecordNotedDraws(behind >= DrawRuns::DrawsPerPart ? behind : DrawRuns::MaxDraws - DrawRuns::DrawsPerPart);
 		PerfDiag::GetStats().run_parts.fetch_add(1, std::memory_order_relaxed);
 	}
 	runs->Add(std::visit([](const auto& draw) { return NotedArgs {draw}; }, args),
@@ -1980,8 +2158,11 @@ bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t
 		}
 		return false;
 	}
-	if (runs->Full()) [[unlikely]] {
+	if (runs->Full() || runs->BehindStore() >= DrawRuns::DrawsPerPart) [[unlikely]] {
 		RecordNotedDraws();
+		if (m_rewound) [[unlikely]] {
+			return true; // This packet comes again.
+		}
 		if (!can_note()) {
 			return false; // Those may have written words that this one waits for.
 		}
@@ -2012,6 +2193,49 @@ void CommandProcessor::RepeatFlushes(const NotedFlushes& flushes) {
 	}
 }
 
+void CommandProcessor::RepeatStores() {
+	auto& runs    = *m_renderer.GetDrawRuns();
+	auto& buffers = m_renderer.GetBufferCache();
+	for (;;) {
+		if (const auto* list = runs.NextEarlyList()) {
+			const auto [address, size] = list->range;
+			std::array<uint32_t, EarlyList::MaxWords> now;
+			if ((!buffers.IsRegionGpuModified(address, size) || !buffers.HasGpuDirtyBytes(address, size)) &&
+			    LibKernel::Memory::TryReadBacking(address, now.data(), size) &&
+			    std::memcmp(now.data(), list->words.data(), size) == 0) [[likely]] {
+				runs.EarlyListHolds();
+				continue;
+			}
+			GoBackTo(*list);
+			m_renderer.GetPipelineCache().GetReadAhead()->Rewind(list->place);
+			runs.DropFromEarlyList();
+			return;
+		}
+		const auto* store = runs.NextStore();
+		if (store == nullptr) {
+			return;
+		}
+		const auto* packet = store->packet;
+		const auto  opcode = (packet[0] >> 8u) & 0xffu;
+		(void)CommandTimes::Enter(CommandTimes::Part::Between);
+		RepeatFlushes(store->flushes);
+		ProcessBetweenPackets();
+		FinishCloses(packet, opcode);
+		m_renderer.GetBufferCache().EndDrawWindow();
+		runs.StoreDone();
+		PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
+		if (ChunkTrace::g_enabled) [[unlikely]] {
+			ChunkTrace::Packet(opcode);
+		}
+		PerfDiag::g_cp_opcode = opcode;
+		GetScheduler().NoteGuestSignal();
+		const auto dwords = KYTY_PM4_LEN(packet[0]);
+		(void)g_cp_op_func[opcode](*this, packet[0] & ~1u, packet + 1, dwords, dwords);
+		GetScheduler().NoteGuestSignal(); // It may have submitted before.
+		m_renderer.GetPageManager().FinishCloses();
+	}
+}
+
 void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 	auto* runs = m_renderer.GetDrawRuns();
 	if (runs == nullptr || runs->Empty()) {
@@ -2019,7 +2243,7 @@ void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 	}
 	auto&      executor   = m_renderer.GetRenderExecutor();
 	auto&      read_ahead = *m_renderer.GetPipelineCache().GetReadAhead();
-	const auto here       = read_ahead.Here();
+	auto       here       = read_ahead.Here();
 	const auto opcode     = PerfDiag::g_cp_opcode;
 	const CommandTimes::Scope timed_run(CommandTimes::Part::Thread);
 	do {
@@ -2027,6 +2251,10 @@ void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 		DispatchRepeats::Enter(DispatchRepeats::Part::Thread);
 		(void)CommandTimes::Enter(CommandTimes::Part::Thread);
 		auto& draw = runs->Next();
+		if (runs->HasOldVertexTables(draw)) [[unlikely]] {
+			draw.ready = false;
+			PerfDiag::GetStats().old_vertex_tables.fetch_add(1, std::memory_order_relaxed);
+		}
 		DispatchRepeats::Enter(DispatchRepeats::Part::Requests);
 		(void)CommandTimes::Enter(CommandTimes::Part::Flushes);
 		RepeatFlushes(draw.flushes);
@@ -2063,6 +2291,7 @@ void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 				m_renderer.GetPipelineCache().DispatchWaited(draw.shaders.GetCs());
 			}
 			runs->Done();
+			RepeatStores();
 			continue;
 		}
 		CountDraw(runs->Pending() - 1u);
@@ -2074,9 +2303,16 @@ void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 		}
 		EXIT_IF(!drawn); // Only draws whose records the CPU has to read are not, and those are not noted.
 		CommandTimes::Lap(CommandTimes::Step::Emit);
+		if (CommandTimes::TimesSteps()) [[unlikely]] {
+			if (const auto* before = runs->Before()) DrawRuns::CountSame(draw, *before);
+		}
 		CommandTimes::EndSteps();
 		runs->Done();
+		RepeatStores();
 	} while (runs->Pending() > kept);
+	if (m_rewound) [[unlikely]] {
+		here = read_ahead.Here();
+	}
 	(void)CommandTimes::Enter(CommandTimes::Part::Flushes);
 	if (runs->Empty()) [[likely]] {
 		RepeatFlushes(runs->TakeFlushes());
@@ -2513,7 +2749,14 @@ void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_g
 	}
 	DrainDrawPipe(Pm4::IT_DISPATCH_DIRECT);
 	SyncReadAheadCurrentPacket();
+	if (const auto* runs = m_renderer.GetDrawRuns(); runs != nullptr && !runs->Empty()) {
+		// Of dispatches: this one cannot be noted.
+		PerfDiag::RecordRunEnd(runs->HoldsDispatches(), Pm4::IT_DISPATCH_DIRECT, runs->Length(), runs->IsShort());
+	}
 	RecordNotedDraws();
+	if (m_rewound) [[unlikely]] {
+		return;
+	}
 	DispatchWithInputs([&](std::vector<std::pair<uint64_t, uint64_t>>* missing) {
 		m_renderer.GetRenderExecutor().DispatchDirect(GetScheduler().Buffer(), thread_group_x,
 		                                              thread_group_y, thread_group_z, mode,
@@ -2620,6 +2863,13 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	}
 	if (data_sel == 0 && !interrupt) {
 		return;
+	}
+	// The guest may read images once it has this. Also for a noted label, which comes here behind its dispatches.
+	if (IsAsyncComputeQueue()) {
+		const CommandScheduler::HoistScope hoist(GetScheduler());
+		if (m_renderer.GetTextureCache().CopyReadImages()) {
+			GetScheduler().Flush();
+		}
 	}
 	if (WaitLog::g_touch) [[unlikely]] {
 		WaitLog::NoteRelease(static_cast<uint32_t>(IsAsyncComputeQueue() ? m_interrupt_event_id - 0x20 + 1 : 0));

@@ -274,7 +274,8 @@ void GpuTimer::CloseSpan(uint32_t span, Queue queue) {
 	}
 }
 
-uint32_t GpuTimer::BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query) {
+uint32_t GpuTimer::BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query,
+                                std::vector<GpuProfile::TargetLoad> loads) {
 	auto& lane = Graphics();
 	if (m_patch_pool == nullptr || !lane.open || lane.Next().patch_draws.size() == PatchDraws) [[likely]] {
 		return NoQuery;
@@ -283,7 +284,7 @@ uint32_t GpuTimer::BeginPatches(vk::CommandBuffer command, uint64_t shader, bool
 	const auto  query    = lane.next * PatchDraws + static_cast<uint32_t>(draws.size());
 	const auto& viewport = m_scheduler.Buffer().GetRegisters().GetScreenViewport().viewports[0];
 	const auto  size     = [](float scale) { return static_cast<uint32_t>(std::lround(std::abs(scale) * 2.0f)); };
-	draws.push_back({shader, !in_query, {size(viewport.xscale), size(viewport.yscale)}});
+	draws.push_back({shader, !in_query, {size(viewport.xscale), size(viewport.yscale)}, std::move(loads)});
 	command.beginQuery(m_patch_pool, query, {});
 	if (!in_query) {
 		command.beginQuery(m_written_pool, query, vk::QueryControlFlagBits::ePrecise);
@@ -432,7 +433,12 @@ void GpuTimer::CollectPatches() {
 			                                                vk::QueryResultFlagBits::e64),
 			                     "read queries of written pixels");
 		}
-		m_profile.AddPatches(draws[i].shader, draws[i].area, counted[i], written);
+		if (draws[i].loads.empty()) {
+			m_profile.AddPatches(draws[i].shader, draws[i].area, counted[i], written);
+		}
+		for (const auto& load: draws[i].loads) {
+			m_profile.AddTargetLoad(draws[i].shader, load, written);
+		}
 	}
 }
 

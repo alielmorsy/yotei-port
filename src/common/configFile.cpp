@@ -82,6 +82,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.forceDescriptorPool", Kind::Flag, "--gpu-force-descriptor-pool"},
     {"gpuBackend.imageHeapSlots", Kind::Number, "--gpu-image-heap-slots"},
     {"gpuBackend.lazyLinearReadback", Kind::Flag, "--gpu-lazy-linear-readback"},
+    {"gpuBackend.promptImageReadback", Kind::Flag, "--gpu-prompt-image-readback"},
     {"gpuBackend.imageFills", Kind::Flag, "--gpu-image-fills"},
     {"gpuBackend.generalLayouts", Kind::Flag, "--gpu-general-layouts"},
     {"gpuBackend.trueCardTimes", Kind::Flag, "--gpu-true-card-times"},

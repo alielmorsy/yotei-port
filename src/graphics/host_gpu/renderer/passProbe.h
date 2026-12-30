@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "common/slotVector.h"
+#include "graphics/host_gpu/renderer/cullTest.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -33,6 +35,7 @@ struct PreparedBindings;
 // counts of indirect dispatches. Writes _probe_<frame>.txt with a line for each, in the
 // order of execution: NaN and Inf texels, and the smallest, largest and mean value of each channel. All on
 // the GPU thread. Callers test s_active before anything else.
+// A file _cull runs the CullTest over the next 540 frames instead, whose result goes to the log.
 class PassProbe {
 public:
 	static inline const bool s_enabled = [] {
@@ -83,6 +86,8 @@ private:
 
 	void                   Create();
 	void                   EndPass();
+	// CullTest: puts "visible" over what the game's tests just wrote.
+	void                   ReplaceAnswers(const PreparedBindings& stage);
 	// What the shader reads by address, if it finds the address in its first two user data dwords.
 	void                   AddressReads(const PreparedBindings& stage);
 	// Looks through all of a range. Returns the record.
@@ -106,6 +111,7 @@ private:
 	std::vector<Target>     m_targets;  // Of the noted pass.
 	uint32_t                m_draws = 0;
 	std::vector<std::byte>  m_registers;
+	std::optional<CullTest> m_cull; // While it runs, s_active is set and nothing is examined.
 };
 
 } // namespace Libs::Graphics

@@ -558,6 +558,13 @@ void TableReadAhead::GoTo(const Place& place) {
 	}
 }
 
+void TableReadAhead::Rewind(const Place& place) {
+	GoTo(place);
+	if (m_list != nullptr) {
+		m_list->current.store(place.number, std::memory_order_relaxed);
+	}
+}
+
 void TableReadAhead::NextBuffer(bool beside_gpu_written, bool gpu_written) {
 	auto& counts = m_taker.counts;
 	counts.buffers++;

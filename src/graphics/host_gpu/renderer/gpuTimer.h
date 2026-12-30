@@ -86,9 +86,11 @@ public:
 	}
 	// Around a draw with patches, inside its pass. While groups are timed it counts what the stages do. Returns
 	// the query for EndPatches, or NoQuery. in_query: an occlusion query is open, and no second one can be, so
-	// that the pixels that were written are not counted.
+	// that the pixels that were written are not counted. loads: also for a draw without patches whose targets
+	// were filled from memory just before.
 	static constexpr uint32_t NoQuery = UINT32_MAX;
-	[[nodiscard]] uint32_t    BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query);
+	[[nodiscard]] uint32_t    BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query,
+	                                       std::vector<GpuProfile::TargetLoad> loads = {});
 	void                      EndPatches(vk::CommandBuffer command, uint32_t query);
 	// Whether the guest gets the card's times (gpuBackend.trueCardTimes). Read by each new timer.
 	[[nodiscard]] static bool& TrueTimes();
@@ -146,6 +148,7 @@ private:
 		uint64_t           shader        = 0;
 		bool               counts_writes = false;
 		GpuProfile::Extent area;
+		std::vector<GpuProfile::TargetLoad> loads; // Not empty: counted for these, not as patches.
 	};
 	struct Block {
 		uint64_t          tick  = 0; // 0 while its queries are unused.

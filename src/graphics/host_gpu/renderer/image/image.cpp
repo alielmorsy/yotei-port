@@ -146,6 +146,10 @@ const bool g_narrow_image_stages = [] {
 
 } // namespace
 
+void Image::NoteUse() noexcept {
+	m_used_before = std::exchange(m_used_section, m_scheduler.SectionCount());
+}
+
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
@@ -158,6 +162,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	if (backing.image == nullptr) {
 		return {};
 	}
+	NoteUse();
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
@@ -314,9 +319,8 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 	dependency.pImageMemoryBarriers    = barriers.data();
 	command_buffer.pipelineBarrier2(dependency);
-	if (m_scheduler.Current().ComputePending()) {
-		PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
-	}
+	PerfDiag::NoteImageBarrier(m_scheduler.Current().ComputePending(),
+	                           command_buffer == m_scheduler.Current().Native() && CouldGoFirst());
 	if (GpuTimer::TimesGroups()) [[unlikely]] {
 		GpuTimer::NoteImageBarrier();
 		GpuTimer::Describe(std::format(" transit:{:x}:{}>{}", info.data.address,

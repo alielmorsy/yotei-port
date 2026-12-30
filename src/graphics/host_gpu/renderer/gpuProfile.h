@@ -41,6 +41,27 @@ public:
 		auto     operator<=>(const Extent&) const = default;
 	};
 
+	// A color target that was filled from memory for a draw, though the draw may write all of it.
+	struct TargetLoad {
+		uint64_t         vertex_shader = 0, address = 0;
+		Extent           size;
+		std::string_view fault; // TargetWrite::WhyNotAll. Empty if none; a literal.
+		auto             operator<=>(const TargetLoad&) const = default;
+	};
+	// written: the pixels that passed, unless they could not be counted. One shape gives each texel one pixel
+	// at most, so for all others the count proves nothing.
+	void AddTargetLoad(uint64_t shader, const TargetLoad& load, std::optional<uint64_t> written) {
+		auto& sum = m_target_loads[{shader, load}];
+		sum.draws++;
+		if (written) {
+			const auto texels = uint64_t {load.size.width} * load.size.height;
+			const auto left   = texels - std::min(*written, texels);
+			sum.counted++;
+			sum.left += left;
+			sum.most = std::max(sum.most, left);
+		}
+	}
+
 	// A group of dispatches that overlap, a pass, or a single one of them. Nobody can tell what each shader of
 	// a mixed group took: they get equal parts, and the whole time counts as "with others".
 	void AddGroup(Queue queue, bool compute, std::span<const Use> uses, uint64_t ticks) {
@@ -193,6 +214,19 @@ public:
 				               shader, static_cast<double>(drawn.second) / std::max(m_seconds, 1e-3));
 			}
 		}
+		if (!m_target_loads.empty()) {
+			text += "  TARGET_LOADS: images filled from memory for a draw to them. The load is for nothing if the state "
+			        "proves that the draw writes all, and no texel was left:\n";
+		}
+		for (const auto& [drawn, sum]: m_target_loads) {
+			const auto& [shader, load] = drawn;
+			std::format_to(out,
+			               "    pixel shader 0x{:016x}, vertex shader 0x{:016x}, image 0x{:x} {}x{}: {:.2f} per frame, "
+			               "{}; {} counted, texels left {} at most, {} in all\n",
+			               shader, load.vertex_shader, load.address, load.size.width, load.size.height,
+			               each(sum.draws), load.fault.empty() ? "proven" : load.fault, sum.counted, sum.most,
+			               sum.left);
+		}
 		if (!m_markers.empty()) {
 			constexpr size_t                                                        MaxMarkers = 60;
 			std::vector<std::pair<std::pair<uint64_t, uint32_t>, std::string_view>> paths;
@@ -252,6 +286,10 @@ private:
 		uint64_t draws = 0, passed = 0, passed_of = 0;
 	};
 	std::map<std::pair<uint64_t, Extent>, PatchSums>               m_patches;
+	struct TargetLoadSums {
+		uint64_t draws = 0, counted = 0, left = 0, most = 0;
+	};
+	std::map<std::pair<uint64_t, TargetLoad>, TargetLoadSums>      m_target_loads;
 	std::map<uint64_t, std::pair<Extent, uint64_t>>                m_areas; // By shader: the last, and changes.
 	std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> m_markers; // Ticks, spans.
 	std::vector<Use>                                               m_sorted;

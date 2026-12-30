@@ -7,9 +7,12 @@
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <utility>
 
 #if defined(_MSC_VER)
@@ -30,6 +33,72 @@
 
 namespace Libs::Graphics {
 
+// What a TrackingSpinLock is held for, for statistics.
+enum class LockUse : uint8_t { Other, Store, Open, CloseAhead, Count };
+
+// The GPU thread's waits for a TrackingSpinLock beyond a short hold.
+struct LongLockWaits {
+	struct Sum {
+		PerfDiag::Counter waits {0}, ns {0}, longest_ns {0};
+	};
+	std::array<Sum, static_cast<size_t>(LockUse::Count)> by_use;
+	PerfDiag::Counter                                    lent {0}; // Waits that lent their priority.
+};
+inline LongLockWaits g_long_lock_waits;
+
+// Raises one thread at a time to the priority of the calling one, until it ends or is given another. The
+// game's threads spin on all cores, so one that loses its core with a lock held could be off it for
+// milliseconds. Windows raises nobody for a lock that it does not know.
+class LentPriority final {
+public:
+	LentPriority() = default;
+	~LentPriority() { TakeBack(); }
+	KYTY_CLASS_NO_COPY(LentPriority);
+
+	// Whether the thread runs at a lent priority now. Not if its own is as high.
+	bool LendTo(uint32_t thread) noexcept {
+		if (thread != m_thread) {
+			TakeBack();
+			m_thread = thread;
+			Lend();
+		}
+		return m_handle != nullptr;
+	}
+
+private:
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	void Lend() noexcept {
+		const auto handle = m_thread == 0 ? nullptr
+		                                  : OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_QUERY_LIMITED_INFORMATION,
+		                                               FALSE, m_thread);
+		if (handle == nullptr) {
+			return;
+		}
+		const int own = GetThreadPriority(GetCurrentThread());
+		m_priority    = GetThreadPriority(handle);
+		if (m_priority < own && GetProcessIdOfThread(handle) == GetCurrentProcessId() &&
+		    SetThreadPriority(handle, own) != 0) {
+			m_handle = handle;
+		} else {
+			CloseHandle(handle);
+		}
+	}
+	void TakeBack() noexcept {
+		if (m_handle != nullptr) {
+			(void)SetThreadPriority(m_handle, m_priority);
+			CloseHandle(m_handle);
+			m_handle = nullptr;
+		}
+	}
+	int   m_priority = 0;
+#else
+	void  Lend() noexcept {}
+	void  TakeBack() noexcept {}
+#endif
+	void*    m_handle = nullptr;
+	uint32_t m_thread = 0;
+};
+
 class TrackingSpinLock final {
 public:
 	void lock() noexcept {
@@ -49,19 +118,42 @@ public:
 	void unlock() noexcept {
 		EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) != CurrentThread());
 		m_owner.store(0, std::memory_order_relaxed);
+		m_use.store(LockUse::Other, std::memory_order_relaxed);
 		m_lock.clear(std::memory_order_release);
 	}
+	// The holder tells what it is about to do.
+	void HoldFor(LockUse use) noexcept { m_use.store(use, std::memory_order_relaxed); }
 
 private:
+	// Longer than nearly every hold, which is a protection call at most.
+	static constexpr auto ShortHold = std::chrono::microseconds(20);
+
 	void LockContended(uint32_t thread) noexcept {
+		using Clock = std::chrono::steady_clock;
 		std::optional<Common::LongFrames::Scope> waiting;
 		if (PerfDiag::g_enabled) {
 			waiting.emplace(Common::LongFrames::Part::TrackerLock);
 		}
+		const auto             start = Clock::now();
+		auto                   next  = start + ShortHold;
+		std::optional<LockUse> use; // Of the first holder that took long.
+		bool                   lent = false;
+		LentPriority           priority;
 		do {
 			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
 			// Wait on reads, so the holder's cache line is not written until the lock is free.
-			while (m_lock.test(std::memory_order_relaxed)) {
+			for (uint32_t spins = 1; m_lock.test(std::memory_order_relaxed); ++spins) {
+				if (spins % 64 == 0 && Clock::now() >= next) [[unlikely]] {
+					if (!use) {
+						use = m_use.load(std::memory_order_relaxed);
+					}
+					if (priority.LendTo(m_owner.load(std::memory_order_relaxed))) {
+						lent = true;
+					} else {
+						std::this_thread::yield(); // The holder may need this core.
+					}
+					next = Clock::now() + ShortHold;
+				}
 #if defined(__x86_64__) || defined(_M_X64)
 				_mm_pause();
 #elif defined(_M_ARM64)
@@ -71,6 +163,14 @@ private:
 #endif
 			}
 		} while (m_lock.test_and_set(std::memory_order_acquire));
+		if (use && PerfDiag::t_counts_gpu_thread) [[unlikely]] {
+			auto&          sum = g_long_lock_waits.by_use[static_cast<size_t>(*use)];
+			const uint64_t ns  = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+			sum.waits.fetch_add(1, std::memory_order_relaxed);
+			sum.ns.fetch_add(ns, std::memory_order_relaxed);
+			sum.longest_ns.Raise(ns);
+			g_long_lock_waits.lent.fetch_add(lent ? 1u : 0u, std::memory_order_relaxed);
+		}
 	}
 
 	static uint32_t CurrentThread() noexcept {
@@ -91,6 +191,7 @@ private:
 
 	std::atomic_flag     m_lock = ATOMIC_FLAG_INIT;
 	std::atomic_uint32_t m_owner {0};
+	std::atomic<LockUse> m_use {LockUse::Other};
 };
 
 static_assert(std::atomic_uint32_t::is_always_lock_free);

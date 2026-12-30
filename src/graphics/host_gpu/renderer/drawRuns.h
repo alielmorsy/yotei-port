@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <stop_token>
 #include <thread>
 #include <utility>
@@ -37,12 +39,44 @@ struct NotedFlushes {
 	bool     compute = false; // One of them waits for dispatches.
 };
 
+// A label or another short store of the command processor between two noted draws, see
+// CommandProcessor::NotesStore. It is made once the draws before it are recorded.
+struct NotedStore {
+	const uint32_t* packet = nullptr;
+	GuestRange      range;      // Empty if it only gives the guest a signal.
+	NotedFlushes    flushes;    // Between the draw or store before it and its packet.
+	uint64_t        before = 0; // The number of the next draw noted.
+	uint64_t        until  = 0; // Once made: draws from this number on were noted later.
+};
+
+// A list of compute registers that was read behind a flush while the dispatches before the flush were only noted.
+// One of them may write the list. So once they are recorded the list is looked at again, and if it is not what was
+// read, everything from there on is dropped and the packets are read anew from the list on.
+struct EarlyList {
+	static constexpr uint32_t MaxWords = 64, MaxBuffers = 4;
+
+	struct Cursor {
+		std::span<const uint32_t> commands;
+		uint32_t                  offset = 0;
+	};
+	GuestRange                        range;
+	std::array<uint32_t, MaxWords>    words {}; // As they were read.
+	// What there was before its packet.
+	HW::ComputeShaderInfo             shader;
+	TableReadAhead::Place             place;
+	std::array<Cursor, MaxBuffers>    buffers;
+	uint32_t                          buffer_count = 0;
+	NotedFlushes                      flushes; // Since the last dispatch or store.
+	uint64_t                          before = 0; // The number of the next dispatch noted.
+	uint64_t                          stores = 0; // Noted since the start.
+};
+
 struct NotedDraw {
 	NotedArgs                                 args;
 	TableReadAhead::Place                     place;
 	uint32_t                                  opcode  = 0;
 	uint64_t                                  window  = 0; // BufferCache::DrawWindow() of its packet.
-	NotedFlushes                              flushes;     // Before its packet.
+	NotedFlushes                              flushes;     // Before its packet, but behind the last noted store.
 	// Registers of the draw. Draws share a context while it does not change, see DrawRuns::Add. A dispatch has
 	// only the compute part of the shaders: the rest is of whatever had the slot before, and the context null.
 	HW::Context*                              context = nullptr;
@@ -75,6 +109,12 @@ public:
 	static constexpr uint32_t MaxDraws = 128;
 	// So many are recorded once a run of draws is full. The others stay, so that the threads keep their lead.
 	static constexpr uint32_t DrawsPerPart = 32;
+	// That the guest or the draws of a run may still have to see.
+	static constexpr uint32_t MaxStores = 16;
+	// Whether labels and short stores wait in a run instead of ending it. Not constant for the tests.
+	static inline bool s_notes_stores = true;
+	// Whether a list of registers behind a flush is read early instead of ending a run of dispatches.
+	static inline bool s_reads_early = true;
 
 	DrawRuns(RenderContext& context, uint32_t threads);
 	~DrawRuns();
@@ -91,6 +131,42 @@ public:
 	                       const DrawRegisters& registers, bool context_changed);
 	// Notes a packet that does nothing but order the draws before it. Only while the run is not empty.
 	void               NoteFlush(bool compute);
+	// Notes a store behind the draws so far, or returns false if there are too many. Only while the run is not
+	// empty. It ends the draw window as a flush does.
+	[[nodiscard]] bool NoteStore(const uint32_t* packet, const GuestRange& range);
+	// The next noted store, if all draws before it are recorded; else null. It is made between this and StoreDone.
+	[[nodiscard]] const NotedStore* NextStore() const noexcept {
+		return m_stores_done != m_stores.size() && m_stores[m_stores_done].before <= m_recorded
+		           ? &m_stores[m_stores_done] : nullptr;
+	}
+	void               StoreDone() noexcept {
+		m_stores[m_stores_done++].until = m_added;
+		m_stores_made++;
+	}
+	// Notes that a list is read early at this place, for the caller to fill in the rest. Only in a run of dispatches.
+	[[nodiscard]] EarlyList& AddEarlyList();
+	[[nodiscard]] bool       HasEarlyLists() const noexcept { return m_early_checked != m_early.size(); }
+	[[nodiscard]] bool       TakesEarlyLists() const noexcept { return m_early.size() < 2u * MaxDraws || !HasEarlyLists(); }
+	// The next list to look at again, if all before it is recorded and stored; else null. It comes before NextStore.
+	[[nodiscard]] const EarlyList* NextEarlyList() const noexcept {
+		return HasEarlyLists() && m_early[m_early_checked].before <= m_recorded &&
+		               m_early[m_early_checked].stores <= m_stores_made
+		           ? &m_early[m_early_checked] : nullptr;
+	}
+	void               EarlyListHolds() noexcept { m_early_checked++; }
+	// It does not hold: drops all that was noted since it was read. The run is empty then.
+	void               DropFromEarlyList();
+	// Whether a noted store that is not made yet goes to these bytes.
+	[[nodiscard]] bool StoresTo(const GuestRange& range) const noexcept;
+	// Draws noted behind the oldest store that is not made yet.
+	[[nodiscard]] uint32_t BehindStore() const noexcept {
+		return m_stores_done != m_stores.size() ? static_cast<uint32_t>(m_added - m_stores[m_stores_done].before) : 0u;
+	}
+	// Whether a thread may have read the draw's vertex tables before a store to them was made. The draw is that
+	// of Next, with all stores before it made. Its other tables are looked at again anyway, see TableReadAhead.
+	[[nodiscard]] bool HasOldVertexTables(const NotedDraw& draw) const noexcept;
+	// Whether a ready draw's vertex tables lie in these bytes, in whole or in part.
+	[[nodiscard]] static bool ReadsVertexTables(const NotedDraw& draw, const GuestRange& range) noexcept;
 	// Those after the last draw that is not recorded yet. To be asked for once all are recorded.
 	[[nodiscard]] NotedFlushes TakeFlushes() noexcept { return std::exchange(m_flushes, {}); }
 	// GPU thread: it has ended the window of so many.
@@ -101,6 +177,9 @@ public:
 	[[nodiscard]] uint64_t Window() const;
 	// Whether the run is one of dispatches. Only while it is not empty.
 	[[nodiscard]] bool HoldsDispatches() const noexcept { return m_dispatches; }
+	// All noted in this run so far, also those that are recorded, and whether they are too few to wake a thread.
+	[[nodiscard]] uint32_t Length() const noexcept { return static_cast<uint32_t>(m_added - m_first); }
+	[[nodiscard]] bool     IsShort() const noexcept { return Length() < m_worth_waking; }
 	// The next draw to record. It stays valid until Done.
 	[[nodiscard]] NotedDraw& Next();
 	void                Done() noexcept {
@@ -114,6 +193,12 @@ public:
 		return slot.progress.load(std::memory_order_acquire) == Progress::Done && slot.draw.ready ? &slot.draw
 		                                                                                        : nullptr;
 	}
+	// The draw before that of Next, if it was of this run and no other one has its slot yet; else null.
+	[[nodiscard]] const NotedDraw* Before() const noexcept {
+		return m_recorded != m_first && !Full() ? &At(m_recorded - 1u).draw : nullptr;
+	}
+	// For the statistics: counts what two draws that follow each other have in common, if threads prepared both.
+	static void         CountSame(const NotedDraw& draw, const NotedDraw& before);
 	// Hands what the threads counted to the read-ahead. Only while the run is empty.
 	void                CollectCounts();
 
@@ -146,6 +231,11 @@ private:
 	uint64_t                                            m_contexts = 0; // Copied since the start.
 	NotedFlushes                                        m_flushes; // Since the last draw added.
 	uint32_t                                            m_open_flushes = 0; // Of the whole run.
+	std::vector<NotedStore>                             m_stores; // Of this run. Those made come first.
+	size_t                                              m_stores_done = 0;
+	uint64_t                                            m_stores_noted = 0, m_stores_made = 0; // Since the start.
+	std::vector<EarlyList>                              m_early; // Those that hold come first.
+	size_t                                              m_early_checked = 0;
 	bool                                                m_waking   = false; // Since the last draw was recorded.
 	bool                                                m_dispatches = false;
 	// Whether the threads also work out where buffers lie. Temporary: not with KYTY_DRAW_RANGES=0.

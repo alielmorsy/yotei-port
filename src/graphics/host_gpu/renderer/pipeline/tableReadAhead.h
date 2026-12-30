@@ -157,6 +157,8 @@ public:
 	[[nodiscard]] Place Here() const;
 	// Goes back to a draw of the list whose packet was passed over, and forth again.
 	void GoTo(const Place& place);
+	// Goes back for good: the packets behind the place are read again.
+	void Rewind(const Place& place);
 	void NextBuffer(bool beside_gpu_written, bool gpu_written);
 	// Fills resources and specialization as MaterializeResources would, or returns false.
 	// Acquires the image heaps of the stage from runtime.image_heap, as the materialization does.

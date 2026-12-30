@@ -19,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #include <xxhash.h>
 
@@ -56,6 +57,33 @@ struct ShaderCounts {
 	Counts   counts;
 };
 
+// Of one shader, by whether another thread had prepared the dispatch.
+struct Cost {
+	std::array<uint32_t, 2>                    times {};
+	std::array<std::array<uint64_t, Parts>, 2> ticks {};
+
+	void Add(const Cost& other) {
+		for (size_t way = 0; way < times.size(); ++way) {
+			times[way] += other.times[way];
+			for (size_t i = 0; i < Parts; ++i) ticks[way][i] += other.ticks[way][i];
+		}
+	}
+	[[nodiscard]] uint32_t Times() const { return times[0] + times[1]; }
+	[[nodiscard]] uint64_t Of(Part part) const {
+		return ticks[0][static_cast<size_t>(part)] + ticks[1][static_cast<size_t>(part)];
+	}
+	// Without what COMMAND_THREAD counts elsewhere.
+	[[nodiscard]] uint64_t Sum(size_t way) const {
+		uint64_t sum = 0;
+		for (size_t i = 0; i < Parts; ++i) {
+			const auto part = static_cast<Part>(i);
+			if (part != Part::Thread && part != Part::Requests && part != Part::PageTable) sum += ticks[way][i];
+		}
+		return sum;
+	}
+	[[nodiscard]] uint64_t Sum() const { return Sum(0) + Sum(1); }
+};
+
 struct State {
 	std::vector<Earlier>                                     earlier = std::vector<Earlier>(Slots);
 	std::array<ShaderCounts, ShaderSlots>                    shaders {};
@@ -70,6 +98,7 @@ struct State {
 	std::array<uint64_t, Parts>                              ticks {};
 	uint64_t                                                 marks = 0;
 	uint32_t                                                 timed = 0, too_long = 0, calls = 0;
+	std::unordered_map<uint64_t, Cost>                       costs; // While slow ones are logged.
 	uint64_t                                                 first_ticks = Common::LongFrames::Detail::Ticks();
 	Clock::time_point                                        first_time  = Clock::now();
 };
@@ -323,6 +352,52 @@ bool LogsSlow() noexcept {
 	return GpuTimer::Setting() == GpuTimer::Mode::Groups;
 }
 
+void PrintCosts(std::FILE* out, double frames) {
+	constexpr size_t MaxCosts = 24;
+	auto&            state    = GetState();
+	if (state.costs.empty()) {
+		return;
+	}
+	Cost                                             all;
+	std::vector<std::pair<uint64_t, const Cost*>> top;
+	for (const auto& [shader, cost]: state.costs) {
+		all.Add(cost);
+		top.emplace_back(shader, &cost);
+	}
+	std::ranges::sort(top, std::greater {}, [](const auto& entry) { return entry.second->Sum(); });
+	top.resize(std::min(top.size(), MaxCosts));
+	const auto us    = NsPerTick(state) / 1e3;
+	const auto each  = [&](uint64_t ticks, uint32_t times) { return static_cast<double>(ticks) * us / std::max(times, 1u); };
+	const auto parts = [&](const Cost& cost) {
+		for (size_t i = 0; i < PartNames.size(); ++i) {
+			const auto one = each(cost.Of(static_cast<Part>(i)), cost.Times());
+			if (one >= 0.05) std::fprintf(out, " %s %.2f", PartNames[i], one);
+		}
+		std::fprintf(out, "\n");
+	};
+	const auto per_frame = [&](uint64_t ticks) { return static_cast<double>(ticks) * us / 1e3 / std::max(frames, 1.0); };
+	std::fprintf(out,
+	             "  DISPATCH_COSTS per frame, without waits, requests and the page table: %.2f ms | prepared ahead %.1f "
+	             "at %.2f us, by the GPU thread %.1f at %.2f us | us each:",
+	             per_frame(all.Sum()), all.times[1] / std::max(frames, 1.0), each(all.Sum(1), all.times[1]),
+	             all.times[0] / std::max(frames, 1.0), each(all.Sum(0), all.times[0]));
+	parts(all);
+	for (const auto& [shader, cost]: top) {
+		std::fprintf(out, "    0x%016llx %.3f ms, %.1f at %.2f us, %.0f%% ahead | us each:",
+		             static_cast<unsigned long long>(shader), per_frame(cost->Sum()),
+		             cost->Times() / std::max(frames, 1.0), each(cost->Sum(), cost->Times()),
+		             100.0 * cost->times[1] / std::max(cost->Times(), 1u));
+		parts(*cost);
+	}
+	state.costs.clear();
+}
+
+std::pair<uint32_t, uint32_t> CostsOf(uint64_t shader) {
+	const auto& costs = GetState().costs;
+	const auto  found = costs.find(shader);
+	return found == costs.end() ? std::pair {0u, 0u} : std::pair {found->second.Times(), found->second.times[1]};
+}
+
 uint32_t SlowLines() noexcept {
 	return g_slow_lines.load(std::memory_order_relaxed);
 }
@@ -356,6 +431,10 @@ void TimedDispatch::End() noexcept {
 	auto& timer = g_timer;
 	timer.on    = false;
 	if (LogsSlow()) {
+		auto&        cost = GetState().costs[timer.shader];
+		const size_t way  = timer.prepared ? 1 : 0;
+		cost.times[way]++;
+		for (size_t i = 0; i < Parts; ++i) cost.ticks[way][i] += timer.ticks[i];
 		LogSlow(timer);
 	}
 	if (!timer.counts || !timer.noted) {

@@ -88,6 +88,7 @@ struct Timer {
 	bool                                                    on    = false;
 	bool                                                    counts = false; // For the means of DISPATCH_TIMES.
 	bool                                                    noted = false; // It came as far as Note.
+	bool                                                    prepared = false; // Another thread's result was used.
 	Part                                                    part  = Part::Run;
 	uint32_t                                                marks = 0;
 	uint64_t                                                begun = 0;
@@ -126,6 +127,11 @@ private:
 // Whether dispatches and what else has a SlowScope are logged if they take the thread 0.3 ms or more: along
 // with the groups of GpuTimer, whose lines have the same ticks, so that a gap on the card finds its cause.
 [[nodiscard]] bool     LogsSlow() noexcept;
+// While they are, all dispatches are timed: which parts and shaders take the time. Only parts that count as
+// dispatches in COMMAND_THREAD are in the sums, but all are listed. Begins the sums anew.
+void                   PrintCosts(std::FILE* out, double frames);
+// How many of the shader are in the sums, and how many of them another thread prepared. For the tests.
+[[nodiscard]] std::pair<uint32_t, uint32_t> CostsOf(uint64_t shader);
 // The lines so far, for the tests.
 [[nodiscard]] uint32_t SlowLines() noexcept;
 
