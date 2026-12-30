@@ -117,9 +117,9 @@ public sealed partial class Model : INotifyPropertyChanged
     }
     public void SaveIfWaiting() { if (saving.IsEnabled) Save(); }
 
-    public async Task Load(Pixels screen)
+    public async Task Load(Pixels screen, int hz = 60)
     {
-        Info.Screen = screen;
+        (Info.Screen, Info.Hz) = (screen, hz);
         Directory.CreateDirectory(Emulator.GameFolder);
         var taken = !File.Exists(Emulator.ConfigFile);
         var saved = Read();
@@ -160,7 +160,7 @@ public sealed partial class Model : INotifyPropertyChanged
             var settings = S;
             var info = await Task.Run(() => Emulator.Look(settings));
             if (closed || settings != S) return;
-            info.Screen = Info.Screen;
+            (info.Screen, info.Hz) = (Info.Screen, Info.Hz);
             Info = info;
             if (!S.Suggested && Ready) { S.Suggested = true; Logic.Suggest(S, info); }
             Refresh();
@@ -178,7 +178,9 @@ public sealed partial class Model : INotifyPropertyChanged
     public bool HasDlss => Info.DlssDir != "";
     public bool HasFsr => Info.FsrDir != "";
     /// The upscaler that will really run.
-    public string UpscalerName => S.Upscaler == "dlss" && HasDlss ? "DLSS" : "FSR 3";
+    public string UpscalerName => S.Upscaler == "dlss" && HasDlss ? "DLSS" : Emulator.Fsr4(Info) switch { null => "FSR 3", "fsr3" => "FSR 3.1", _ => "FSR 4" };
+    public bool HasFsr4 => UpscalerName == "FSR 4";
+    public string? UpscalerTip => !HasFsr4 ? null : Emulator.Fsr4(Info) switch { "int8-lite" => "FSR 4 Lite", "int8" => "FSR 4 INT8", "int8-rdna2" => "FSR 4 INT8 for RDNA 2", "fp8" => "FSR 4 FP8", _ => "FSR 4, the model AMD's library picks" };
     public bool Generates => S.FrameGen && HasFsr;
     public Pixels OutputSize { get { var o = Logic.OutputOf(S); return new(o.W, o.H); } }
     public Pixels RenderSize => Logic.RenderSize(S);
