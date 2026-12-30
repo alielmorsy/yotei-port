@@ -31,9 +31,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <fmt/format.h>
 #include <list>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -199,6 +202,7 @@ struct VideoOutConfig {
 	uint64_t                            pre_vblanks = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
 	std::chrono::steady_clock::time_point flip_time {};
+	std::chrono::steady_clock::time_point next_flip {};  // Not before it, with display.maxFps.
 	VideoOutFlipStatus                  flip_status;
 	VideoOutVblankStatus                vblank_status;
 	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
@@ -494,11 +498,80 @@ static std::chrono::steady_clock::duration VblankPeriod() {
 	return std::chrono::steady_clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
 }
 
+static uint32_t EnvNumber(const char* name, uint32_t otherwise, uint32_t most) {
+	const char* value = std::getenv(name);
+	return value != nullptr && value[0] != '\0'
+	           ? static_cast<uint32_t>(std::min<unsigned long>(std::strtoul(value, nullptr, 10), most))
+	           : otherwise;
+}
+
+// How often in one vblank period a finished frame can go out (display.flipTicks). The guest's
+// vblanks stay as they are.
+static uint32_t FlipTicks() {
+	static const uint32_t ticks = std::max(EnvNumber("KYTY_FLIP_TICKS", 1, 16), 1u);
+	return ticks;
+}
+
+static std::chrono::steady_clock::duration FlipTickPeriod() {
+	return std::chrono::steady_clock::duration(std::chrono::seconds(1)) /
+	       (Config::GetVblankFrequency() * FlipTicks());
+}
+
+// The shortest time between two flips (display.maxFps), or zero.
+static std::chrono::steady_clock::duration ShortestFrame() {
+	static const uint32_t fps = EnvNumber("KYTY_MAX_FPS", 0, 1000);
+	return fps != 0 ? std::chrono::steady_clock::duration(std::chrono::seconds(1)) / fps
+	                : std::chrono::steady_clock::duration {};
+}
+
+static void NoteFlipLocked(VideoOutConfig& cfg) {
+	const auto shortest = ShortestFrame();
+	if (shortest.count() == 0) {
+		return;
+	}
+	// A frame on time keeps the beat, and a late one starts a new beat.
+	const auto now  = std::chrono::steady_clock::now();
+	const auto late = now - cfg.next_flip;
+	cfg.next_flip   = (late < FlipTickPeriod() ? cfg.next_flip : now) + shortest;
+}
+
+// KYTY_FRAME_TIMES=1 prints how even the shown frames are.
+static void LogFrameTimes() {
+	static const bool on = EnvNumber("KYTY_FRAME_TIMES", 0, 1) != 0;
+	if (!on) {
+		return;
+	}
+	static std::vector<float>                    times;
+	static std::chrono::steady_clock::time_point last;
+	const auto                                   now = std::chrono::steady_clock::now();
+	times.push_back(std::chrono::duration<float, std::milli>(now - std::exchange(last, now)).count());
+	if (times.size() < 120) {
+		return;
+	}
+	float change = 0.0f, sum = times[0];
+	for (size_t i = 1; i < times.size(); i++) {
+		change += std::abs(times[i] - times[i - 1]);
+		sum += times[i];
+	}
+	const auto count = static_cast<float>(times.size());
+	std::sort(times.begin(), times.end());
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "FRAME_TIMES: {:.1f} fps | ms at 1% {:.1f}, 50% {:.1f}, 95% {:.1f}, 99% {:.1f}, worst {:.1f} | "
+	    "change to the next frame {:.2f}\n",
+	    count * 1000.0f / sum, times[1], times[60], times[114], times[118], times.back(),
+	    change / (count - 1.0f)));
+	times.clear();
+}
+
 // A flip is due once flip_rate + 1 vblanks have passed since the last flip, so a late frame flips
 // at the next vblank.
 static bool IsFlipDueLocked(const VideoOutConfig& cfg, bool at_vblank, std::chrono::steady_clock::time_point now) {
 	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
 
+	if (ShortestFrame().count() != 0 &&
+	    std::chrono::steady_clock::now() + FlipTickPeriod() / 2 < cfg.next_flip) {
+		return false;
+	}
 	if (Config::FlipsWhenReadyEnabled()) {
 		const auto period = VblankPeriod();
 		return Graphics::IsFlipDue(now - cfg.flip_time, period * static_cast<int64_t>(interval), period, at_vblank);
@@ -820,8 +893,9 @@ void VideoOutDriver::Impl::VblankEnd() {
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	Common::LongFrames::Watch(Common::LongFrames::Who::Present);
 	using Clock       = std::chrono::steady_clock;
-	const auto period = VblankPeriod();
+	const auto period = FlipTickPeriod();
 	const bool when_ready = Config::FlipsWhenReadyEnabled();
+	uint32_t   tick   = 0;
 
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
@@ -856,7 +930,9 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 
 		// A paused guest gets no vblanks or flips; only the overlay is presented.
 		const bool guest_paused = Common::GuestPause::PausedForNs() != 0;
-		if (!guest_paused) {
+		const bool vblank = !guest_paused && ++tick >= FlipTicks();
+		if (vblank) {
+			tick = 0;
 			VblankBegin();
 		}
 		bool presented = !guest_paused && m_flip_queue.Flip(true);
@@ -878,7 +954,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
 			}
 		}
-		if (!guest_paused) {
+		if (vblank) {
 			VblankEnd();
 		}
 
@@ -1194,6 +1270,7 @@ bool FlipQueue::Flip(bool at_vblank) {
 		if (requests[0].cfg->bus == 0) {
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);
 			Common::LongFrames::OnFlip();
+			LogFrameTimes();
 		}
 	}
 
@@ -1213,6 +1290,7 @@ bool FlipQueue::Flip(bool at_vblank) {
 		auto& r = *it;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
 		r.cfg->flip_time   = now;
+		NoteFlipLocked(*r.cfg);
 		r.cfg->flip_status.count++;
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
 		r.cfg->flip_status.reserved0                = LibKernel::KernelReadTsc();
