@@ -2,7 +2,7 @@
 // clicks                                clicks and keys through all pages
 // controls [folder]                     the Controls page in detail, with pictures of its states if there is a folder
 // updates [real|shots <folder>]         new versions and downloads, see UpdatesTests.cs
-// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other newer (game version 2.002) advanced (System unfolded, to=<row>)
+// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other newer (game version 2.002) advanced (System unfolded, to=<row>) gpu (GPU backend unfolded, to=<row>)
 //                                       Reads the folders in the player's own settings, writes only into a temporary folder.
 using System.Text.Json.Nodes;
 using Avalonia;
@@ -104,6 +104,14 @@ static class Tests
                 button.BringIntoView(); Settle(window, 100);
                 ClickTests.Click(window, button);
                 window.GetVisualDescendants().OfType<Row>().First(r => r.Name == (flags.FirstOrDefault(f => f.StartsWith("to="))?[3..] ?? "RayTracingEarly")).BringIntoView();
+                Settle(window);
+            }
+            if (flags.Contains("gpu"))
+            {
+                var button = ClickTests.Find<Avalonia.Controls.Button>(window, b => b.Name == "GpuBackendButton");
+                button.BringIntoView(); Settle(window, 100);
+                ClickTests.Click(window, button);
+                window.GetVisualDescendants().OfType<Row>().First(r => r.Name == (flags.FirstOrDefault(f => f.StartsWith("to="))?[3..] ?? "GpuAsyncCompute")).BringIntoView();
                 Settle(window);
             }
             var file = Path.Combine(folder, spec.Replace('@', '_').Replace('+', '_').Replace('=', '-') + ".png");

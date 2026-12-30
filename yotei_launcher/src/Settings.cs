@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -26,6 +27,9 @@ public sealed class Settings : INotifyPropertyChanged
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
     int fps = 60, textureSkip = 1, gpu = -1, language = 1, upscaleGuard = 1, emitterLoads = 3, chunks;
     double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
+    bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuAllowFullKeptCut = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuScalarPublishRing = true, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
+    double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuUploadRingMb = 32, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuScalarRingSlots = 256, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
+    string gpuPushDescriptorMode = "off";
     string[] patches = [];
     Dictionary<string, string> keys = Logic.Preset("mouse"), padKeys = Logic.Preset("pad");
 
@@ -118,6 +122,39 @@ public sealed class Settings : INotifyPropertyChanged
         "rayTracingEarly", "uniformDescriptors", "vectorLoads", "backgroundShaders", "upscaleGuard", "emitterLoads", "drawSpin", "protectGapPages", "uploadGapPages", "chunks",
     ];
 
+    // The "gpuBackend" group of config.json, for an emulator built with the V2 GPU backend. The start values are those of its config.h.
+    public double GpuDeviceBlockMb { get => gpuDeviceBlockMb; set => Set(ref gpuDeviceBlockMb, Math.Round(value)); }
+    public bool GpuStrictBudgetGc { get => gpuStrictBudgetGc; set => Set(ref gpuStrictBudgetGc, value); }
+    public bool GpuAllowFullKeptCut { get => gpuAllowFullKeptCut; set => Set(ref gpuAllowFullKeptCut, value); }
+    public bool GpuKeepRenderTargets { get => gpuKeepRenderTargets; set => Set(ref gpuKeepRenderTargets, value); }
+    public double GpuVramBudgetMb { get => gpuVramBudgetMb; set => Set(ref gpuVramBudgetMb, Math.Round(value)); }
+    public bool GpuMemoryPriority { get => gpuMemoryPriority; set => Set(ref gpuMemoryPriority, value); }
+    public double GpuUploadRingMb { get => gpuUploadRingMb; set => Set(ref gpuUploadRingMb, Math.Round(value)); }
+    public double GpuPipeCapacityMb { get => gpuPipeCapacityMb; set => Set(ref gpuPipeCapacityMb, BitOperations.RoundUpToPowerOf2((uint)Math.Clamp(value, 1, 1024))); }
+    public double GpuPipeSpinUs { get => gpuPipeSpinUs; set => Set(ref gpuPipeSpinUs, Math.Round(value)); }
+    public bool GpuAsyncCompute { get => gpuAsyncCompute; set => Set(ref gpuAsyncCompute, value); }
+    public string GpuPushDescriptorMode { get => gpuPushDescriptorMode; set => Set(ref gpuPushDescriptorMode, value ?? gpuPushDescriptorMode); }
+    public bool GpuForceDescriptorPool { get => gpuForceDescriptorPool; set => Set(ref gpuForceDescriptorPool, value); }
+    public double GpuImageHeapSlots { get => gpuImageHeapSlots; set => Set(ref gpuImageHeapSlots, Math.Round(value)); }
+    public bool GpuLazyLinearReadback { get => gpuLazyLinearReadback; set => Set(ref gpuLazyLinearReadback, value); }
+    public bool GpuScalarPublishRing { get => gpuScalarPublishRing; set => Set(ref gpuScalarPublishRing, value); }
+    public double GpuScalarRingSlots { get => gpuScalarRingSlots; set => Set(ref gpuScalarRingSlots, Math.Round(value)); }
+    public bool GpuVmemLateCloses { get => gpuVmemLateCloses; set => Set(ref gpuVmemLateCloses, value); }
+    public double GpuVmemProtectMaxGapPages { get => gpuVmemProtectMaxGapPages; set => Set(ref gpuVmemProtectMaxGapPages, Math.Round(value)); }
+    public bool GpuVmemLoadInPlace { get => gpuVmemLoadInPlace; set => Set(ref gpuVmemLoadInPlace, value); }
+    public bool GpuVmemStoreInPlace { get => gpuVmemStoreInPlace; set => Set(ref gpuVmemStoreInPlace, value); }
+    public bool GpuVmemFastWrites { get => gpuVmemFastWrites; set => Set(ref gpuVmemFastWrites, value); }
+    public bool GpuProfileGroups { get => gpuProfileGroups; set => Set(ref gpuProfileGroups, value); }
+    public bool GpuDebugLabels { get => gpuDebugLabels; set => Set(ref gpuDebugLabels, value); }
+    public double GpuCpuSampleStride { get => gpuCpuSampleStride; set => Set(ref gpuCpuSampleStride, Math.Round(value)); }
+    public static readonly string[] GpuBackend =
+    [
+        "gpuDeviceBlockMb", "gpuStrictBudgetGc", "gpuAllowFullKeptCut", "gpuKeepRenderTargets", "gpuVramBudgetMb", "gpuMemoryPriority", "gpuUploadRingMb",
+        "gpuPipeCapacityMb", "gpuPipeSpinUs", "gpuAsyncCompute", "gpuPushDescriptorMode", "gpuForceDescriptorPool", "gpuImageHeapSlots",
+        "gpuLazyLinearReadback", "gpuScalarPublishRing", "gpuScalarRingSlots", "gpuVmemLateCloses", "gpuVmemProtectMaxGapPages", "gpuVmemLoadInPlace",
+        "gpuVmemStoreInPlace", "gpuVmemFastWrites", "gpuProfileGroups", "gpuDebugLabels", "gpuCpuSampleStride",
+    ];
+
     public JsonObject ToNode() => JsonSerializer.SerializeToNode(this, SettingsJson.Default.Settings)!.AsObject();
     public string ToJson() => JsonSerializer.Serialize(this, SettingsJson.Default.Settings);
     public Settings Copy() => Parse(ToJson());
@@ -127,6 +164,7 @@ public sealed class Settings : INotifyPropertyChanged
         ["output"] = Logic.Outputs.Select(o => o.Id).ToArray(), ["scale"] = Logic.Scales.Select(o => o.Id).ToArray(), ["detail"] = Logic.Details.Select(o => o.Id).ToArray(),
         ["upscaler"] = ["dlss", "game"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["mouseLook"] = ["auto", "always", "never"],
         ["lightMode"] = ["game", "mine"], ["compile"] = ["auto", "always", "never"], ["audio"] = ["TV", "Headphones", "SoundBar", "AVReceiver"],
+        ["gpuPushDescriptorMode"] = ["off", "incremental", "verify"],
     };
     static readonly Dictionary<string, (double Low, double High)> Ranges = new()
     {
@@ -134,6 +172,15 @@ public sealed class Settings : INotifyPropertyChanged
         ["shaderThreads"] = (1, 64), ["trophySeconds"] = (5, 10), ["language"] = (0, 30), ["gpu"] = (-1, 16),
         ["waitWords"] = (0, 1000000), ["drawWords"] = (0, 1000000), ["sumWords"] = (0, 1000000),
         ["upscaleGuard"] = (0, 2), ["emitterLoads"] = (0, 3), ["drawSpin"] = (0, 1000), ["protectGapPages"] = (0, 1024), ["uploadGapPages"] = (0, 256), ["chunks"] = (0, 2),
+        ["gpuDeviceBlockMb"] = (4, 64),
+        ["gpuVramBudgetMb"] = (0, 65536),
+        ["gpuUploadRingMb"] = (4, 256),
+        ["gpuPipeCapacityMb"] = (1, 1024),
+        ["gpuPipeSpinUs"] = (0, 10000),
+        ["gpuImageHeapSlots"] = (64, 65536),
+        ["gpuScalarRingSlots"] = (1, 65536),
+        ["gpuVmemProtectMaxGapPages"] = (0, 1024),
+        ["gpuCpuSampleStride"] = (0, 1024),
     };
     static readonly string[] Whole = ["textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads", "chunks"];
 
@@ -158,6 +205,7 @@ public sealed class Settings : INotifyPropertyChanged
             else if (kind == JsonValueKind.String && normal.GetValueKind() == JsonValueKind.String)
             {
                 var word = value.GetValue<string>();
+                if (key == "gpuPushDescriptorMode") word = word.ToLowerInvariant(); // the emulator takes any case
                 if (Allowed.TryGetValue(key, out var words) ? words.Contains(word) : !word.Contains('\0')) merged[key] = word;
             }
             else if (kind == JsonValueKind.Number && normal.GetValueKind() == JsonValueKind.Number)
