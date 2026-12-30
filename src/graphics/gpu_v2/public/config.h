@@ -33,7 +33,14 @@ struct GpuV2Config {
 	bool               force_descriptor_pool = false; // Even where push descriptors work.
 	uint32_t           image_heap_slots      = 1024;  // Of the image heap in set 1, 64..65536.
 
+	// Threads that prepare draws ahead of the GPU thread.
+	uint32_t draw_batch        = 2;     // Draws a thread takes at once, 1..8.
+	uint32_t draw_worth_waking = 4;     // Draws in a run that sleeping threads are woken for, 1..16.
+	uint32_t draw_priority     = 1;     // 0 normal, 1 above normal, 2 highest.
+	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
+
 	// Memory coherence and readbacks.
+	uint32_t fault_window_kb      = 0; // Read back around a page fault, 4..256 KiB; 0 is only the page.
 	bool     lazy_linear_readback = true;
 	bool     scalar_publish_ring  = true;
 	uint32_t scalar_ring_slots    = 256;

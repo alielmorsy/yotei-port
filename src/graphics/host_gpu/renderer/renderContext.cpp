@@ -13,6 +13,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -98,7 +99,8 @@ RenderContext::~RenderContext() {
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	EXIT_IF(m_gpu != nullptr);
 	m_video_out = video_out;
-	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr) {
+	if (const auto threads = DrawThreads();
+	    threads != 0 && !DrawPipe::Wanted() && m_pipeline_cache.GetReadAhead() != nullptr) {
 		m_draw_runs = std::make_unique<DrawRuns>(*this, threads);
 	}
 	m_page_manager.StartLateCloses();
@@ -145,6 +147,10 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	constexpr uint64_t fault_size = 1;
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
+	}
+	if (m_texture_cache.ServeLazyReadbacks(fault_vaddr, fault_size) && access != PageFaultAccess::Write &&
+	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+		return true;
 	}
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size, access == PageFaultAccess::Write)) {
@@ -251,7 +257,8 @@ LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
 		}
 	}
 	if (last <= vaddr || !IsMapped(vaddr, last - vaddr) ||
-	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0) {
+	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0 ||
+	    m_texture_cache.HasLazyReadback(page, last - page)) {
 		return None;
 	}
 	// Draws can close open pages again before the loop goes on, as RepeatedFaults describes.
@@ -749,6 +756,7 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store) {
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
 	// pages, and a later write-back would overwrite it.
+	(void)m_texture_cache.ServeLazyReadbacks(vaddr, size);
 	(void)WaitWriteBacks(vaddr, size, true);
 	if (!IsMapped(vaddr, size)) {
 		return false;
@@ -961,6 +969,9 @@ void RenderContext::RunGarbageCollector() {
 			m_command_scheduler.GetTrial().Print(out);
 		}
 		CommandRecorder::Print(out, diag_sec, diag_frames);
+		if (m_gpu != nullptr && m_gpu->HasDrawPipe()) {
+			m_gpu->PrintDrawPipe(out, diag_sec, diag_frames);
+		}
 		PerfDiag::PrintWaitAndDownloadStats(out, diag_sec);
 		if (Common::GuestPause::Automatic()) {
 			LeaveOut::Print(out, m_render_executor.GetLeaveOutStats());

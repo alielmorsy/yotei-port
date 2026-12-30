@@ -159,6 +159,14 @@ public:
 	[[nodiscard]] bool IsAsyncComputeQueue() const { return m_interrupt_event_id >= 0x20; }
 
 private:
+	friend class GuestGpu;
+
+	static constexpr uint8_t PipeDirtyContext        = 1u << 0u;
+	static constexpr uint8_t PipeDirtyUserConfig     = 1u << 1u;
+	static constexpr uint8_t PipeDirtyGraphicsShader = 1u << 2u;
+	static constexpr uint8_t PipeDirtyComputeShader  = 1u << 3u;
+	static constexpr uint8_t PipeDirtyAll            = 0x0fu;
+
 	void ProcessPm4(Pm4Execution& execution);
 	// Whether an async compute queue can go on. Queues that wait for a label another one has written
 	// meanwhile are released for it.
@@ -173,6 +181,11 @@ private:
 	bool NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode);
 	// Records the noted draws or dispatches. Anything but register packets has to call it first.
 	void RecordNotedDraws();
+	// Stage A -> Stage B DrawPipe helpers (no-op when KYTY_DRAW_PIPE=0).
+	bool PipeDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args);
+	bool PipeDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode);
+	void DrainDrawPipe(uint32_t reason);
+	void SyncReadAheadCurrentPacket();
 	void ResumeReadAhead(const Pm4Execution& execution);
 	void SuspendPm4();
 	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
@@ -218,8 +231,11 @@ private:
 	bool           m_needs_flush                 = false;
 	bool           m_stops_for_compute           = false; // After a CS_PARTIAL_FLUSH, see ProcessPm4.
 	bool           m_resumes_after_compute       = false; // Its list is stopped and will be tried again.
-	bool           m_context_changed             = true; // Since the last noted draw.
-	GuestMarkers   m_markers;
+	bool            m_context_changed             = true; // Since the last noted draw.
+	uint8_t         m_pipe_dirty                  = PipeDirtyAll;
+	bool            m_pipe_active                 = false;
+	const uint32_t* m_current_packet              = nullptr;
+	GuestMarkers    m_markers;
 };
 
 } // namespace Libs::Graphics

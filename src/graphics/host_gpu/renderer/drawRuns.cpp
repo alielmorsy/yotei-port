@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/drawRuns.h"
 
 #include "common/assert.h"
+#include "common/config.h"
+#include "common/emulatorConfig.h"
 #include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
@@ -31,14 +33,59 @@ namespace Libs::Graphics {
 namespace {
 
 // Neighbours mostly share their pixel stage, which a thread then prepares once.
-constexpr uint64_t DrawsAtOnce = 4;
-// Waking a thread takes about as long as recording two draws.
-constexpr uint64_t WorthWaking = 8;
+// KYTY_DRAW_BATCH=<n> (1..8), default 2 to reduce head-of-line delay when the GPU thread catches up.
+constexpr long DefaultBatch = 2;
+// KYTY_DRAW_WORTH_WAKING=<n> (1..16), default 4 to wake workers on shorter runs.
+constexpr long DefaultWorthWaking = 4;
+// KYTY_DRAW_PRIORITY=<0|1|2>: 0=Normal, 1=AboveNormal (default), 2=Highest.
+constexpr long DefaultPriority = 1;
 // A thread that sleeps between two runs is late for the next one: the GPU thread has done the short ones
 // by itself before it wakes. So the threads stay awake while the GPU thread is at a frame.
 // KYTY_DRAW_SPIN=<us>, 0 for the 30 us of before.
 constexpr long     DefaultSpin = 100;
 constexpr auto     ShortWait   = std::chrono::microseconds(30);
+
+uint64_t ReadBatchSize() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return Config::GetGpuBackendConfig().draw_batch;
+#else
+	const char* env = std::getenv("KYTY_DRAW_BATCH");
+	return static_cast<uint64_t>(env != nullptr ? std::clamp(std::atol(env), 1l, 8l) : DefaultBatch);
+#endif
+}
+
+uint64_t ReadWorthWaking() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return Config::GetGpuBackendConfig().draw_worth_waking;
+#else
+	const char* env = std::getenv("KYTY_DRAW_WORTH_WAKING");
+	return static_cast<uint64_t>(env != nullptr ? std::clamp(std::atol(env), 1l, 16l)
+	                                            : DefaultWorthWaking);
+#endif
+}
+
+int ReadDrawPriority() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return static_cast<int>(Config::GetGpuBackendConfig().draw_priority);
+#else
+	const char* env = std::getenv("KYTY_DRAW_PRIORITY");
+	return static_cast<int>(env != nullptr ? std::clamp(std::atol(env), 0l, 2l) : DefaultPriority);
+#endif
+}
+
+void ApplyWorkerPriority(int priority) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (priority >= 2) {
+		(void)Common::Thread::SetCurrentPriorityHighest();
+	} else if (priority == 1) {
+		Common::Thread::SetCurrentPriorityAboveNormal();
+	} else {
+		Common::Thread::SetCurrentPriorityNormal();
+	}
+#else
+	(void)priority;
+#endif
+}
 
 std::chrono::microseconds SpinTime() {
 	const char* env  = std::getenv("KYTY_DRAW_SPIN");
@@ -57,7 +104,9 @@ void Pause() {
 } // namespace
 
 DrawRuns::DrawRuns(RenderContext& context, uint32_t threads)
-    : m_context(context), m_slots(std::make_unique<Slot[]>(MaxDraws)), m_spin_time(SpinTime()) {
+    : m_context(context), m_slots(std::make_unique<Slot[]>(MaxDraws)), m_spin_time(SpinTime()),
+      m_batch_size(ReadBatchSize()), m_worth_waking(ReadWorthWaking()),
+      m_priority(ReadDrawPriority()) {
 	if (const char* env = std::getenv("KYTY_DRAW_RANGES"); env != nullptr) {
 		m_describes = std::strcmp(env, "0") != 0;
 	}
@@ -127,7 +176,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	m_added++;
 	// Sequentially consistent, as are the sleeper's accesses: either it sees the draw or this sees it.
 	m_published.store(m_added);
-	if (!m_waking && m_sleeping.load() != 0 && m_added - m_claimed.load(std::memory_order_relaxed) >= WorthWaking)
+	if (!m_waking && m_sleeping.load() != 0 && m_added - m_claimed.load(std::memory_order_relaxed) >= m_worth_waking)
 	    [[unlikely]] {
 		m_waking = true;
 		m_wake.fetch_add(1);
@@ -142,8 +191,8 @@ NotedDraw& DrawRuns::Next() {
 	m_at.store(first, std::memory_order_relaxed);
 	if (m_claimed.load(std::memory_order_relaxed) == first &&
 	    m_claimed.compare_exchange_strong(first, first + 1u, std::memory_order_acquire)) {
-		PerfDiag::RecordRunMiss(m_dispatches, m_added - m_first < WorthWaking ? PerfDiag::RunMiss::OwnShort
-		                                                                      : PerfDiag::RunMiss::Own);
+		PerfDiag::RecordRunMiss(m_dispatches, m_added - m_first < m_worth_waking ? PerfDiag::RunMiss::OwnShort
+		                                                                         : PerfDiag::RunMiss::Own);
 		return slot.draw;
 	}
 	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
@@ -180,9 +229,11 @@ void DrawRuns::CloseForReaders(uint64_t window) {
 	} while (!m_closed_before.compare_exchange_weak(before, window + 1u, std::memory_order_relaxed));
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	// Off its core this thread would keep the others waiting for its locks.
-	if (Common::Thread::SetCurrentPriorityHighest()) [[likely]] {
+	if (m_priority >= 2) {
 		m_context.CloseWrittenPages();
-		Common::Thread::SetCurrentPriorityNormal();
+	} else if (Common::Thread::SetCurrentPriorityHighest()) [[likely]] {
+		m_context.CloseWrittenPages();
+		ApplyWorkerPriority(m_priority);
 	}
 #else
 	m_context.CloseWrittenPages();
@@ -266,6 +317,7 @@ void DrawRuns::Describe(NotedDraw& draw) const {
 
 void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) {
 	KYTY_PROFILER_THREAD("Thread_DrawRuns");
+	ApplyWorkerPriority(m_priority);
 	Common::t_checks_throw                  = true;
 	LibKernel::Memory::t_reads_backing_only = true;
 	auto& readers = m_context.GetPipelineCache().Readers();
@@ -274,7 +326,7 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 		auto       first = m_claimed.load(std::memory_order_relaxed);
 		const auto end   = m_published.load(std::memory_order_acquire);
 		if (first < end) {
-			const auto last = std::min(end, first + DrawsAtOnce);
+			const auto last = std::min(end, first + m_batch_size);
 			if (m_claimed.compare_exchange_weak(first, last, std::memory_order_acquire)) {
 				std::optional<uint64_t> window; // Of a draw that reads by address.
 				{

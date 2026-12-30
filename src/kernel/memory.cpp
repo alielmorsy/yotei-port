@@ -1173,7 +1173,8 @@ bool InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	auto&      resources = GetGpuResources();
 	const bool written   = resources.IsMapped(vaddr, size) &&
 	                     (resources.GetBufferCache().IsRegionGpuModified(vaddr, size) ||
-	                      resources.GetTextureCache().WriteBackTick(vaddr, size) != 0);
+	                      resources.GetTextureCache().WriteBackTick(vaddr, size) != 0 ||
+	                      resources.GetTextureCache().HasLazyReadback(vaddr, size));
 	(void)resources.InvalidateMemory(vaddr, size);
 	return written;
 }

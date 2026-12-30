@@ -184,6 +184,17 @@ public:
 		return !clean.None() || !all_closed;
 	}
 
+	void FetchCpuBits(uint64_t offset) const noexcept {
+#if defined(__x86_64__) || defined(_M_X64)
+		if (offset < TRACKER_REGION_SIZE) {
+			_mm_prefetch(static_cast<const char*>(m_cpu_dirty.WordAddress(offset / TRACKER_PAGE_SIZE)),
+			             _MM_HINT_T0);
+		}
+#else
+		(void)offset;
+#endif
+	}
+
 	TrackingSpinLock lock;
 
 private:

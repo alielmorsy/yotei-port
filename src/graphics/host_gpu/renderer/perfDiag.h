@@ -753,9 +753,24 @@ struct ImageUpload {
 	std::string                                                    name;
 	uint64_t                                                       bytes = 0;
 	std::array<uint32_t, static_cast<size_t>(UploadReason::Count)> reasons {};
-	uint64_t                                                       shader = 0; // Last to bind images.
-	uint64_t                                                       writer = 0; // Of the latest GpuWrite.
+	uint64_t                                                       shader       = 0; // Last to bind images.
+	uint64_t                                                       writer       = 0; // Of the latest GpuWrite.
+	uint64_t                                                       writer_vaddr = 0;
+	uint64_t                                                       writer_size  = 0;
+	Writer                                                         writer_kind  = Writer::Unknown;
+	const char*                                                    bind_kind    = "";
 };
+
+inline const char* WriterName(Writer writer) noexcept {
+	switch (writer) {
+		case Writer::Shader: return "Shader";
+		case Writer::Fill: return "Fill";
+		case Writer::Copy: return "Copy";
+		case Writer::Image: return "Image";
+		case Writer::BufferMerge: return "Merge";
+		default: return "Unknown";
+	}
+}
 
 inline std::map<std::tuple<uint64_t, uint64_t, uint32_t>, ImageUpload>& GetImageUploads() {
 	static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, ImageUpload> uploads;
@@ -764,15 +779,49 @@ inline std::map<std::tuple<uint64_t, uint64_t, uint32_t>, ImageUpload>& GetImage
 
 // Returns the image's name, empty the first time since the last print.
 inline std::string& RecordImageUpload(uint64_t vaddr, uint64_t size, uint32_t format,
-                                      UploadReason reason, uint64_t bytes) {
-	auto& upload = GetImageUploads()[{vaddr, size, format}];
+                                      UploadReason reason, uint64_t bytes,
+                                      const char* bind_kind = "") {
+	auto& upload     = GetImageUploads()[{vaddr, size, format}];
 	upload.bytes += bytes;
 	upload.reasons[static_cast<size_t>(reason)]++;
-	upload.shader = g_image_shader;
+	upload.shader    = g_image_shader;
+	upload.bind_kind = bind_kind;
 	if (reason == UploadReason::GpuWrite) {
-		upload.writer = LatestGpuWrite(vaddr, size).hash;
+		// Mostly only a write from the image's start on makes it load again, see InvalidateMemoryFromGPU.
+		auto w = LatestGpuWrite(vaddr, 1);
+		if (w.size == 0) {
+			w = LatestGpuWrite(vaddr, size);
+		}
+		upload.writer       = w.hash;
+		upload.writer_vaddr = w.vaddr;
+		upload.writer_size  = w.size;
+		upload.writer_kind  = w.writer;
 	}
 	return upload.name;
+}
+
+struct ImageDownload {
+	std::string name;
+	uint64_t    bytes   = 0;
+	uint32_t    gc      = 0;
+	uint32_t    queued  = 0;
+};
+
+inline std::map<std::tuple<uint64_t, uint64_t, uint32_t>, ImageDownload>& GetImageDownloads() {
+	static std::map<std::tuple<uint64_t, uint64_t, uint32_t>, ImageDownload> downloads;
+	return downloads;
+}
+
+inline std::string& RecordImageDownload(uint64_t vaddr, uint64_t size, uint32_t format,
+                                        uint64_t bytes, bool from_gc) {
+	auto& dl = GetImageDownloads()[{vaddr, size, format}];
+	dl.bytes += bytes;
+	if (from_gc) {
+		dl.gc++;
+	} else {
+		dl.queued++;
+	}
+	return dl.name;
 }
 
 inline void PrintImageUploads(FILE* out) {
@@ -786,14 +835,38 @@ inline void PrintImageUploads(FILE* out) {
 	largest.resize(std::min<size_t>(largest.size(), 10));
 	for (const auto& [vaddr, upload]: largest) {
 		std::fprintf(out,
-		             "      %.2f MB 0x%llx %s | new x%u, CPU write x%u, GPU write x%u by %016llx | "
-		             "images last bound by %016llx\n",
+		             "      %.2f MB 0x%llx %s | new x%u, CPU write x%u, GPU write x%u by %016llx "
+		             "(%s 0x%llx+0x%llx) | %s last bound by %016llx\n",
 		             upload.bytes / (1024.0 * 1024.0), static_cast<unsigned long long>(vaddr),
 		             upload.name.c_str(), upload.reasons[0], upload.reasons[1], upload.reasons[2],
 		             static_cast<unsigned long long>(upload.writer),
+		             WriterName(upload.writer_kind),
+		             static_cast<unsigned long long>(upload.writer_vaddr),
+		             static_cast<unsigned long long>(upload.writer_size),
+		             upload.bind_kind[0] != '\0' ? upload.bind_kind : "images",
 		             static_cast<unsigned long long>(upload.shader));
 	}
 	uploads.clear();
+
+	auto& downloads = GetImageDownloads();
+	if (!downloads.empty()) {
+		std::vector<std::pair<uint64_t, ImageDownload>> top_dl;
+		uint64_t                                        total_dl = 0;
+		for (auto& [key, dl]: downloads) {
+			total_dl += dl.bytes;
+			top_dl.emplace_back(std::get<0>(key), std::move(dl));
+		}
+		std::ranges::sort(top_dl, std::greater {}, [](const auto& e) { return e.second.bytes; });
+		std::fprintf(out, "    image downloads: %zu images (%.2f MB total), the largest:\n",
+		             top_dl.size(), total_dl / (1024.0 * 1024.0));
+		top_dl.resize(std::min<size_t>(top_dl.size(), 6));
+		for (const auto& [vaddr, dl]: top_dl) {
+			std::fprintf(out, "      %.2f MB 0x%llx %s | gc x%u, queued x%u\n",
+			             dl.bytes / (1024.0 * 1024.0), static_cast<unsigned long long>(vaddr),
+			             dl.name.c_str(), dl.gc, dl.queued);
+		}
+		downloads.clear();
+	}
 }
 
 inline void RecordPeak(Counter& peak, uint64_t value) noexcept {

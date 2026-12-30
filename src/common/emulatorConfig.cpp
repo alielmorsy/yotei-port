@@ -30,6 +30,10 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.upload_ring_mb    = std::clamp(gpu.upload_ring_mb, 4u, 256u);
 	gpu.image_heap_slots  = std::clamp(gpu.image_heap_slots, 64u, 65536u);
 	gpu.vmem_protect_max_gap_pages = std::min(gpu.vmem_protect_max_gap_pages, 1024u);
+	gpu.draw_batch        = std::clamp(gpu.draw_batch, 1u, 8u);
+	gpu.draw_worth_waking = std::clamp(gpu.draw_worth_waking, 1u, 16u);
+	gpu.draw_priority     = std::min(gpu.draw_priority, 2u);
+	gpu.fault_window_kb   = std::min(gpu.fault_window_kb, 256u);
 }
 
 void Load(const ConfigOptions& cfg) {

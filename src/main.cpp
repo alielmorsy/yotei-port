@@ -82,6 +82,11 @@ static void PrintUsage() {
 	::printf("  --no-gpu-vmem-load-in-place          Open a page for a load beside bytes of the card.\n");
 	::printf("  --no-gpu-vmem-store-in-place         Likewise for a store.\n");
 	::printf("  --no-gpu-vmem-fast-writes            Let the game's memory copies fault like other stores.\n");
+	::printf("  --gpu-draw-batch <1-8>               Draws a preparing thread takes at once. Default: 2.\n");
+	::printf("  --gpu-draw-worth-waking <1-16>       Draws in a row that wake those threads. Default: 4.\n");
+	::printf("  --gpu-draw-priority <0-2>            Their priority: normal, above, highest. Default: 1.\n");
+	::printf("  --gpu-draw-pipe                      Record draws on a thread of their own. Experimental.\n");
+	::printf("  --gpu-fault-window-kb <0-256>        Read back around a page fault. Default: 0, off.\n");
 	::printf("  --no-gpu-profile-groups              Do not time the passes on the card.\n");
 	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
 	::printf("  --gpu-cpu-sample-stride <num>        Time 1 in <num> draws and dispatches on the\n"
@@ -320,6 +325,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
     {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},
     {"--gpu-vmem-fast-writes", nullptr, true, &GpuV2Config::vmem_fast_writes},
+    {"--gpu-draw-pipe", nullptr, true, &GpuV2Config::draw_pipe},
     {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
     {"--gpu-debug-labels", nullptr, true, &GpuV2Config::gpu_debug_labels},
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -341,6 +347,10 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
     {"--gpu-scalar-ring-slots", &GpuV2Config::scalar_ring_slots},
     {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
+    {"--gpu-draw-batch", &GpuV2Config::draw_batch},
+    {"--gpu-draw-worth-waking", &GpuV2Config::draw_worth_waking},
+    {"--gpu-draw-priority", &GpuV2Config::draw_priority},
+    {"--gpu-fault-window-kb", &GpuV2Config::fault_window_kb},
     {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},
 };
 

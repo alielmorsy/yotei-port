@@ -2,7 +2,9 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/config.h"
 #include "common/debugCounters.h"
+#include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
 #include "common/profiler.h"
@@ -861,7 +863,8 @@ bool BufferCache::HasImageDownloadOrWriteBack(uint64_t vaddr, uint64_t size) con
 	const auto overlaps = [&](const auto& entry) {
 		return entry.range.address < vaddr + size && vaddr < entry.range.End();
 	};
-	return std::ranges::any_of(m_texture_cache.m_image_downloads, overlaps) ||
+	return std::ranges::any_of(m_texture_cache.m_lazy_readbacks, overlaps) ||
+	       std::ranges::any_of(m_texture_cache.m_image_downloads, overlaps) ||
 	       std::ranges::any_of(m_texture_cache.m_write_backs, overlaps);
 }
 
@@ -911,8 +914,10 @@ bool BufferCache::GpuWritesFinished(uint64_t vaddr) {
 }
 
 void BufferCache::CopyHostStores() {
-	std::vector<vk::BufferCopy> copies;
-	std::vector<BufferUpload>   uploads;
+	auto&                       copies     = m_host_store_copies;
+	auto&                       uploads    = m_host_store_uploads;
+	copies.clear();
+	uploads.clear();
 	uint64_t                    total_size = 0;
 	const auto                  stores     = m_host_stores.Take();
 	stores.ForEach([&](uint64_t begin, uint64_t end) {
@@ -1273,10 +1278,53 @@ void BufferCache::InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue) 
 	queue(flushed);
 }
 
+namespace {
+
+uint64_t ReadFaultWindowBytes() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const long kib = static_cast<long>(Config::GetGpuBackendConfig().fault_window_kb);
+#else
+	const char* env = std::getenv("KYTY_FAULT_WINDOW");
+	if (env == nullptr || env[0] == '\0') {
+		return 0;
+	}
+	const long kib = std::atol(env);
+#endif
+	if (kib <= 0) {
+		return 0;
+	}
+	const uint64_t clamped = static_cast<uint64_t>(std::clamp(kib, 4l, 256l)) * 1024ull;
+	uint64_t       pow2    = TRACKER_PAGE_SIZE;
+	while (pow2 * 2ull <= clamped) {
+		pow2 *= 2ull;
+	}
+	return pow2;
+}
+
+uint64_t FaultWindowBytes() {
+	static const uint64_t window = ReadFaultWindowBytes();
+	return window;
+}
+
+} // namespace
+
 void BufferCache::HandleWriteFault(uint64_t vaddr, uint64_t size) {
-	const auto page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
-	const auto bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - page;
-	InvalidateRange(vaddr, size, [this, page, bytes](bool in_buffer) {
+	uint64_t page  = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	uint64_t bytes = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - page;
+	if (const uint64_t win = FaultWindowBytes(); win > TRACKER_PAGE_SIZE && bytes < win) {
+		const uint64_t region_start = Common::AlignDown(page, TRACKER_REGION_SIZE);
+		const uint64_t region_end   = region_start + TRACKER_REGION_SIZE;
+		const uint64_t win_start    = std::max(region_start, Common::AlignDown(page, win));
+		const uint64_t win_end      = std::min(region_end, win_start + win);
+		const uint64_t win_bytes    = win_end - win_start;
+		if (win_start <= page && win_end >= page + bytes &&
+		    GuestRange {win_start, win_bytes}.Valid() &&
+		    !m_memory_tracker.IsRegionGpuModified(win_start, win_bytes)) {
+			page  = win_start;
+			bytes = win_bytes;
+		}
+	}
+	InvalidateRange(page, bytes, [this, page, bytes](bool in_buffer) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		m_bda_sync.Add(page, bytes);
 		if (in_buffer) {

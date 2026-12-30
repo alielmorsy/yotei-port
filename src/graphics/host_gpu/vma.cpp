@@ -70,6 +70,31 @@ static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice             
 
 static bool DisabledByEnvironment(const char* name);
 
+#if KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2
+static bool EnabledByEnvironment(const char* name) {
+	const auto* value = std::getenv(name);
+	return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+#endif
+
+// The largest buffer or target that shares a block is half as large.
+static uint64_t DeviceBlockSize() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return GraphicContext::MemoryBlockSize; // gpuBackend.deviceBlockMb is for the slab allocator.
+#else
+	static const uint64_t size = [] {
+		const auto* value = std::getenv("KYTY_DEVICE_BLOCK_MB");
+		if (value == nullptr || value[0] == '\0') {
+			return GraphicContext::MemoryBlockSize;
+		}
+		const uint64_t mb = std::clamp<uint64_t>(std::strtoull(value, nullptr, 10), 4, 64);
+		return mb << 20u;
+	}();
+	return size;
+#endif
+}
+
 static bool MakesBlocksAhead() {
 	static const bool enabled = !DisabledByEnvironment("KYTY_FIRST_BLOCKS");
 	return enabled;
@@ -280,7 +305,7 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 	}
 	usage -= MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
 	// Holes in shared blocks: collecting makes more of them, but seldom gives a block back.
-	uint64_t   unused = m_freeing_device_bytes;
+	uint64_t unused = m_freeing_device_bytes;
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	// Over budget, the holes in the blocks count as used, so that collecting goes on.
 	if (Config::GetGpuBackendConfig().strict_budget_gc && budgets[device].usage > budgets[device].budget) {
@@ -289,20 +314,25 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 	const auto slabs = Kyty::GpuV2::GetSlabUsage(allocator, true);
 	unused += slabs.blocks - slabs.used;
 #else
-	const auto add    = [&](VmaPool pool) {
-		VmaStatistics statistics {};
-		vmaGetPoolStatistics(allocator, pool, &statistics);
-		unused += statistics.blockBytes - statistics.allocationBytes;
-	};
-	{
-		std::scoped_lock lock(m_blocks_mutex);
-		for (const auto& [pool, type]: m_blocks) {
-			add(pool);
+	// With KYTY_VRAM_STRICT_GC=1, stop discounting dead slab slack while the card is over budget.
+	static const bool strict_gc = EnabledByEnvironment("KYTY_VRAM_STRICT_GC");
+	const bool        full      = strict_gc && budgets[device].usage > budgets[device].budget;
+	if (!full) {
+		const auto add = [&](VmaPool pool) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, pool, &statistics);
+			unused += statistics.blockBytes - statistics.allocationBytes;
+		};
+		{
+			std::scoped_lock lock(m_blocks_mutex);
+			for (const auto& [pool, type]: m_blocks) {
+				add(pool);
+			}
 		}
-	}
-	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
-		if (const auto pool = m_texture_pools[type].load(); pool != nullptr && IsDeviceLocal(type)) {
-			add(pool);
+		for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
+			if (const auto pool = m_texture_pools[type].load(); pool != nullptr && IsDeviceLocal(type)) {
+				add(pool);
+			}
 		}
 	}
 #endif
@@ -453,7 +483,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	static const bool targets_in_blocks = !DisabledByEnvironment("KYTY_TARGET_BLOCKS");
 	const bool        prefers_own = own.prefersDedicatedAllocation &&
 	                         !(targets_in_blocks && target_blocks && physical_device_properties.vendorID == NvidiaId);
-	const bool in_block = !texture && size <= MemoryBlockSize / 2 && !prefers_own &&
+	const bool in_block = !texture && size <= DeviceBlockSize() / 2 && !prefers_own &&
 	                      !own.requiresDedicatedAllocation;
 	if (!texture && !in_block && alloc_info.flags != 0) {
 		WaitForRoom(size);
@@ -547,7 +577,8 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 	VmaAllocationCreateInfo info {};
 	info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	uint32_t type      = 0;
-	if (!enabled || requirements.size > MemoryBlockSize / 2 ||
+	const uint64_t block_size = DeviceBlockSize();
+	if (!enabled || requirements.size > block_size / 2 ||
 	    vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &info, &type) != VK_SUCCESS) {
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
@@ -567,10 +598,10 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 			}
 		}
 	}
-	WaitForRoom(MemoryBlockSize); // Without the lock, as the thread that frees takes it too.
+	WaitForRoom(block_size); // Without the lock, as the thread that frees takes it too.
 	VmaPoolCreateInfo pool_info {};
 	pool_info.memoryTypeIndex = type;
-	pool_info.blockSize       = MemoryBlockSize;
+	pool_info.blockSize       = block_size;
 	pool_info.minBlockCount   = 1;
 	pool_info.maxBlockCount   = 1;
 	info.pool                 = nullptr;
@@ -587,7 +618,7 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuffer& buffer,
                                          VmaAllocation& allocation, VmaAllocationInfo& allocated) {
 	vk::Buffer native = nullptr;
-	if (info.size > MemoryBlockSize / 2 ||
+	if (info.size > DeviceBlockSize() / 2 ||
 	    device.createBuffer(&info, nullptr, &native) != vk::Result::eSuccess) {
 		return false;
 	}
@@ -615,12 +646,14 @@ void GraphicContext::TrimBlocks() {
 	m_last_trim = now;
 	Kyty::GpuV2::TrimSlabs(allocator, IsCardFull());
 #else
-	constexpr auto Pause = std::chrono::milliseconds(250);
-	const auto     now   = std::chrono::steady_clock::now();
-	if (now - m_last_trim < Pause) {
+	static const bool strict = EnabledByEnvironment("KYTY_VRAM_STRICT_GC");
+	const bool        full   = IsCardFull();
+	const auto        pause  = std::chrono::milliseconds(full && strict ? 50 : 250);
+	const auto        now    = std::chrono::steady_clock::now();
+	if (now - m_last_trim < pause) {
 		return;
 	}
-	const bool   full      = IsCardFull();
+	// Not the last one, even with KYTY_VRAM_STRICT_GC: the next buffer or target would make it anew.
 	const size_t max_empty = full ? 1 : 3;
 	size_t       empty     = 0;
 	VmaPool      unused    = nullptr;
@@ -1116,7 +1149,7 @@ void GraphicContext::ReserveBlocks(LastBlocks last) {
 	}
 	std::scoped_lock lock(m_blocks_mutex);
 	info.memoryTypeIndex = last.other_type;
-	info.blockSize       = MemoryBlockSize; // Room for every size that goes into a block.
+	info.blockSize       = DeviceBlockSize();
 	info.minBlockCount   = 1;
 	info.maxBlockCount   = 1;
 	while (m_blocks.size() < last.others) {

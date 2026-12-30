@@ -121,7 +121,8 @@ TEST_F(ConfigFile, FullExample) {
     "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "scalarPublishRing": false, "scalarRingSlots": 128,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "uploadRingMb": 64, "forceDescriptorPool": true, "imageHeapSlots": 2048,
-    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false
+    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false,
+    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "drawPipe": true, "faultWindowKb": 64
   },
   "shaders": {
     "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
@@ -175,6 +176,11 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.vmem_load_in_place);
 	EXPECT_FALSE(gpu.vmem_store_in_place);
 	EXPECT_FALSE(gpu.vmem_fast_writes);
+	EXPECT_EQ(gpu.draw_batch, 3u);
+	EXPECT_EQ(gpu.draw_worth_waking, 6u);
+	EXPECT_EQ(gpu.draw_priority, 0u);
+	EXPECT_TRUE(gpu.draw_pipe);
+	EXPECT_EQ(gpu.fault_window_kb, 64u);
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
