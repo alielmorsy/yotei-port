@@ -39,6 +39,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
@@ -52,6 +53,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
@@ -483,6 +485,7 @@ struct ImageHeapTestAccess {
   static void Fill(ImageHeap &heap) { heap.m_capacity = static_cast<uint32_t>(heap.m_elements.size() + 1u); }
   static uint32_t Capacity(const ImageHeap &heap) { return heap.m_capacity; }
   static size_t MemoryCount(const ImageHeap &heap) { return heap.m_memories.size(); }
+  static uint32_t IdleFrames(const ImageHeap &heap, size_t memory) { return heap.m_memories.at(memory)->idle; }
   static const auto &Views(const ImageHeap &heap) { return heap.m_memories.at(0)->views; }
   static const auto &Element(const ImageHeap &heap, uint32_t entry) {
     return heap.m_elements[entry & ((1u << ShaderRecompiler::IR::ImageHeapKindShift) - 1u)];
@@ -656,6 +659,8 @@ struct TextureCacheTestAccess {
   static uint64_t UnneededDepthCopies(const TextureCache &cache) { return cache.m_depth_copies[0]; }
 
   static uint64_t HtileWrites(const TextureCache &cache) { return cache.m_htile_writes; }
+
+  static void SetGeneralLayouts(TextureCache &cache, bool enabled) { cache.m_general_layouts = enabled; }
 
   static void SetCheckFills(TextureCache &cache, bool enabled) { cache.m_check_fills = enabled; }
 
@@ -3762,7 +3767,21 @@ public:
     Require(name, "too little work", scheduler.CurrentTick() == tick, "submitted too early");
     scheduler.CountWork();
     Require(name, "outside of a pass", scheduler.CurrentTick() == tick + 1, "did not submit");
-    // A card that still works gets nothing early, or one submission with KYTY_SUBMIT_AHEAD=1.
+    // Before a long pass a little work is enough.
+    const auto before_pass = [&](uint32_t work, uint32_t following) {
+      const auto from = scheduler.CurrentTick();
+      for (uint32_t i = 0; i < work; ++i) scheduler.CountWork();
+      scheduler.CountWork(following);
+      return scheduler.CurrentTick() != from;
+    };
+    scheduler.Finish();
+    Require(name, "long pass", before_pass(4, 32), "the work before it was not submitted");
+    scheduler.Finish();
+    Require(name, "short pass", !before_pass(4, 31), "submitted for a short pass");
+    scheduler.Finish();
+    Require(name, "nothing to submit", !before_pass(3, 100), "submitted hardly any work");
+    // A card that still works gets one submission early, or none with KYTY_SUBMIT_AHEAD=0. That before a long
+    // pass comes also then, but not behind two others.
     scheduler.Finish();
     vk::Semaphore gate;
     vk::SemaphoreTypeCreateInfo type{.semaphoreType = vk::SemaphoreType::eTimeline};
@@ -3776,14 +3795,18 @@ public:
     scheduler.Current().BeginRendering(pass);
     for (uint32_t draw = 0; draw < 100; ++draw) scheduler.CountWork();
     const bool waited = scheduler.CurrentTick() == held_tick;
+    scheduler.Current().EndRendering();
+    const bool third = before_pass(4, 32);
+    const bool fourth = before_pass(4, 32);
     const vk::SemaphoreSignalInfo open{.semaphore = gate, .value = 1};
     RequireVk(name, "open gate", m_runtime_context.device.signalSemaphore(&open), "signalSemaphore");
     scheduler.Finish();
     m_runtime_context.device.destroySemaphore(gate, nullptr);
     const char *ahead = std::getenv("KYTY_SUBMIT_AHEAD");
-    const bool submits = ahead != nullptr && ahead[0] == '1';
+    const bool submits = ahead == nullptr || ahead[0] != '0';
     g_submit_in_pass = saved;
     Require(name, "busy card", waited != submits, "wrong submissions while the card had work");
+    Require(name, "long pass on a busy card", third != submits && !fourth, "not one submission ahead");
     scheduler.Shutdown();
     std::printf("[host]    %-32s ok\n", name);
   }
@@ -3880,6 +3903,8 @@ public:
     shows("500 pixel shader runs, 25.0 % of them wrote\n");
     shows("0x000000000000000d, 896x504: 0.5 draws, 0 patches, 0 evaluated vertices, 0 triangles, 0 of them after "
           "clipping, 40 pixel shader runs, 75.0 % of them wrote\n");
+    shows("0x000000000000000d: from one draw to the next its size changed 0.25 times per second\n");
+    Require(name, "one size", text.find("0x000000000000000c: from") == std::string::npos, text);
     Require(name, "no patches", GpuProfile{}.Text(0.01).find("GPU_PATCHES") == std::string::npos, "has patches");
     Require(name, "nothing recorded", text.find("ray tracing") == std::string::npos, text);
     const auto shorter = profile.Text(0.01, 1);
@@ -3887,6 +3912,171 @@ public:
             shorter.find("GPU_PROFILE of 4 shaders, 5.50 ms/frame in those not listed") != std::string::npos &&
                 shorter.find("0x000000000000000b") == std::string::npos,
             shorter);
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The GPU thread's time by parts: every moment belongs to one, and the steps of a draw to that draw.
+  void CheckCommandTimes() {
+    constexpr const char *name = "CommandTimes";
+    using namespace CommandTimes;
+    auto *const last = t_times;
+    Times times;
+    Watch(&times);
+    const auto pass = [](uint64_t ticks) {
+      const auto from = Common::LongFrames::Detail::Ticks();
+      while (Common::LongFrames::Detail::Ticks() - from < ticks) {}
+    };
+    const auto of = [&](Part part) { return times.ticks[static_cast<size_t>(part)]; };
+    constexpr uint64_t Some = 200000;
+    {
+      const Scope list(Part::List);
+      pass(Some);
+      EnterDraw();
+      pass(Some);
+      Lap(Step::Tables);
+      {
+        const Scope submit(Part::Submit);
+        pass(5 * Some);
+      }
+      Lap(Step::Emit);
+      EndSteps();
+      EnterDraw(); // Its steps are not timed.
+      PreparesItself();
+      pass(Some);
+      Lap(Step::State);
+    }
+    (void)Enter(Part::Packets);
+    uint64_t sum = 0;
+    for (const auto ticks : times.ticks) sum += ticks;
+    Require(name, "sum", sum == times.since - times.first_ticks, "a moment belongs to no part or to two");
+    Require(name, "parts", of(Part::List) >= Some && of(Part::Draw) >= Some &&
+                               of(Part::Submit) >= 5 * Some && of(Part::OwnDraw) >= Some &&
+                               times.begun[static_cast<size_t>(Part::Draw)] == 1 &&
+                               times.begun[static_cast<size_t>(Part::OwnDraw)] == 1, "wrong");
+    Require(name, "steps", times.stepped == 1 && times.steps[static_cast<size_t>(Step::Tables)] >= Some &&
+                               times.steps[static_cast<size_t>(Step::Emit)] >= 5 * Some &&
+                               times.steps[static_cast<size_t>(Step::State)] == 0, "wrong");
+    Watch(last);
+    (void)Enter(Part::Draw); // Nothing may happen without a watch.
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The game's rule for the size of its particles (0x124ad80), fed by CardClock: which sizes it draws.
+  void CheckParticleSizes() {
+    constexpr const char *name = "ParticleSizes";
+    constexpr double ms = 1e5;
+    // The particles need `full` ms at full size and a quarter at each step, the other work `rest`. The card is done
+    // with a frame after the next one is read, or only after the game has read its times. Returns the frames per
+    // size, and in `last` the steps in the second half.
+    uint64_t now = 1000000000, worked = 0;
+    const auto run = [&](CardClock &clock, double budget, double full, double rest, bool late, uint32_t &steps,
+                         int level = 0, bool smoke = true) {
+      constexpr uint32_t frames = 200;
+      std::unordered_map<uint64_t, uint64_t> memory;
+      std::vector<std::vector<std::pair<uint64_t, uint64_t>>> marks;
+      std::array<uint32_t, 3> sizes{};
+      int since = 1;
+      steps = 0;
+      for (uint32_t frame = 0; frame < frames; ++frame) {
+        const uint64_t whole = 0x1000u + frame % 2u * 0x40u, pass = whole + 0x100u;
+        if (frame >= 4 && since++ > 0) {
+          const auto time = [&](uint64_t at) { return static_cast<double>(memory.at(at + 32) - memory.at(at)) * 0.0006; };
+          const auto left = 1000.0 * budget - time(whole), needed = time(pass);
+          const int step = level <= 1 && 50.0 * budget > left && needed >= 100.0 * budget           ? 1
+                           : level >= 1 && std::max(20.0 * budget, left * 0.25) > needed ? -1
+                                                                                          : 0;
+          if (step != 0) {
+            level += step;
+            since = 0;
+            steps += frame >= frames / 2 ? 1 : 0;
+          }
+        }
+        sizes[level] += frame >= frames / 2 ? 1 : 0;
+        auto &open = marks.emplace_back();
+        const auto stamp = [&](uint64_t address, double work) {
+          uint64_t number = 0;
+          memory[address] = clock.Stamp(address, now += 1000, number, true, level);
+          open.emplace_back(number, worked += static_cast<uint64_t>(work * ms));
+        };
+        // The scatter of the load, a little different in each frame.
+        const auto scatter = 1.0 + 0.03 * std::sin(frame * 2.4);
+        // As in the game: shadows, the scene, its depth at the smaller sizes, the smoke, a shadow map before the
+        // pass ends, and at the end the whole screen. The first frames are smaller, and one has no smoke: that
+        // must not shift the sizes for good.
+        constexpr uint64_t other = 0x1234;
+        stamp(whole, 1.0);
+        for (const CardClock::Size size : {CardClock::Size{4096, 4096}, {1792, 1008}, {896, 504}, {448, 252}}) {
+          clock.NoteDraw(other, size);
+        }
+        stamp(pass, rest * scatter);
+        const auto drawn = static_cast<float>(1u << level);
+        if (smoke && frame != 80) {
+          clock.NoteDraw(SmokePixelShader, frame < 3 ? CardClock::Size{1280, 720}
+                                                     : CardClock::Size{1792.0f / drawn, 1008.0f / drawn});
+        }
+        clock.NoteDraw(other, {1024, 1024});
+        stamp(pass + 32, full * scatter / (1u << (2 * level)));
+        clock.NoteDraw(other, {3840, 2160});
+        stamp(whole + 32, 1.0);
+        clock.EndFrame();
+        now += static_cast<uint64_t>(45.0 * ms);
+        if (const auto done = late ? frame - 2 : frame - 1; done < marks.size()) {
+          for (const auto &[number, work] : marks[done]) clock.Measured(number, work);
+          for (const auto &[address, stored, value] : clock.TakeCorrections(now)) {
+            Require(name, "still there", memory.at(address) == stored, "corrected something else");
+            memory[address] = value;
+          }
+        }
+      }
+      return sizes;
+    };
+    static_assert(CardClock::LowestLevel == 1, "the sizes below are those of half size as the lowest");
+    using Sizes = std::array<uint32_t, 3>;
+    uint32_t steps = 0;
+    for (const double budget : {2.0, 1.5, 1.0}) {
+      for (const bool late : {false, true}) {
+        CardClock clock;
+        const auto sizes = run(clock, budget, 14.0, 30.0, late, steps);
+        Require(name, "heavy smoke", sizes == Sizes{0, 100, 0} && steps == 0,
+                fmt::format("budget {}, late {}: {} {} {}", budget, late, sizes[0], sizes[1], sizes[2]));
+        // The same clock, as the smoke thins out and there is room again.
+        const auto light = run(clock, budget, 1.0, 5.0, late, steps, 1);
+        Require(name, "light smoke", light == Sizes{100, 0, 0} && steps == 0,
+                fmt::format("budget {}, late {}: {} {} {}", budget, late, light[0], light[1], light[2]));
+      }
+    }
+    {
+      // At half size a quarter of what is left is more than the 1.1 ms, but full size leaves too little.
+      CardClock clock;
+      (void)run(clock, 2.0, 4.4, 25.5, false, steps);
+      const auto sizes = run(clock, 2.0, 4.4, 25.5, false, steps, 1);
+      Require(name, "between two sizes", sizes == Sizes{0, 100, 0} && steps == 0,
+              fmt::format("{} {} {}, {} steps", sizes[0], sizes[1], sizes[2], steps));
+    }
+    CardClock clock;
+    Require(name, "room", run(clock, 2.0, 5.0, 18.0, false, steps) == Sizes{100, 0, 0}, "smaller without need");
+    (void)run(clock, 2.0, 14.0, 30.0, false, steps);
+    const auto text = clock.Text(400, true);
+    Require(name, "text", text.find("particles at full size, last 1792x1008") != std::string::npos &&
+                              text.find("particles at half size, last 896x504") != std::string::npos &&
+                              text.find("none to go up 0 | budget 33.3") != std::string::npos &&
+                              text.find("400 passes, without smoke and so with true times 2 | size compared with the "
+                                        "game's own 398, another one 0 | full size taken as 1792 wide") !=
+                                  std::string::npos,
+            text);
+    {
+      // Without smoke all times are the true ones, so the game's rule decides alone. It leaves nothing behind.
+      CardClock without;
+      Require(name, "no smoke", run(without, 2.0, 14.0, 30.0, false, steps, 0, false) == Sizes{0, 0, 100} && steps == 0,
+              "a time was changed");
+      const auto lines = without.Text(200, true);
+      Require(name, "text without smoke",
+              lines.find("particles at") == std::string::npos &&
+                  lines.find("200 passes, without smoke and so with true times 200") != std::string::npos,
+              lines);
+      Require(name, "smoke again", run(without, 2.0, 14.0, 30.0, false, steps) == Sizes{0, 100, 0} && steps == 0,
+              "still at another size");
+    }
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -3958,9 +4148,45 @@ public:
     frame(9, 23030, 5000); // Longer than what has passed.
     (void)card_done(23060);
     Require(name, "standing clock", memory.at(slot(9, 0) + 32) <= 23060, "ran ahead");
+    // A frame that takes longer than the one before, read right before the next: none of the two is cut short.
+    frame(10, 30000, 300);
+    (void)card_done(31000);
+    frame(11, 32000, 2000);
+    frame(12, 32050, 300);
+    (void)card_done(35000);
+    Require(name, "long frame", between(slot(11, 1), slot(11, 1) + 32) == 2000 &&
+                                    between(slot(11, 0), slot(11, 0) + 32) == 2020 &&
+                                    between(slot(12, 1), slot(12, 1) + 32) == 300 &&
+                                    between(slot(12, 0), slot(12, 0) + 32) == 320 &&
+                                    memory.at(slot(12, 0)) >= memory.at(slot(11, 0) + 32),
+            "a frame was cut short by the next one, or ran into it");
     const auto text = clock.Text(10, true);
-    Require(name, "text", text.find("CARD_CLOCK given to the game: stamps per frame 3.6") != std::string::npos &&
+    Require(name, "text", text.find("CARD_CLOCK given to the game: stamps per frame 4.8") != std::string::npos &&
                               text.find("0x0000001100") != std::string::npos, text);
+    CheckParticleSizes();
+    // The card's work: a compute list between two stamps, one across a stamp, and one that a submission begins in.
+    GraphicsWork graphics(false), all(true);
+    for (auto *both : {&graphics, &all}) {
+      both->Begin(0, false);
+      (void)both->Reach(10);
+      both->Change(30, true);
+      both->Change(70, false);
+    }
+    Require(name, "counted lists", graphics.Reach(80) == 40 && all.Reach(80) == 80 && graphics.TakeLists() == 40 &&
+                                       all.TakeLists() == 40, "wrong");
+    GraphicsWork work(false);
+    work.Begin(100, false);
+    Require(name, "first stamp", work.Reach(110) == 10, "wrong");
+    work.Change(130, true);
+    work.Change(180, false);
+    Require(name, "list between stamps", work.Reach(200) == 50, "a compute list was counted");
+    work.Change(210, true);
+    Require(name, "list across a stamp", work.Reach(240) == 60, "the first part of a compute list was counted");
+    (void)work.Reach(260);
+    work.Begin(1000, true); // The card had nothing to do in between.
+    work.Change(1040, false);
+    Require(name, "next submission", work.Reach(1050) == 70 && work.Reach(1045) == 70, "wrong");
+    Require(name, "time of lists", work.TakeLists() == 140 && work.TakeLists() == 0, "wrong sum");
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -4015,6 +4241,29 @@ public:
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
       }
       Require(name, "measured", corrected != 0, "the card took no time");
+      // Ten times as much work of a compute list, between the stamps or across the second one. It counts or not,
+      // see CardClock::CountsComputeLists.
+      const auto fills = [&](uint32_t queue, uint32_t count) {
+        scheduler.BeginList(queue);
+        for (uint32_t i = 0; i < count; ++i) cache.FillBuffer(0, cache.GetGdsBuffer()->Size(), i, true);
+        scheduler.BeginList(0);
+      };
+      for (const bool across : {false, true}) {
+        release(3, base);
+        fills(0, 100);
+        fills(3, across ? 500 : 1000);
+        release(3, base + 32);
+        fills(3, across ? 500 : 0);
+        context.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.Flush();
+        release(2, base + 0x2000);
+        const auto time = word(base + 32) - word(base);
+        Require(name, across ? "list across a stamp" : "list between stamps",
+                !given || (CardClock::CountsComputeLists ? time > 2 * corrected : time < 4 * corrected),
+                "a compute list was counted wrong: " + std::to_string(time) + " after " + std::to_string(corrected));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
       scheduler.GetGpuTimer().Print(stdout, 1.0, 4);
       context.UnmapMemory(base, size);
       scheduler.Finish();
@@ -4558,6 +4807,21 @@ public:
       TextureCacheTestAccess::DeleteImage(cache, overlap);
       Require(name, "one of two gone", !resolve_cache.Reuse(id, among_two.second) &&
           find(rgba).first == id, "a lookup was kept after an image at the range went away");
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+      // A layer of a larger image is found in it as long as the images there stay.
+      const auto array = [&](uint64_t offset, uint32_t layers) {
+        return MakeLinearDesc(base + offset, 0x4000 * layers, vk::Format::eR8G8B8A8Unorm,
+                              Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+                              {64, 64, 1}, layers, 4, 1);
+      };
+      const auto container = find(array(0xe0000, 2)).first;
+      const auto in_container = find(array(0xe4000, 1));
+      Require(name, "layer of an image", in_container.first == container && in_container.second.epoch &&
+          resolve_cache.Reuse(container, in_container.second), "a lookup of one layer was not kept");
+      TextureCacheTestAccess::DeleteImage(cache, container);
+      Require(name, "layer of an image gone", !resolve_cache.Reuse(container, in_container.second),
+          "a lookup of one layer was kept without its image");
+#endif
 
       // Textures: the T# and the module.
       ShaderModule module;
@@ -9166,6 +9430,20 @@ public:
       context.RunGarbageCollector();
       Require(name, "acquired frame", ImageHeapTestAccess::MemoryCount(heap) == 2u,
               "a table left at the suspend point of a frame that acquired it");
+      // The caches are aged at any time of the next frame, also twice without a draw in between.
+      for (uint32_t frame = 0; frame < 3u; ++frame) {
+        draw();
+        Require(name, "tables of every frame",
+                acquire(sampled, idle_table) && heap.Acquire(small_request, view),
+                "a table of every frame was declined");
+        context.EndFrame();
+        context.Evict();
+        context.Evict();
+        Require(name, "two evictions in a row",
+                ImageHeapTestAccess::MemoryCount(heap) == 2u && ImageHeapTestAccess::IdleFrames(heap, 0u) == 0u &&
+                    ImageHeapTestAccess::IdleFrames(heap, 1u) == 0u,
+                "tables that every frame uses count as idle after two evictions without a draw between");
+      }
       draw();
       context.RunGarbageCollector();
       Require(name, "idle frame", ImageHeapTestAccess::MemoryCount(heap) == 2u,
@@ -12362,6 +12640,21 @@ public:
       listed(stored, 7);
       Require(name, "store before a window", first_word(2) == 41 && first_word(7) == 42,
               "a CPU store was uploaded too early or missed");
+      // A submission that CountWork makes on its own does not end a window.
+      {
+        auto &scheduler = context.GetCommandScheduler();
+        scheduler.Finish();
+        flush();
+        listed(stored, 2);
+        const auto tick = scheduler.CurrentTick(), window = scheduler.BdaTick();
+        const auto before = reused.load();
+        for (u32 work = 0; work < 100 && scheduler.CurrentTick() == tick; ++work) scheduler.CountWork();
+        Require(name, "early submission", scheduler.BdaTick() == window, "it ended the window");
+        listed(1, 3);
+        Require(name, "window after an early submission",
+                reused.load() == before + (g_keep_bda_window != 2 || scheduler.CurrentTick() == tick ? 1 : 0),
+                "the dispatch after it looked for uploads again");
+      }
       // A command between dispatches of one window changes nothing about that.
       auto &late = PerfDiag::GetStats().compute_bda_late;
       const auto late_before = late.load();
@@ -12678,10 +12971,22 @@ public:
               "a copy of a word uploaded ahead ended the group of dispatches");
       Require(name, "written word", copy(2, 12) == 0 && !scheduler.Current().ComputePending(),
               "a word was copied before the dispatch that writes it");
+      // The same word again, unwritten since: from here on its copies go ahead of a section and part nothing.
+      const auto sections = scheduler.SectionCount();
+      Require(name, "word again", copy(3, 12) == 1 && scheduler.SectionCount() == sections + 1,
+              "a second copy of the same word began no section");
+      dispatch(1, 13);
+      Require(name, "word in the section", copy(4, 12) == 1 && scheduler.Current().ComputePending() &&
+                                               scheduler.SectionCount() == sections + 1,
+              "a third copy of the same word parted the dispatches");
+      input(5) = 60;
+      dispatch(5, 12);
+      Require(name, "word written in the section", copy(5, 12) == 0,
+              "a word was copied ahead of the dispatch of its section that writes it");
       scheduler.Finish();
-      std::array<u32, 3> copied{};
+      std::array<u32, 6> copied{};
       std::memcpy(copied.data(), words, sizeof(copied));
-      Require(name, "copied words", copied == std::array{7u, 33u, 51u},
+      Require(name, "copied words", copied == std::array{7u, 33u, 51u, 51u, 51u, 61u},
               "wrong words: " + std::to_string(copied[0]) + ", " + std::to_string(copied[1]) + ", " +
                   std::to_string(copied[2]));
 
@@ -18556,6 +18861,49 @@ public:
     Require(name, "stencil planes at rest",
             read(a) == 0x33333333u && read(b) == 0x55555555u && read(c) == 0x66666666u,
             "moving one stencil plane changed another");
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    // A pass without a stencil test names a plane, but leaves all where they are.
+    draw(bind(c), 0x77);
+    write(a, 0x88);
+    auto unused = depth;
+    unused.info.stencil = a.info.data;
+    const auto depth_id = cache.FindImage(unused);
+    (void)cache.FindDepthTarget(depth_id, unused, false);
+    Require(name, "stencil plane not used", stencil_of(depth_id) == 0x77777777u && read(a) == 0x88888888u,
+            "a pass without a stencil test moved the stencil planes");
+    Require(name, "stencil plane used again",
+            stencil_of(bind(a)) == 0x88888888u && read(c) == 0x77777777u,
+            "a stencil plane was lost after a pass that did not use it");
+    // The same with a plane per layer: the one that stays also keeps its layer.
+    write(b, 0x12);
+    auto layers = depth;
+    layers.info.data = {base + 0x50000, 0};
+    layers.info.resources.layers = layers.view_info.layer_count = 2;
+    layers.info.UpdateSize();
+    layers.info.stencil = b.info.data;
+    layers.view_info.type = vk::ImageViewType::e2DArray;
+    const auto layers_id = cache.FindImage(layers);
+    const auto layer = [&](uint32_t index, const TextureCache::ImageDesc &plane) {
+      auto desc = depth;
+      desc.info.data = {base + 0x50000 + index * depth.info.data.size, depth.info.data.size};
+      desc.info.stencil = plane.info.data;
+      desc.view_info.base_layer = index;
+      return desc;
+    };
+    (void)cache.FindDepthTarget(layers_id, layer(0, b));
+    (void)cache.FindDepthTarget(layers_id, layer(1, c), false);
+    cache.MarkGpuWritten(layers_id);
+    Require(name, "layer of a plane that stays",
+            cache.GetImage(layers_id).info.stencil == b.info.data &&
+                cache.GetImage(layers_id).stencil_subresources.base_layer == 0 &&
+                read(b) == 0x12121212u && read(c) == 0x77777777u,
+            "a pass that did not use its stencil plane moved another one to its layer");
+    cache.LoadStencil(layers_id, layer(1, c));
+    draw(layers_id, 0x34); // Of layer 0 only.
+    Require(name, "layer of a loaded plane", read(c) == 0x77777777u,
+            "a plane loaded for a copy went to another layer than its own");
+    TextureCacheTestAccess::DeleteImage(cache, layers_id);
+#endif
   }
 
   // Ghost of Yotei keeps a color target in the memory of a stencil plane, with another tiling, and turns
@@ -19851,6 +20199,108 @@ public:
       scheduler.Finish();
     });
     g_full_writer = game_shader;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // With gpuBackend.generalLayouts an image that one shader stores and another samples, over and over, stays in
+  // one layout after some rounds. The texels are those of the usual way.
+  void CheckGeneralLayouts() {
+    constexpr const char *name = "GeneralLayouts";
+    constexpr uint64_t base = 0x0000000208100000ull;
+    constexpr uint64_t size = 0x100000, output = base + 0x40000, page = 0x1000;
+    constexpr u32 width = 64, height = 16, rounds = 6;
+    // image[x, y] = x + 64 * y + s8
+    std::vector<u32> store{
+        EncodeVop2(0x1a, 3, InlineU32(6), 1), EncodeVop2(0x25, 3, Vgpr(0), 3),
+        EncodeVop2(0x25, 3, 8, 3), EncodeMimg0(0x08, 1), EncodeMimg1(3, 0, 0)};
+    // Buffer s[8..11] at x + 64 * y = image[x, y]
+    std::vector<u32> sample{
+        EncodeMimg0(0x00, 1), EncodeMimg1(2, 0, 0), EncodeVop2(0x1a, 3, InlineU32(6), 1),
+        EncodeVop2(0x25, 3, Vgpr(0), 3), EncodeVop2(0x1a, 3, InlineU32(2), 3), EncodeMubuf0(0x1c),
+        EncodeMubuf1(2, 2, 3)};
+    for (auto *code : {&store, &sample}) {
+      AppendEnd(code);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto dispatch = [&](const std::vector<u32> &code, uint64_t image, const std::array<u32, 4> &rest) {
+        const std::array<u32, 8> texture{
+            static_cast<u32>(image >> 8u),
+            static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u | ((width - 1u) & 3u) << 30u,
+            (width - 1u) >> 2u | (height - 1u) << 14u, 9u << 28u | DstSel(4, 0, 0, 1), 0, 0, 0, 0};
+        for (u32 i = 0; i < 8; ++i) shaders.SetCsUserSgpr(i, texture[i]);
+        for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(8 + i, rest[i]);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = width, .num_thread_y = height, .num_thread_z = 1,
+                             .wave_size = 32, .user_sgpr = 12, .tidig_comp_cnt = 1});
+        processor.DispatchDirect(1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+        context.GetBufferCache().EndDrawWindow(); // The guest waits for it, as the next one depends on it.
+      };
+      auto &stats = PerfDiag::GetStats();
+      for (const bool general : {false, true}) {
+        TextureCacheTestAccess::SetGeneralLayouts(cache, general);
+        const uint64_t image = base + (general ? 0x10000 : 0), results = output + (general ? 0x10000 : 0);
+        uint64_t barriers = 0;
+        for (u32 round = 0; round < rounds; ++round) {
+          if (round == rounds / 2) barriers = stats.compute_image_barriers.load();
+          dispatch(store, image, {round * 10000u, 0, 0, 0});
+          ShaderBufferResource target{};
+          target.UpdateAddress48(results + round * page);
+          target.fields[2] = width * height * 4u;
+          target.fields[3] = DstSel(4, 5, 6, 7) | static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u;
+          dispatch(sample, image, {target.fields[0], target.fields[1], target.fields[2], target.fields[3]});
+        }
+        barriers = stats.compute_image_barriers.load() - barriers;
+        auto desc = MakeLinearDesc(image, 0, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+        desc.info.UpdateSize();
+        const auto id = cache.FindImage(desc);
+        const auto layout = cache.GetImage(id).backing.state.layout;
+        Require(name, "layout", (layout == vk::ImageLayout::eGeneral) == general && (barriers == 0) == general,
+                general ? "an image that is stored and sampled in turn still changes its layout"
+                        : "the usual way has no layout changes, so the test shows nothing");
+        // For a copy, which is no dispatch, the last store still counts.
+        const auto last = ReadCachedTexel(name, context, id, {}, {width, height, 1});
+        for (u32 round = 0; round < rounds; ++round) {
+          std::vector<u32> read(width * height);
+          context.GetBufferCache().ReadMemory(results + round * page, read.size() * sizeof(u32));
+          LibKernel::Memory::TryReadBacking(results + round * page, read.data(), read.size() * sizeof(u32));
+          for (u32 i = 0; i < read.size(); ++i)
+            Require(name, "texels", read[i] == i + round * 10000u && last.at(i) == i + (rounds - 1) * 10000u,
+                    "a dispatch sampled the image as it was before the last store");
+        }
+      }
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
     Require(name, "release",
@@ -29084,6 +29534,7 @@ public:
       RenderDepthInfo rebound_depth{};
       rebound_depth.desc = depth;
       rebound_depth.image_id = depth_id;
+      rebound_depth.stencil_test_enable = true; // Without it the pass would leave the stencil plane alone.
       scheduler.Finish();
       Require(name, "promoted target mip contents",
               ReadBuffer(name, target_readback, 2) ==
@@ -29151,6 +29602,7 @@ public:
       RenderDepthInfo ordered_depth{};
       ordered_depth.desc = ordered_depth_desc;
       ordered_depth.image_id = ordered_depth_id;
+      ordered_depth.stencil_test_enable = true;
       RenderExecutorTestAccess::PrepareGraphicsBindings(
           executor, std::span<PreparedBindings *const>{}, std::span{&ordered_color, 1u});
       auto ordered_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
@@ -29531,6 +29983,74 @@ public:
         DestroyBuffer(&plane_readback);
         DestroyBuffer(&plane_upload);
         LibKernel::Memory::InstallGpuResources(nullptr);
+      }
+      // Draws that sample the memory of their depth target in a format no depth image has a view of: the texture
+      // takes the depth to a color image, and the target takes it back. The shader sees the depth from before.
+      {
+        constexpr uint64_t both_address = base + 0xa00000;
+        constexpr uint32_t half = 0x3f000000u; // 0.5f
+        auto own_depth = MakeLinearDesc(both_address, 0x4000, vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+        own_depth.type = BindingType::DepthTarget;
+        own_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        own_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto first_id = texture_cache.FindImage(own_depth);
+        (void)texture_cache.FindDepthTarget(first_id, own_depth);
+        vk::ClearValue half_clear{};
+        half_clear.depthStencil.depth = 0.5f;
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), first_id,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, half_clear);
+
+        ShaderModule raw_module;
+        raw_module.info.stage = ShaderType::Pixel;
+        auto &raw_image = raw_module.info.info.images.emplace_back();
+        raw_image.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        raw_image.numeric_class = Prospero::TextureNumericClass::Float;
+        raw_image.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+        raw_image.read = true;
+        ShaderRecompiler::IR::ResourceSnapshot raw_snapshot;
+        auto &raw_value = raw_snapshot.images.emplace_back();
+        raw_value.dword_count = 8;
+        raw_value.dwords = {static_cast<uint32_t>(both_address >> 8u),
+            static_cast<uint32_t>(both_address >> 40u) |
+                (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | (63u & 3u) << 30u,
+            63u >> 2u | 63u << 14u,
+            DstSel(4, 5, 6, 7) | (static_cast<uint32_t>(Prospero::TileMode::kLinear) << 20u) |
+                (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u),
+            0, 0x00700000u, 0, 0};
+        const ShaderStageRuntime raw_runtime{&raw_module, &raw_snapshot};
+        PreparedBindings raw_bindings;
+        for (uint32_t round = 0; round < 3; ++round) {
+          DrawTargets own_targets{};
+          auto &own_target = own_targets.depth;
+          own_target.desc = own_depth;
+          own_target.image_id = texture_cache.FindImage(own_target.desc);
+          RenderExecutorTestAccess::BindRenderTarget(executor, own_target.image_id);
+          executor.PrepareBindings(raw_runtime, raw_bindings);
+          const auto copy_id = raw_bindings.images[0].image_id;
+          Require(name, "own depth as color",
+                  copy_id && !texture_cache.GetImage(copy_id).info.IsDepth() &&
+                      !TextureCacheTestAccess::Contains(texture_cache, own_target.image_id),
+                  "the texture did not take the depth, so the test shows nothing");
+          std::array<PreparedBindings *, 1> raw_stages{&raw_bindings};
+          RenderExecutorTestAccess::PrepareGraphicsBindings(executor, raw_stages, own_targets);
+          const auto own_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+              executor, scheduler.Current(), own_targets.colors, 0, own_target, raw_stages);
+          Require(name, "own depth target",
+                  TextureCacheTestAccess::Contains(texture_cache, own_target.image_id) &&
+                      texture_cache.GetImage(own_target.image_id).info.IsDepth() &&
+                      own_rendering.depth_stencil_attachment.image_view != nullptr,
+                  "the draw has no depth target");
+          Require(name, "own depth texture",
+                  raw_bindings.images[0].image_id == copy_id && raw_bindings.images[0].image_view != nullptr &&
+                      !raw_bindings.images_cache_valid,
+                  "the draw lost its texture, or a later one would keep the replaced image");
+          Require(name, "own depth contents",
+                  ReadCachedTexel(name, context, copy_id, {5, 7, 0}) == std::vector<u32>{half} &&
+                      ReadCachedTexel(name, context, own_target.image_id, {5, 7, 0}) == std::vector<u32>{half},
+                  "the depth target or what the draw samples of it lost the depth from before the draw");
+          RenderExecutorTestAccess::ResetBindings(executor);
+        }
       }
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
@@ -48701,13 +49221,15 @@ void CheckGuestTreeShaders(VulkanHarness &vulkan) {
     RunCase(&vulkan, ListedNodesCase(hash));
 }
 
-// The shaders of MeshWalkCount, and how often each walks its mesh.
-constexpr std::array<std::pair<uint64_t, u32>, 6> MeshWalkShaders{{{0x9ef8d7490c3c2086, 4u},
+// Shaders of MeshWalkCount, and how often each walks its mesh.
+constexpr std::array<std::pair<uint64_t, u32>, 8> MeshWalkShaders{{{0x9ef8d7490c3c2086, 4u},
                                                                    {0x2c38c3b24c35f102, 4u},
                                                                    {0xc5423e10d3225ce2, 4u},
                                                                    {0x3c1ecbf1eaf43cf7, 4u},
                                                                    {0xd7587a2c21acb403, 5u},
-                                                                   {0xfabe2a67e496929a, 5u}}};
+                                                                   {0xfabe2a67e496929a, 5u},
+                                                                   {0x85345fc443c5178f, 4u},
+                                                                   {0xa893be6e5bb32506, 5u}}};
 
 // Every lane looks for its first triangle in two meshes, `walks` times, as the shaders above do. With
 // such a hash and its number of walks the triangles come from a table in shared memory, with another
@@ -49004,6 +49526,124 @@ TestCase FogReadsCase(uint64_t hash) {
   return test;
 }
 
+// Every lane stores a word in LDS and loads that of the next lane, without a barrier, as the console's
+// compiler leaves it when the group is one wave. In a larger group each lane loads its own.
+TestCase NeighbourWordCase(u32 threads, u32 wave) {
+  using O = ShaderOpcode;
+  TestCase test;
+  const bool one_wave = threads <= wave;
+  test.name = one_wave ? "NeighbourWordOneWave" : "OwnWordWaves";
+  (one_wave ? test.required_spirv : test.forbidden_spirv) = {"OpControlBarrier"};
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendVMovU32(&code, 2, 1000u);
+  code.insert(code.end(), {EncodeVop2(0x25, 2, Vgpr(0), 2), EncodeDs0(0x0d), EncodeDs1(0, 2, 1),
+                           EncodeVop2(0x25, 3, InlineU32(one_wave ? 1u : 0u), 0),
+                           EncodeVop2(0x1a, 3, InlineU32(2), 3), EncodeVop2(0x1b, 3, 255, 3),
+                           threads * 4u - 1u, EncodeDs0(0x36), EncodeDs1(4, 0, 3)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0u);
+  AppendEnd(&code);
+  test.initial.assign(threads, 0u);
+  test.expected.resize(threads);
+  for (u32 lane = 0; lane < threads; ++lane)
+    test.expected[lane] = 1000u + (one_wave ? (lane + 1u) % threads : lane);
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave;
+  test.compute_info.lds_size_dwords = threads;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_AND_B32, O::DS_WRITE_B32,
+                  O::DS_READ_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+// Lanes of a quad with a word below 32 go on (S_WQM). They take the word of the quad's first lane, and add
+// that of the lane 8 places on in their row of 16. Both stay in one half of the wave.
+TestCase QuadMovesCase() {
+  using O = ShaderOpcode;
+  constexpr u32 bound_control = 1u << 19u;
+  TestCase test;
+  test.name = "QuadMoves";
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop2(0x1a, 2, InlineU32(3), 1), EncodeVop2(0x25, 2, Vgpr(0), 2),
+                           EncodeVop2(0x1a, 3, InlineU32(2), 2)});
+  AppendBufferLoadDword(&code, 4, 3);
+  code.insert(code.end(), {EncodeVopc(0xc4, InlineU32(32), 4), EncodeSop1(0x0a, 20, 106), // s_wqm_b64
+                           EncodeSop1(0x04, 126, 20),
+                           EncodeVop1(0x01, 5, 250), EncodeVop1Dpp(4, 0x00) | bound_control,
+                           EncodeVop2(0x25, 6, 250, 4), EncodeVop2Dpp(4, 0x128) | bound_control});
+  AppendStoreVgprAtLaneDwordOffset(&code, 5, 2, 64);
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 2, 128);
+  AppendEnd(&code);
+  test.initial.assign(192, 0u);
+  for (u32 lane = 0; lane < 64u; ++lane) // The quads 3, 9 and 12 are left out as a whole.
+    test.initial[lane] = lane / 4u == 3u || lane / 4u == 9u || lane / 4u == 12u ? 40u + lane : (lane * 37u + 11u) % 64u;
+  test.expected = test.initial;
+  const auto active = [&](u32 lane) {
+    const auto quad = test.initial.begin() + (lane & ~3u);
+    return std::any_of(quad, quad + 4, [](u32 word) { return word < 32u; });
+  };
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    if (!active(lane)) continue;
+    test.expected[64u + lane] = test.initial[lane & ~3u];
+    test.expected[128u + lane] = test.initial[lane] + (active(lane ^ 8u) ? test.initial[lane ^ 8u] : 0u);
+  }
+  test.compute_info.threads_num[0] = test.compute_info.threads_num[1] = 8u;
+  test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 2;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_LOAD_DWORD, O::V_CMP_GT_U32, O::S_WQM_B64,
+                  O::S_MOV_B64, O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+// Lanes add to words of LDS that they load again, with or without a barrier between.
+TestCase AtomicFenceCase(bool barrier) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 128u;
+  TestCase test;
+  test.name = barrier ? "AtomicBeforeBarrier" : "AtomicBeforeLoad";
+  (barrier ? test.forbidden_spirv : test.required_spirv) = {"OpMemoryBarrier"};
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendVMovU32(&code, 2, 0);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0a),
+                           EncodeVop2(0x25, 2, InlineU32(5), 0), EncodeDs0(0x00), EncodeDs1(0, 2, 1),
+                           EncodeDs0(0x00), EncodeDs1(0, 2, 1), EncodeSopp(barrier ? 0x0a : 0x00),
+                           EncodeDs0(0x36), EncodeDs1(3, 0, 1)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 0, 0);
+  AppendEnd(&code);
+  test.initial.assign(threads, 0u);
+  test.expected.resize(threads);
+  for (u32 lane = 0; lane < threads; ++lane) test.expected[lane] = 2u * (lane + 5u);
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.compute_info.lds_size_dwords = threads;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::DS_WRITE_B32, O::S_BARRIER, O::V_ADD_NC_U32,
+                  O::DS_ADD_U32, O::DS_READ_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (!barrier) test.opcodes.push_back(O::S_NOP);
+  return test;
+}
+
+void CheckHalvesAndFences(VulkanHarness &vulkan) {
+  const auto moves = QuadMovesCase();
+  RunCase(&vulkan, moves);
+  {
+    ScopedEnv on("KYTY_WAVE32_CS", "1");
+    std::string text;
+    Require(moves.name, "disassembly",
+            spvtools::SpirvTools(SPV_ENV_VULKAN_1_3).Disassemble(CompileCase(moves, 32u).spirv, &text),
+            "failed to disassemble SPIR-V");
+    Require(moves.name, "halves of a wave", CountText(text, "LocalSize 64 1 1") == 1, text);
+  }
+  for (const bool barrier : {false, true}) RunCase(&vulkan, AtomicFenceCase(barrier));
+}
+
 enum class PieceLoop { Plain, VectorLoop, UseAfter, Store, Atomic, LaneOperation, CountBeside };
 
 // Every round serves the lanes whose piece is that of the first lane left: it loads the V# and a count
@@ -49160,6 +49800,13 @@ void CheckPieceLoops(VulkanHarness &vulkan) {
                             PieceLoop::LaneOperation, PieceLoop::CountBeside})
       RunCase(&vulkan, PieceLoopCase(kind, 7u, 64u, 64u, 0u, false));
     RunCase(&vulkan, MeshWalkCase(0xd7587a2c21acb403ull, 5u, 64u, 64u, 306u, false, false, true));
+  }
+  // The mark by which a store's modules are left out without the extension. Making one needs no device.
+  for (const bool on : {false, true}) {
+    g_threads_reconverge = on;
+    const auto spirv = CompileCase(PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, on), vulkan.SubgroupSize()).spirv;
+    Require("PieceLoop", "extension", ShaderRecompiler::Spirv::NeedsMaximalReconvergence(spirv) == on,
+            "a module that needs maximal reconvergence was not told from one that does not");
   }
   // What is refused or not listed stays the same word for word.
   const auto same = [&](const TestCase &test, const char *what) {
@@ -66126,6 +66773,23 @@ void CheckImageTransitionState(RenderContext &renderer) {
             Write(true, level) == 0 && Write(false, level) == 1 &&
                 Write(true, level) == 1 && Write(true, level) == 0,
             "a level lost who wrote it last");
+    // A dispatch that samples in the layout of the store: the barrier between the dispatches is enough. What
+    // comes after both and is no dispatch still needs one for the store.
+    const auto Sample = [&](bool by_dispatch, std::optional<ImageSubresourceRange> range) {
+      return image
+          .GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, graphics_stage, range,
+                       by_dispatch)
+          .size();
+    };
+    image.backing.state = {};
+    image.backing.subresource_states.clear();
+    Require(name, "dispatch samples what another stored",
+            Write(true, {}) == 1 && Sample(true, {}) == 0 && Write(true, {}) == 0 && Sample(true, {}) == 0 &&
+                Sample(false, {}) == 1 && Sample(true, {}) == 0 && Write(true, {}) == 1,
+            "a sample in the layout of the store took or lost a barrier");
+    Require(name, "dispatch samples levels stored apart",
+            Sample(false, level) == 1 && Sample(true, {}) == 0 && Sample(false, {}) == 5,
+            "sampling the whole image forgot which levels are still those of a store");
   }
   image.backing.state = {};
   image.backing.subresource_states.clear();
@@ -71812,6 +72476,9 @@ int main(int argc, char **argv) {
     CheckSigned16ImageStore(vulkan);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckGeneralLayouts();
+#endif
     vulkan.CheckOfferedMaterials();
     vulkan.CheckOfferedRows();
     vulkan.CheckDepthWriter();
@@ -71936,6 +72603,9 @@ int main(int argc, char **argv) {
     vulkan.CheckGpuProfile();
     CheckOverwrittenHalves(vulkan);
     for (const uint64_t hash : {uint64_t{0}, uint64_t{0x556a66a552ba5339}}) RunCase(&vulkan, FogReadsCase(hash));
+    for (const auto &[threads, wave] : {std::pair{64u, 64u}, std::pair{32u, 32u}, std::pair{128u, 64u}})
+      RunCase(&vulkan, NeighbourWordCase(threads, wave));
+    CheckHalvesAndFences(vulkan);
     return 0;
   }
   if (argc == 3 && std::strcmp(argv[1], "--piece-loops-only") == 0) {
@@ -72139,6 +72809,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSubmitInPass();
     vulkan.CheckSubmitTrial();
     vulkan.CheckGpuProfile();
+    vulkan.CheckCommandTimes();
     vulkan.CheckCardClock();
     vulkan.CheckGuestStamps(false);
     vulkan.CheckGuestStamps(true);
@@ -72642,6 +73313,9 @@ int main(int argc, char **argv) {
     for (const bool overlaid : {false, true}) vulkan.CheckSkippedTextureLevels(overlaid);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckGeneralLayouts();
+#endif
     vulkan.CheckDepthWriter();
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
     vulkan.CheckHtileWords();
@@ -73120,6 +73794,9 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckGeneralLayouts();
+#endif
     vulkan.CheckDepthWriter();
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
     vulkan.CheckHtileWords();

@@ -2,14 +2,22 @@
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
+#include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <format>
 #include <functional>
 #include <iterator>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 #include <xxhash.h>
@@ -29,6 +37,11 @@ constexpr uint32_t TimedInterval = 17;
 constexpr double   LongestNs     = 250'000; // Beyond, the thread waited or was off its core.
 constexpr size_t   Parts         = static_cast<size_t>(Part::Count);
 using Clock                      = std::chrono::steady_clock;
+constexpr std::array<const char*, Parts - 1u> PartNames {
+    "run",     "thread",     "requests", "submit",   "finished", "tables", "images",
+    "buffers", "page table", "writes",   "barriers", "commands", "rest"};
+static_assert(static_cast<size_t>(Part::Own) == PartNames.size());
+constexpr double SlowNs = 300'000;
 
 struct Earlier {
 	uint64_t               key     = 0;
@@ -70,6 +83,85 @@ double NsPerTick(const State& state) {
 	const auto ticks = Common::LongFrames::Detail::Ticks() - state.first_ticks;
 	const auto ns    = std::chrono::duration<double, std::nano>(Clock::now() - state.first_time).count();
 	return ticks != 0 ? ns / static_cast<double>(ticks) : 0.0;
+}
+
+std::atomic<uint32_t> g_slow_lines {0};
+
+// Some lines for each name and shader, so that a frequent one does not crowd out a rare one. Of the others the
+// next span tells how many there were and how long they took: "SLOW left out: name shader times us | ...".
+void WriteSlow(const char* name, uint64_t shader, double ns, std::string line) {
+	constexpr uint32_t LinesPerSpan = 16;
+	constexpr auto     Span         = std::chrono::seconds(2);
+	struct Left {
+		uint32_t lines = 0;
+		double   ns    = 0;
+	};
+	static std::mutex                                             mutex;
+	static Clock::time_point                                      since {};
+	static std::map<std::pair<std::string_view, uint64_t>, Left> all; // The names are literals.
+	const std::lock_guard                                         lock(mutex);
+	if (const auto now = Clock::now(); now - since > Span) {
+		std::string text;
+		for (const auto& [key, left]: all) {
+			if (left.lines > LinesPerSpan) {
+				text += std::format("{} {} {:x} {} {:.0f}", text.empty() ? "SLOW left out:" : " |", key.first,
+				                    key.second, left.lines - LinesPerSpan, left.ns / 1e3);
+			}
+		}
+		if (!text.empty()) {
+			PerfLog::WriteLater([text = text + '\n'] { return text; });
+		}
+		all.clear();
+		since = now;
+	}
+	auto& left = all[{name, shader}];
+	if (++left.lines > LinesPerSpan) {
+		left.ns += ns;
+		return;
+	}
+	g_slow_lines.fetch_add(1, std::memory_order_relaxed);
+	PerfLog::WriteLater([line = std::move(line)] { return line; });
+}
+
+// Whether to look at so many ticks closely: no clock runs below 1 GHz, and where there is none they are ns.
+bool MayBeSlow(uint64_t ticks) {
+	return static_cast<double>(ticks) >= SlowNs;
+}
+
+// GPU thread.
+void LogSlow(const Timer& timer) {
+	constexpr double ShownNs = 30'000;
+	static uint64_t  last_shader = 0, last_end = 0;
+	static uint32_t  place = 0;
+	if (timer.shader != 0) {
+		place       = timer.shader == last_shader ? place + 1u : 1u;
+		last_shader = timer.shader;
+	}
+	// Before the first of its kind anything can lie, also a wait for the game.
+	const auto between = timer.shader != 0 && place > 1 && timer.begun > last_end ? timer.begun - last_end : 0;
+	last_end           = timer.since;
+	const auto part    = std::ranges::max_element(timer.ticks);
+	const auto longest = std::max(between, *part);
+	if (!MayBeSlow(longest)) [[likely]] {
+		return;
+	}
+	const auto scale = NsPerTick(GetState());
+	if (static_cast<double>(longest) * scale < SlowNs) {
+		return;
+	}
+	auto       line = std::format("SLOW_DISPATCH tick {} shader {:x} no. {} in a row, us:", timer.tick, timer.shader, place);
+	const auto add  = [&](const char* name, uint64_t ticks) {
+		if (const auto ns = static_cast<double>(ticks) * scale; ns >= ShownNs) {
+			line += std::format(" {} {:.0f}", name, ns / 1e3);
+		}
+	};
+	constexpr const char* Between = "since the last one";
+	add(Between, between);
+	for (size_t i = 0; i < PartNames.size(); ++i) add(PartNames[i], timer.ticks[i]);
+	const auto index = static_cast<size_t>(part - timer.ticks.begin());
+	WriteSlow(between > *part ? Between : index < PartNames.size() ? PartNames[index] : "own", timer.shader,
+	          static_cast<double>(longest) * scale, line + '\n');
+	last_end = Common::LongFrames::Detail::Ticks();
 }
 
 template <typename T>
@@ -227,11 +319,35 @@ Counts Take() {
 	return std::exchange(state.total, {});
 }
 
+bool LogsSlow() noexcept {
+	return GpuTimer::Setting() == GpuTimer::Mode::Groups;
+}
+
+uint32_t SlowLines() noexcept {
+	return g_slow_lines.load(std::memory_order_relaxed);
+}
+
+void SlowScope::End() const noexcept {
+	const auto ticks = Common::LongFrames::Detail::Ticks() - m_start;
+	if (!MayBeSlow(ticks)) [[likely]] {
+		return;
+	}
+	if (const auto ns = static_cast<double>(ticks) * NsPerTick(GetState()); ns >= SlowNs) {
+		WriteSlow(m_name, 0, ns, std::format("SLOW tick {} {}, us: {:.0f}\n", m_tick, m_name, ns / 1e3));
+	}
+}
+
 bool TimedDispatch::Begin() noexcept {
-	if (g_timer.on || ++GetState().calls % TimedInterval != 0) {
+	if (g_timer.on) {
 		return false;
 	}
-	g_timer = {.on = true, .since = Common::LongFrames::Detail::Ticks()};
+	auto&      state  = GetState(); // Also begins to count the ticks for NsPerTick.
+	const bool counts = g_enabled && ++state.calls % TimedInterval == 0;
+	if (!counts && !LogsSlow()) {
+		return false;
+	}
+	const auto now = Common::LongFrames::Detail::Ticks();
+	g_timer        = {.on = true, .counts = counts, .begun = now, .since = now};
 	return true;
 }
 
@@ -239,7 +355,10 @@ void TimedDispatch::End() noexcept {
 	Enter(Part::Run);
 	auto& timer = g_timer;
 	timer.on    = false;
-	if (!timer.noted) {
+	if (LogsSlow()) {
+		LogSlow(timer);
+	}
+	if (!timer.counts || !timer.noted) {
 		return; // Skipped, or it goes on when words were read back.
 	}
 	auto&    state = GetState();
@@ -290,15 +409,12 @@ void Print(std::FILE* out) {
 	const auto ns    = [&, scale = NsPerTick(state) / timed](Part part) {
 		return static_cast<double>(state.ticks[static_cast<size_t>(part)]) * scale;
 	};
-	constexpr std::array<const char*, Parts - 1u> names {"run",      "tables",   "images",  "buffers",
-	                                                     "writes",   "barriers", "commands", "rest"};
-	static_assert(static_cast<size_t>(Part::Own) == names.size());
 	std::fprintf(out, "  DISPATCH_TIMES in ns each, of %u timed (%u longer than %.0f us left out):", state.timed,
 	             state.too_long, LongestNs / 1e3);
 	double sum = 0;
-	for (size_t i = 0; i < names.size(); ++i) {
+	for (size_t i = 0; i < PartNames.size(); ++i) {
 		const auto time = ns(static_cast<Part>(i));
-		std::fprintf(out, " %s %.0f |", names[i], time);
+		std::fprintf(out, " %s %.0f |", PartNames[i], time);
 		sum += time;
 	}
 	std::fprintf(out,

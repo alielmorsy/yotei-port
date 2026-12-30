@@ -68,6 +68,8 @@ public:
 	// area: of the viewport, as the game draws some shaders at half size at times. written: how many of the
 	// pixels passed all tests and the shader's own discards, where that was counted.
 	void AddPatches(uint64_t shader, Extent area, const Patches& counted, std::optional<uint64_t> written = {}) {
+		auto& [last_area, changes] = m_areas.try_emplace(shader, area, 0u).first->second;
+		changes += std::exchange(last_area, area) != area ? 1u : 0u;
 		auto& [sum, draws, passed, passed_of] = m_patches[{shader, area}];
 		if (written) {
 			passed += *written;
@@ -185,6 +187,12 @@ public:
 			}
 			text += '\n';
 		}
+		for (const auto& [shader, drawn]: m_areas) {
+			if (drawn.second != 0) {
+				std::format_to(out, "    0x{:016x}: from one draw to the next its size changed {:.2f} times per second\n",
+				               shader, static_cast<double>(drawn.second) / std::max(m_seconds, 1e-3));
+			}
+		}
 		if (!m_markers.empty()) {
 			constexpr size_t                                                        MaxMarkers = 60;
 			std::vector<std::pair<std::pair<uint64_t, uint32_t>, std::string_view>> paths;
@@ -244,6 +252,7 @@ private:
 		uint64_t draws = 0, passed = 0, passed_of = 0;
 	};
 	std::map<std::pair<uint64_t, Extent>, PatchSums>               m_patches;
+	std::map<uint64_t, std::pair<Extent, uint64_t>>                m_areas; // By shader: the last, and changes.
 	std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> m_markers; // Ticks, spans.
 	std::vector<Use>                                               m_sorted;
 	uint64_t                                                       m_graphics = 0, m_compute = 0, m_beside = 0;

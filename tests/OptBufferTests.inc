@@ -228,8 +228,8 @@
         return counter.load() - before;
       };
       // Records a read of the slot's first word, as a draw or dispatch would.
-      auto results = CreateHostBuffer(name, 14 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
-                                      std::vector<u32>(14, 0xdeadbeefu));
+      auto results = CreateHostBuffer(name, 17 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
+                                      std::vector<u32>(17, 0xdeadbeefu));
       const auto read = [&](u32 index, u32 result) {
         const auto [buffer, offset] = bind(index);
         scheduler.EndRendering();
@@ -306,8 +306,9 @@
       Require(name, "one barrier", scheduler.Current().IsSynced() == g_one_barrier,
               "a fill left the command buffer in the wrong state");
 
-      // A signal begins a section with the first upload after it. Later ones join it ahead of what the
-      // section holds, but not over bytes that one of its commands may have read before they were stored.
+      // After a signal, bytes stored since the submission began are uploaded behind what is recorded, where a
+      // section begins. Later uploads join it ahead of what the section holds, but not over bytes that one of
+      // its commands may have read before they were stored.
       scheduler.Finish();
       g_front_copies = 2;
       const auto wrong = gained(stats.front_wrong, [&] {
@@ -318,17 +319,13 @@
         const auto tick = scheduler.CurrentTick();
         Require(name, "section", gained(stats.front_sections, [&] { read(0, 9); }) == 1 &&
                                      scheduler.InLaterSection(),
-                "the first upload after a signal began no section");
+                "bytes stored after a command read them began no section");
         (void)cache.ObtainBuffer(slot(0), 256, false); // The check mode keeps these bytes.
         Require(name, "joins the section",
                 gained(stats.uploads_first, [&] { read(1, 10); }) == 1 && !scheduler.GuestSignalled(),
                 "an upload stored before the section was not put ahead of it");
         write(0, 14);
-        Require(name, "read in the section", gained(stats.uploads_first, [&] {
-                  Require(name, "stays in place",
-                          gained(stats.uploads_after_signal, [&] { read(0, 11); }) == 1,
-                          "bytes stored within a section were not uploaded in place");
-                }) == 0,
+        Require(name, "read in the section", gained(stats.front_sections, [&] { read(0, 11); }) == 1,
                 "an upload overtook a command of its section that read the bytes");
         const auto sections = scheduler.SectionCount();
         Require(name, "beside a store", gained(stats.uploads_first, [&] { read(2, 12); }) == 1 &&
@@ -340,14 +337,28 @@
         Require(name, "one submission", scheduler.SectionCount() == sections + 1 &&
                                             scheduler.CurrentTick() == tick,
                 "a second signal began no section of the same submission");
+        // Bytes stored before the submission began cross signals: whoever had read them had uploaded them.
+        write(0, 16);
+        write(1, 17);
+        scheduler.Finish();
+        const auto next = scheduler.SectionCount();
+        read(0, 14);
+        scheduler.NoteGuestSignal();
+        Require(name, "across a signal", gained(stats.uploads_first, [&] { read(1, 15); }) == 1 &&
+                                             scheduler.SectionCount() == next && scheduler.GuestSignalled(),
+                "an upload that was due before a signal stayed behind it");
+        // The guest uses memory again as soon as its label says so, before the card has done anything.
+        write(0, 18);
+        read(0, 16);
+        Require(name, "used again", scheduler.SectionCount() == next + 1, "a store after a signal went ahead of it");
       });
       g_front_copies = 1;
       Require(name, "sections checked", wrong == 0, "an upload changed bytes under an earlier binding");
       scheduler.Finish();
       Require(name, "next submission", !scheduler.InLaterSection(), "a section outlasted its submission");
 
-      const auto words = ReadBuffer(name, results, 14);
-      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8, 10, 11, 12, 14, 13, 15};
+      const auto words = ReadBuffer(name, results, 17);
+      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8, 10, 11, 12, 14, 13, 15, 16, 17, 18};
       for (u32 i = 0; i < expected.size(); ++i) {
         Require(name, "contents", words[i] == expected[i],
                 "read " + std::to_string(i) + " gave " + std::to_string(words[i]) + " instead of " +
@@ -545,6 +556,64 @@
         Require(name, "last fill", !lone(slot(5) + 0x400, 0x100) && lone(slot(5) + 0x300, 0x10),
                 "the bounds of the fills outlived them");
         Require(name, "nothing missing", cache.WrongKnownWrites() == 0, "the check found a write missing");
+      }
+
+      // Writes of one shader that lie side by side are noted as one, with the same bytes.
+      {
+        const uint64_t side = base + 27 * block, border = side + block, pictured = base + 29 * block,
+                       holed = base + 30 * block;
+        for (const auto address : {side, border, pictured, holed}) (void)cache.FindBuffer(address, block);
+        auto picture = MakeLinearDesc(pictured + 0x4000, 0x4000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                      Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+        (void)textures.FindImage(picture);
+        const auto join = [&](std::vector<JoinedWrite> writes) {
+          std::array<Libs::Graphics::Buffer *, 4> buffers{};
+          (void)JoinWrites(context, writes, buffers);
+          return buffers;
+        };
+        using Buffers = std::array<Libs::Graphics::Buffer *, 4>;
+        for (const int mode : {0, 1, 2}) {
+          g_dedup_written = mode;
+          // The second and the last overlap, as an output that a shader does not have begins with the next one.
+          const auto neighbours = join({{side + 0x140, 0x24, 0}, {side + 0x100, 0x40, 1}, {side + 0x2000, 4, 2},
+                                        {side + 0x150, 0x400, 3}});
+          auto *whole = &cache.GetBuffer(cache.OwnerOf(side));
+          Require(name, "joined neighbours",
+                  neighbours == (mode == 0 ? Buffers{} : Buffers{whole, whole, nullptr, whole}),
+                  "the wrong writes were noted together");
+          Require(name, "joined bytes",
+                  cache.HasOnlyGpuDirtyBytes(side + 0x100, 0x450) == (mode != 0) &&
+                      !cache.HasGpuDirtyBytes(side, 0x100) && !cache.HasGpuDirtyBytes(side + 0x550, 0x1ab0),
+                  "joined writes left out bytes or noted others");
+          Require(name, "writes with a hole", join({{holed, 0x40, 0}, {holed + 0x44, 0x40, 1}}) == Buffers{} &&
+                      !cache.HasGpuDirtyBytes(holed, 0x84), "writes were joined over a hole");
+          Require(name, "writes with an image", join({{pictured + 0x3fc0, 0x40, 0}, {pictured + 0x4000, 0x40, 1}}) ==
+                      Buffers{}, "a write to an image was joined with one beside it");
+          Require(name, "writes of two buffers", cache.OwnerOf(side) != cache.OwnerOf(border) &&
+                      join({{border - 0x40, 0x40, 0}, {border, 0x40, 1}}) == Buffers{},
+                  "writes to two buffers were joined");
+        }
+        // As many as the dispatch that culls the game's proxy sets has. A search for each of them held the GPU
+        // thread up for 4 ms. Once all side by side in another order than their index, once all apart.
+        g_dedup_written = 1;
+        constexpr u32 many = 2500;
+        for (const u32 apart : {0u, 4u}) {
+          std::vector<JoinedWrite> writes;
+          for (u32 index = 0; index < many; ++index) {
+            const uint64_t place = uint64_t{index} * 7u % many;
+            writes.push_back({(apart == 0 ? side + 0x2800 : holed + 0x1000) + place * (4u + apart), 4, index});
+          }
+          std::vector<Libs::Graphics::Buffer *> buffers(many);
+          const auto steps = JoinWrites(context, writes, buffers);
+          auto *const wanted = apart == 0 ? &cache.GetBuffer(cache.OwnerOf(side)) : nullptr;
+          Require(name, "many writes", std::ranges::all_of(buffers, [&](auto *buffer) { return buffer == wanted; }),
+                  "of many writes some got the wrong buffer");
+          // Sorting takes about 11 comparisons for each, a search 1,250.
+          Require(name, "work for many writes", steps >= many && steps < many * 40u,
+                  "the work grows faster than the number of writes: " + std::to_string(steps));
+        }
+        Require(name, "joined writes", PerfDiag::GetStats().joins_wrong == 0,
+                "writes noted together differ from each alone");
       }
       g_dedup_written = saved;
 

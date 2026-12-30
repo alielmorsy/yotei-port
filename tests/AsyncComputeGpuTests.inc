@@ -549,6 +549,28 @@
       check(2, 70, "first queue");
       check(5, 90, "second queue");
     }
+    {
+      // A compute list gets ready while a graphics list has its dispatches noted. It takes its turn right behind
+      // that run, before the packet that ended it.
+      volatile u32 label = 0, begun = 0, last = 0;
+      finish();
+      List waiting, list;
+      wait(waiting, &label, 1);
+      release(waiting, &begun, 1);
+      gpu.SubmitCompute(queue, waiting);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&label), high(&label), 1});
+      for (u32 i = 0; i < 100; ++i) dispatch(list, plain, 0, 1 + i % 20);
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&last), high(&last), 1});
+      const auto yields = stats.run_yields.load();
+      gpu.Submit(list);
+      Require(name, "list behind a run", reaches(begun, 1, Long) && reaches(last, 1, Long), "a list was lost");
+      finish();
+      // One that will stay on the graphics queue has time.
+      const bool moves = scheduler.GetComputeRuns().Expects(queue - 0x20u + 1u);
+      Require(name, "turn behind a run", g_dispatch_runs == 0 || stats.run_yields.load() == yields + (moves ? 1 : 0),
+              "a ready compute list did not begin right behind a noted run, or one without a hurry did");
+    }
     bool cut = false;
     for (u32 round = 0; round < 20 && !cut; ++round) {
       // The submission that CountWork makes right after a run of noted dispatches does not take over

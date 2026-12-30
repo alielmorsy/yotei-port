@@ -71,8 +71,9 @@ public:
 	// or an operation deferred to the current tick.
 	[[nodiscard]] bool HoldsWork();
 	// Before a draw or dispatch: submits the recorded work once enough of it waits on an idle GPU,
-	// so that a later readback does not find all of it still ahead.
-	void           CountWork();
+	// so that a later readback does not find all of it still ahead. following: draws known to come right
+	// after this one. Many make a long pass, in which nothing is submitted.
+	void           CountWork(uint32_t following = 0);
 	// How often it was called: the same count again tells that no draw or dispatch was begun in between.
 	[[nodiscard]] uint64_t WorkCount() const noexcept { return m_work_count; }
 	// The current tick, or for a render pass that CountWork cut the one it began in. Nothing but the cut
@@ -148,8 +149,8 @@ public:
 	// one full barrier.
 	void                   BeginSection();
 	[[nodiscard]] bool     InLaterSection() const noexcept { return m_section_at != 0; }
-	// How many BeginSection began.
-	[[nodiscard]] uint64_t SectionCount() const noexcept { return m_sections; }
+	// Another number for each section, also for the first of a submission. Any thread.
+	[[nodiscard]] uint64_t SectionCount() const noexcept { return m_sections.load(); }
 	// A shader that stores by address, so nobody knows where, was recorded.
 	void               NoteAddressWrites() noexcept { m_address_write_tick = CurrentTick(); }
 	[[nodiscard]] bool WrittenByAddress() const noexcept { return m_address_write_tick == CurrentTick(); }
@@ -171,6 +172,8 @@ public:
 #endif
 	// The same without that order, for looking at the buffer or handing it on.
 	[[nodiscard]] CommandBuffer&   Buffer();
+	// For the timer's queries, which do not count as something recorded.
+	[[nodiscard]] vk::CommandBuffer OpenHandle() const noexcept { return m_command.m_buffer; }
 
 	// ---- The compute queue (KYTY_ASYNC_COMPUTE). A tick has up to two buffers: that of the graphics
 	// queue, and one of the compute queue, which waits for the graphics work up to and including its
@@ -365,7 +368,7 @@ private:
 	std::vector<FirstCopy>               m_first_copies;
 	std::vector<vk::BufferCopy>          m_first_regions;
 	size_t                               m_section_at      = 0; // Its place in m_pending_buffers.
-	uint64_t                             m_sections        = 0;
+	std::atomic<uint64_t>                m_sections {0};
 	UploadJobs*                          m_upload_jobs     = nullptr;
 	uint64_t                             m_signal_tick     = 0; // Of the section's last guest signal.
 	uint64_t                             m_address_write_tick = 0; // Of the last NoteAddressWrites.

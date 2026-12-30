@@ -2066,6 +2066,7 @@ bool PipelineCache::FindGraphicsPrograms(const DrawRegisters&         registers,
 		return false;
 	}
 	tables.shader_map    = ShaderMapVersion();
+	tables.mappings      = LibKernel::Memory::MappingEpoch();
 	state.mrt_mask       = 0;
 	state.vertex_info[0] = {};
 	state.ps_input_info  = {};
@@ -2101,7 +2102,13 @@ void PipelineCache::CountOutdated(const DrawTables& tables, const DrawTables::St
 		return;
 	}
 	auto why = PerfDiag::RunMiss::Words;
-	if (tables.shader_map != ShaderMapVersion() || stage.read.mappings != LibKernel::Memory::MappingEpoch()) {
+	if (tables.shader_map != ShaderMapVersion()) {
+		why = PerfDiag::RunMiss::Shaders;
+	} else if (const auto keeps = [&](const auto& range) {
+		           return LibKernel::Memory::KeepsMapping(stage.read.mappings, range.address,
+		                                                  uint64_t {range.count} * 4u);
+	           };
+	           !std::ranges::all_of(stage.read.held, keeps) || !std::ranges::all_of(stage.read.open, keeps)) {
 		why = PerfDiag::RunMiss::Mapping;
 	} else if (!std::ranges::all_of(stage.read.held, [](const auto& range) {
 		           return LibKernel::Memory::HasPageStamp(range.address, range.stamp);
@@ -2111,8 +2118,15 @@ void PipelineCache::CountOutdated(const DrawTables& tables, const DrawTables::St
 	PerfDiag::RecordRunMiss(dispatch, why);
 }
 
+bool PipelineCache::DrawTables::MapChanged() const {
+	const auto now     = LibKernel::Memory::MappingEpoch();
+	const bool changed = now != mappings || now % 2u != 0;
+	PerfDiag::GetStats().runs_past_mapping.fetch_add(changed ? 1u : 0u, std::memory_order_relaxed);
+	return changed;
+}
+
 bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
-                                           const DrawRenderState& state) {
+                                           DrawRenderState& state) {
 	// The vertex stage first, as in GetGraphicsPrograms: an image heap takes its size from the first stage.
 	if (!FinishStage(tables, tables.vertex)) [[unlikely]] {
 		CountOutdated(tables, tables.vertex, false);
@@ -2121,6 +2135,13 @@ bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTab
 	if (state.ps_active && !FinishStage(tables, tables.pixel)) [[unlikely]] {
 		CountOutdated(tables, tables.pixel, false);
 		return false;
+	}
+	if (tables.MapChanged()) [[unlikely]] {
+		state.vertex_ranges = nullptr;
+		for (auto* stage: {&state.vertex_info[0].stage, &state.ps_input_info.stage}) {
+			stage->buffer_ranges = nullptr;
+			stage->ahead         = nullptr;
+		}
 	}
 	if (g_worker_reads == 2) [[unlikely]] {
 		DrawRenderState again {.topology                 = state.topology,
@@ -2209,6 +2230,7 @@ bool PipelineCache::FindComputeProgram(const HW::ComputeShaderInfo& regs,
                                        DrawTables& tables, ShaderComputeInputInfo& input_info) {
 	auto& stage                   = tables.vertex;
 	tables.shader_map             = ShaderMapVersion();
+	tables.mappings               = LibKernel::Memory::MappingEpoch();
 	input_info.host_subgroup_size = ComputeSubgroupSize(m_graphics);
 	const auto params             = PrepareProgram(regs, input_info);
 	input_info.lds_storage        = ComputeLdsInStorage(m_graphics, input_info);
@@ -2221,11 +2243,15 @@ bool PipelineCache::FindComputeProgram(const HW::ComputeShaderInfo& regs,
 }
 
 bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, DrawTables& tables,
-                                         const ShaderComputeInputInfo& input_info) {
+                                         ShaderComputeInputInfo& input_info) {
 	auto& stage = tables.vertex;
 	if (!FinishStage(tables, stage)) [[unlikely]] {
 		CountOutdated(tables, stage, true);
 		return false;
+	}
+	if (tables.MapChanged()) [[unlikely]] {
+		input_info.stage.buffer_ranges = nullptr;
+		input_info.stage.ahead         = nullptr;
 	}
 	if (g_dispatch_runs == 2) [[unlikely]] {
 		auto again = input_info;

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -100,40 +101,9 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 	return result;
 }
 
-// Whether a load or atomic can follow a store. A wave sees its own stores, other subgroups need not.
-// shortcut: any two accesses count as the same memory, compare resources if a costly shader needs it.
-bool LoadFollowsStore(const IR::BlockList& blocks) {
-	std::unordered_set<const IR::Block*> stored; // Blocks a store can come before.
-	for (bool changed = true; changed;) {
-		changed = false;
-		for (const auto* block: blocks) {
-			bool open = stored.contains(block);
-			for (const auto& inst: *block) {
-				const auto op      = inst.GetOpcode();
-				const auto buffer  = IR::BufferAccessOf(op);
-				const auto address = IR::AddressOpcodeInfoOf(op).access;
-				const auto image   = IR::ImageOpcodeInfoOf(op).access;
-				const bool atomic =
-				    buffer == IR::BufferAccess::Atomic || image == IR::ImageAccess::Atomic;
-				if (open &&
-				    (atomic || buffer == IR::BufferAccess::Read ||
-				     address == IR::AddressAccess::Read || image == IR::ImageAccess::Read ||
-				     op == IR::ValueOpcode::BvhIntersect || op == IR::ValueOpcode::Bvh8Intersect)) {
-					return true;
-				}
-				open |= atomic || buffer == IR::BufferAccess::Write ||
-				        address == IR::AddressAccess::Write || image == IR::ImageAccess::Write;
-			}
-			if (!open) continue;
-			for (const auto* next: block->ImmSuccessors()) changed |= stored.insert(next).second;
-		}
-	}
-	return false;
-}
-
 // Whether the halves of each wave can run as subgroups of their own with the same result: no lane may
-// depend on another. LanesIgnoreGrouping judges the branches, as code behind a branch on EXEC can restore
-// EXEC or set scalar values for all lanes, and then a half without a live lane would miss it.
+// depend on one of the other half. LanesIgnoreGrouping judges the branches, as code behind a branch on EXEC
+// can restore EXEC or set scalar values for all lanes, and then a half without a live lane would miss it.
 bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
 	if (!SplitsWaves() || program.stage != ShaderType::Compute || program.wave_size != 64u ||
 	    workgroup == nullptr || workgroup->host_subgroup_size != 32u ||
@@ -148,25 +118,23 @@ bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo*
 		return false;
 	}
 	const auto& info = program.info;
-	if (info.uses_lds || info.uses_gds || info.uses_swizzle || info.subgroup_ballot ||
-	    info.subgroup_shuffle || info.subgroup_arithmetic || info.subgroup_local_invocation_id ||
+	if (info.uses_lds || info.uses_gds || info.uses_swizzle || info.subgroup_arithmetic ||
 	    info.subgroup_barrier || info.compute_derivatives || info.ray_query || info.function_lds) {
 		return false;
 	}
+	// Lanes that do not exist would count as active ones in a move.
+	const bool moves = info.subgroup_ballot || info.subgroup_shuffle || info.subgroup_local_invocation_id;
+	if (moves && total % 64u != 0u) return false;
 	using Op = IR::ValueOpcode;
 	for (const auto* block: program.blocks) {
 		for (const auto& inst: *block) {
 			switch (inst.GetOpcode()) {
 				case Op::Barrier:
-				case Op::Ballot:
 				case Op::LiveMask:
 				case Op::ReadFirstLane:
 				case Op::ReadLane:
 				case Op::WriteLane:
 				case Op::SubgroupReduceU32:
-				case Op::LaneId:
-				case Op::DppMoveU32:
-				case Op::DppUpdateU32:
 				case Op::SwizzleU32:
 				case Op::Permlane16U32:
 				case Op::PermuteU32:
@@ -178,7 +146,8 @@ bool RunsHalvesAlone(const IR::Program& program, const ShaderWorkgroupInputInfo*
 			}
 		}
 	}
-	return !LoadFollowsStore(program.blocks) && IR::LanesIgnoreGrouping(program.blocks);
+	return !IR::LoadFollowsStore(program) && (!moves || IR::LaneMovesStayInHalves(program)) &&
+	       IR::LanesIgnoreGrouping(program.blocks);
 }
 
 } // namespace
@@ -191,6 +160,21 @@ bool SplitsWaves() {
 bool AllowsNativeF16() {
 	const auto* value = std::getenv("KYTY_NATIVE_F16");
 	return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+bool NeedsMaximalReconvergence(std::span<const uint32_t> spirv) {
+	// Capabilities come first, then extensions.
+	for (size_t at = 5; at < spirv.size();) {
+		const auto op    = spirv[at] & spv::OpCodeMask;
+		const auto count = spirv[at] >> spv::WordCountShift;
+		if ((op != spv::OpCapability && op != spv::OpExtension) || count < 2u || count > spirv.size() - at) {
+			return false;
+		}
+		const std::string_view name(reinterpret_cast<const char*>(&spirv[at + 1u]), (count - 1u) * sizeof(uint32_t));
+		if (op == spv::OpExtension && name.starts_with("SPV_KHR_maximal_reconvergence")) return true;
+		at += count;
+	}
+	return false;
 }
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
@@ -220,12 +204,21 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	    PlacesMeshParticles(program.shader_hash) && workgroup != nullptr &&
 	    workgroup->threads_num[0] == 32u && workgroup->threads_num[1] <= 1u &&
 	    workgroup->threads_num[2] <= 1u;
+	const bool halves_alone = !low_half_only && RunsHalvesAlone(program, workgroup);
 	state.lane_count =
 	    workgroup != nullptr && program.wave_size == 64u && workgroup->host_subgroup_size == 32u &&
-	    !low_half_only && !RunsHalvesAlone(program, workgroup)
+	    !low_half_only && !halves_alone
 	        ? 2u
 	        : 1u;
+	state.linear_halves = halves_alone && (program.info.subgroup_ballot || program.info.subgroup_shuffle ||
+	                                       program.info.subgroup_local_invocation_id);
 	state.workgroup_visibility = SeesOnlyOwnWorkgroup(program, profile, input_info);
+	if (program.stage == ShaderType::Compute && program.info.uses_lds &&
+	    uint64_t {std::max(workgroup->threads_num[0], 1u)} * std::max(workgroup->threads_num[1], 1u) *
+	            std::max(workgroup->threads_num[2], 1u) <=
+	        program.wave_size) {
+		state.wave_barriers = IR::FindWaveBarriers(program);
+	}
 	DefineModule(state);
 	EmitProgram(state);
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,

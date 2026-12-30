@@ -168,7 +168,17 @@ public:
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
-	void               RunGarbageCollector();
+	// At the guest's frame boundary, before the frame's last submission.
+	void               EndFrame();
+	// After it: counts and prints the statistics.
+	void               FinishFrame();
+	// Once per frame, between two lists: ages the caches and lets old resources go.
+	void               Evict();
+	void               RunGarbageCollector() {
+		EndFrame();
+		Evict();
+		FinishFrame();
+	}
 	void               PrintTrims() const {
 		if (m_memory_map) {
 			m_memory_map->PrintTrims();

@@ -42,6 +42,8 @@ struct GpuV2Config {
 	uint32_t fault_window_kb      = 0; // Read back around a page fault, 4..256 KiB; 0 is only the page.
 	bool     lazy_linear_readback = true;
 	bool     image_fills          = false; // Clears motion vectors by their DCC, as the console does.
+	// Storage images that shaders also sample keep one layout, so fewer barriers part the dispatches.
+	bool     general_layouts      = false;
 	bool     scalar_publish_ring  = true; // These two are the demo's too.
 	uint32_t scalar_ring_slots    = 256;
 

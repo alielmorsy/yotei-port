@@ -11,6 +11,10 @@
 
 namespace Libs::Graphics {
 
+// The pixel shader of smoke in Ghost of Yotei, whose draws tell the size of the particles (CardClock).
+// FogReadsPc in Translate.h knows it too.
+inline constexpr uint64_t SmokePixelShader = 0x556a66a552ba5339ull;
+
 // The short ways of dispatches. KYTY_DISPATCH_FAST=0 at start takes the long ones instead.
 inline const bool g_dispatch_fast = [] {
 	const char* value = std::getenv("KYTY_DISPATCH_FAST");

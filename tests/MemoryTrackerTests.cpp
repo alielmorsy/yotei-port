@@ -2421,6 +2421,47 @@ void TestGpuRanges() {
   std::puts("[host]    GpuRanges                                        ok");
 }
 
+// Waits for a contended lock count for the watched thread, but not without statistics, and never as those
+// for the page manager's locks.
+void TestContendedLockIsTimed() {
+  namespace Frames = Common::LongFrames;
+  Libs::Graphics::TrackingSpinLock lock;
+  const auto waited = [&] {
+    uint64_t ticks = 0;
+    std::atomic_bool asks{false};
+    lock.lock();
+    std::thread waiter([&] {
+      Frames::Watch(Frames::Who::Gpu);
+      const auto before = Frames::OwnTicks(Frames::Part::TrackerLock);
+      const auto pages = Frames::OwnTicks(Frames::Part::PageLock);
+      asks = true;
+      lock.lock();
+      lock.unlock();
+      ticks = Frames::OwnTicks(Frames::Part::TrackerLock) - before;
+      Check(Frames::OwnTicks(Frames::Part::PageLock) == pages,
+            "TrackingSpinLock: a wait counts for the page manager's locks");
+    });
+    while (!asks) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    lock.unlock();
+    waiter.join();
+    return ticks;
+  };
+  auto &enabled = Libs::Graphics::PerfDiag::g_enabled;
+  const bool saved = std::exchange(enabled, true);
+  uint64_t ticks = 0;
+  for (uint32_t round = 0; round < 100 && ticks == 0; ++round) { // The waiter can come too late.
+    ticks = waited();
+  }
+  Check(ticks != 0, "TrackingSpinLock: a wait was not counted");
+  enabled = false;
+  Check(waited() == 0, "TrackingSpinLock: a wait was counted without statistics");
+  enabled = saved;
+  std::puts("[host]    ContendedLockIsTimed                             ok");
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -2463,6 +2504,7 @@ int main(int argc, char **argv) {
   TestGpuWriteTicks();
   TestStoreLimit();
   TestStoreOrders();
+  TestContendedLockIsTimed();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   for (uint32_t round = 0; round < 4; ++round) {
     std::make_unique<StoreModel>()->Run();

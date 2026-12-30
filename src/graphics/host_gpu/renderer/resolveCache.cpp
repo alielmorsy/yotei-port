@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <fmt/format.h>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -235,6 +236,7 @@ void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resou
 			const auto place = std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways);
 			kept             = &*std::ranges::min_element(
 			    place, {}, [](const Texture& entry) { return entry.used.load(std::memory_order_relaxed); });
+			counts.replaced += kept->binding.desc.stamp.epoch != 0 && Unchanged(kept->binding.desc.stamp) ? 1 : 0;
 		}
 		ChangeEntry(*kept, [&] {
 			kept->resource = resource;
@@ -245,6 +247,21 @@ void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resou
 		});
 		kept->used.store(NextUse(), std::memory_order_relaxed);
 	}
+}
+
+void ResolveCache::NoteUnkept(uint64_t shader, const TextureBinding& binding) {
+	constexpr uint64_t Sampled = 64; // One of so many, as the text takes longer than the lookup.
+	if (counts.unkept++ % Sampled != 0 || !PerfDiag::g_enabled) [[likely]] {
+		return;
+	}
+	const auto* image = binding.image_id ? &m_context.GetTextureCache().m_slot_images[binding.image_id] : nullptr;
+	const char* reason = image == nullptr                   ? "no image"
+	                     : image->info.IsDepth()            ? "depth or stencil"
+	                     : image->backing.first_level != 0  ? "without finest level"
+	                     : image->info.data != binding.desc.info.data ? "part of an image"
+	                                                        : "image made or changed for it";
+	unkept[fmt::format("{:016x} 0x{:x} {}", shader, binding.desc.info.data.address, reason)] +=
+	    Sampled;
 }
 
 void ResolveCache::PrefetchTexture([[maybe_unused]] const ShaderRecompiler::IR::ImageResource&   resource,

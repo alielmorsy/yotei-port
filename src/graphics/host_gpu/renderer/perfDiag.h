@@ -201,13 +201,14 @@ enum class RunMiss : uint8_t {
 	NoModule,    // None is known for what the tables hold.
 	FailedCheck,
 	Mapping,     // Prepared, but a mapping changed since.
+	Shaders,     // Or a shader was put in the place of another one.
 	Page,        // Prepared, but a page of its tables was stored to since, maybe beside them.
 	Words,       // Prepared, but words changed or the GPU wrote them.
 	Count,
 };
 inline constexpr std::array<const char*, static_cast<size_t>(RunMiss::Count)> kRunMissNames {
     "not begun in a short run", "not begun", "no program", "no tables", "no module", "failed check",
-    "mapping changed", "page stored to", "words changed"};
+    "mapping changed", "shader replaced", "page stored to", "words changed"};
 
 struct Stats {
 	std::array<Counter, static_cast<size_t>(AsyncWait::Count)> async_waits {};
@@ -216,6 +217,9 @@ struct Stats {
 	// Of SynchronizeBda: the time until all pages are closed, what it uploads, and the buffers done in one
 	// go with the one before them.
 	Counter bda_close_ns {0}, bda_upload_bytes {0}, bda_upload_copies {0}, bda_buffers_joined {0};
+	// Of bda_close_ns: in protection calls, and waiting for the locks of PageManager and of MemoryTracker. The
+	// rest is lookups.
+	Counter bda_protects {0}, bda_protect_ns {0}, bda_lock_ns {0}, bda_tracker_lock_ns {0};
 	Counter                           async_submits {0};
 	std::array<Counter, static_cast<size_t>(ComputeStay::Count)> compute_lists {};
 	Counter                           async_dispatches {0};
@@ -242,7 +246,7 @@ struct Stats {
 	Counter                           stores_past {0};       // See RepeatedFaults.
 	Counter                           loops_opened {0};      // See PrepareLoopStore.
 	Counter                           loops_in_place {0};
-	Counter                           waits_released {0};    // See FindsReadyCompute.
+	Counter                           waits_released {0};    // See FindReadyList.
 	// Never reset: the GPU thread's time without recording.
 	std::array<Counter, static_cast<size_t>(GpuThreadTime::Count)> gpu_thread_ns {};
 	// Never reset, and counted in any case: SubmitTrial compares them.
@@ -290,6 +294,16 @@ struct Stats {
 	Counter                           gc_calls {0};
 	Counter                           idle_submits {0};
 	Counter                           pass_submits {0}; // Of these: inside a pass.
+	Counter                           submits_before_pass {0}; // And before a long one,
+	Counter                           submits_ahead {0}; // or while the card worked on the last submission.
+	Counter                           list_yields {0}; // Graphics lists left for a compute list,
+	Counter                           run_yields {0}; // of these right behind a noted run.
+	Counter                           run_parts {0}; // Full runs of draws of which only a part was recorded.
+	Counter                           evict_ns {0}; // RenderContext::Evict.
+	Counter                           evicts_late {0}; // Only at the end of the next frame, as there always was a list.
+	Counter                           evicts_at_once {0}; // As the card was full.
+	Counter                           long_waits {0}; // Of list_yields: for a list that stays on the graphics queue.
+	Counter                           runs_past_mapping {0}; // Prepared, and kept past a change of the memory map.
 	Counter                           readbacks_inside {0}; // Served within a packet.
 	Counter                           readbacks_joined {0}; // Shared a copy.
 	Counter                           readbacks_recorded {0}; // Of unsubmitted writes.
@@ -325,7 +339,8 @@ struct Stats {
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.
 	Counter                           compute_image_barriers {0};
 	// Uploads ahead of the command buffer (KYTY_FRONT_COPIES), and in place, by reason.
-	Counter uploads_first {0}, uploads_after_signal {0}, uploads_over_writes {0}, front_sections {0};
+	Counter uploads_first {0}, uploads_over_writes {0};
+	Counter front_sections {0}; // Begun within a submission, for uploads or word copies.
 	Counter words_first {0}; // Calls that copied shader words ahead.
 	std::atomic<uint64_t> front_wrong {0}; // Since the start.
 	// Copies of uploaded bytes (KYTY_UPLOAD_JOBS): jobs made by other threads, pieces and jobs made by the
@@ -341,6 +356,7 @@ struct Stats {
 	Counter                           compute_bda_late {0}; // See KYTY_KEEP_BDA_WINDOW=2.
 	Counter                           dispatches_noted {0}; // See KYTY_DISPATCH_RUNS.
 	Counter                           dispatches_prepared {0};
+	Counter                           run_flushes {0}; // That did not end a run of noted draws or dispatches.
 	std::atomic<uint64_t>                           dispatches_wrong {0};
 	// Dispatches of programs that once waited for GPU-written words (KYTY_NOTE_READBACKS): noted, prepared by
 	// the GPU thread itself after all, and those of them that waited for unfinished GPU work.
@@ -353,6 +369,9 @@ struct Stats {
 	Counter                           ahead_buffers {0};
 	Counter                           ahead_buffers_checked {0};
 	std::atomic<uint64_t>                           ahead_wrong {0}; // See KYTY_LOOK_AHEAD=2.
+	// JoinWrites: ranges noted for several writes at once, those writes, and errors of its check mode.
+	Counter                           write_joins {0}, writes_joined {0};
+	std::atomic<uint64_t>                           joins_wrong {0};
 	Counter                           textures_kept {0}; // Found in ResolveCache's table.
 	Counter                           textures_resolved {0};
 	Counter                           textures_refused {0};
@@ -1217,12 +1236,11 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.compute_write_barriers.exchange(0, std::memory_order_relaxed) / frames,
 	             s.compute_address_overlaps.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
-	             "\n  FRONT_COPIES per frame: uploads ahead=%.1f, in %.1f sections after a signal, in place "
-	             "as stored later=%.1f, over GPU writes=%.1f, word copies ahead=%.1f | changed under a binding %llu",
+	             "\n  FRONT_COPIES per frame: uploads ahead=%.1f, in place over GPU writes=%.1f, sections begun "
+	             "within a submission=%.1f, word copies ahead=%.1f | changed under a binding %llu",
 	             s.uploads_first.exchange(0, std::memory_order_relaxed) / frames,
-	             s.front_sections.exchange(0, std::memory_order_relaxed) / frames,
-	             s.uploads_after_signal.exchange(0, std::memory_order_relaxed) / frames,
 	             s.uploads_over_writes.exchange(0, std::memory_order_relaxed) / frames,
+	             s.front_sections.exchange(0, std::memory_order_relaxed) / frames,
 	             s.words_first.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.front_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out,
@@ -1282,6 +1300,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.bda_upload_copies.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<double>(s.bda_upload_bytes.exchange(0, std::memory_order_relaxed)) / 1048576.0 / frames,
 	             s.bda_buffers_joined.exchange(0, std::memory_order_relaxed) / frames);
+	std::fprintf(out,
+	             " | of the closing: %.1f protection calls %.2f ms, waiting for page locks %.2f ms, for tracker "
+	             "locks %.2f ms",
+	             s.bda_protects.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<double>(s.bda_protect_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
+	             static_cast<double>(s.bda_lock_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
+	             static_cast<double>(s.bda_tracker_lock_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames);
 	history.bda_syncs = {};
 	history.bda_packets.clear();
 	std::fprintf(out,
@@ -1289,10 +1314,12 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.gpu_draw_counts.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.gpu_instance_counts.exchange(0, std::memory_order_relaxed) / seconds);
 	std::fprintf(out,
-	             "  DISPATCH_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu\n",
+	             "  DISPATCH_RUNS per frame: noted %.1f, prepared by other threads %.1f, wrong %llu | flushes "
+	             "within runs, also of draws, %.1f\n",
 	             s.dispatches_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.dispatches_prepared.exchange(0, std::memory_order_relaxed) / frames,
-	             static_cast<unsigned long long>(s.dispatches_wrong.load(std::memory_order_relaxed)));
+	             static_cast<unsigned long long>(s.dispatches_wrong.load(std::memory_order_relaxed)),
+	             s.run_flushes.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
 	             "  READBACK_RUNS per frame, of programs that wait for GPU words: noted %.1f, prepared by the GPU "
 	             "thread after all %.1f, waited there for unfinished work %.2f | last shader without a module "
@@ -1318,6 +1345,10 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.ahead_buffers.exchange(0, std::memory_order_relaxed) / frames,
 	             s.ahead_buffers_checked.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.ahead_wrong.load(std::memory_order_relaxed)));
+	std::fprintf(out, "  JOINED_WRITES per frame: %.1f buffers noted as %.1f ranges | wrong %llu\n",
+	             s.writes_joined.exchange(0, std::memory_order_relaxed) / frames,
+	             s.write_joins.exchange(0, std::memory_order_relaxed) / frames,
+	             static_cast<unsigned long long>(s.joins_wrong.load(std::memory_order_relaxed)));
 	std::fprintf(out, "  TEXTURE_LOOKUPS per frame: kept from an earlier draw %.1f, done %.1f, refused as no texture %.2f\n",
 	             s.textures_kept.exchange(0, std::memory_order_relaxed) / frames,
 	             s.textures_resolved.exchange(0, std::memory_order_relaxed) / frames,
@@ -1352,6 +1383,21 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             static_cast<double>(s.run_wait_peak.exchange(0, std::memory_order_relaxed)) / 1e6,
 	             s.indirect_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.indirect_at_once.exchange(0, std::memory_order_relaxed) / frames);
+	std::fprintf(out,
+	             "  CARD_FEED per frame: submitted before a long pass %.2f, while the last submission ran %.2f | "
+	             "graphics list left for a compute list %.2f, right behind a noted run %.2f, after 2 ms for one that "
+	             "stays on the graphics queue %.2f | full runs recorded in part %.2f | evictions %.3f ms, late %.2f, at "
+	             "once for a full card %.2f | prepared ones kept past a change of the memory map %.1f\n",
+	             s.submits_before_pass.exchange(0, std::memory_order_relaxed) / frames,
+	             s.submits_ahead.exchange(0, std::memory_order_relaxed) / frames,
+	             s.list_yields.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_yields.exchange(0, std::memory_order_relaxed) / frames,
+	             s.long_waits.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_parts.exchange(0, std::memory_order_relaxed) / frames,
+	             s.evict_ns.exchange(0, std::memory_order_relaxed) / 1e6 / frames,
+	             s.evicts_late.exchange(0, std::memory_order_relaxed) / frames,
+	             s.evicts_at_once.exchange(0, std::memory_order_relaxed) / frames,
+	             s.runs_past_mapping.exchange(0, std::memory_order_relaxed) / frames);
 	for (size_t kind = 0; kind < s.run_misses.size(); ++kind) {
 		std::fprintf(out, "    %s not prepared, per frame:", kind == 0 ? "draws" : "dispatches");
 		for (size_t why = 0; why < kRunMissNames.size(); ++why) {

@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/debug.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
@@ -212,6 +213,7 @@ void GuestGpu::ProcessCommands() {
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
 		const PerfDiag::GpuThreadScope serving(PerfDiag::GpuThreadTime::Request);
+		const CommandTimes::Scope      timed(CommandTimes::Part::Requests);
 		command();
 	}
 }
@@ -878,7 +880,7 @@ void GuestGpu::Enqueue(Submission submission) {
 void GuestGpu::WaitForIdle() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	Common::LockGuard lock(m_queue_mutex);
-	while (m_processing || !m_commands.empty() || m_submission_count != 0 ||
+	while (m_processing || !m_commands.empty() || m_submission_count != 0 || m_evict_due ||
 	       m_renderer.GetCommandScheduler().HoldsSignals()) {
 		m_idle.Wait(&m_queue_mutex);
 	}
@@ -902,6 +904,8 @@ void GuestGpu::ThreadRun(void* data) {
 #endif
 	g_gpu_state = gpu;
 	PerfDiag::t_counts_gpu_thread = PerfDiag::g_enabled;
+	const auto times              = PerfDiag::g_enabled ? std::make_unique<CommandTimes::Times>() : nullptr;
+	CommandTimes::Watch(times.get());
 	Common::LongFrames::Watch(Common::LongFrames::Who::Gpu);
 	gpu->m_renderer.GetPageManager().CloseLateHere(true);
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
@@ -914,11 +918,16 @@ void GuestGpu::ThreadRun(void* data) {
 		Common::UniqueFunction<void> command;
 		bool                         should_stop       = false;
 		bool                         flush_before_wait = false;
+		bool                         evict_before_wait = false;
 		uint32_t                     flush_queue       = 0;
 		uint64_t                     flush_tick        = 0;
 		{
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
+				if (gpu->m_evict_due) {
+					evict_before_wait = true;
+					break;
+				}
 				if (gpu->m_pending_flush) {
 					flush_before_wait = true;
 					flush_queue       = gpu->m_pending_flush_queue;
@@ -931,6 +940,7 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
 				const PerfDiag::GpuThreadScope idle(PerfDiag::GpuThreadTime::NoList);
+				const CommandTimes::Scope      timed(CommandTimes::Part::Idle);
 				const Common::LongFrames::Scope waiting(Common::LongFrames::Part::NoList);
 				if (BurnProbe::Enabled()) [[unlikely]] {
 					const auto start = std::chrono::steady_clock::now();
@@ -940,7 +950,7 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				}
 			}
-			if (flush_before_wait) {
+			if (flush_before_wait || evict_before_wait) {
 				gpu->m_processing = true;
 			} else if (gpu->m_stopping && gpu->m_commands.empty() &&
 			           gpu->m_submission_count == 0) {
@@ -989,6 +999,7 @@ void GuestGpu::ThreadRun(void* data) {
 						gpu->m_processing = false;
 						const auto                     idle_since = std::chrono::steady_clock::now();
 						const PerfDiag::GpuThreadScope stopped(PerfDiag::GpuThreadTime::Stopped);
+						const CommandTimes::Scope      timed(CommandTimes::Part::Idle);
 						const Common::LongFrames::RunningScope waiting(Common::LongFrames::Part::Labels);
 						const bool watch = WatchesLabels() && idle_since < gpu->m_watch_until &&
 						                   std::ranges::any_of(gpu->m_queues, [](const auto& queue) {
@@ -1031,6 +1042,15 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 			}
 		}
+		if (evict_before_wait) {
+			gpu->Evict();
+			Common::LockGuard lock(gpu->m_queue_mutex);
+			gpu->m_processing = false;
+			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
+				gpu->m_idle.SignalAll();
+			}
+			continue;
+		}
 		if (flush_before_wait) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
@@ -1051,6 +1071,7 @@ void GuestGpu::ThreadRun(void* data) {
 			gpu->m_gfx_cp->BufferWait();
 			gpu->m_renderer.GetPageManager().FinishCloses();
 			gpu->m_renderer.GetPageManager().CloseLateHere(false);
+			CommandTimes::Watch(nullptr);
 			g_gpu_state = nullptr;
 			return;
 		}
@@ -1060,6 +1081,7 @@ void GuestGpu::ThreadRun(void* data) {
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
 				const PerfDiag::GpuThreadScope serving(PerfDiag::GpuThreadTime::Request);
+				const CommandTimes::Scope      timed(CommandTimes::Part::Requests);
 				command();
 			}
 
@@ -1105,7 +1127,28 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+void GuestGpu::Evict() {
+	{
+		Common::LockGuard lock(m_queue_mutex);
+		m_evict_due = false;
+	}
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	m_gfx_cp->BufferInit();
+	m_renderer.Evict();
+	if (m_renderer.GetTextureCache().ImageDownloadTick(0, UINT64_MAX) == scheduler.CurrentTick()) [[unlikely]] {
+		// An evicted image goes back to pages that are open again, and overwrites what the guest stores
+		// there meanwhile. So that takes no longer than it has to.
+		m_gfx_cp->BufferFlush();
+	} else if (scheduler.HoldsWork()) {
+		// Goes with the next list, or before the thread waits for one.
+		m_pending_flush       = true;
+		m_pending_flush_queue = 0;
+		m_pending_flush_tick  = scheduler.CurrentTick();
+	}
+}
+
 bool GuestGpu::Process(Submission& submission) {
+	const CommandTimes::Scope timed(CommandTimes::Part::List);
 	auto& cp = GetProcessor(submission.queue_id);
 	m_renderer.GetCommandScheduler().BeginList(submission.queue_id);
 	m_renderer.GetBufferCache().PublishHotCopies();
@@ -1123,8 +1166,11 @@ bool GuestGpu::Process(Submission& submission) {
 			if (submission.read_ahead != nullptr) {
 				m_renderer.GetPipelineCache().GetReadAhead()->Begin(submission.read_ahead.get());
 			}
-			complete =
-			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
+			{
+				const CommandTimes::Scope reading(CommandTimes::Part::Packets);
+				complete =
+				    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
+			}
 			if (submission.read_ahead != nullptr) {
 				m_renderer.GetPipelineCache().GetReadAhead()->End(complete);
 			}
@@ -1156,9 +1202,9 @@ bool GuestGpu::Process(Submission& submission) {
 			cp.PrepareCpuFlip(submission.flip_request_id);
 			m_pending_flush = false;
 			break;
-		case SubmissionType::SuspendPoint:
-			// Age caches at the frame boundary, not once per command list.
-			m_renderer.RunGarbageCollector();
+		case SubmissionType::SuspendPoint: {
+			(void)CommandTimes::Enter(CommandTimes::Part::Frame);
+			m_renderer.EndFrame();
 			cp.BufferFlushFrame();
 			m_pending_flush = false;
 			cp.Reset();
@@ -1178,7 +1224,23 @@ bool GuestGpu::Process(Submission& submission) {
 				g_async_order_labels      = phase == 5 ? 1 : phase == 6 ? 2 : from_env;
 			}
 			m_suspend_point_ready.release();
+			m_renderer.FinishFrame();
+			// Age caches once per frame, not once per command list. The guest need not wait for it, nor the next
+			// list, which mostly is here already while the card runs dry. A full card needs the room at once.
+			auto& stats = PerfDiag::GetStats();
+			if (m_evict_due) {
+				stats.evicts_late.fetch_add(1, std::memory_order_relaxed);
+				Evict();
+			}
+			if (m_renderer.GetGraphics().IsCardFull()) {
+				stats.evicts_at_once.fetch_add(1, std::memory_order_relaxed);
+				Evict();
+			} else {
+				Common::LockGuard lock(m_queue_mutex);
+				m_evict_due = true;
+			}
 			break;
+		}
 	}
 
 	// The guest may learn from here on that the queue is idle.
@@ -1275,8 +1337,8 @@ void CommandProcessor::ProcessBetweenPackets() {
 }
 
 // Whether nothing the packet does can wait for or be seen by the draws noted before it, or by the
-// dispatches if those are noted.
-static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatches) {
+// dispatches if those are noted. flushed: a flush lies behind one of them, so what it writes counts from there on.
+static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatches, bool flushed) {
 	switch (opcode) {
 		case Pm4::IT_DISPATCH_DIRECT: return dispatches;
 		case Pm4::IT_DRAW_INDEX_2:
@@ -1294,12 +1356,41 @@ static bool KeepsDrawRun(const uint32_t* packet, uint32_t opcode, bool dispatche
 			       (!g_guest_markers && (code == Pm4::R_PUSH_MARKER || code == Pm4::R_POP_MARKER ||
 			                             code == Pm4::R_SET_MARKER));
 		}
-		// The long form branches on memory.
-		case Pm4::IT_INDIRECT_BUFFER: return KYTY_PM4_LEN(packet[0]) == 4u;
+		case Pm4::IT_PRIME_UTCL2: return true; // Fetches ahead.
+		// Read here, and a noted dispatch may have to write it first. The long form branches on memory.
+		case Pm4::IT_INDIRECT_BUFFER: return !flushed && KYTY_PM4_LEN(packet[0]) == 4u;
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: return !flushed;
 		// Also flips, waits for them and resets of the queue.
 		case Pm4::IT_SET_UCONFIG_REG:
 		case Pm4::IT_SET_UCONFIG_REG_INDEX: return packet[1] != Pm4::SQ_THREAD_TRACE_USERDATA_2;
 		default: return g_cp_op_keeps_draw_run[opcode];
+	}
+}
+
+// Whether the packet only orders the draws and dispatches before it against those after it: it ends the draw
+// window and does nothing else, so noted draws can wait behind it. See TriggerEvent and CpOpAcquireMem.
+static bool OnlyOrdersWork(const uint32_t* packet, uint32_t opcode) {
+	if (opcode == Pm4::IT_ACQUIRE_MEM) {
+		// The long form can write GPU-written images back for the guest.
+		const auto header = packet[0] & ~1u;
+		return header == 0xc0055800u || (header == 0xc0065800u && (packet[7] & 0x9800u) != 0x8000u);
+	}
+	if (opcode != Pm4::IT_EVENT_WRITE) {
+		return false;
+	}
+	const auto index = (packet[1] >> 8u) & 7u;
+	switch (packet[1] & 0x3fu) {
+		case 0x07u:
+		case 0x0fu:
+		case 0x10u: return true;
+		case 0x16u:
+		case 0x2au:
+		case 0x2cu:
+		case 0x2eu:
+		case 0x31u: return index == 0u || index == 7u;
+		default: return false;
 	}
 }
 
@@ -1374,9 +1465,13 @@ void CommandProcessor::FinishCloses(const uint32_t* packet, uint32_t opcode) {
 	}
 }
 
-bool CommandProcessor::FindsReadyCompute() {
+CommandProcessor::ReadyList CommandProcessor::FindReadyList() {
 	std::array<std::pair<uint32_t, Pm4Execution::Wait>, GuestGpu::QueueCount> waits;
 	size_t                                                                    count = 0;
+	auto       found = ReadyList::None;
+	const auto finds = [&, &runs = GetScheduler().GetComputeRuns()](uint32_t id) {
+		found = runs.Expects(id) ? ReadyList::OnCompute : std::max(found, ReadyList::OnGraphics);
+	};
 	{
 		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 		for (uint32_t id = 1; id < GuestGpu::QueueCount; id++) {
@@ -1385,7 +1480,8 @@ bool CommandProcessor::FindsReadyCompute() {
 				continue;
 			}
 			if (!queue.front().blocked) {
-				return true;
+				finds(id);
+				continue;
 			}
 			if (const auto& wait = queue.front().execution.m_wait; wait.size != 0) {
 				waits[count++] = {id, wait};
@@ -1399,8 +1495,8 @@ bool CommandProcessor::FindsReadyCompute() {
 		const char* env = std::getenv("KYTY_RELEASE_WAITS");
 		return env == nullptr || env[0] != '0';
 	}();
-	if (!enabled) {
-		return false;
+	if (!enabled || found == ReadyList::OnCompute) {
+		return found;
 	}
 	// Looks at the labels without the mutex: reading guest memory can fault.
 	size_t ready = 0;
@@ -1411,26 +1507,58 @@ bool CommandProcessor::FindsReadyCompute() {
 		}
 	}
 	if (ready == 0) {
-		return false;
+		return found;
 	}
 	{
 		// Only this thread takes lists from the front.
 		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 		for (size_t i = 0; i < ready; i++) {
 			g_gpu_state->m_queues[waits[i].first].front().blocked = false;
+			finds(waits[i].first);
 		}
 	}
 	PerfDiag::GetStats().waits_released.fetch_add(ready, std::memory_order_relaxed);
-	return true;
+	return found;
 }
 
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	constexpr uint32_t YieldCheckInterval        = 64;
 	const bool         debug_dump                = graphics_debug_dump_enabled();
 	auto*              read_ahead                = m_renderer.GetPipelineCache().GetReadAhead();
-	const auto*        draw_runs                 = m_renderer.GetDrawRuns();
+	auto*              draw_runs                 = m_renderer.GetDrawRuns();
 	const bool         use_pipe                  = g_gpu_state != nullptr && g_gpu_state->HasDrawPipe();
 	uint32_t           packets_since_yield_check = 0;
+	// Whether a list of a compute queue takes its turn before the next packet. Only between passes, and while
+	// nothing is noted. One that runs on the graphics queue anyway gains nothing by that, but the guest may
+	// wait for what it writes, or this list in a loop, so it does not wait for longer than this.
+	constexpr auto                        LongestWait = std::chrono::milliseconds(2);
+	std::chrono::steady_clock::time_point waits_since {};
+	const auto                            yields = [&] {
+		if (packets_since_yield_check < YieldCheckInterval || !execution.m_made_progress ||
+		    execution.m_awaiting_since != std::chrono::steady_clock::time_point {} || IsAsyncComputeQueue() ||
+		    g_gpu_state == nullptr || m_pipe_active || GetScheduler().Buffer().OpenPass() != 0) {
+			return false;
+		}
+		packets_since_yield_check = 0;
+		const auto ready          = FindReadyList();
+		if (ready == ReadyList::None) [[likely]] {
+			return false;
+		}
+		auto& stats = PerfDiag::GetStats();
+		if (ready == ReadyList::OnGraphics) {
+			const auto now = std::chrono::steady_clock::now();
+			if (waits_since == std::chrono::steady_clock::time_point {}) {
+				waits_since = now;
+			}
+			if (now - waits_since < LongestWait) {
+				return false;
+			}
+			stats.long_waits.fetch_add(1, std::memory_order_relaxed);
+		}
+		g_yielded_to_compute = true;
+		stats.list_yields.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	};
 	while (!execution.m_buffer_stack.empty()) {
 		// With draws noted or Stage B active, Stage A does not touch caches directly.
 		const bool noted = draw_runs != nullptr && !draw_runs->Empty();
@@ -1450,15 +1578,8 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (packets_since_yield_check < YieldCheckInterval) {
 			++packets_since_yield_check;
 		}
-		if (packets_since_yield_check >= YieldCheckInterval && execution.m_made_progress &&
-		    execution.m_awaiting_since == std::chrono::steady_clock::time_point {} &&
-		    !IsAsyncComputeQueue() && g_gpu_state != nullptr && !noted && !m_pipe_active &&
-		    GetScheduler().Buffer().OpenPass() == 0) {
-			packets_since_yield_check = 0;
-			if (FindsReadyCompute()) {
-				g_yielded_to_compute = true;
-				return;
-			}
+		if (!noted && yields()) {
+			return;
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 
@@ -1519,9 +1640,27 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
-		if (noted && !KeepsDrawRun(packet, opcode, draw_runs->HoldsDispatches())) {
+		if (noted && OnlyOrdersWork(packet, opcode)) {
+			if (read_ahead != nullptr && read_ahead->NextPacket(packet, opcode)) [[unlikely]] {
+				ResumeReadAhead(execution);
+			}
+			draw_runs->NoteFlush(opcode == Pm4::IT_EVENT_WRITE && (packet[1] & 0x3fu) == 0x07u);
+			if (BurnProbe::Enabled()) [[unlikely]] {
+				BurnProbe::OnPacket(opcode);
+			}
+			EXIT_IF(KYTY_PM4_LEN(packet_header) > remaining_dw);
+			cursor.offset_dw += KYTY_PM4_LEN(packet_header);
+			execution.m_made_progress = true;
+			continue;
+		}
+		if (noted && !KeepsDrawRun(packet, opcode, draw_runs->HoldsDispatches(), draw_runs->HasOpenFlushes())) {
 			RecordNotedDraws();
 			ProcessBetweenPackets();
+			// This packet may begin the next run, and that a long pass. Then the loop does not come to ask.
+			if (yields()) {
+				PerfDiag::GetStats().run_yields.fetch_add(1, std::memory_order_relaxed);
+				return;
+			}
 		}
 		const bool keeps_pipe = use_pipe && KeepsDrawPipe(packet, opcode);
 		if (m_pipe_active && !keeps_pipe) {
@@ -1810,7 +1949,8 @@ bool CommandProcessor::NoteDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>&
 		return false;
 	}
 	if (runs->Full()) [[unlikely]] {
-		RecordNotedDraws();
+		RecordNotedDraws(DrawRuns::MaxDraws - DrawRuns::DrawsPerPart);
+		PerfDiag::GetStats().run_parts.fetch_add(1, std::memory_order_relaxed);
 	}
 	runs->Add(std::visit([](const auto& draw) { return NotedArgs {draw}; }, args),
 	          m_renderer.GetPipelineCache().GetReadAhead()->Here(), PerfDiag::g_cp_opcode,
@@ -1827,8 +1967,7 @@ bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t
 	const auto* execution = g_current_execution;
 	const bool  threads   = (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	const auto  can_note  = [&] {
-		return pipelines.CanNoteDispatch(m_sh_ctx.GetCs(), threads, m_renderer.GetBufferCache().DrawWindow(),
-		                                 GetScheduler().WorkCount());
+		return pipelines.CanNoteDispatch(m_sh_ctx.GetCs(), threads, runs->Window(), GetScheduler().WorkCount());
 	};
 	// A dispatch that ran before and waits for GPU-written words goes on as it began.
 	if (g_dispatch_runs == 0 || runs == nullptr || execution == nullptr ||
@@ -1854,7 +1993,26 @@ bool CommandProcessor::NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t
 	return true;
 }
 
-void CommandProcessor::RecordNotedDraws() {
+void CommandProcessor::RepeatFlushes(const NotedFlushes& flushes) {
+	if (flushes.count == 0) {
+		return;
+	}
+	ProcessBetweenPackets();
+	m_renderer.GetPageManager().FinishCloses();
+	for (uint32_t i = 0; i < flushes.count; ++i) {
+		m_renderer.GetBufferCache().EndDrawWindow();
+	}
+	m_renderer.GetDrawRuns()->FlushesDone(flushes.count);
+	PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, Pm4::IT_ACQUIRE_MEM);
+	if (ChunkTrace::g_enabled) [[unlikely]] {
+		ChunkTrace::Packet(Pm4::IT_ACQUIRE_MEM);
+	}
+	if (flushes.compute) {
+		m_stops_for_compute = GetScheduler().ComputeBehind();
+	}
+}
+
+void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 	auto* runs = m_renderer.GetDrawRuns();
 	if (runs == nullptr || runs->Empty()) {
 		return;
@@ -1863,11 +2021,24 @@ void CommandProcessor::RecordNotedDraws() {
 	auto&      read_ahead = *m_renderer.GetPipelineCache().GetReadAhead();
 	const auto here       = read_ahead.Here();
 	const auto opcode     = PerfDiag::g_cp_opcode;
+	const CommandTimes::Scope timed_run(CommandTimes::Part::Thread);
 	do {
 		const DispatchRepeats::TimedDispatch timed(runs->HoldsDispatches());
+		DispatchRepeats::Enter(DispatchRepeats::Part::Thread);
+		(void)CommandTimes::Enter(CommandTimes::Part::Thread);
 		auto& draw = runs->Next();
+		DispatchRepeats::Enter(DispatchRepeats::Part::Requests);
+		(void)CommandTimes::Enter(CommandTimes::Part::Flushes);
+		RepeatFlushes(draw.flushes);
+		(void)CommandTimes::Enter(CommandTimes::Part::Between);
 		// The first follows on what was done before its packet.
 		ProcessBetweenPackets();
+		DispatchRepeats::Enter(DispatchRepeats::Part::Run);
+		if (std::holds_alternative<DispatchArgs>(draw.args)) {
+			(void)CommandTimes::Enter(CommandTimes::Part::Dispatch);
+		} else {
+			CommandTimes::EnterDraw();
+		}
 		read_ahead.GoTo(draw.place);
 		PerfDiag::g_cp_opcode = draw.opcode;
 		const auto* dispatch  = std::get_if<DispatchArgs>(&draw.args);
@@ -1881,7 +2052,9 @@ void CommandProcessor::RecordNotedDraws() {
 			executor.FetchAhead(*following);
 		}
 		if (dispatch != nullptr) {
+			DispatchRepeats::Enter(DispatchRepeats::Part::Submit);
 			GetScheduler().CountWork();
+			DispatchRepeats::Enter(DispatchRepeats::Part::Run);
 			const auto& [x, y, z] = dispatch->groups;
 			const auto waited     = m_renderer.GetBufferCache().UnfinishedReads();
 			executor.DispatchDirect(GetScheduler().Buffer(), x, y, z, dispatch->mode, dispatch->async_compute,
@@ -1892,7 +2065,7 @@ void CommandProcessor::RecordNotedDraws() {
 			runs->Done();
 			continue;
 		}
-		CountDraw();
+		CountDraw(runs->Pending() - 1u);
 		bool drawn = false;
 		if (const auto* indexed = std::get_if<DrawIndexArgs>(&draw.args)) {
 			drawn = executor.DrawIndex(CurrentBuffer(), *indexed, &draw);
@@ -1900,8 +2073,14 @@ void CommandProcessor::RecordNotedDraws() {
 			drawn = executor.DrawAuto(CurrentBuffer(), std::get<DrawAutoArgs>(draw.args), &draw);
 		}
 		EXIT_IF(!drawn); // Only draws whose records the CPU has to read are not, and those are not noted.
+		CommandTimes::Lap(CommandTimes::Step::Emit);
+		CommandTimes::EndSteps();
 		runs->Done();
-	} while (!runs->Empty());
+	} while (runs->Pending() > kept);
+	(void)CommandTimes::Enter(CommandTimes::Part::Flushes);
+	if (runs->Empty()) [[likely]] {
+		RepeatFlushes(runs->TakeFlushes());
+	}
 	// Before the caller can submit: a write noted for a later tick than its dispatch on the compute queue
 	// would count as finished without it.
 	if (m_renderer.GetBufferCache().StampGpuWrites()) {
@@ -2025,14 +2204,14 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 }
 
 // Submits the recorded work every N draws so the host GPU starts before a long buffer ends.
-void CommandProcessor::CountDraw() {
+void CommandProcessor::CountDraw(uint32_t following) {
 	if (g_current_execution != nullptr && g_current_execution->IsAwaitingReadback()) [[unlikely]] {
 		return; // Counted before its packet was suspended.
 	}
 	if (m_open_queries != 0) [[unlikely]] {
 		GuestQueryStats::NoteDrawInQuery();
 	}
-	GetScheduler().CountWork();
+	GetScheduler().CountWork(following);
 	if (m_flush_draws == 0) {
 		return;
 	}
@@ -2279,7 +2458,8 @@ void CommandProcessor::DispatchWithInputs(Dispatch&& dispatch) {
 		dispatch(nullptr);
 		return;
 	}
-	auto& missing = execution->m_missing_inputs;
+	auto&                     missing = execution->m_missing_inputs;
+	const CommandTimes::Scope timed(CommandTimes::Part::Dispatch);
 	do {
 		bool ready = true;
 		for (size_t i = 0; i < missing.size(); ++i) {

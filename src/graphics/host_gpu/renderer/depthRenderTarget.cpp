@@ -347,6 +347,11 @@ bool RenderExecutor::DepthStencilCopy(CommandBuffer& buffer) {
 	BindRenderTarget(read_id);
 	const auto write_id = cache.FindImage(write_desc);
 	BindRenderTarget(write_id);
+	if (stencil_copy) {
+		// Passes without a stencil test leave the planes where they were.
+		cache.LoadStencil(read_id, read_desc);
+		cache.LoadStencil(write_id, write_desc);
+	}
 	cache.UpdateImage(read_id);
 	cache.UpdateImage(write_id);
 	cache.MarkGpuWritten(write_id);

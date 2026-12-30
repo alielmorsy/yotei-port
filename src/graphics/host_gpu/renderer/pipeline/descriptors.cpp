@@ -25,6 +25,7 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -294,10 +295,89 @@ static bool IsTreeWithHeader(uint64_t shader, uint32_t stride, uint64_t address,
 	return LibKernel::Memory::TryReadBacking(address, words.data(), sizeof(words)) && words == magic;
 }
 
+// What the shader stores to, or nothing if that may be all of the buffer. nodes: memory for the result.
+static std::span<const BufferCache::Part> FindWrittenParts(uint64_t shader,
+                                                           const ShaderRecompiler::IR::BufferResource& resource,
+                                                           const ShaderRecompiler::IR::DescriptorValue& value,
+                                                           const PreparedBindings::BufferSource& source,
+                                                           BufferCache::Part& nodes) {
+	// One record of the size the shader gives its header, not an array that happens to be as large.
+	const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(value);
+	if (descriptor.NumRecords() == 1u && descriptor.Stride() == source.size) {
+		return WrittenParts(shader, descriptor.Stride());
+	}
+	if (!WrittenPartsEnabled()) {
+		return {};
+	}
+	if (IsTreeWithHeader(shader, descriptor.Stride(), source.address, source.size)) [[unlikely]] {
+		nodes = {0x100u, static_cast<uint32_t>(source.size) - 0x100u};
+		return {&nodes, 1};
+	}
+	if (const auto end = StoredEnd(shader, resource, descriptor, source.size); end != 0u) [[unlikely]] {
+		nodes = {0u, end};
+		return {&nodes, 1};
+	}
+	return {};
+}
+
+uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::span<Buffer*> buffers) {
+	if (g_dedup_written == 0) [[unlikely]] {
+		return 0;
+	}
+	uint64_t steps = writes.size();
+	auto&    cache = context.GetBufferCache();
+	std::ranges::sort(writes, [&](const auto& a, const auto& b) {
+		steps++;
+		return a.address < b.address;
+	});
+	for (size_t first = 0, next = 0; first < writes.size(); first = next) {
+		const auto begin = writes[first].address;
+		const auto id    = cache.OwnerOf(begin);
+		auto       end   = begin + writes[first].size;
+		for (next = first + 1; id && next < writes.size() && writes[next].address <= end; ++next) {
+			const auto longer = std::max(end, writes[next].address + writes[next].size);
+			if (!cache.GetBuffer(id).IsInBounds(begin, longer - begin)) {
+				break;
+			}
+			end = longer;
+		}
+		const auto joined = writes.subspan(first, next - first);
+		if (joined.size() < 2 || context.GetTextureCache().IsRegionRegistered(begin, end - begin)) {
+			continue;
+		}
+		auto* const buffer = cache.ObtainBuffer(begin, end - begin, true).first;
+		cache.NoteWriteToImages(begin, end - begin);
+		for (const auto& write: joined) {
+			buffers[write.index] = buffer;
+		}
+		steps += joined.size();
+		auto& stats = PerfDiag::GetStats();
+		stats.write_joins.fetch_add(1, std::memory_order_relaxed);
+		stats.writes_joined.fetch_add(joined.size(), std::memory_order_relaxed);
+		if (g_dedup_written == 2) [[unlikely]] {
+			RangeSet noted;
+			bool     same = true;
+			for (const auto& write: joined) {
+				noted.Add(write.address, write.size);
+				same &= write.address >= begin && write.address + write.size <= end &&
+				        cache.ObtainBuffer(write.address, write.size, true) ==
+				            std::pair {buffer, buffer->Offset(write.address)};
+			}
+			if ((!same || !noted.Contains(begin, end - begin)) &&
+			    stats.joins_wrong.fetch_add(1, std::memory_order_relaxed) < 8) {
+				std::fprintf(stderr, "KYTY_DEDUP_WRITTEN WRONG: %zu writes joined at 0x%016" PRIx64 "+0x%" PRIx64 "\n",
+				             joined.size(), begin, end - begin);
+			}
+		}
+	}
+	return steps;
+}
+
+// joined: the buffer of a range that JoinWrites has noted, or null.
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
                     const ShaderRecompiler::IR::BufferResource& resource, uint32_t& buffer_offset,
-                    std::span<const BufferCache::Part> written_parts) {
+                    std::span<const BufferCache::Part> written_parts, Buffer* joined) {
 	buffer_offset = 0;
 
 	const auto& [address, size, id] = source;
@@ -310,9 +390,12 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
-	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
-	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, written_parts);
+	auto [buffer, offset] =
+	    joined != nullptr
+	        ? std::pair {joined, joined->Offset(address)}
+	        : context.GetBufferCache().ObtainBuffer(
+	              address, size, resource.written,
+	              resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, written_parts);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -321,7 +404,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
-	if (resource.written) {
+	if (resource.written && joined == nullptr) {
 		context.GetBufferCache().NoteWriteToImages(address, size);
 	}
 	return result;
@@ -1288,6 +1371,17 @@ static void CountOnGpuThread(PerfDiag::Counter& count) {
 	count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
 }
 
+// What ResolveTexture binds as null without a lookup, and without checking a storage image. Tables of
+// materials are padded with such descriptors.
+static bool IsPlainNull(const ShaderRecompiler::IR::ImageResource&   resource,
+                        const ShaderRecompiler::IR::DescriptorValue& value) {
+	if (resource.written || resource.atomic64) {
+		return false;
+	}
+	const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+	return descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format());
+}
+
 void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window,
                                  PreparedBindings& prepared) const {
 	KYTY_PROFILER_FUNCTION();
@@ -1321,14 +1415,9 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 			}
 			// The GPU thread looks up again what is not marked here.
 			prepared.image_sources[i] = {};
-			// As ResolveTexture, without what it checks of storage images.
-			if (!resource.written && !resource.atomic64) {
-				const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
-				if (descriptor.IsNull() ||
-				    ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
-					image = {.layout = vk::ImageLayout::eGeneral};
-					continue;
-				}
+			if (IsPlainNull(resource, value)) {
+				image = {.layout = vk::ImageLayout::eGeneral};
+				continue;
 			}
 			bool whole = false;
 			const auto place = static_cast<uint32_t>(i);
@@ -1581,6 +1670,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 						continue;
 					}
 				}
+				if (IsPlainNull(program.info.images[i], snapshot.images[i])) {
+					source = {};
+					image  = {.layout = vk::ImageLayout::eGeneral};
+					resolve_cache.counts.null++;
+					continue;
+				}
 				// ResolveTexture counts mip stats.
 				if (m_lod_stats || source.module != stage_images.Key(i) ||
 				    source.value != snapshot.images[i] ||
@@ -1606,6 +1701,9 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 						binding.mip_views.swap(image.mip_views);
 						binding.mip_views.clear();
 						image = std::move(binding);
+						if (image.desc.stamp.epoch == 0) {
+							resolve_cache.NoteUnkept(program.shader_hash, image);
+						}
 						resolve_cache.SetTexture(resource, snapshot.images[i], image);
 					}
 				}
@@ -1888,6 +1986,26 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		const auto shift = (index % 4u) * 8u;
 		prepared.shader_data[dword] |= offset << shift;
 	};
+	const auto parts_of = [&](const auto& resource, BufferCache::Part& nodes) {
+		return FindWrittenParts(program.shader_hash, resource,
+		                        snapshot.buffers[static_cast<size_t>(&resource - program.info.buffers.data())],
+		                        prepared.buffer_sources[resource.descriptor_index], nodes);
+	};
+	static std::vector<JoinedWrite> writes; // GPU thread, as the next one, which is by descriptor index.
+	static std::vector<Buffer*>     joined_buffers;
+	writes.clear();
+	joined_buffers.assign(prepared.buffers.size(), nullptr);
+	for (const auto& resource: program.info.buffers) {
+		if (!resource.written || resource.descriptor_index == UINT32_MAX) continue;
+		const auto& [address, size, id] = prepared.buffer_sources[resource.descriptor_index];
+		BufferCache::Part nodes;
+		if (address != 0 && size != 0 && parts_of(resource, nodes).empty()) {
+			writes.push_back({address, size, resource.descriptor_index});
+		}
+	}
+	if (writes.size() > 1) {
+		JoinWrites(m_context, writes, joined_buffers);
+	}
 	auto stride_dword = layout.MemoryStrideDword();
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
@@ -1900,26 +2018,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		uint32_t buffer_offset = 0;
 		std::span<const BufferCache::Part> written_parts;
 		BufferCache::Part                  nodes;
-		if (resource.written) {
-			// One record of the size the shader gives its header, not an array that happens to be as
-			// large.
-			const auto descriptor = DecodeNativeDescriptor<ShaderBufferResource>(
-			    snapshot.buffers[static_cast<size_t>(&resource - program.info.buffers.data())]);
-			if (descriptor.NumRecords() == 1u && descriptor.Stride() == prepared.buffer_sources[index].size) {
-				written_parts = WrittenParts(program.shader_hash, descriptor.Stride());
-			} else if (const auto& source = prepared.buffer_sources[index];
-			           WrittenPartsEnabled() &&
-			           IsTreeWithHeader(program.shader_hash, descriptor.Stride(), source.address, source.size))
-			    [[unlikely]] {
-				nodes         = {0x100u, static_cast<uint32_t>(source.size) - 0x100u};
-				written_parts = {&nodes, 1};
-			} else if (const auto end = WrittenPartsEnabled() ? StoredEnd(program.shader_hash, resource,
-			                                                                 descriptor, source.size)
-			                                                     : 0u;
-			           end != 0u) [[unlikely]] {
-				nodes         = {0u, end};
-				written_parts = {&nodes, 1};
-			}
+		auto* const                        joined = joined_buffers[index];
+		if (resource.written && joined == nullptr) {
+			written_parts = parts_of(resource, nodes);
 		}
 		if (WrittenPartsMode() == 2 && resource.written) [[unlikely]] {
 			const auto& [address, size, id] = prepared.buffer_sources[index];
@@ -1932,7 +2033,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 			WaitLog::t_binding = index;
 		}
 		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset, written_parts);
+		                                              resource, buffer_offset, written_parts, joined);
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
@@ -2054,6 +2155,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			                                 std::memory_order_relaxed);
 		}
 		if (!kept || checks) {
+			const DispatchRepeats::SlowScope syncing("page table for a draw", draw_tick);
 			m_context.PrepareBda();
 			s_last_draw_tick   = draw_tick;
 			s_last_bda_table   = m_context.GetBufferCache().PageTableChanges();
@@ -2089,19 +2191,46 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	if (auto& depth = targets.depth; depth.image_id) {
 		auto& old_image = cache.m_slot_images[depth.image_id];
 		if (!old_image.registered || old_image.binding.needs_rebind) {
-			old_image.binding = {};
-			depth.image_id    = cache.FindImage(depth.desc);
+			old_image.binding   = {};
+			const auto replaced = depth.image_id;
+			depth.image_id      = cache.FindImage(depth.desc);
 			BindRenderTarget(depth.image_id);
 			m_target_registers.known = false;
 			m_pass.number            = 0;
-			// Depth found again from a color copy frees the image a binding of this draw holds.
+			// The draw also samples this memory, as something that no depth image has a view of. So its texture
+			// took the depth to an image of its own, and the depth target has now taken it back. Looking again
+			// would go on like that. But the texture's image holds the depth from before the draw, which is what
+			// the shader may see, and it stays alive for the draw: a retired one for some frames, any other until
+			// the card is done. A shader that stores to it would store in the wrong place.
 			for (auto* stage: stages) {
-				for (const auto& binding: stage->images) {
-					const auto* bound = cache.m_slot_images.try_get(binding.image_id);
-					if (binding.image_id &&
-					    (bound == nullptr || !bound->registered || bound->binding.needs_rebind)) {
-						EXIT("TextureCache: depth target rediscovery replaced a bound image\n");
+				for (uint32_t i = 0; i < stage->images.size(); ++i) {
+					const auto& binding = stage->images[i];
+					const auto* bound   = cache.m_slot_images.try_get(binding.image_id);
+					if (!binding.image_id || (bound != nullptr && bound->registered && !bound->binding.needs_rebind)) {
+						continue;
 					}
+					const bool serves = bound != nullptr && bound->backing.image != nullptr &&
+					                    binding.image_view != nullptr &&
+					                    binding.desc.type == TextureCache::BindingType::Texture;
+					static uint32_t told = 0; // GPU thread.
+					if (!serves || told < 16u) [[unlikely]] {
+						++told;
+						const auto& view = binding.desc.view_info;
+						const auto  text = fmt::format(
+						    "TextureCache: a draw samples the memory of its depth target. {} of shader 0x{:016x} "
+						    "asks for [{}] view {} levels {}+{} layers {}+{} and got [{}] | the depth target asks for "
+						    "[{}] layers {}+{}, had [{}], has [{}]\n",
+						    ImagePlace(*stage->runtime, i), stage->runtime->module->info.shader_hash,
+						    TextureCache::Describe(binding.desc.info), vk::to_string(view.format), view.base_level,
+						    view.level_count, view.base_layer, view.layer_count, cache.Describe(binding.image_id),
+						    TextureCache::Describe(depth.desc.info), depth.desc.view_info.base_layer,
+						    depth.desc.view_info.layer_count, cache.Describe(replaced), cache.Describe(depth.image_id));
+						Log::WriteToConsoleAndLog(text);
+						if (!serves) {
+							EXIT("TextureCache: depth target rediscovery replaced a bound image: %s", text.c_str());
+						}
+					}
+					stage->images_cache_valid = false;
 				}
 			}
 		}
@@ -2368,6 +2497,7 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		s_image_barriers.insert(s_image_barriers.end(), barriers.begin(), barriers.end());
 	};
 
+	const bool general_layouts = m_context.GetTextureCache().m_general_layouts;
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
@@ -2416,11 +2546,14 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				queue_image_barriers(image, vk::ImageLayout::eGeneral,
 				                     vk::AccessFlagBits2::eShaderRead | storage_access, {});
 			} else if (storage) {
+				if (general_layouts) {
+					image.NoteStorageUse();
+				}
 				queue_image_barriers(
 				    image, vk::ImageLayout::eGeneral,
 				    vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite, range);
 			} else {
-				const auto  read_layout = image.ReadLayout();
+				const auto  read_layout = image.StaysGeneral() ? vk::ImageLayout::eGeneral : image.ReadLayout();
 				const auto& state       = image.backing.state;
 				if (image.backing.image != nullptr && image.backing.subresource_states.empty() &&
 				    state.layout == read_layout &&

@@ -19,6 +19,7 @@
 
 namespace Libs::Graphics {
 
+class RenderContext;
 struct GraphicContext;
 struct ShaderStageRuntime;
 
@@ -40,6 +41,19 @@ void DescribeBuffers(const GraphicContext&                      graphics,
 // less than the whole.
 [[nodiscard]] uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
                                  const ShaderBufferResource& descriptor, uint64_t size);
+
+// A range that a stage stores to, by its index in the descriptor binding.
+struct JoinedWrite {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	uint32_t index   = 0;
+};
+// Obtains and notes writes that lie back to back or overlap as one, with the bytes that they have one by one.
+// Leaves alone those of several buffers and those with an image among them, which has to hear of each. Sorts
+// them. buffers: by index, gets the buffer of each write that is noted. A dispatch can have thousands, so the
+// work has to stay close to their number; returns the comparisons and steps for the test of that. GPU thread.
+// Off with KYTY_DEDUP_WRITTEN=0; 2 also does each alone and compares.
+uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::span<Buffer*> buffers);
 
 // Copies all of a binding but its mip_views. Where the levels lie in guest memory is left out as well, see
 // CopyKept.

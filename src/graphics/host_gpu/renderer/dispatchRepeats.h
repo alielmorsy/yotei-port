@@ -66,10 +66,15 @@ Counts Take();
 void   Print(std::FILE* out);
 
 enum class Part : uint8_t {
-	Run,      // Around a noted one: the wait for its thread, requests between packets, fetching the next.
+	Run,      // Around a noted one: its registers, fetching the next.
+	Thread,   // Waits for the thread that prepares it.
+	Requests, // Ends draw windows and serves other threads.
+	Submit,   // Submits what came before it, for an idle card.
+	Finished, // Callbacks of work that the card has finished.
 	Tables,   // Checks or reads its tables and finds its program.
 	Images,   // And samplers and the image heap.
 	Buffers,  // Lookups and uploads.
+	PageTable, // Uploads what the guest stored where shaders read by address.
 	Writes,   // Notes what it writes.
 	Barriers, // Its accesses, conflicts and the barrier before it.
 	Commands, // Descriptors, image barriers and the dispatch.
@@ -81,10 +86,15 @@ enum class Part : uint8_t {
 // The dispatch that is timed, if one is.
 struct Timer {
 	bool                                                    on    = false;
+	bool                                                    counts = false; // For the means of DISPATCH_TIMES.
 	bool                                                    noted = false; // It came as far as Note.
 	Part                                                    part  = Part::Run;
 	uint32_t                                                marks = 0;
+	uint64_t                                                begun = 0;
 	uint64_t                                                since = 0;
+	// For the log of slow ones. No shader: it ended before that was known.
+	uint64_t                                                shader = 0;
+	uint64_t                                                tick   = 0;
 	std::array<uint64_t, static_cast<size_t>(Part::Count)> ticks {};
 };
 inline Timer g_timer;
@@ -113,11 +123,41 @@ private:
 	Part m_last;
 };
 
-// Times one in a few of the dispatches in whose scope it is.
+// Whether dispatches and what else has a SlowScope are logged if they take the thread 0.3 ms or more: along
+// with the groups of GpuTimer, whose lines have the same ticks, so that a gap on the card finds its cause.
+[[nodiscard]] bool     LogsSlow() noexcept;
+// The lines so far, for the tests.
+[[nodiscard]] uint32_t SlowLines() noexcept;
+
+// Logs its lifetime if that is long. Any thread. tick: of the submission it holds up.
+class SlowScope {
+public:
+	explicit SlowScope(const char* name, uint64_t tick) noexcept: m_name(name), m_tick(tick) {
+		if (LogsSlow()) [[unlikely]] {
+			m_start = Common::LongFrames::Detail::Ticks();
+		}
+	}
+	~SlowScope() noexcept {
+		if (m_start != 0) [[unlikely]] {
+			End();
+		}
+	}
+	SlowScope(const SlowScope&)            = delete;
+	SlowScope& operator=(const SlowScope&) = delete;
+
+private:
+	void End() const noexcept;
+
+	const char* m_name;
+	uint64_t    m_tick;
+	uint64_t    m_start = 0;
+};
+
+// Times one in a few of the dispatches in whose scope it is, and all while slow ones are logged.
 class TimedDispatch {
 public:
 	explicit TimedDispatch(bool wanted) noexcept {
-		if (g_enabled && wanted) [[unlikely]] {
+		if (wanted && (g_enabled || LogsSlow())) [[unlikely]] {
 			m_times = Begin();
 		}
 	}

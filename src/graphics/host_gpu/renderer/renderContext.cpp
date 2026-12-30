@@ -12,11 +12,13 @@
 #include "common/particleCounts.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -904,12 +906,13 @@ void RenderContext::PrepareBda() {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		return true;
 	}();
-	std::shared_lock lock(m_mapped_ranges_mutex);
+	const CommandTimes::Scope timed(CommandTimes::Part::PageTable);
+	std::shared_lock          lock(m_mapped_ranges_mutex);
 	m_buffer_cache.SynchronizeBda(m_mapped_ranges);
 	m_fault_process_pending = true;
 }
 
-void RenderContext::RunGarbageCollector() {
+void RenderContext::EndFrame() {
 	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
 	m_render_executor.EndFrame();
 	m_command_scheduler.EndTrialFrame();
@@ -924,13 +927,25 @@ void RenderContext::RunGarbageCollector() {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	}
-	{
-		const Common::LongFrames::RunningScope evicting(Common::LongFrames::Part::Eviction);
-		m_image_heap.RunGarbageCollector();
-		m_texture_cache.ProcessDownloadImages();
-		m_texture_cache.RunGarbageCollector();
-		m_buffer_cache.RunGarbageCollector();
-	}
+	m_texture_cache.ProcessDownloadImages();
+	// Not when the caches are aged: two of those can follow each other without a draw in between, and every
+	// table would count as unused for a frame.
+	m_image_heap.RunGarbageCollector();
+	m_texture_cache.NextFrame();
+}
+
+void RenderContext::Evict() {
+	const CommandTimes::Scope              timed(CommandTimes::Part::Evict);
+	const auto                             start = std::chrono::steady_clock::now();
+	const Common::LongFrames::RunningScope evicting(Common::LongFrames::Part::Eviction);
+	m_texture_cache.Evict();
+	m_buffer_cache.RunGarbageCollector();
+	PerfDiag::GetStats().evict_ns.fetch_add(
+	    static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count()),
+	    std::memory_order_relaxed);
+}
+
+void RenderContext::FinishFrame() {
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}
@@ -952,7 +967,7 @@ void RenderContext::RunGarbageCollector() {
 		ParticleCounts::EndFrame();
 	}
 	if (PerfDiag::g_enabled && PerfDiag::TakePrintInterval(diag_sec)) {
-		FILE* const out = stderr;
+		FILE* const out = PerfLog::BeginPage();
 		m_page_manager.PrintLateCloses(out, PerfDiag::GetStats().gc_calls.load());
 		if (EmitterCount::Enabled()) [[unlikely]] {
 			EmitterCount::Print(out);
@@ -963,6 +978,7 @@ void RenderContext::RunGarbageCollector() {
 		if (m_draw_runs) m_draw_runs->CollectCounts();
 		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);
 		m_command_scheduler.GetGpuTimer().Print(out, diag_sec, diag_frames);
+		CommandTimes::Print(out, static_cast<double>(diag_frames));
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		if (m_v2_adapter != nullptr) {
 			m_v2_adapter->PrintReport(out, diag_frames);
@@ -1010,7 +1026,7 @@ void RenderContext::RunGarbageCollector() {
 		m_buffer_cache.DumpDiagStats(out);
 		m_image_heap.DumpDiagStats(out);
 		if (auto* ahead = m_pipeline_cache.GetReadAhead()) ahead->DumpDiagStats(out, diag_sec);
-		std::fflush(out);
+		PerfLog::EndPage(out);
 	}
 }
 

@@ -1,12 +1,17 @@
 #include "graphics/host_gpu/renderer/gpuTimer.h"
 
 #include "common/emulatorConfig.h"
+#include "common/singleton.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
+#include "loader/runtimeLinker.h"
+#include "loader/systemContent.h"
 
 #include <algorithm>
 #include <cmath>
@@ -97,6 +102,7 @@ void GpuTimer::StartBlock(Lane& lane, vk::CommandBuffer command) {
 	lane.Next().spans.assign(1, {});
 	lane.Next().patch_draws.clear();
 	lane.Next().marks.clear();
+	lane.Next().compute = &lane == &Graphics() && m_scheduler.GuestQueue() != 0;
 	lane.open = true;
 }
 
@@ -336,26 +342,29 @@ void GpuTimer::BeginGroup(Queue queue, uint64_t shader, bool compute, uint64_t n
 // microseconds until the next, kind (C copies, D dispatches, R draws), guest queue, cause of the
 // barrier and work before it, and shader*times/number of each use.
 void GpuTimer::ListGroups(const Block& block, const std::vector<uint64_t>& times) const {
-	const auto us = [&, period = MsPerTick() * 1e3](uint64_t from, uint64_t to) {
-		return to > from ? static_cast<double>(to - from) * period : 0.0;
-	};
-	std::string text = std::format("GROUPS {} {:.1f} {:.1f}\n", block.tick,
-	                               us(m_last_end, times[0]), us(times[0], times[1]));
-	for (size_t i = 1; i < block.spans.size(); ++i) {
-		const auto& span  = block.spans[i];
-		const auto  end   = i + 1 < block.spans.size() ? times[i + 2] : times[1];
-		const auto  cause = static_cast<size_t>(span.cause);
-		text += std::format(" {:.1f} {} q{} {} {:x}", us(times[i + 1], end),
-		                    span.uses.empty() ? 'C' : (span.compute ? 'D' : 'R'), span.queue,
-		                    cause < PerfDiag::kComputeBarrierNames.size()
-		                        ? PerfDiag::kComputeBarrierNames[cause] : "-", span.between);
-		for (const auto& use: span.uses) {
-			text += std::format(" {:x}*{}/{}", use.shader, use.count, use.number);
+	PerfLog::WriteLater([tick = block.tick, spans = block.spans, times, last_end = m_last_end,
+	                     period = MsPerTick() * 1e3] {
+		const auto us = [&](uint64_t from, uint64_t to) {
+			return to > from ? static_cast<double>(to - from) * period : 0.0;
+		};
+		std::string text = std::format("GROUPS {} {:.1f} {:.1f}\n", tick, us(last_end, times[0]),
+		                               us(times[0], times[1]));
+		for (size_t i = 1; i < spans.size(); ++i) {
+			const auto& span  = spans[i];
+			const auto  end   = i + 1 < spans.size() ? times[i + 2] : times[1];
+			const auto  cause = static_cast<size_t>(span.cause);
+			text += std::format(" {:.1f} {} q{} {} {:x}", us(times[i + 1], end),
+			                    span.uses.empty() ? 'C' : (span.compute ? 'D' : 'R'), span.queue,
+			                    cause < PerfDiag::kComputeBarrierNames.size()
+			                        ? PerfDiag::kComputeBarrierNames[cause] : "-", span.between);
+			for (const auto& use: span.uses) {
+				text += std::format(" {:x}*{}/{}", use.shader, use.count, use.number);
+			}
+			text += span.detail;
+			text += '\n';
 		}
-		text += span.detail;
-		text += '\n';
-	}
-	std::fwrite(text.data(), 1, text.size(), stderr);
+		return text;
+	});
 }
 
 void GpuTimer::ReadTimes(Lane& lane, std::vector<uint64_t>& times) const {
@@ -429,8 +438,12 @@ void GpuTimer::CollectPatches() {
 
 void GpuTimer::CollectMarks(uint64_t begin, uint64_t end) {
 	const auto& lane  = Graphics();
-	const auto& marks = lane.blocks[lane.oldest].marks;
+	const auto& block = lane.blocks[lane.oldest];
+	const auto& marks = block.marks;
+	// Time in which the card had nothing to do, as it waited for this program, is not counted.
+	m_work.Begin(begin, block.compute);
 	if (marks.empty()) [[likely]] {
+		(void)m_work.Reach(end);
 		return;
 	}
 	std::array<uint64_t, MarksPerBlock> times {};
@@ -440,12 +453,58 @@ void GpuTimer::CollectMarks(uint64_t begin, uint64_t end) {
 	                         vk::QueryResultFlagBits::e64),
 	                     "read queries of the guest's stamps");
 	for (size_t i = 0; i < marks.size(); ++i) {
-		// Time in which the card had nothing to do, as it waited for this program, is not in m_worked.
-		const auto worked = m_worked + (std::clamp(times[i], begin, std::max(begin, end)) - begin);
-		m_clock.Measured(marks[i], static_cast<uint64_t>(static_cast<double>(worked) * MsPerTick() * 1e5));
+		const auto time = std::min(times[i], end);
+		if (marks[i] == ToGraphics || marks[i] == ToCompute) {
+			m_work.Change(time, marks[i] == ToCompute);
+		} else {
+			m_clock.Measured(marks[i], GuestTicks(m_work.Reach(time)));
+		}
 	}
+	(void)m_work.Reach(end);
 	m_open_marks -= marks.size();
 	m_new_marks = true;
+}
+
+// To 100 MHz.
+uint64_t GpuTimer::GuestTicks(uint64_t device_ticks) const {
+	return static_cast<uint64_t>(static_cast<double>(device_ticks) * MsPerTick() * 1e5);
+}
+
+void GpuTimer::WriteMark(uint64_t mark) {
+	auto& lane = Graphics();
+	if (!lane.open || lane.Next().marks.size() == MarksPerBlock) [[unlikely]] {
+		return;
+	}
+	auto& marks = lane.Next().marks;
+	// A mark alone is nothing to submit a buffer for.
+	m_scheduler.OpenHandle().writeTimestamp(
+	    vk::PipelineStageFlagBits::eBottomOfPipe, m_mark_pool,
+	    lane.next * MarksPerBlock + static_cast<uint32_t>(marks.size()));
+	marks.push_back(mark);
+	m_open_marks++;
+}
+
+void GpuTimer::BeginGuestList(bool compute) {
+	WriteMark(compute ? ToCompute : ToGraphics);
+}
+
+// The size that Ghost of Yotei has chosen for its particles: 0 full, 1 half, 2 quarter. -1 if it is not
+// version 02.002.000, whose address this is, or cannot be read.
+static int GameParticleLevel() {
+	static const uint64_t address = []() -> uint64_t {
+		std::string title, version;
+		if (!Loader::SystemContentParamSfoGetString("TITLE_ID", &title) || title != "PPSA26344" ||
+		    !Loader::SystemContentParamSfoGetString("APP_VER", &version) || version != "02.002.000") {
+			return 0;
+		}
+		auto*       linker  = Common::Singleton<Loader::RuntimeLinker>::Instance();
+		const auto* program = linker->FindProgramByAddr(linker->GetEntry());
+		return program != nullptr ? program->base_vaddr + 0x6b7b530u : 0;
+	}();
+	uint32_t level = 0;
+	return address != 0 && LibKernel::Memory::TryReadHost(address, &level, sizeof(level)) && level <= 2
+	           ? static_cast<int>(level)
+	           : -1;
 }
 
 uint64_t GpuTimer::GuestStamp(uint64_t address, uint64_t now) {
@@ -454,15 +513,9 @@ uint64_t GpuTimer::GuestStamp(uint64_t address, uint64_t now) {
 		return now;
 	}
 	uint64_t   number = 0;
-	const auto value  = m_clock.Stamp(address, now, number);
-	if (lane.open && lane.Next().marks.size() < MarksPerBlock) [[likely]] {
-		auto& marks = lane.Next().marks;
-		Buffer(Queue::Graphics)
-		    .writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_mark_pool,
-		                    lane.next * MarksPerBlock + static_cast<uint32_t>(marks.size()));
-		marks.push_back(number);
-		m_open_marks++;
-	}
+	const auto value  = m_clock.Stamp(address, now, number, m_true_times,
+	                                 PerfDiag::g_enabled && m_true_times ? GameParticleLevel() : -1);
+	WriteMark(number);
 	return m_true_times ? value : now;
 }
 
@@ -497,7 +550,6 @@ void GpuTimer::Collect() {
 		const auto worked = times[1] > begin ? times[1] - begin : 0;
 		m_busy += worked;
 		CollectMarks(begin, times[1]);
-		m_worked += worked;
 		if (idle_since != 0 && times[0] > idle_since) {
 			// The gap ends with the submission's way to the card, before which lies its recording.
 			const auto gap = static_cast<double>(times[0] - idle_since) * MsPerTick();
@@ -654,7 +706,7 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 		             static_cast<double>(spent[i] - before[i]) / 1e6 / per);
 	}
 	std::fprintf(out, "\n");
-	std::fputs(m_clock.Text(frames, m_true_times).c_str(), out);
+	std::fputs(m_clock.Text(frames, m_true_times, GuestTicks(m_work.TakeLists())).c_str(), out);
 	m_gap_spent   = {};
 	m_gap_compute = m_gap_recorded = m_gap_handover = 0;
 	m_gaps                                          = 0;

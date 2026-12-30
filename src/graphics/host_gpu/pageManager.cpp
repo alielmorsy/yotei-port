@@ -133,6 +133,8 @@ const uint64_t g_max_protect_gap = [] {
 }();
 #endif
 
+thread_local uint64_t t_protects = 0;
+
 // The manager whose pages the calling thread closes late.
 thread_local const PageManager* t_closes_late = nullptr;
 
@@ -289,6 +291,7 @@ struct PageManager::Impl {
 
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
 		const Common::LongFrames::Scope protecting(Common::LongFrames::Part::Protect);
+		t_protects++;
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));
@@ -663,6 +666,10 @@ PageManager::~PageManager() {
 		m_impl->late_wake.notify_all();
 		m_impl->late_thread.join();
 	}
+}
+
+uint64_t PageManager::OwnProtects() noexcept {
+	return t_protects;
 }
 
 void PageManager::StartLateCloses() {

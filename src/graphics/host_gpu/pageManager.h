@@ -43,6 +43,8 @@ public:
 	// The range was written past its protection, or may be writable whatever the watchers say.
 	void NoteWrite(uint64_t vaddr, uint64_t size) const noexcept;
 	void ForgetStamps(uint64_t vaddr, uint64_t size) const noexcept;
+	// The protection calls the calling thread has made, for statistics.
+	[[nodiscard]] static uint64_t OwnProtects() noexcept;
 
 	// Late closing: a thread that called CloseLateHere leaves it to another one to take a page's read
 	// access away after UpdatePageWatchersForRegion<true, true>. The watchers and stamps change at

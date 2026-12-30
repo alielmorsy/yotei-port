@@ -399,17 +399,22 @@ private:
 	bool                   LogGpuWrites();
 	// Whether a command recorded since the last submission writes any of the bytes.
 	[[nodiscard]] bool     WrittenInBuffer(uint64_t vaddr, uint64_t size);
-	// Whether one of the pages may have changed since the section began. An upload of any other page was due
-	// before that, and no command of the section can have read the older bytes: it would have uploaded them.
+	// The same for the commands since the section began.
+	[[nodiscard]] bool     WrittenInSection(uint64_t vaddr, uint64_t size);
+	void                   NoteSectionWrite(uint64_t vaddr, uint64_t size);
+	// Whether one of the pages has opened to stores since the section began, see UploadFirst.
 	[[nodiscard]] bool     StoredInSection(uint64_t vaddr, uint64_t size);
 	// With m_bda_sync_mutex, before the pages of the range open to stores.
 	void                   NoteStorePages(uint64_t vaddr, uint64_t size);
+	void                   NoteSectionStore(uint64_t vaddr, uint64_t size);
+	void                   BeginSection();
 	// Puts the copies ahead of what the section holds (KYTY_FRONT_COPIES), or returns false.
 	[[nodiscard]] bool     UploadFirst(const Buffer& source, std::span<const BufferUpload> uploads,
 	                                   std::span<const vk::BufferCopy> copies);
 	// Whether the shader words can be copied ahead of what is recorded, as nothing in it writes them.
 	// Sets ordered if the copy has to follow an upload there.
 	[[nodiscard]] bool     CopiesWordsFirst(std::span<const std::pair<uint32_t, uint64_t>> words, bool& ordered);
+	[[nodiscard]] bool     CanBeginSectionFor(std::span<const std::pair<uint32_t, uint64_t>> words) const;
 	// For the check mode: the bytes a command of this buffer reads.
 	void                   NoteBoundBytes(uint64_t vaddr, uint64_t size);
 	void                   CheckBoundBytes(uint64_t vaddr, uint64_t size);
@@ -518,6 +523,13 @@ private:
 	// what the copies ahead of it write and read.
 	uint64_t                                          m_front_tick = 0, m_front_section = 0;
 	RangeSet                                          m_in_place, m_front_writes, m_front_reads;
+	// What the GPU writes in the section, if it is not the first of its submission, and in the draw or dispatch
+	// that is being prepared, which can still get into the next section.
+	RangeSet                                          m_section_writes;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_work_writes;     // Address and size.
+	uint64_t                                          m_work_number = 0; // CommandScheduler::WorkCount.
+	// The first of the words last copied in place, and the tick.
+	std::pair<uint64_t, uint64_t>                     m_words_in_place;
 	struct BoundBytes {
 		uint64_t             address = 0;
 		std::vector<uint8_t> bytes;
@@ -560,6 +572,7 @@ private:
 	RangeSet                                          m_bda_sync;
 	RangeSet                                          m_faulted_pages; // Not yet closed again.
 	RangeSet                                          m_section_stores; // See StoredInSection.
+	uint64_t                                          m_stores_section = 0; // Their SectionCount.
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;

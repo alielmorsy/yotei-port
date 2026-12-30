@@ -86,6 +86,20 @@ ShaderBuild g_shader_build {
         [](const ShaderModule& module) {
             return ShaderRecompiler::Frontend::FogReadsPc(module.info.shader_hash) != UINT32_MAX;
         }, // The same.
+        [](const ShaderModule& module) {
+            return ShaderRecompiler::IR::NeedsWaveBarriers(module.info.shader_hash);
+        }, // Threads loaded LDS words that others of their wave had not stored yet.
+        [](const ShaderModule& module) {
+            const auto hash = module.info.shader_hash;
+            return ShaderRecompiler::Spirv::MeshWalkCount(hash) != 0u &&
+                   !ShaderRecompiler::Spirv::PlacesMeshParticles(hash) && hash != 0xd7587a2c21acb403ull &&
+                   hash != 0xfabe2a67e496929aull;
+        }, // Not broken, but slow. The shaders left out had both of their changes before.
+        [](const ShaderModule& module) {
+            // The clouds as halves of a wave, and the light lists without fences behind LDS atomics.
+            return module.info.shader_hash == 0x2211c15da7130540ull ||
+                   module.info.shader_hash == 0xbb4c3ce38b4ced69ull;
+        }, // Not broken, but slow.
     }};
 
 namespace {
@@ -1536,8 +1550,11 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, uint64_t offse
 			const bool  old    = m_store_code != m_code;
 			const auto& fixes  = g_shader_build.fixes;
 			const auto  known  = static_cast<ptrdiff_t>(std::min<size_t>(m_store_fixes, fixes.size()));
+			// The extension can go with another driver, while the header of the store stays the same.
 			const bool  broken = std::any_of(fixes.begin() + known, fixes.end(),
-			                                 [&](const auto& mends) { return mends(module); });
+			                                 [&](const auto& mends) { return mends(module); }) ||
+			                    (!ShaderRecompiler::IR::g_threads_reconverge &&
+			                     ShaderRecompiler::Spirv::NeedsMaximalReconvergence(spirv));
 			auto&       stored = m_stored[key];
 			stored.modules.push_back({module.id, FrameOf(records).checksum,
 			                          XXH3_64bits(plan.data(), plan.size()), broken});
@@ -1608,7 +1625,8 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, uint64_t offse
 	return true;
 }
 
-// Two halves in one thread always declare the ballot capability, a half of its own never does.
+// Two halves in one thread always declare the ballot capability. A half of its own does so only if lanes take
+// values from each other, and is not listed then.
 void PipelineCache::NoteSplitWaves(const ShaderModule& module, std::span<const uint32_t> spirv) {
 	if (module.info.stage != ShaderType::Compute || module.info.wave_size != 64u ||
 	    m_graphics.subgroup_size != 32u) {

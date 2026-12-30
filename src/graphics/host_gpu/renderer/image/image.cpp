@@ -176,6 +176,14 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
 	              range->base_layer != 0 || range->layer_count != info.resources.layers);
 	const bool has_subresource_states = !subresource_states.empty();
+	// A dispatch that samples what another stored needs none either if the layout stays: see by_dispatch. The
+	// state remains that of the store, for the draws and copies after it.
+	const auto sampled_as_stored = [&](const VulkanImageState& from) {
+		return by_dispatch && from.by_dispatch && destination_layout == vk::ImageLayout::eGeneral &&
+		       from.layout == vk::ImageLayout::eGeneral &&
+		       destination_access == vk::AccessFlagBits2::eShaderRead &&
+		       static_cast<bool>(from.access_mask & vk::AccessFlagBits2::eShaderWrite);
+	};
 
 	Barriers barriers;
 	if (partial || has_subresource_states) {
@@ -187,11 +195,16 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		const uint32_t level_count = partial ? range->level_count : info.resources.levels;
 		const uint32_t base_layer  = partial ? range->base_layer : 0;
 		const uint32_t layer_count = partial ? range->layer_count : info.resources.layers;
+		bool stays_stored = false;
 		for (uint32_t level = base_level; level < base_level + level_count; level++) {
 			for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
 				const auto index = level * info.resources.layers + layer;
 				EXIT_IF(index >= subresource_states.size());
 				auto& subresource_state = subresource_states[index];
+				if (sampled_as_stored(subresource_state)) {
+					stays_stored = true;
+					continue;
+				}
 
 				constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
 				                              vk::AccessFlagBits2::eShaderWrite |
@@ -222,10 +235,13 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 			}
 		}
 
-		if (!partial) {
+		if (!partial && !stays_stored) {
 			subresource_states.clear();
 		}
 	} else {
+		if (sampled_as_stored(state)) {
+			return {};
+		}
 		constexpr auto write_access   = vk::AccessFlagBits2::eTransferWrite |
 		                                vk::AccessFlagBits2::eShaderWrite |
 		                                vk::AccessFlagBits2::eMemoryWrite;

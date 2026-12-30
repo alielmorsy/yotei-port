@@ -21,6 +21,8 @@ namespace Libs::Graphics {
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
+struct NotedFlushes;
+
 enum class Pm4ProcessResult { Complete, Blocked };
 
 enum class ContextStateOperation : uint32_t {
@@ -120,6 +122,8 @@ public:
 	void ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address, uint64_t data,
 	                uint32_t interrupt_context_id, bool gl2_writeback);
 	void StoreEndOfPipe(uint32_t data_sel, void* address, uint64_t data);
+	// Does what the packets of these flushes do, behind the draws that were noted before them.
+	void RepeatFlushes(const NotedFlushes& flushes);
 	void StoreLabel(uint64_t vaddr, const void* value, uint64_t size);
 	// Gives time stamps of the guest that are still in memory the times of the card, see CardClock.
 	void CorrectStamps();
@@ -171,9 +175,10 @@ private:
 	static constexpr uint8_t PipeDirtyAll            = 0x0fu;
 
 	void ProcessPm4(Pm4Execution& execution);
-	// Whether an async compute queue can go on. Queues that wait for a label another one has written
-	// meanwhile are released for it.
-	[[nodiscard]] static bool FindsReadyCompute();
+	// Whether a list of a compute queue can go on, best one that will run on the card's compute queue. Queues
+	// that wait for a label another one has written meanwhile are released for it.
+	enum class ReadyList : uint8_t { None, OnGraphics, OnCompute };
+	[[nodiscard]] ReadyList FindReadyList();
 	// What the GPU thread does between two packets, or two draws of a run.
 	void ProcessBetweenPackets();
 	void FinishCloses(const uint32_t* packet, uint32_t opcode);
@@ -183,7 +188,7 @@ private:
 	// The same for a direct dispatch with the registers it has now.
 	bool NoteDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode);
 	// Records the noted draws or dispatches. Anything but register packets has to call it first.
-	void RecordNotedDraws();
+	void RecordNotedDraws(uint32_t kept = 0); // The newest `kept` draws stay noted.
 	// Stage A -> Stage B DrawPipe helpers (no-op when KYTY_DRAW_PIPE=0).
 	bool PipeDraw(const std::variant<DrawIndexArgs, DrawAutoArgs>& args);
 	bool PipeDispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t mode);
@@ -194,7 +199,7 @@ private:
 	// Runs a dispatch, or suspends the queue while shader inputs it needs are still on the GPU.
 	template <typename Dispatch>
 	void DispatchWithInputs(Dispatch&& dispatch);
-	void                CountDraw();
+	void                CountDraw(uint32_t following = 0); // following: see CommandScheduler::CountWork.
 	// Nothing if the queue is suspended until the host can read it.
 	std::optional<uint32_t> NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

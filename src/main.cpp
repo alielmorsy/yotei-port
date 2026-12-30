@@ -321,6 +321,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
     {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
+    {"--gpu-general-layouts", nullptr, true, &GpuV2Config::general_layouts},
     {"--gpu-true-card-times", nullptr, true, &GpuV2Config::true_card_times},
     {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
     {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},

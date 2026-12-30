@@ -49,6 +49,7 @@ enum class Part : uint8_t {
 	Submit,
 	Protect,
 	PageLock,
+	TrackerLock, // Only with statistics, see TrackingSpinLock.
 	VideoMemory,
 	VideoMemoryFull, // The second try, after everything that was to be freed.
 	SparseBind,
@@ -233,6 +234,12 @@ private:
 };
 using Scope        = BasicScope<false>;
 using RunningScope = BasicScope<true>;
+
+// Ticks the calling thread spent in `part` so far, and 0 if it is not watched.
+[[nodiscard]] inline uint64_t OwnTicks(Part part) noexcept {
+	const auto* track = Detail::t_track;
+	return track == nullptr ? 0 : track->done[static_cast<size_t>(part)].load(std::memory_order_relaxed);
+}
 
 inline void AddUpload(uint64_t bytes) noexcept {
 	Detail::g_upload_bytes.fetch_add(bytes, std::memory_order_relaxed);

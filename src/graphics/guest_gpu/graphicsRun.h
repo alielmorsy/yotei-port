@@ -110,6 +110,7 @@ private:
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
+	void              Evict(); // GPU thread, between lists. See m_evict_due.
 	[[nodiscard]] bool HasPendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire) != 0;
 	}
@@ -138,6 +139,9 @@ private:
 	bool                                           m_accepting           = true;
 	bool                                           m_stopping            = false;
 	bool                                           m_shutdown_complete   = false;
+	// Under m_queue_mutex: the caches are to be aged for the last frame. The GPU thread does it once it has no
+	// list, or before the next time is due.
+	bool                                           m_evict_due           = false;
 	bool                                           m_pending_flush       = false;
 	uint32_t                                       m_pending_flush_queue = 0;
 	uint64_t                                       m_pending_flush_tick  = 0;

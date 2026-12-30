@@ -88,7 +88,11 @@ public:
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] vk::ImageView FindRenderTarget(ImageId id, const ImageDesc& desc);
-	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc);
+	// uses_stencil: whether the draw tests, writes or clears stencil. If not, its plane need not be the one
+	// that the image holds.
+	[[nodiscard]] vk::ImageView FindDepthTarget(ImageId id, const ImageDesc& desc, bool uses_stencil = true);
+	// Brings the plane into the depth image if that holds none of it, as FindDepthTarget does.
+	void                        LoadStencil(ImageId id, const ImageDesc& desc);
 	[[nodiscard]] Image&        GetImage(ImageId id) {
 		auto& image = m_slot_images[id];
 		TouchImage(image);
@@ -142,6 +146,9 @@ public:
 	// Accesses sampled textures whose views are known. False if FindTexture would do more for one of
 	// them; the caller then calls it for all.
 	[[nodiscard]] bool AccessTextures(std::span<const TextureBinding> textures);
+	// For messages: the address and layout, and what became of an image.
+	[[nodiscard]] static std::string Describe(const ImageInfo& info);
+	[[nodiscard]] std::string        Describe(ImageId id) const;
 	// Whether the range is whole known HTile slices, the first of them at the start of a surface.
 	[[nodiscard]] bool IsWholeMeta(uint64_t address, uint64_t size);
 	[[nodiscard]] bool TouchMeta(uint64_t address, uint32_t slice, bool is_clear);
@@ -197,7 +204,14 @@ public:
 	// Opens the range's pages to the CPU, with such images copied back first where the thread can wait for
 	// it. Returns whether any was closed for one.
 	bool ServeLazyReadbacks(uint64_t address, uint64_t size);
-	void RunGarbageCollector();
+	// At the frame boundary: what is counted in frames.
+	void NextFrame();
+	// Once per frame, after NextFrame and between two lists, also within the next frame.
+	void Evict();
+	void RunGarbageCollector() {
+		NextFrame();
+		Evict();
+	}
 	void DumpDiagStats(FILE* out, double seconds = 1.0);
 
 	// For MemoryMap.
@@ -382,7 +396,7 @@ private:
 	void                      ZeroImage(Image& image);
 	// Drops an image whose contents moved to its replacement, but keeps it and its stencil planes a
 	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
-	void                      RetireImage(ImageId id);
+	void                      RetireImage(ImageId id, std::source_location from = std::source_location::current());
 	void                      TrimRetiredImages();
 	void                      RegisterImage(ImageId id);
 	void                      UnregisterImage(ImageId id);
@@ -592,6 +606,7 @@ private:
 	const ImageDesc* m_diag_lookup     = nullptr; // The FindImage under way.
 	bool     m_readback_linear_images  = false;
 	bool     m_lazy_linear_readback    = false;
+	bool     m_general_layouts         = false; // See Image::StaysGeneral.
 	bool     m_readback_tiled_images   = false;
 	bool     m_readback_storage_images = false;
 

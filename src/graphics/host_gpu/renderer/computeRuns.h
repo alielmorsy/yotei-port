@@ -34,6 +34,13 @@ public:
 		return run.stays == Stay::None;
 	}
 
+	// Whether a list of the queue is likely to move.
+	[[nodiscard]] bool Expects(uint32_t queue) const {
+		const auto found = m_queues.find(queue);
+		return found != m_queues.end() && found->second.good_lists >= s_lists_before &&
+		       found->second.stays == Stay::None;
+	}
+
 	// The guest queue's list has ended.
 	void EndList(uint32_t queue) {
 		const auto found = m_queues.find(queue);

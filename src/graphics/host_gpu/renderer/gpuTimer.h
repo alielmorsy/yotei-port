@@ -9,6 +9,7 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -94,7 +95,15 @@ public:
 	// The value of a time stamp that the guest's graphics queue stores at `now`, see CardClock: with TrueTimes
 	// off just that. Also marks the place in the buffer; a timestamp may lie within a pass.
 	[[nodiscard]] uint64_t GuestStamp(uint64_t address, uint64_t now);
+	// A draw is recorded with this pixel shader and a viewport of these scales, see CardClock.
+	void NoteDraw(uint64_t pixel_shader, float xscale, float yscale) {
+		if (m_true_times) {
+			m_clock.NoteDraw(pixel_shader, {std::abs(xscale) * 2.0f, std::abs(yscale) * 2.0f});
+		}
+	}
 	void                   EndGuestFrame() { m_clock.EndFrame(); }
+	// What is recorded on the graphics queue from now on is of a list of the guest's compute queues, or not.
+	void                   BeginGuestList(bool compute);
 	[[nodiscard]] CardClock& GuestClock() noexcept { return m_clock; }
 	// What earlier stamps should hold instead.
 	[[nodiscard]] std::vector<CardClock::Correction> TakeCorrections(uint64_t now);
@@ -113,7 +122,10 @@ private:
 	static constexpr uint32_t AsyncBlocks = 64;
 	static constexpr uint32_t SpansPerRun = 1024; // Including the submission's own span.
 	static constexpr uint32_t PatchDraws  = 64;   // Counted per block; those past it are not.
-	static constexpr uint32_t MarksPerBlock = 16; // Of the guest's stamps. Those past it keep what they got.
+	// Of the guest's stamps and of changes between its graphics and compute lists. Stamps past it keep what they
+	// got, and the time after changes past it counts for the list before, up to the next block.
+	static constexpr uint32_t MarksPerBlock = 64;
+	static constexpr uint64_t ToGraphics = UINT64_MAX, ToCompute = UINT64_MAX - 1u; // Instead of a stamp's number.
 
 	using Spent = std::array<uint64_t, static_cast<size_t>(PerfDiag::GpuThreadTime::Count)>;
 	// Nanoseconds of PerfDiag::Stats::gpu_thread_ns.
@@ -143,7 +155,8 @@ private:
 		Spent             spent {};
 		std::vector<Span> spans; // The first is the submission's own.
 		std::vector<PatchDraw> patch_draws; // By query in m_patch_pool and m_written_pool.
-		std::vector<uint64_t>  marks;       // Numbers of CardClock's stamps, by query in m_mark_pool.
+		std::vector<uint64_t>  marks;       // Numbers of CardClock's stamps or a change, by query in m_mark_pool.
+		bool                   compute = false; // Begins within a list of a guest compute queue.
 	};
 	// Of one queue. A block's queries are the begin and end of its spans; with groups the begin and end of the
 	// submission, then the begins of the groups.
@@ -189,6 +202,8 @@ private:
 	void CollectPatches();
 	// begin: since when the card works on the oldest block alone.
 	void CollectMarks(uint64_t begin, uint64_t end);
+	void WriteMark(uint64_t mark);
+	[[nodiscard]] uint64_t GuestTicks(uint64_t device_ticks) const;
 	void CollectAsync(const Block& block, uint64_t begin, uint64_t end, uint64_t idle_since);
 	// Adds the spans of a block to the profile. done: until when the queue's time is counted already.
 	void CollectSpans(Queue queue, const Block& block, const std::vector<uint64_t>& times, uint64_t done);
@@ -204,7 +219,7 @@ private:
 	vk::QueryPool       m_mark_pool    = nullptr; // The same, MarksPerBlock per block.
 	const bool          m_true_times;
 	CardClock           m_clock;
-	uint64_t            m_worked  = 0;     // Device ticks since the start.
+	GraphicsWork        m_work {CardClock::CountsComputeLists}; // In device ticks.
 	size_t              m_open_marks = 0;    // Not measured yet.
 	bool                m_new_marks = false; // Measured since TakeCorrections.
 	uint32_t            m_spans = 0; // Per block; 0 before the first use.

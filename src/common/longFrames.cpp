@@ -47,6 +47,7 @@ const char* Name(Part part) {
 		case Part::Submit: return "submits";
 		case Part::Protect: return "page protection";
 		case Part::PageLock: return "locks of the page tracker";
+		case Part::TrackerLock: return "locks of the memory tracker or the textures";
 		case Part::VideoMemory: return "allocating video memory";
 		case Part::VideoMemoryFull: return "out of video memory";
 		case Part::SparseBind: return "sparse binds";
@@ -174,7 +175,7 @@ Frame Compare(const Sample& before, const Sample& after) {
 		}
 		// The thread is on a core all the time in these, and they are too many to ask Windows each time.
 		float ran = ms(since(before.threads[who].ran, after.threads[who].ran));
-		for (const auto part: {Part::Protect, Part::PageLock, Part::DrawThreads}) {
+		for (const auto part: {Part::Protect, Part::PageLock, Part::TrackerLock, Part::DrawThreads}) {
 			ran -= frame.Of(static_cast<Who>(who), part);
 		}
 		frame.ran[who] = std::max(ran, 0.0f);

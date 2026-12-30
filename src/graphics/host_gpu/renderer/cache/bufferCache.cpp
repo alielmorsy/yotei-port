@@ -311,6 +311,7 @@ void BufferCache::NoteGpuWrite(uint64_t vaddr, uint64_t size) {
 		WaitLog::NoteWrite(vaddr, size, m_scheduler.CurrentTick(), m_scheduler.GuestQueue());
 	}
 	if (m_graphics.transfer_queue != nullptr) {
+		NoteSectionWrite(vaddr, size);
 		m_unstamped_writes.Add(vaddr, size);
 		PerfDiag::RecordGpuWrite(vaddr, size);
 	}
@@ -365,6 +366,7 @@ bool BufferCache::RepeatsKnownWrite(uint64_t vaddr, uint64_t size) {
 		(void)UnstampedWrites();
 		m_repeated_tick = tick;
 		m_repeated_writes.emplace_back(vaddr, size);
+		NoteSectionWrite(vaddr, size);
 		PerfDiag::RecordGpuWrite(vaddr, size);
 	}
 	return true;
@@ -961,10 +963,10 @@ void BufferCache::CopyHostStores() {
 		}
 	});
 	PerfDiag::GetStats().host_store_copies.fetch_add(copies.size(), std::memory_order_relaxed);
-	if (g_front_copies != 0) [[likely]] {
+	{
 		// Their pages did not have to open, so nobody has noted them.
 		std::lock_guard lock(m_bda_sync_mutex);
-		stores.ForEach([&](uint64_t begin, uint64_t end) { m_section_stores.Add(begin, end - begin); });
+		stores.ForEach([&](uint64_t begin, uint64_t end) { NoteSectionStore(begin, end - begin); });
 	}
 	UploadCopies(uploads, copies, total_size);
 	// Only now: an image read from a buffer before this copy lacks the stores.
@@ -1396,9 +1398,7 @@ void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
 	if (size != 0) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		m_faulted_pages.Subtract(vaddr, size);
-		if (g_front_copies != 0) [[likely]] {
-			m_section_stores.Add(vaddr, size);
-		}
+		NoteSectionStore(vaddr, size);
 	}
 	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
 	ForgetKnownWrites();
@@ -2162,14 +2162,47 @@ void BufferCache::EnterFrontTick() {
 		m_front_writes.Clear();
 		m_front_reads.Clear();
 		m_bound_bytes.clear();
-		std::lock_guard lock(m_bda_sync_mutex);
-		m_section_stores.Clear();
+		m_section_writes.Clear();
+		if (m_work_number == m_scheduler.WorkCount()) {
+			for (const auto& [vaddr, size]: m_work_writes) {
+				m_section_writes.Add(vaddr, size);
+			}
+		}
 	}
+}
+
+void BufferCache::BeginSection() {
+	m_scheduler.BeginSection();
+	PerfDiag::GetStats().front_sections.fetch_add(1, std::memory_order_relaxed);
+	EnterFrontTick();
 }
 
 bool BufferCache::StoredInSection(uint64_t vaddr, uint64_t size) {
 	std::lock_guard lock(m_bda_sync_mutex);
-	return m_section_stores.Intersects(vaddr, size);
+	return m_stores_section == m_scheduler.SectionCount() && m_section_stores.Intersects(vaddr, size);
+}
+
+void BufferCache::NoteSectionWrite(uint64_t vaddr, uint64_t size) {
+	if (g_front_copies == 0) [[unlikely]] {
+		return;
+	}
+	if (const auto number = m_scheduler.WorkCount(); m_work_number != number) {
+		m_work_number = number;
+		m_work_writes.clear();
+	}
+	m_work_writes.emplace_back(vaddr, size);
+	if (m_scheduler.InLaterSection()) {
+		EnterFrontTick();
+		m_section_writes.Add(vaddr, size);
+	}
+}
+
+bool BufferCache::WrittenInSection(uint64_t vaddr, uint64_t size) {
+	// The compute queue's part of a submission comes after all sections.
+	if (!m_scheduler.InLaterSection() || m_scheduler.RecordsCompute()) {
+		return WrittenInBuffer(vaddr, size);
+	}
+	return m_section_writes.Intersects(vaddr, size) || m_in_place.Intersects(vaddr, size);
 }
 
 bool BufferCache::WrittenInBuffer(uint64_t vaddr, uint64_t size) {
@@ -2236,26 +2269,33 @@ bool BufferCache::UploadFirst(const Buffer& source, std::span<const BufferUpload
 			first = upload.end;
 		}
 	};
-	bool ordered = false;
-	if (m_scheduler.GuestSignalled()) {
-		// The guest may have stored these bytes once it knew what is recorded to be done, so they stay behind
-		// it. The uploads after this one join it.
-		m_scheduler.BeginSection();
-		stats.front_sections.fetch_add(1, std::memory_order_relaxed);
-		EnterFrontTick();
-	} else {
-		EnterFrontTick();
-		const bool later   = m_scheduler.InLaterSection();
-		bool       written = false, stored = false;
-		for_all([&](uint64_t address, uint64_t size) {
-			written = written || WrittenInBuffer(address, size);
-			stored  = stored || (later && StoredInSection(address, size));
-			ordered = ordered || m_front_writes.Intersects(address, size) || m_front_reads.Intersects(address, size);
-		});
-		if (written || stored) {
-			(written ? stats.uploads_over_writes : stats.uploads_after_signal).fetch_add(1, std::memory_order_relaxed);
-			return false;
-		}
+	EnterFrontTick();
+	// Without a signal the guest cannot know that a command is done, and must not change what that reads.
+	// After one it can, so what is recorded must not see the new bytes. It does not if the page has not opened
+	// to stores since the section began:
+	// - Its upload was due before, so any command of the section that reads it here would have made it. A
+	//   command that did have closed the page, and the next store opens it again. That holds whatever the
+	//   guest knows, also for a label that it gets before the card is done, and for memory it uses in turns.
+	// - Commands that read a copy (stream ring, images) do not look here. Shaders that read by address had
+	//   every such page uploaded when their draw window began.
+	// - Unmapped memory, stores past the protection and those of other threads are noted like opened pages.
+	// - The compute queue's part of the submission comes after all of its uploads, wherever they are, and its
+	//   labels are held until it is done. Its parts before this submission were never ordered against them.
+	const bool known   = m_scheduler.GuestSignalled() || m_scheduler.InLaterSection();
+	bool       written = false, stored = false, ordered = false;
+	for_all([&](uint64_t address, uint64_t size) {
+		written = written || WrittenInSection(address, size);
+		stored  = stored || (known && StoredInSection(address, size));
+		ordered = ordered || m_front_writes.Intersects(address, size) || m_front_reads.Intersects(address, size);
+	});
+	if (written) {
+		stats.uploads_over_writes.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (stored) {
+		// Behind all that is recorded. Uploads of what is stored by now can join it.
+		BeginSection();
+		ordered = false;
 	}
 	if (ordered) {
 		m_front_writes.Clear();
@@ -2636,8 +2676,8 @@ bool BufferCache::CopiesWordsFirst(std::span<const std::pair<uint32_t, uint64_t>
 	};
 	if (!all_of([&](uint64_t begin, uint64_t size, auto stretch) {
 		    ordered = ordered || m_front_writes.Intersects(begin, size);
-		    return !WrittenInBuffer(begin, size) || std::ranges::none_of(stretch, [&](const auto& word) {
-			           return WrittenInBuffer(word.second, sizeof(uint32_t));
+		    return !WrittenInSection(begin, size) || std::ranges::none_of(stretch, [&](const auto& word) {
+			           return WrittenInSection(word.second, sizeof(uint32_t));
 		           });
 	    })) {
 		return false;
@@ -2652,6 +2692,20 @@ bool BufferCache::CopiesWordsFirst(std::span<const std::pair<uint32_t, uint64_t>
 	});
 	PerfDiag::GetStats().words_first.fetch_add(1, std::memory_order_relaxed);
 	return true;
+}
+
+// Whether nothing would keep the words from going ahead of a section that begins now.
+bool BufferCache::CanBeginSectionFor(std::span<const std::pair<uint32_t, uint64_t>> words) const {
+	if (g_front_copies == 0 || m_graphics.transfer_queue == nullptr || !m_scheduler.TakesCopiesFirst() ||
+	    m_scheduler.PreparesCompute() || m_scheduler.RecordsCompute()) {
+		return false;
+	}
+	return m_work_number != m_scheduler.WorkCount() ||
+	       std::ranges::none_of(m_work_writes, [&](const auto& write) {
+		       return std::ranges::any_of(words, [&](const auto& word) {
+			       return word.second < write.first + write.second && write.first < word.second + sizeof(uint32_t);
+		       });
+	       });
 }
 
 void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t>> words,
@@ -2681,15 +2735,27 @@ void BufferCache::CopyWordsToStream(std::span<const std::pair<uint32_t, uint64_t
 		                  i});
 	}
 	bool              ordered = false;
-	const bool        first   = CopiesWordsFirst(words, ordered);
+	bool              first   = CopiesWordsFirst(words, ordered);
 	vk::CommandBuffer native  = nullptr;
+	const auto        needs_sync = [&](const CommandBuffer& command) {
+		return !g_skip_word_sync || !command.IsSynced() || std::ranges::any_of(words, [&](const auto& word) {
+			return command.ComputeWrites(word.second, sizeof(uint32_t));
+		});
+	};
 	if (!first) {
 		auto& command = m_scheduler.ForDispatch();
 		command.EndRendering();
-		const bool need_sync = !g_skip_word_sync || !command.IsSynced() ||
-		                       std::ranges::any_of(words, [&](const auto& word) {
-			                       return command.ComputeWrites(word.second, sizeof(uint32_t));
-		                       });
+		// Dispatches that follow each other often read the same words, written once before the first of them.
+		// From the second copy on they go ahead of a section, as any copy between dispatches parts them.
+		const std::pair place {words[0].second, m_scheduler.CurrentTick()};
+		if (std::exchange(m_words_in_place, place) == place && !needs_sync(command) && CanBeginSectionFor(words)) {
+			BeginSection();
+			first = CopiesWordsFirst(words, ordered);
+		}
+	}
+	if (!first) {
+		auto&      command   = m_scheduler.ForDispatch();
+		const bool need_sync = needs_sync(command);
 		if (GpuTimer::TimesGroups()) [[unlikely]] {
 			GpuTimer::Describe(std::format(" words:{}@{:x}{}", words.size(), words[0].second,
 			                               need_sync ? "" : ":nosync"));
@@ -3128,9 +3194,18 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::NoteStorePages(uint64_t vaddr, uint64_t size) {
 	m_bda_sync.Add(vaddr, size);
-	if (g_front_copies != 0) [[likely]] {
-		m_section_stores.Add(vaddr, size);
+	NoteSectionStore(vaddr, size);
+}
+
+void BufferCache::NoteSectionStore(uint64_t vaddr, uint64_t size) {
+	if (g_front_copies == 0) [[unlikely]] {
+		return;
 	}
+	if (const auto section = m_scheduler.SectionCount(); m_stores_section != section) {
+		m_stores_section = section;
+		m_section_stores.Clear();
+	}
+	m_section_stores.Add(vaddr, size);
 }
 
 bool BufferCache::HasQueuedBdaSync() {
@@ -3147,6 +3222,12 @@ bool BufferCache::IsQueuedForBdaSync(uint64_t vaddr, uint64_t size) {
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	const auto start     = std::chrono::steady_clock::now();
+	namespace Frames     = Common::LongFrames;
+	const auto ticks     = Frames::Detail::Ticks();
+	const auto protects  = PageManager::OwnProtects();
+	const auto calling   = Frames::OwnTicks(Frames::Part::Protect);
+	const auto waiting   = Frames::OwnTicks(Frames::Part::PageLock);
+	const auto tracking  = Frames::OwnTicks(Frames::Part::TrackerLock);
 	const bool track_seq = LibKernel::Memory::FastWritesMode() == 2;
 	if (track_seq) [[unlikely]] {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
@@ -3229,10 +3310,16 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}
 	auto& stats = PerfDiag::GetStats();
-	stats.bda_close_ns.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                                       std::chrono::steady_clock::now() - start)
-	                                                       .count()),
-	                             std::memory_order_relaxed);
+	const auto close_ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start).count();
+	const auto per_tick = close_ns / static_cast<double>(std::max<uint64_t>(Frames::Detail::Ticks() - ticks, 1));
+	const auto part_ns  = [&](Frames::Part part, uint64_t before) {
+		return static_cast<uint64_t>(static_cast<double>(Frames::OwnTicks(part) - before) * per_tick);
+	};
+	stats.bda_close_ns.fetch_add(static_cast<uint64_t>(close_ns), std::memory_order_relaxed);
+	stats.bda_protects.fetch_add(PageManager::OwnProtects() - protects, std::memory_order_relaxed);
+	stats.bda_protect_ns.fetch_add(part_ns(Frames::Part::Protect, calling), std::memory_order_relaxed);
+	stats.bda_lock_ns.fetch_add(part_ns(Frames::Part::PageLock, waiting), std::memory_order_relaxed);
+	stats.bda_tracker_lock_ns.fetch_add(part_ns(Frames::Part::TrackerLock, tracking), std::memory_order_relaxed);
 	stats.bda_upload_bytes.fetch_add(total_size, std::memory_order_relaxed);
 	stats.bda_upload_copies.fetch_add(copies.size(), std::memory_order_relaxed);
 	stats.bda_buffers_joined.fetch_add(joined, std::memory_order_relaxed);

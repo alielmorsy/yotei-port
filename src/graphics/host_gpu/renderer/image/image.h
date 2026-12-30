@@ -199,6 +199,20 @@ public:
 		           ? vk::ImageLayout::eShaderReadOnlyOptimal
 		           : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
 	}
+	// gpuBackend.generalLayouts: storage that shaders sample in between keeps the layout it is stored in, once
+	// it came back from the read layout twice. Then no layout change parts the dispatches that use it, only
+	// the barriers they need. Never render targets, whose compression could suffer, nor what a resident heap
+	// samples, which expects the read layout.
+	void NoteStorageUse() noexcept {
+		if (backing.state.layout == ReadLayout() && m_general_turns < GeneralTurns) {
+			m_general_turns++;
+		}
+	}
+	[[nodiscard]] bool StaysGeneral() const noexcept {
+		return m_general_turns == GeneralTurns && !usage.render_target && !usage.video_out &&
+		       heap_refs.load(std::memory_order_relaxed) == 0u;
+	}
+
 	struct HeapChange {
 		GuestRange data;
 		uint64_t   serial = 0;
@@ -227,6 +241,7 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
+	uint32_t         freed_line     = 0; // For messages: which line of textureCache.cpp took it out last.
 	// PS5: the collector's tick at the last use, and at the last move to the end of its list. Beside the
 	// binding, which each use loads anyway, unlike the entry of the list.
 	uint64_t         used_tick      = 0;
@@ -278,6 +293,8 @@ private:
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;
 	bool              m_filled          = false;
+	static constexpr uint8_t GeneralTurns = 2;
+	uint8_t           m_general_turns   = 0;
 	std::optional<Fill> m_fill;
 };
 

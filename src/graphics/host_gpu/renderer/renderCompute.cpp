@@ -660,8 +660,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	using DispatchRepeats::Part;
 	const DispatchRepeats::TimedDispatch timed(noted == nullptr); // Noted ones are from Next on.
 	const ChunkTrace::Work traced('d');
-	Enter(Part::Rest);
+	Enter(Part::Finished);
 	m_context.GetCommandScheduler().PopBeforeWork();
+	Enter(Part::Rest);
 	auto& sh_ctx = buffer.GetShaders();
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
@@ -792,6 +793,10 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	std::optional<ImageFill> image_fill;
 	const uint32_t           groups[] {thread_group_x, thread_group_y, thread_group_z};
 	auto&      scheduler = m_context.GetCommandScheduler();
+	if (DispatchRepeats::g_timer.on) [[unlikely]] {
+		DispatchRepeats::g_timer.shader = program.shader_hash;
+		DispatchRepeats::g_timer.tick   = scheduler.CurrentTick();
+	}
 	const bool async     = RunsOnComputeQueue(m_context, input_info, mode);
 	if (async && ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::NoteAsync();
@@ -862,7 +867,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	CacheDmaBases(m_context, input_info.stage);
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	if (program.info.uses_dma) {
+		Enter(Part::PageTable);
 		(async ? scheduler.ComputeState() : buffer).PrepareComputeBda();
+		Enter(Part::Buffers);
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
 	Enter(Part::Images);
@@ -1181,6 +1188,8 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	FindBuffers(std::span {&descriptor_stage, 1u});
 	const auto& program = input_info.stage.module->info;
 	if (program.info.uses_dma) {
+		const DispatchRepeats::SlowScope syncing("page table for an indirect dispatch",
+		                                         m_context.GetCommandScheduler().CurrentTick());
 		buffer.PrepareComputeBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);

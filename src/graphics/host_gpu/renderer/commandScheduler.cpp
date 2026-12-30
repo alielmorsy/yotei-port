@@ -15,6 +15,8 @@
 #include "graphics/host_gpu/renderer/cardBurn.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -68,8 +70,12 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 	const Common::LongFrames::Scope submitting(Common::LongFrames::Part::Submit);
 	const auto& work = *static_cast<const QueuedSubmit*>(data);
 	auto&       scratch = *static_cast<SubmitScratch*>(work.scratch);
-	// Once the GPU is done, completion labels tell the guest of what it wrote.
-	work.pages->FinishCloses(work.closes);
+	const DispatchRepeats::SlowScope slow("submission", work.tick);
+	{
+		const DispatchRepeats::SlowScope closing("page closes", work.tick);
+		// Once the GPU is done, completion labels tell the guest of what it wrote.
+		work.pages->FinishCloses(work.closes);
+	}
 	if (work.uploads != nullptr) {
 		work.uploads->FinishForSubmit(work.upload_jobs, !work.recorded);
 	}
@@ -434,14 +440,17 @@ bool CommandScheduler::HoldsWork() {
 	return waits(m_pending_operations) || waits(m_priority_operations);
 }
 
-void CommandScheduler::CountWork() {
+void CommandScheduler::CountWork(uint32_t following) {
 	constexpr uint32_t WorkPerCheck = 16;
 	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
 	// costs only time, for which more has to be recorded first.
 	constexpr uint32_t WorkInPass = 32;
+	// A draw outside of a pass begins one. With so many behind it even a little work before it goes ahead.
+	constexpr uint32_t DrawsOfLongPass = 32;
+	constexpr uint32_t WorkBeforePass  = 4;
 	const bool in_passes = g_submit_in_pass == 1 || (g_submit_in_pass == 3 && m_trial_cuts);
-	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
-	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
+	// Submits once the card works on the last submission, not only after it. KYTY_SUBMIT_AHEAD=0: only after.
+	static const bool ahead = !ReadSchedulerEnvFlagOff("KYTY_SUBMIT_AHEAD");
 	m_work_count++;
 	if (PassProbe::s_active && PassProbe::TakesCut()) [[unlikely]] {
 		Flush();
@@ -458,16 +467,22 @@ void CommandScheduler::CountWork() {
 		m_work_check = WorkPerCheck;
 	}
 	const bool in_pass = m_command.OpenPass() != 0;
-	if (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass))) {
-		const auto before = ahead && m_work_tick > 2 && m_work >= WorkInPass ? 2u : 1u;
+	const bool before_pass = !in_pass && following >= DrawsOfLongPass && m_work >= WorkBeforePass;
+	if (before_pass || (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass)))) {
+		const auto before = m_work_tick > 2 && (before_pass || (ahead && m_work >= WorkInPass)) ? 2u : 1u;
 		// While dispatches are recorded for the compute queue, that one counts too.
 		if (m_async_open ? IsFree(m_work_tick - before) : IsGraphicsDone(m_work_tick - before)) {
 			auto& stats = PerfDiag::GetStats();
 			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
 			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
+			if (before_pass) {
+				stats.submits_before_pass.fetch_add(1, std::memory_order_relaxed);
+			} else if (before == 2u && !IsGraphicsDone(m_work_tick - 1u)) {
+				stats.submits_ahead.fetch_add(1, std::memory_order_relaxed);
+			}
 			const auto draw_tick = DrawTick();
 			const auto bda_tick  = BdaTick();
-			const bool bda_known = m_command.m_bda_tick == draw_tick;
+			const bool bda_known = m_command.m_bda_tick == bda_tick;
 			const bool followed  = m_command.m_bda_followed;
 			Flush();
 			m_work_tick = CurrentTick();
@@ -477,12 +492,10 @@ void CommandScheduler::CountWork() {
 				m_cut_from = draw_tick;
 				m_cut_tick = m_work_tick;
 			}
-			// For PrepareComputeBda. The check mode looks again and counts what was left waiting.
-			if (bda_known) {
-				m_command.m_bda_tick = DrawTick();
-				if (g_keep_bda_window != 2) [[likely]] {
-					m_command.m_bda_followed = followed;
-				}
+			// For PrepareComputeBda, which goes by BdaTick. The check mode looks again and counts what was left
+			// waiting.
+			if (bda_known && g_keep_bda_window != 2) [[likely]] {
+				m_command.m_bda_followed = followed;
 			}
 			m_work      = 0;
 		}
@@ -820,6 +833,9 @@ CommandBuffer& CommandScheduler::Buffer() {
 }
 
 void CommandScheduler::BeginList(uint32_t guest_queue) {
+	if ((guest_queue != 0) != (m_guest_queue != 0)) {
+		m_gpu_timer.BeginGuestList(guest_queue != 0);
+	}
 	m_guest_queue = guest_queue;
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::Queue(guest_queue);
@@ -1041,6 +1057,7 @@ void CommandScheduler::OpenBuffer(bool times) {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const CommandTimes::Scope timed(CommandTimes::Part::Submit);
 	const bool async = RecordsCompute();
 	if (m_async_open) [[unlikely]] {
 		// One without a dispatch is dropped.
@@ -1081,6 +1098,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	}
 	PlaceFirst();
 	m_section_at = 0;
+	m_sections.fetch_add(1); // Before anything of the next submission is recorded.
 	EXIT_IF(m_pending_buffers.empty() && submit.num_wait_semaphores == 0 &&
 	        submit.num_signal_semaphores == 0);
 	EXIT_IF(m_graphics.queue == nullptr);
@@ -1193,8 +1211,9 @@ void CommandScheduler::BeginSection() {
 	m_pending_buffers.push_back(std::exchange(m_command.m_buffer, nullptr));
 	PlaceFirst();
 	m_section_at = m_pending_buffers.size();
-	m_sections++;
-	m_signal_tick = 0;
+	m_sections.fetch_add(1);
+	m_signal_tick        = 0;
+	m_address_write_tick = 0; // What such a shader stored is before the section.
 	OpenBuffer(false);
 	// Only the copies come between, and the barrier after them is for everything.
 	m_command.m_synced = true;
