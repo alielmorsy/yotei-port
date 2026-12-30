@@ -5,7 +5,9 @@ build/
 _Build/vscode-clang/
 _Build/
 cmake-build-debug/
-_PipelineCache/
+!_PipelineCache/
+_PipelineCache/*
+!_PipelineCache/PPSA26344.v1.shaderlist
 CMakeUserPresets.json
 _Profile/
 *.profraw
