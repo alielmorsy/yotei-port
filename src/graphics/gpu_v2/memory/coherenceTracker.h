@@ -1,10 +1,10 @@
 #pragma once
 
+#include "graphics/gpu_v2/memory/intervalIndex.h"
 #include "graphics/gpu_v2/public/types.h"
 
 #include <array>
 #include <cstdint>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -86,8 +86,8 @@ private:
 		std::set<std::pair<uint64_t, uint64_t>> submitted; // Tick and writer_seq.
 		std::set<std::pair<uint64_t, uint64_t>> finished;  // Completed or CpuVisible.
 	};
-	using PieceMap =
-	    std::map<std::pair<uint64_t, uint64_t>, uint64_t>; // Address and writer_seq to size.
+	struct Nothing {};
+	using Pieces = IntervalIndex<Nothing>; // By writer_seq.
 
 	static constexpr size_t QUEUES = 3;
 
@@ -95,15 +95,13 @@ private:
 	void ForEachPiece(GuestRange range, Fn&& fn) const;
 	template <typename Pred>
 	void                    Trim(GuestRange range, Pred&& pred);
-	void                    AddPiece(uint64_t address, uint64_t size, uint64_t writer_seq);
 	void                    Erase(uint64_t writer_seq);
 	std::vector<GuestRange> PiecesOf(uint64_t writer_seq, GuestRange range) const;
 
 	mutable std::mutex                  m_mutex;
 	std::unordered_map<uint64_t, Write> m_writes;
-	PieceMap                            m_pieces;
-	uint64_t                            m_largest_piece = 0;
-	uint64_t                            m_next_seq      = 1;
+	Pieces                              m_pieces;
+	uint64_t                            m_next_seq = 1;
 	std::array<Queue, QUEUES>           m_queues;
 };
 

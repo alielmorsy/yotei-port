@@ -16,8 +16,10 @@
 #include <cstdint>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -54,7 +56,8 @@ void SetConstants(Desc& desc, const Constants& constants) {
 }
 
 // Stage A: checks commands, notes in guest order what each of them writes, and hands them to VkExecutor on
-// the other side of a CommandPipe. Any thread may call any method: one mutex puts them in order.
+// the other side of a CommandPipe. Any thread may call any method: one mutex puts them in order. A thread
+// that waits for bytes of the GPU gives it back meanwhile, so that the others and the labels go on.
 //
 // Bytes the GPU wrote are "owned" by it until they are in guest memory, and their pages are closed. A page
 // with a copy on the GPU and nothing owned only faults on stores.
@@ -88,9 +91,18 @@ public:
 	// Also puts the bytes in guest memory, and opens the pages if the GPU owns nothing else there.
 	bool RequestReadback(uint64_t guest_addr, void* dst, uint32_t size, ReadbackResult* out_result) override;
 
-	// Call it before the store. Brings back what the GPU owns beside it, then opens the pages. The buffers and
-	// linear images there get the bytes before the next command that uses them.
+	// Call it before the store. Brings back what the GPU owns in the pages, also in `range`, as the instruction may
+	// need the old bytes. Then opens the pages. The buffers and linear images there get the bytes before the next
+	// command that uses them.
 	void NotifyCpuWriteFault(GuestRange range) override;
+	// The guest stores these bytes on closed pages, which stay closed for stores. Puts them in guest memory, in the order of
+	// the commands. Never waits for the GPU, and leaves what it owns beside them alone. False, with nothing changed,
+	// if a part is not mapped, or if they cut a texel of a linear image whose rest only the GPU has.
+	bool StoreInPlace(uint64_t guest_addr, const void* data, uint64_t size);
+	// For a page that the guest stores to again and again, after such a store: opens it. `written` lies in one page.
+	// False, and the page stays closed, if the GPU owns a byte of the page or a linear image lies there. The
+	// image has to see every store, and the card may have drawn what guest memory does not have yet.
+	bool OpenHotPage(GuestRange written);
 	// Call it before the memory goes away.
 	void NotifyUnmap(GuestRange range) override;
 
@@ -113,6 +125,8 @@ public:
 	bool static_heap_for_tests = false;
 
 private:
+	friend struct GpuV2BackendTestAccess; // In the tests.
+
 	enum class OwnerKind : uint8_t { Buffer, LazyImage, CopiedImage };
 	struct Owner {
 		uint64_t  seq    = 0;
@@ -144,6 +158,8 @@ private:
 		CommandPipe         pipe;
 	};
 
+	using Lock = std::unique_lock<std::mutex>;
+
 	void Consume(const PacketHeader& header, const void* payload);
 
 	struct Label {
@@ -160,25 +176,41 @@ private:
 
 	// The caller holds m_mutex.
 	void     StoreLabel(const Label& label);
+	void     StorePastProtection(GuestRange range, uint64_t mapping_gen, const void* data);
 	void     StoreDoneLabels();
 	void     CopyDeferred();
 	bool     PushCustom(CustomPacket kind, const void* payload, uint32_t size);
 	template <typename Desc>
 	bool     ValidDraw(const Desc& desc) const;
 	template <typename Packet, typename Desc>
-	bool     CommitDispatch(const Desc& desc, Packet& packet);
+	bool     CommitDispatch(Lock& lock, const Desc& desc, Packet& packet,
+	                        std::span<const BufferBinding> arguments = {});
 	bool     Usable(GuestRange range) const;
-	bool     PrepareBuffers(const BufferBinding* buffers, uint32_t count);
+
+	// The caller holds m_mutex with this lock. They give it back while they wait for the GPU, so after them
+	// everything else may have changed.
+	template <typename Fn>
+	void WaitUnlocked(Lock& lock, Fn&& wait);
+	void WaitForBringing(Lock& lock);
+	bool PrepareBuffers(Lock& lock, std::initializer_list<std::span<const BufferBinding>> lists);
+	bool WaitForWriter(Lock& lock, uint64_t seq, GuestRange range, uint64_t mapping_gen);
+	bool ReadScalar(Lock& lock, GuestRange range, uint64_t seq, uint64_t mapping_gen);
+	bool ReadBuffer(Lock& lock, GuestRange range, uint64_t seq, uint64_t mapping_gen);
+	bool BringImages(Lock& lock, GuestRange range, uint64_t mapping_gen);
+	bool BringPieces(Lock& lock, GuestRange range, uint64_t mapping_gen, ReadbackResult& result);
+	// Puts everything the GPU owns in the range into guest memory. If true, it owns nothing there until the caller
+	// gives m_mutex back. If false, m_parts may be gone.
+	bool BringBack(Lock& lock, GuestRange range, uint64_t mapping_gen, ReadbackResult& result);
+
+	// The caller holds m_mutex.
 	uint64_t CommitWrite(GuestRange range, uint64_t mapping_gen, Owner owner);
 	void     SubmitAll(uint32_t reason);
+	bool     CutsOwnedTexel(GuestRange range, uint64_t mapping_gen) const;
 	std::vector<OwnedPiece> OwnedPieces(GuestRange range) const;
 	void                    Release(GuestRange range, uint64_t seq);
-	bool                    WaitForWriter(uint64_t seq, GuestRange range, uint64_t mapping_gen);
-	bool                    ReadScalar(GuestRange range, uint64_t seq, uint64_t mapping_gen);
-	bool                    BringImages(GuestRange range, uint64_t mapping_gen);
+	void                    Expose(GuestRange range);
+	void                    WriteOwned(GuestRange range, uint64_t seq, const uint8_t* bytes);
 	void                    PublishCopies();
-	// Puts everything the GPU owns in the range into guest memory.
-	bool BringBack(GuestRange range, uint64_t mapping_gen, ReadbackResult& result);
 
 	mutable std::mutex     m_mutex;
 	std::unique_ptr<Parts> m_parts;
@@ -190,6 +222,12 @@ private:
 	GuestRange             m_images_at;       // Holds every image in m_owned, and more.
 	bool                   m_deferred = false; // The readback manager has images for CopyDeferred().
 	std::vector<uint64_t>  m_heap_images;      // Image ids by slot.
+
+	// One thread at a time brings bytes back, as the executor has one place for them. m_parts stays meanwhile, and
+	// so does the guest's memory.
+	bool                    m_bringing  = false;
+	bool                    m_keep_lock = false; // While waiting too, as others write there faster than it reads.
+	std::condition_variable m_bringing_done;
 
 	// The labels that wait for the compute queue, in order. m_mutex comes before this one.
 	std::mutex              m_label_mutex;

@@ -17,27 +17,12 @@ bool IsUnresolved(WriteState state) {
 
 } // namespace
 
-// shortcut: one huge write makes every lookup start further back, use an interval tree if that
-// shows up.
+// Calls fn(piece, writer_seq) for all in the range until it returns false. They come in no order.
 template <typename Fn>
 void CoherenceTracker::ForEachPiece(GuestRange range, Fn&& fn) const {
-	if (range.size == 0) {
-		return;
-	}
-	const uint64_t end   = End(range);
-	const uint64_t first = range.address > m_largest_piece ? range.address - m_largest_piece : 0;
-	for (auto it = m_pieces.lower_bound({first, 0}); it != m_pieces.end() && it->first.first < end;
-	     ++it) {
-		const auto& [address, seq] = it->first;
-		if (address + it->second > range.address && !fn(GuestRange {address, it->second}, seq)) {
-			return;
-		}
-	}
-}
-
-void CoherenceTracker::AddPiece(uint64_t address, uint64_t size, uint64_t writer_seq) {
-	m_pieces.emplace(std::pair {address, writer_seq}, size);
-	m_largest_piece = std::max(m_largest_piece, size);
+	m_pieces.Visit(range, [&](const GuestRange& piece, uint64_t seq, const Nothing&) {
+		return fn(piece, seq) ? Pieces::Next::Continue : Pieces::Next::Stop;
+	});
 }
 
 std::vector<GuestRange> CoherenceTracker::PiecesOf(uint64_t writer_seq, GuestRange range) const {
@@ -60,11 +45,8 @@ void CoherenceTracker::Erase(uint64_t writer_seq) {
 	m_writes.erase(it);
 	if (write.pieces != 0) {
 		for (const auto& piece: PiecesOf(writer_seq, write.range)) {
-			m_pieces.erase({piece.address, writer_seq});
+			m_pieces.Erase(piece, writer_seq);
 		}
-	}
-	if (m_pieces.empty()) {
-		m_largest_piece = 0;
 	}
 	auto& queue = m_queues[static_cast<size_t>(write.queue)];
 	queue.submitted.erase({write.tick, writer_seq});
@@ -84,14 +66,14 @@ void CoherenceTracker::Trim(GuestRange range, Pred&& pred) {
 	const uint64_t end = End(range);
 	for (const auto& [piece, seq]: hit) {
 		auto& write = m_writes.find(seq)->second;
-		m_pieces.erase({piece.address, seq});
+		m_pieces.Erase(piece, seq);
 		write.pieces--;
 		if (piece.address < range.address) {
-			AddPiece(piece.address, range.address - piece.address, seq);
+			m_pieces.Set({piece.address, range.address - piece.address}, seq);
 			write.pieces++;
 		}
 		if (End(piece) > end) {
-			AddPiece(end, End(piece) - end, seq);
+			m_pieces.Set({end, End(piece) - end}, seq);
 			write.pieces++;
 		}
 		if (write.pieces == 0) {
@@ -112,7 +94,7 @@ uint64_t CoherenceTracker::RegisterPreparedWrite(GuestRange range, uint64_t mapp
 	write.mapping_gen = mapping_gen;
 	write.backing_gen = backing_gen;
 	m_writes.emplace(seq, write);
-	AddPiece(range.address, range.size, seq);
+	m_pieces.Set(range, seq);
 	return seq;
 }
 
@@ -134,13 +116,11 @@ bool CoherenceTracker::CommitWrite(uint64_t writer_seq) {
 	}
 	it->second.state = WriteState::Committed;
 	// Keeps the retired writes that only the device has from piling up.
+	// Only an unmap can have cut a prepared write, and it cut those before it too, so the whole range is right.
 	const uint64_t mapping_gen = it->second.mapping_gen;
-	for (const auto& piece: PiecesOf(writer_seq, it->second.range)) {
-		Trim(piece, [&](uint64_t seq, const Write& write) {
-			return seq < writer_seq && write.mapping_gen == mapping_gen &&
-			       write.state == WriteState::Retired;
-		});
-	}
+	Trim(it->second.range, [&](uint64_t seq, const Write& write) {
+		return seq < writer_seq && write.mapping_gen == mapping_gen && write.state == WriteState::Retired;
+	});
 	return true;
 }
 
@@ -252,7 +232,7 @@ std::vector<GuestRange> CoherenceTracker::OwnedRanges(uint64_t writer_seq) const
 	if (it == m_writes.end()) {
 		return own;
 	}
-	std::vector<GuestRange> newer; // By address, as the pieces are.
+	std::vector<GuestRange> newer;
 	ForEachPiece(it->second.range, [&](const GuestRange& piece, uint64_t seq) {
 		if (seq == writer_seq) {
 			own.push_back(piece);
@@ -265,6 +245,8 @@ std::vector<GuestRange> CoherenceTracker::OwnedRanges(uint64_t writer_seq) const
 		}
 		return true;
 	});
+	std::ranges::sort(own, {}, &GuestRange::address);
+	std::ranges::sort(newer, {}, &GuestRange::address);
 	std::vector<GuestRange> result;
 	for (const auto& piece: own) {
 		uint64_t begin = piece.address;

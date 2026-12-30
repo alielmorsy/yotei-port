@@ -103,10 +103,13 @@ uint32_t CommandPipe::MaxPayloadBytes() const noexcept {
 	return static_cast<uint32_t>(m_capacity / 4u - sizeof(PacketHeader));
 }
 
+bool CommandPipe::Accepts(uint32_t payload_bytes) const noexcept {
+	return payload_bytes <= MaxPayloadBytes() && !OnConsumerThread() && m_thread.joinable();
+}
+
 bool CommandPipe::Push(PacketKind kind, const void* payload, uint32_t payload_bytes,
                        uint16_t flags) {
-	if (payload_bytes > MaxPayloadBytes() || (payload == nullptr && payload_bytes != 0) ||
-	    OnConsumerThread() || !m_thread.joinable()) [[unlikely]] {
+	if (!Accepts(payload_bytes) || (payload == nullptr && payload_bytes != 0)) [[unlikely]] {
 		return false;
 	}
 	const auto     size   = static_cast<uint32_t>(sizeof(PacketHeader)) + payload_bytes;

@@ -1,12 +1,17 @@
 // Tests of gpu_v2/memory. tests/GpuV2Tests.cpp includes this after gtest.
 
 #include "graphics/gpu_v2/memory/coherenceTracker.h"
+#include "graphics/gpu_v2/memory/intervalIndex.h"
 #include "graphics/gpu_v2/memory/readbackManager.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <map>
+#include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace Kyty::GpuV2::MemoryTests {
@@ -17,6 +22,70 @@ inline uint64_t Commit(CoherenceTracker& tracker, GuestRange range, uint64_t gen
 	const auto seq = tracker.RegisterPreparedWrite(range, gen, 1);
 	EXPECT_TRUE(tracker.CommitWrite(seq));
 	return seq;
+}
+
+using Index = IntervalIndex<int>;
+
+TEST(GpuV2IntervalIndex, AgreesWithALinearSearch) {
+	std::mt19937                                        random(7);
+	Index                                               index;
+	std::map<std::pair<uint64_t, uint64_t>, GuestRange> model; // By address and id.
+	const auto                                          any = [&] {
+        return GuestRange {random() % 5000, 1 + (random() % 4 == 0 ? random() % 4000 : random() % 40)};
+	};
+	for (uint64_t step = 0; step < 20000; ++step) {
+		if (random() % 2 == 0) {
+			const auto range = any();
+			index.Set(range, step);
+			model[{range.address, step}] = range;
+		}
+		const auto                                 range  = any();
+		const uint32_t                             modulo = 1 + random() % 4; // Which of those there go.
+		std::vector<std::pair<uint64_t, uint64_t>> got;
+		std::vector<std::pair<uint64_t, uint64_t>> want;
+		index.Visit(range, [&](const GuestRange& at, uint64_t id, int) {
+			got.emplace_back(at.address, id);
+			return id % modulo == 0 ? Index::Next::Erase : Index::Next::Continue;
+		});
+		std::erase_if(model, [&](const auto& entry) {
+			if (!entry.second.Overlaps(range)) {
+				return false;
+			}
+			want.push_back(entry.first);
+			return entry.first.second % modulo == 0;
+		});
+		std::ranges::sort(got);
+		ASSERT_EQ(got, want);
+		if (!model.empty() && step % 3 == 0) {
+			index.Erase(model.begin()->second, model.begin()->first.second);
+			model.erase(model.begin());
+		}
+		ASSERT_EQ(index.Size(), model.size());
+	}
+}
+
+// One render target must not make every search walk over the small outputs before it.
+TEST(GpuV2IntervalIndex, AHugeEntryDoesNotSlowTheSmallOnes) {
+	Index index;
+	index.Set({BASE, 16u << 20}, 1);
+	index.Set({BASE + (16u << 20), 16u << 10}, 2);
+	for (uint64_t i = 0; i < 100'000; ++i) {
+		index.Set({BASE + (32u << 20) + i * 16, 16}, 3 + i);
+	}
+	const auto count = [&](GuestRange range) {
+		size_t hits = 0;
+		size_t looked = index.Visit(range, [&](const GuestRange&, uint64_t, int) {
+			hits++;
+			return Index::Next::Continue;
+		});
+		return std::pair {hits, looked};
+	};
+	const auto [hits, looked] = count({BASE + (32u << 20) + 99'000 * 16, 16});
+	EXPECT_EQ(hits, 1u);
+	EXPECT_LE(looked, 4u);
+	EXPECT_EQ(count({BASE + 5, 1}).first, 1u);
+	EXPECT_EQ(count({BASE + (16u << 20) - 1, 2}).first, 2u);
+	EXPECT_EQ(count({UINT64_MAX - 10, 10}).first, 0u);
 }
 
 TEST(GpuV2Coherence, WalksThroughEveryState) {
@@ -214,6 +283,55 @@ TEST(GpuV2Lazy, SecondReaderWaitsForTheFirst) {
 	first.join();
 }
 
+// The second reader waits for a download whose memory is unmapped, or that fails.
+inline bool SecondReader(bool unmap, bool second_works) {
+	ReadbackManager manager;
+	manager.Configure({});
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE, 0x400, 1)));
+	std::atomic<bool> started {false};
+	std::atomic<bool> go_on {false};
+	std::thread       first([&] {
+		bool promoted = false;
+		EXPECT_FALSE(manager.HandleCpuReadFault(
+		    {BASE, 4}, 1,
+		    [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+			    started = true;
+			    while (!go_on) {
+				    std::this_thread::yield();
+			    }
+			    return unmap && Fill(entry, dst, size);
+		    },
+		    promoted, [](const LazyImageEntry&, const void*, uint64_t) {}));
+	});
+	while (!started) {
+		std::this_thread::yield();
+	}
+	bool        served = true;
+	std::thread second([&] {
+		bool promoted = false;
+		served        = manager.HandleCpuReadFault(
+            {BASE + 0x800, 4}, 1,
+            [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+                return second_works && Fill(entry, dst, size);
+            },
+            promoted, [](const LazyImageEntry&, const void*, uint64_t) {});
+	});
+	std::this_thread::sleep_for(std::chrono::milliseconds(50)); // It waits now.
+	if (unmap) {
+		manager.HandleUnmap({BASE, 0x1000});
+	}
+	go_on = true;
+	first.join();
+	second.join();
+	return served;
+}
+
+TEST(GpuV2Lazy, SecondReaderLearnsHowTheDownloadEnded) {
+	EXPECT_FALSE(SecondReader(true, true));
+	EXPECT_FALSE(SecondReader(false, false));
+	EXPECT_TRUE(SecondReader(false, true)); // By its own try.
+}
+
 TEST(GpuV2Lazy, AsyncLabelNeverWaits) {
 	ReadbackManager manager;
 	manager.Configure({});
@@ -284,6 +402,72 @@ TEST(GpuV2CpuStore, DropsOnlyWhatItReplacesWhole) {
 	    },
 	    promoted, [&](const LazyImageEntry&, const void*, uint64_t) { published = true; });
 	EXPECT_FALSE(published);
+}
+
+TEST(GpuV2CpuStore, AskingForImagesChangesNothing) {
+	alignas(256) uint8_t memory[256] {};
+	ReadbackManager      manager;
+	manager.Configure({});
+	ASSERT_TRUE(manager.ConfigureScalarRing(memory, sizeof(memory), 64, 4));
+	uint64_t offset = 0;
+	uint32_t value  = 0;
+	EXPECT_FALSE(manager.HasTrackedLinearImage({BASE, 0x1000}, 1));
+	ASSERT_TRUE(manager.AllocateSlot(BASE + 0x10, 4, 1, 1, QueueKind::Graphics, 1, offset));
+	EXPECT_TRUE(manager.ArmLazyImage(Image(BASE + 0x800, 0x400, 2))); // Smaller than the page.
+	EXPECT_TRUE(manager.HasTrackedLinearImage({BASE, 0x1000}, 1));
+	EXPECT_FALSE(manager.HasTrackedLinearImage({BASE, 0x800}, 1));
+	EXPECT_FALSE(manager.HasTrackedLinearImage({BASE, 0x1000}, 2));
+	EXPECT_TRUE(manager.HasTrackedLinearImage({BASE, 0x1000}, 1)); // Also not the question about a later mapping.
+	EXPECT_TRUE(manager.HasLazyCovering({BASE + 0x800, 4}));
+	EXPECT_TRUE(manager.TryReadExact(BASE + 0x10, 4, 1, 1, 1, 0, &value, {}));
+	// What it was before: this one forgets both.
+	EXPECT_EQ(manager.NotifyCpuStoreRange({BASE, 0x1000}, 1), std::vector<uint64_t> {2});
+	EXPECT_FALSE(manager.HasLazyCovering({BASE + 0x800, 4}));
+	EXPECT_FALSE(manager.TryReadExact(BASE + 0x10, 4, 1, 1, 1, 0, &value, {}));
+}
+
+TEST(GpuV2ScalarRing, ALargeRingAgreesWithALinearSearch) {
+	constexpr uint32_t   SLOTS = 4096;
+	std::vector<uint8_t> memory(SLOTS * 64);
+	ReadbackManager      manager;
+	GpuV2Config          config;
+	config.scalar_ring_slots = SLOTS;
+	manager.Configure(config);
+	ASSERT_TRUE(manager.ConfigureScalarRing(memory.data(), memory.size(), 64, SLOTS));
+	struct Word {
+		GuestRange range;
+		uint64_t   seq    = 0;
+		bool       usable = false;
+	};
+	std::mt19937      random(3);
+	std::vector<Word> model(SLOTS);
+	for (uint64_t seq = 1; seq < 5 * SLOTS; ++seq) {
+		auto&      word = model[(seq - 1) % SLOTS];
+		uint64_t   offset = 0;
+		const auto width  = random() % 2 == 0 ? 4u : 8u;
+		word              = {{BASE + random() % 2000 * 4, width}, seq, true};
+		if (seq > SLOTS) {
+			manager.RetireCompleted(seq - SLOTS, 0);
+		}
+		ASSERT_TRUE(manager.AllocateSlot(word.range.address, width, 1, seq, QueueKind::Graphics, seq, offset));
+		std::memcpy(memory.data() + offset, &seq, width);
+		if (random() % 4 == 0) {
+			const GuestRange store {BASE + random() % 8000, random() % 50 == 0 ? 40'000 : 1 + random() % 30};
+			manager.InvalidateRange(store);
+			for (auto& other: model) {
+				other.usable &= !other.range.Overlaps(store);
+			}
+		}
+		const auto& asked = model[random() % SLOTS];
+		if (asked.seq != 0) {
+			uint64_t   value = 0;
+			const bool live  = asked.usable && (seq <= SLOTS || asked.seq > seq - SLOTS);
+			ASSERT_EQ(manager.TryReadExact(asked.range.address, static_cast<uint32_t>(asked.range.size), 1, asked.seq,
+			                               seq, 0, &value, {}),
+			          live);
+			ASSERT_EQ(value, live ? asked.seq : 0);
+		}
+	}
 }
 
 TEST(GpuV2ScalarRing, ReturnsExactlyTheWriteThatWasAskedFor) {

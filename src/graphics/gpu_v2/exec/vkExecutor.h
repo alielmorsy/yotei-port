@@ -89,7 +89,8 @@ struct CopiedImage {
 class VkExecutor final {
 public:
 	static constexpr uint32_t IMAGE_DIM        = 64; // Every image is a square of RGBA8 texels.
-	static constexpr uint64_t IMAGE_BYTES      = uint64_t {IMAGE_DIM} * IMAGE_DIM * 4;
+	static constexpr uint64_t TEXEL_BYTES      = 4;
+	static constexpr uint64_t IMAGE_BYTES      = uint64_t {IMAGE_DIM} * IMAGE_DIM * TEXEL_BYTES;
 	static constexpr uint32_t TARGET_WIDTH     = 1024; // Of the target of draws without a writable image.
 	static constexpr uint32_t TARGET_HEIGHT    = 768;
 	static constexpr uint32_t FRAME_SLOTS      = 3;
@@ -127,13 +128,20 @@ public:
 	// Submits what is recorded.
 	void Flush();
 
-	// After Drain() only. They submit, wait for the writers of these bytes, and copy.
-	bool ReadBuffer(GuestRange range, void* dst);
-	bool ReadImage(uint64_t image_id, void* dst, uint64_t size);
-	// Waits for the copy of an image that WriteImage started.
-	void WaitCopiedImage(uint64_t writer_seq);
-	// The memory is about to be unmapped, or was.
-	void DropRange(GuestRange range, uint64_t next_op);
+	// After Drain() only, and one at a time. They submit what is recorded, and then a copy that comes after the
+	// writers of these bytes. Neither waits for the GPU: that is up to FinishRead(), if they return true.
+	bool StartReadBuffer(GuestRange range); // At most READBACK_BYTES.
+	bool StartReadImage(uint64_t image_id, uint64_t size);
+	// From any thread, also while the consumer records: waits for the copy, and takes its bytes.
+	bool FinishRead(void* dst, uint64_t size);
+	// After Drain() only. Submits the copy of an image that WriteImage recorded, and returns its tick of the
+	// graphics queue. 0 if there is none left to wait for.
+	uint64_t SubmitCopiedImage(uint64_t writer_seq);
+	// After Drain() only: hands the copies that are done to TakeCopiedImages().
+	void CollectCopies();
+	// After Drain() only, and not between StartRead..() and FinishRead(). The memory is about to be unmapped,
+	// or was. Empties the heap slots of the images there, and returns them.
+	std::vector<uint32_t> DropRange(GuestRange range, uint64_t next_op);
 
 	// From any thread: guest memory is newer than the GPU's copy for every command from `next_op` on.
 	void MarkCpuDirty(GuestRange range, uint64_t next_op) { m_dirty.Mark(range, next_op); }
@@ -306,7 +314,6 @@ private:
 	bool           MakeImage(Stream& stream, uint32_t width, uint32_t height, uint32_t color, Image& out);
 	void           Destroy(Garbage& garbage);
 	void           CollectGarbage(bool all);
-	void           CollectCopies();
 
 	// Everything of a draw but the draw itself.
 	template <typename Desc>
@@ -329,9 +336,8 @@ private:
 	VkDescriptorSet TakeSet(BindPoint point);
 	bool PushSet(Stream& stream, BindPoint point, std::span<const VkDescriptorBufferInfo> buffers,
 	             std::span<const VkDescriptorImageInfo> images);
-	// Submits and waits, on a pool of its own.
-	bool RunSync(QueueKind queue, uint64_t wait_gfx, uint64_t wait_compute,
-	             const std::function<void(VkCommandBuffer)>& record);
+	// Records into the one command buffer of a pool.
+	bool RecordAlone(size_t pool, const std::function<void(VkCommandBuffer)>& record);
 	bool Fail(const char* what);
 
 	VkDeviceContext&     m_vk;
@@ -363,9 +369,14 @@ private:
 	size_t                     m_slot = 0;
 	std::array<uint64_t, 2>    m_forgotten {}; // Up to these ticks the access maps are empty.
 
-	std::array<VkCommandPool, 3>   m_sync_pools {}; // By QueueKind.
-	std::array<VkCommandBuffer, 3> m_sync_cmds {};
-	VkFence                        m_sync_fence = VK_NULL_HANDLE;
+	// Each has one command buffer, as a read can be in flight while the consumer joins buffers.
+	static constexpr std::array    ALONE_QUEUES {QueueKind::Graphics, QueueKind::Graphics, QueueKind::Transfer};
+	static constexpr size_t        JOIN_POOL = 0, READ_IMAGE_POOL = 1, READ_BUFFER_POOL = 2;
+	std::array<VkCommandPool, 3>   m_alone_pools {};
+	std::array<VkCommandBuffer, 3> m_alone_cmds {};
+	VkFence                        m_read_fence = VK_NULL_HANDLE; // Of the transfer queue.
+	uint64_t                       m_read_tick  = 0; // Of the graphics queue. 0: the read is on the transfer queue.
+	std::atomic<bool>              m_reading {false}; // No buffer may be destroyed meanwhile.
 
 	VkBuffer       m_null_buffer = VK_NULL_HANDLE;
 	SlabAllocation m_null_alloc;

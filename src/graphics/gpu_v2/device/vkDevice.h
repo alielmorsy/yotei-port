@@ -223,7 +223,7 @@ private:
 	uint32_t              m_max_image_heap_slots = 0;
 	bool                  m_validation           = false;
 	std::atomic<uint32_t> m_validation_errors    = 0;
-	std::atomic<bool>     m_device_lost          = false;
+	mutable std::atomic<bool> m_device_lost      = false; // Also a wait can find out.
 	bool                  m_draw_first_instance  = false;
 	bool                  m_dynamic_indexing     = false;
 };

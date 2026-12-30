@@ -563,7 +563,11 @@ bool VkDeviceContext::WaitTimeline(QueueKind queue, uint64_t tick, uint64_t time
 	                                .semaphoreCount = 1,
 	                                .pSemaphores    = &m_timelines[Index(queue)].semaphore,
 	                                .pValues        = &tick};
-	return m_fn.vkWaitSemaphores(m_device, &info, timeout_ns) == VK_SUCCESS;
+	const VkResult result = m_fn.vkWaitSemaphores(m_device, &info, timeout_ns);
+	if (result == VK_ERROR_DEVICE_LOST) [[unlikely]] {
+		m_device_lost = true;
+	}
+	return result == VK_SUCCESS;
 }
 
 uint64_t VkDeviceContext::CompletedTimeline(QueueKind queue) const {

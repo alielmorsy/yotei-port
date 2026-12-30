@@ -4,6 +4,8 @@
 #include "graphics/gpu_v2/exec/gpuV2Backend.h"
 #include "graphics/gpu_v2/public/guestMemory.h"
 #include "graphics/gpu_v2/trace/traceReplay.h"
+#include "graphics/gpu_v2/vmem/logFaultProfile.h"
+#include "graphics/gpu_v2/vmem/osGuestMemory.h"
 
 #include <algorithm>
 #include <array>
@@ -39,6 +41,7 @@ struct Options {
 	std::optional<bool>               ring;
 	bool                              pool = false; // Descriptor pools instead of push descriptors.
 	std::string                       trace;
+	std::string                       vmem_log;
 	uint32_t                          trace_skip = 1;
 	uint32_t                          block_mb   = 16;
 	bool                              validation = false;
@@ -1174,10 +1177,188 @@ void Trace(const Options& options) {
 }
 
 // ---------------------------------------------------------------------------------------------------------
+// vmem: the page faults of a frame of the game, by a log of it, as real ones of this process
+
+struct VmemRun {
+	BackendStats          stats;
+	VmemStats             vmem; // Of the measured frames.
+	FaultWorkload::Result work; // Likewise, but the errors are of all frames.
+	double                frame_ms  = 0.0;
+	double                median_ms = 0.0;
+	double                wait_ms   = 0.0; // Of Stage B for the card, in a frame.
+	uint64_t              ring_hits = 0;
+	uint64_t              demands   = 0;
+};
+
+std::optional<VmemRun> RunVmem(const Options& options, const LogFaultProfile& log, bool on) {
+	auto config                = MakeConfig(options);
+	config.vmem_late_closes    = on;
+	config.vmem_load_in_place  = on;
+	config.vmem_store_in_place = on;
+	config.vmem_fast_writes    = on;
+	config.scalar_publish_ring = on;
+	OsGuestMemory      memory(config);
+	GpuV2Backend       backend; // Goes before the memory.
+	BackendFaultClient client(backend);
+	FaultWorkload      work(log, memory, backend);
+	std::string        err;
+	if (!backend.Initialize(config, memory, &err) || !memory.Initialize(client, &err)) {
+		fmt::print("  cannot start: {}\n", err);
+		return std::nullopt;
+	}
+	if (!work.Map()) {
+		fmt::print("  no memory for the guest\n");
+		return std::nullopt;
+	}
+	VmemStats             before;
+	BackendStats          backend_before;
+	double                waited = 0.0;
+	FaultWorkload::Result work_before;
+	std::vector<double>   times;
+	for (uint32_t frame = 0; frame < WARMUP_FRAME + options.frames; ++frame) {
+		if (frame == WARMUP_FRAME) {
+			backend.WaitIdle();
+			before         = memory.GetStats();
+			backend_before = backend.GetStats();
+			waited         = backend.GpuWaitMs();
+			work_before    = work.GetResult();
+		}
+		const auto start = std::chrono::steady_clock::now();
+		work.Frame(frame);
+		if (frame >= WARMUP_FRAME) {
+			times.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+		}
+		++g_progress;
+	}
+	backend.WaitIdle();
+	VmemRun run;
+	run.stats     = backend.GetStats();
+	run.wait_ms   = (backend.GpuWaitMs() - waited) / options.frames;
+	run.vmem      = memory.GetStats();
+	run.ring_hits = run.stats.readback_scalar_ring_hits - backend_before.readback_scalar_ring_hits;
+	run.demands   = run.stats.readback_demand_count - backend_before.readback_demand_count;
+	for (const auto field: {&VmemStats::hw_read_faults, &VmemStats::hw_write_faults, &VmemStats::loads_in_place,
+	                        &VmemStats::stores_in_place, &VmemStats::fast_writes_ops, &VmemStats::fast_writes_bytes,
+	                        &VmemStats::fast_writes_gpu, &VmemStats::fast_writes_hot_opens,
+	                        &VmemStats::fast_writes_fallbacks, &VmemStats::virtual_protect_calls,
+	                        &VmemStats::pages_protected, &VmemStats::late_close_asked, &VmemStats::late_close_made,
+	                        &VmemStats::late_close_waits}) {
+		run.vmem.*field -= before.*field;
+	}
+	run.vmem.protect_total_us -= before.protect_total_us;
+	run.vmem.fault_total_us -= before.fault_total_us;
+	run.stats = Since(backend_before, run.stats);
+	run.work  = work.GetResult();
+	for (const auto field: {&FaultWorkload::Result::stores, &FaultWorkload::Result::loads,
+	                        &FaultWorkload::Result::fast_calls, &FaultWorkload::Result::fast_bytes}) {
+		run.work.*field -= work_before.*field;
+	}
+	for (const double time: times) {
+		run.frame_ms += time / static_cast<double>(times.size());
+	}
+	std::ranges::sort(times);
+	run.median_ms = times[times.size() / 2];
+
+	work.Verify();
+	const auto&       result = work.GetResult();
+	const std::string name   = on ? "vmem full V2" : "vmem baseline";
+	Check(result.untaken == 0, fmt::format("{}: every command was taken ({} not)", name, result.untaken));
+	Check(result.corrupt == 0, fmt::format("{}: 0 wrong bytes in guest memory ({})", name, result.corrupt));
+	Check(result.stale == 0, fmt::format("{}: 0 stale reads of counters, labels and draws ({})", name, result.stale));
+	Check(result.leaks == 0, fmt::format("{}: 0 mixed-page leaks ({})", name, result.leaks));
+	Check(backend.FailedOps() == 0, fmt::format("{}: no failed command ({})", name, backend.FailedOps()));
+	if (backend.ValidationActive()) {
+		Check(backend.ValidationErrors() == 0,
+		      fmt::format("{}: no validation error ({})", name, backend.ValidationErrors()));
+	}
+	return run;
+}
+
+void Vmem(const Options& options) {
+	auto log = LogFaultProfile::Default();
+	if (!options.vmem_log.empty()) {
+		std::string err;
+		if (!LogFaultProfile::ParseFile(options.vmem_log, log, &err)) {
+			Check(false, fmt::format("vmem: the log can be used ({})", err));
+			return;
+		}
+	}
+	fmt::print("\nvmem: the page faults of a frame of {}, {} blocks from play, {:.1f} fps there\n", log.source, log.blocks,
+	           log.fps);
+	const auto off = RunVmem(options, log, false);
+	const auto on  = RunVmem(options, log, true);
+	if (!off || !on) {
+		Check(false, "vmem: it starts");
+		return;
+	}
+	const double n    = options.frames;
+	const auto   line = [&](const char* name, std::optional<double> logged, double baseline, double full) {
+		fmt::print("  {:<42} {:>10} {:>12.1f} {:>12.1f}\n", name, logged ? fmt::format("{:.1f}", *logged) : "-", baseline,
+		           full);
+	};
+	const auto each = [&](const char* name, std::optional<double> logged, uint64_t VmemStats::*field) {
+		line(name, logged, static_cast<double>(off->vmem.*field) / n, static_cast<double>(on->vmem.*field) / n);
+	};
+	const auto percent = [](double part, double all) { return all > 0.0 ? part * 100.0 / all : 0.0; };
+	fmt::print("  {:<42} {:>10} {:>12} {:>12}\n", "in a frame", "log", "baseline", "full V2");
+	line("frame ms, average", std::nullopt, off->frame_ms, on->frame_ms);
+	line("frame ms, median", std::nullopt, off->median_ms, on->median_ms);
+	line("stage B ms", std::nullopt, off->stats.stage_b_ms, on->stats.stage_b_ms);
+	line("  of it waits for the card", std::nullopt, off->wait_ms, on->wait_ms);
+	line("card busy ms", std::nullopt, off->stats.gpu_union_busy_ms, on->stats.gpu_union_busy_ms);
+	line("stores of the guest to mixed pages", log.write_faults, static_cast<double>(off->work.stores) / n,
+	     static_cast<double>(on->work.stores) / n);
+	line("loads from mixed pages and of counters", log.read_faults, static_cast<double>(off->work.loads) / n,
+	     static_cast<double>(on->work.loads) / n);
+	each("write faults", log.write_faults, &VmemStats::hw_write_faults);
+	each("read faults", log.read_faults, &VmemStats::hw_read_faults);
+	line("write faults in place, %", percent(log.stores_in_place, log.write_faults),
+	     percent(static_cast<double>(off->vmem.stores_in_place), static_cast<double>(off->vmem.hw_write_faults)),
+	     percent(static_cast<double>(on->vmem.stores_in_place), static_cast<double>(on->vmem.hw_write_faults)));
+	line("read faults in place, %", percent(log.loads_in_place, log.read_faults),
+	     percent(static_cast<double>(off->vmem.loads_in_place), static_cast<double>(off->vmem.hw_read_faults)),
+	     percent(static_cast<double>(on->vmem.loads_in_place), static_cast<double>(on->vmem.hw_read_faults)));
+	line("ms in faults, with waits for the card", std::nullopt, off->vmem.fault_total_us / 1e3 / n,
+	     on->vmem.fault_total_us / 1e3 / n);
+	line("us of a fault", std::nullopt,
+	     off->vmem.fault_total_us / std::max(1.0, static_cast<double>(off->vmem.hw_write_faults + off->vmem.hw_read_faults)),
+	     on->vmem.fault_total_us / std::max(1.0, static_cast<double>(on->vmem.hw_write_faults + on->vmem.hw_read_faults)));
+	line("copies and fills of the libraries", log.libc_calls + log.agc_calls, static_cast<double>(off->work.fast_calls) / n,
+	     static_cast<double>(on->work.fast_calls) / n);
+	line("KiB of these", log.libc_kb + log.agc_kb, static_cast<double>(off->work.fast_bytes) / 1024.0 / n,
+	     static_cast<double>(on->work.fast_bytes) / 1024.0 / n);
+	each("of them past closed pages, without a fault", log.libc_calls + log.agc_calls, &VmemStats::fast_writes_ops);
+	each("parts beside bytes of the card", log.gpu_parts, &VmemStats::fast_writes_gpu);
+	each("hot pages opened", log.opened_pages, &VmemStats::fast_writes_hot_opens);
+	each("VirtualProtect calls", std::nullopt, &VmemStats::virtual_protect_calls);
+	each("pages in these", std::nullopt, &VmemStats::pages_protected);
+	line("ms in VirtualProtect, all threads", std::nullopt, off->vmem.protect_total_us / 1e3 / n,
+	     on->vmem.protect_total_us / 1e3 / n);
+	each("late closes asked for", log.late_asked, &VmemStats::late_close_asked);
+	each("late closes, calls", log.late_made, &VmemStats::late_close_made);
+	each("waits for a late close", std::nullopt, &VmemStats::late_close_waits);
+	line("readbacks on demand", log.readback_loads + log.readback_stores, static_cast<double>(off->demands) / n,
+	     static_cast<double>(on->demands) / n);
+	line("counters from the scalar ring", std::nullopt, static_cast<double>(off->ring_hits) / n,
+	     static_cast<double>(on->ring_hits) / n);
+
+	const auto& plain = off->vmem;
+	const auto& full  = on->vmem;
+	Check(plain.loads_in_place + plain.stores_in_place + plain.fast_writes_ops + plain.late_close_asked + off->ring_hits == 0,
+	      "vmem baseline: everything is off");
+	Check(full.stores_in_place != 0 && full.loads_in_place != 0 && full.fast_writes_ops != 0 && full.late_close_made != 0 &&
+	          on->ring_hits != 0,
+	      "vmem full V2: everything is in use");
+	Check(full.fast_writes_fallbacks == 0,
+	      fmt::format("vmem full V2: no fast write had to fall back ({})", full.fast_writes_fallbacks));
+}
+
+// ---------------------------------------------------------------------------------------------------------
 
 constexpr std::string_view USAGE = R"(kyty_gpu_v2_demo [options]
   --frames N                      frames to measure (30)
-  --workload all|heavy|async|coherence|vram|indirect
+  --workload all|heavy|async|coherence|vram|indirect|vmem
+  --vmem-log FILE                 for vmem, a log of the game with [PERF_DIAG] blocks (built-in numbers)
   --trace FILE                    replay the frames of a chunk.trace instead
   --trace-skip N                  leave out its first frames, which are often from loading (1)
   --push off|incremental|verify   only this mode, instead of comparing all
@@ -1227,9 +1408,11 @@ bool Parse(int argc, char** argv, Options& options) {
 		} else if (name == "--workload") {
 			options.workload = value;
 			if (value != "all" && value != "heavy" && value != "async" && value != "coherence" && value != "vram" &&
-			    value != "indirect") {
+			    value != "indirect" && value != "vmem") {
 				return false;
 			}
+		} else if (name == "--vmem-log") {
+			options.vmem_log = value;
 		} else if (name == "--trace") {
 			options.trace = value;
 		} else if (name == "--trace-skip") {
@@ -1302,6 +1485,9 @@ int main(int argc, char** argv) {
 	}
 	if (wanted("indirect")) {
 		Indirect(options);
+	}
+	if (wanted("vmem")) {
+		Vmem(options);
 	}
 	fmt::print("\n{}\n", g_failed == 0 ? "All checks passed." : fmt::format("{} checks failed.", g_failed));
 	return g_failed == 0 ? 0 : 1;

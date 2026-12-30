@@ -24,6 +24,8 @@ GuestRange WholePages(const GuestRange& range) {
 	return GuestRange {begin, last - begin == UINT64_MAX ? UINT64_MAX : last - begin + 1};
 }
 
+constexpr uint64_t SLOT_GRANULE = 8; // Slots that begin in the same one are in the same list.
+
 } // namespace
 
 void ReadbackManager::Configure(const GpuV2Config& cfg) {
@@ -36,48 +38,21 @@ void ReadbackManager::Configure(const GpuV2Config& cfg) {
 	m_ring_max_slots = cfg.scalar_ring_slots;
 }
 
-// Calls `fn` for every lazy image in the range. It returns whether to take the image out.
-// shortcut: one huge image makes every lookup start further back, use an interval tree if that
-// shows up.
+// Takes out every lazy image in the range for which `fn` returns true.
 template <typename Fn>
-void ReadbackManager::ForEachLazy(GuestRange range, Fn&& fn) {
-	const uint64_t first = range.address > m_largest_lazy ? range.address - m_largest_lazy : 0;
-	for (auto it = m_lazy.lower_bound({first, 0});
-	     it != m_lazy.end() && it->first.first < End(range);) {
-		it = it->second.range.Overlaps(range) && fn(it->second) ? m_lazy.erase(it) : std::next(it);
-	}
-	if (m_lazy.empty()) {
-		m_largest_lazy = 0;
-	}
-}
-
-// Like ForEachLazy, with the address and id, and the image.
-template <typename Fn>
-void ReadbackManager::ForEachTracked(GuestRange range, Fn&& fn) {
-	const uint64_t first = range.address > m_largest_tracked ? range.address - m_largest_tracked : 0;
-	for (auto it = m_tracked.lower_bound({first, 0});
-	     it != m_tracked.end() && it->first.first < End(range);) {
-		const auto [address, image_id] = it->first;
-		if (GuestRange {address, it->second.size}.Overlaps(range) && fn(image_id, it->second)) {
-			m_tracked_at.erase(image_id);
-			it = m_tracked.erase(it);
-		} else {
-			++it;
-		}
-	}
-	if (m_tracked.empty()) {
-		m_largest_tracked = 0;
-	}
+void ReadbackManager::EraseLazyIf(GuestRange range, Fn&& fn) {
+	m_lazy.Visit(range, [&](const GuestRange&, uint64_t, const LazyImageEntry& entry) {
+		return fn(entry) ? LazyImages::Next::Erase : LazyImages::Next::Continue;
+	});
 }
 
 void ReadbackManager::TrackLocked(uint64_t image_id, GuestRange range, uint64_t mapping_gen) {
-	const auto [at, added] = m_tracked_at.try_emplace(image_id, range.address);
-	if (!added && at->second != range.address) {
-		m_tracked.erase({at->second, image_id});
-		at->second = range.address;
+	const auto [at, added] = m_tracked_at.try_emplace(image_id, range);
+	if (!added && at->second != range) {
+		m_tracked.Erase(at->second, image_id);
+		at->second = range;
 	}
-	m_tracked.insert_or_assign({range.address, image_id}, LinearImage {range.size, mapping_gen});
-	m_largest_tracked = std::max(m_largest_tracked, range.size);
+	m_tracked.Set(range, image_id, mapping_gen);
 }
 
 void ReadbackManager::TrackLinearImage(uint64_t image_id, GuestRange range, uint64_t mapping_gen) {
@@ -96,21 +71,30 @@ std::vector<uint64_t> ReadbackManager::NotifyCpuStoreRange(GuestRange range, uin
 	{
 		std::scoped_lock lock {m_lazy_mutex};
 		// Those of an earlier mapping are gone, and a later one means that the caller is too late.
-		ForEachTracked(range, [&](uint64_t image_id, const LinearImage& image) {
-			if (image.mapping_gen == mapping_gen) {
-				images.push_back(image_id);
+		std::vector<std::pair<uint64_t, uint64_t>> found; // By address, as the caller gets them.
+		m_tracked.Visit(range, [&](const GuestRange& at, uint64_t image_id, uint64_t image_gen) {
+			if (image_gen == mapping_gen) {
+				found.emplace_back(at.address, image_id);
 			}
-			return image.mapping_gen < mapping_gen;
+			if (image_gen >= mapping_gen) {
+				return LinearImages::Next::Continue;
+			}
+			m_tracked_at.erase(image_id);
+			return LinearImages::Next::Erase;
 		});
+		std::ranges::sort(found);
+		for (const auto& [address, image_id]: found) {
+			images.push_back(image_id);
+		}
 		const auto old = [&](const LazyImageEntry& entry) {
 			return entry.mapping_gen < mapping_gen ||
 			       (entry.mapping_gen == mapping_gen && Contains(range, entry.range));
 		};
-		ForEachLazy(range, old);
+		EraseLazyIf(range, old);
 		std::erase_if(m_deferred, [&](const LazyImageEntry& entry) {
 			return entry.range.Overlaps(range) && old(entry);
 		});
-		for (auto* download: m_downloads) {
+		for (const auto& download: m_downloads) {
 			download->replaced |= download->entry.range.Overlaps(range) && old(download->entry);
 		}
 	}
@@ -118,20 +102,29 @@ std::vector<uint64_t> ReadbackManager::NotifyCpuStoreRange(GuestRange range, uin
 	return images;
 }
 
-ReadbackManager::LazyMap::iterator ReadbackManager::FindOldestLazy(GuestRange range) {
+bool ReadbackManager::HasTrackedLinearImage(GuestRange range, uint64_t mapping_gen) const {
+	std::scoped_lock lock {m_lazy_mutex};
+	bool             has = false;
+	m_tracked.Visit(range, [&](const GuestRange&, uint64_t, uint64_t image_gen) {
+		has = image_gen == mapping_gen;
+		return has ? LinearImages::Next::Stop : LinearImages::Next::Continue;
+	});
+	return has;
+}
+
+const LazyImageEntry* ReadbackManager::FindOldestLazy(GuestRange range) const {
 	const LazyImageEntry* oldest = nullptr;
-	ForEachLazy(range, [&](const LazyImageEntry& entry) {
+	m_lazy.Visit(range, [&](const GuestRange&, uint64_t, const LazyImageEntry& entry) {
 		if (oldest == nullptr || entry.writer_seq < oldest->writer_seq) {
 			oldest = &entry;
 		}
-		return false;
+		return LazyImages::Next::Continue;
 	});
-	return oldest == nullptr ? m_lazy.end()
-	                         : m_lazy.find({oldest->range.address, oldest->writer_seq});
+	return oldest;
 }
 
 bool ReadbackManager::IsDownloading(GuestRange range) const {
-	return std::ranges::any_of(m_downloads, [&](const Download* download) {
+	return std::ranges::any_of(m_downloads, [&](const auto& download) {
 		return download->entry.range.Overlaps(range);
 	});
 }
@@ -146,17 +139,16 @@ bool ReadbackManager::ArmLazyImage(const LazyImageEntry& entry) {
 	};
 	// Also when the image is refused: the caller copies the new bytes back, and the old ones must
 	// not follow.
-	ForEachLazy(entry.range, replaces);
+	EraseLazyIf(entry.range, replaces);
 	std::erase_if(m_deferred, replaces);
-	for (auto* download: m_downloads) {
+	for (const auto& download: m_downloads) {
 		download->replaced |= replaces(download->entry);
 	}
 	TrackLocked(entry.image_id, entry.range, entry.mapping_gen);
 	if (!m_lazy_enabled || m_promoted.contains({entry.range.address, entry.mapping_gen})) {
 		return false;
 	}
-	m_lazy.insert_or_assign({entry.range.address, entry.writer_seq}, entry);
-	m_largest_lazy = std::max(m_largest_lazy, entry.range.size);
+	m_lazy.Set(entry.range, entry.writer_seq, entry);
 	return true;
 }
 
@@ -167,20 +159,7 @@ bool ReadbackManager::IsEagerPromoted(uint64_t addr, uint64_t mapping_gen) const
 
 bool ReadbackManager::HasLazyCovering(GuestRange range) const {
 	std::scoped_lock lock {m_lazy_mutex};
-	if (m_lazy.empty() && m_downloads.empty()) [[likely]] {
-		return false;
-	}
-	if (IsDownloading(range)) {
-		return true;
-	}
-	const uint64_t first = range.address > m_largest_lazy ? range.address - m_largest_lazy : 0;
-	for (auto it = m_lazy.lower_bound({first, 0});
-	     it != m_lazy.end() && it->first.first < End(range); ++it) {
-		if (it->second.range.Overlaps(range)) {
-			return true;
-		}
-	}
-	return false;
+	return IsDownloading(range) || FindOldestLazy(range) != nullptr;
 }
 
 bool ReadbackManager::HandleCpuReadFault(GuestRange fault_range, uint64_t mapping_gen,
@@ -194,29 +173,41 @@ bool ReadbackManager::HandleCpuReadFault(GuestRange fault_range, uint64_t mappin
 	std::unique_lock lock {m_lazy_mutex};
 	for (;;) {
 		if (IsDownloading(pages)) {
+			std::vector<std::shared_ptr<const Download>> waited_for;
+			for (const auto& download: m_downloads) {
+				if (download->entry.range.Overlaps(pages)) {
+					waited_for.push_back(download);
+				}
+			}
 			m_download_done.wait(lock, [&] { return !IsDownloading(pages); });
-			served = true; // If that one failed, its image is noted again and this thread tries it
-			               // below.
+			for (const auto& download: waited_for) {
+				if (download->cancelled) {
+					return false; // The memory is gone, and nothing landed in it.
+				}
+				// If it failed, its image is noted again and this thread tries it below.
+				served |= download->landed;
+			}
 			continue;
 		}
 		// Those of an earlier mapping have nowhere to go.
-		ForEachLazy(pages,
+		EraseLazyIf(pages,
 		            [&](const LazyImageEntry& entry) { return entry.mapping_gen < mapping_gen; });
 		// The oldest first, so that the newest bytes land last where images overlap.
-		const auto it = FindOldestLazy(pages);
-		if (it == m_lazy.end()) {
+		const auto* oldest = FindOldestLazy(pages);
+		if (oldest == nullptr) {
 			return served;
 		}
-		if (it->second.mapping_gen != mapping_gen) {
+		if (oldest->mapping_gen != mapping_gen) {
 			return false; // The memory was mapped again since the caller looked.
 		}
-		if (IsDownloading(it->second.range)) {
+		if (IsDownloading(oldest->range)) {
 			m_download_done.wait(lock); // An older image in other pages, which overlaps this one.
 			continue;
 		}
-		Download current {it->second};
-		m_lazy.erase(it);
-		m_downloads.push_back(&current);
+		const auto shared  = std::make_shared<Download>(Download {.entry = *oldest});
+		auto&      current = *shared;
+		m_lazy.Erase(current.entry.range, current.entry.writer_seq);
+		m_downloads.push_back(shared);
 
 		// The wait for the GPU can need a thread that wants this mutex, so nothing may hold it
 		// here.
@@ -232,17 +223,17 @@ bool ReadbackManager::HandleCpuReadFault(GuestRange fault_range, uint64_t mappin
 			publish(entry, bytes.get(), entry.range.size);
 			lock.lock();
 		}
-		std::erase(m_downloads, &current);
+		std::erase(m_downloads, shared);
 		if (!current.cancelled) {
 			if (!ok && !current.replaced) {
-				m_lazy.insert_or_assign({entry.range.address, entry.writer_seq}, entry);
-				m_largest_lazy = std::max(m_largest_lazy, entry.range.size);
+				m_lazy.Set(entry.range, entry.writer_seq, entry);
 			} else if (ok) {
 				if (m_promoted.emplace(entry.range.address, entry.mapping_gen).second) {
 					m_lazy_promotions++;
 				}
-				out_promoted = true;
-				served       = true;
+				out_promoted   = true;
+				served         = true;
+				current.landed = true;
 			}
 		}
 		m_download_done.notify_all();
@@ -255,7 +246,7 @@ bool ReadbackManager::HandleCpuReadFault(GuestRange fault_range, uint64_t mappin
 bool ReadbackManager::ReleaseForAsyncStore(GuestRange range) {
 	std::scoped_lock lock {m_lazy_mutex};
 	const size_t     before = m_deferred.size();
-	ForEachLazy(WholePages(range), [&](const LazyImageEntry& entry) {
+	EraseLazyIf(WholePages(range), [&](const LazyImageEntry& entry) {
 		m_deferred.push_back(entry);
 		return true;
 	});
@@ -270,17 +261,20 @@ std::vector<LazyImageEntry> ReadbackManager::TakeDeferredCopies() {
 void ReadbackManager::HandleUnmap(GuestRange range) {
 	{
 		std::unique_lock lock {m_lazy_mutex};
-		ForEachLazy(range, [](const LazyImageEntry&) { return true; });
-		ForEachTracked(range, [](uint64_t, const LinearImage&) { return true; });
+		EraseLazyIf(range, [](const LazyImageEntry&) { return true; });
+		m_tracked.Visit(range, [&](const GuestRange&, uint64_t image_id, uint64_t) {
+			m_tracked_at.erase(image_id);
+			return LinearImages::Next::Erase;
+		});
 		std::erase_if(m_deferred,
 		              [&](const LazyImageEntry& entry) { return entry.range.Overlaps(range); });
 		m_promoted.erase(m_promoted.lower_bound({range.address, 0}),
 		                 m_promoted.lower_bound({End(range), 0}));
-		for (auto* download: m_downloads) {
+		for (const auto& download: m_downloads) {
 			download->cancelled |= download->entry.range.Overlaps(range);
 		}
 		m_download_done.wait(lock, [&] {
-			return std::ranges::none_of(m_downloads, [&](const Download* download) {
+			return std::ranges::none_of(m_downloads, [&](const auto& download) {
 				return download->publishing && download->entry.range.Overlaps(range);
 			});
 		});
@@ -292,6 +286,8 @@ bool ReadbackManager::ConfigureScalarRing(uint8_t* mapped_base, uint64_t total_b
                                           uint64_t atom_size, uint32_t max_slots) {
 	std::scoped_lock lock {m_ring_mutex};
 	m_slots.clear();
+	m_slot_links.clear();
+	m_slot_heads.clear();
 	m_ring_base = nullptr;
 	m_ring_next = 0;
 	if (!m_ring_enabled || mapped_base == nullptr ||
@@ -310,7 +306,37 @@ bool ReadbackManager::ConfigureScalarRing(uint8_t* mapped_base, uint64_t total_b
 	for (uint32_t i = 0; i < count; i++) {
 		m_slots[i].ring_index = i;
 	}
+	m_slot_links.resize(count);
+	m_slot_heads.assign(std::bit_ceil(count), NO_SLOT);
 	return true;
+}
+
+uint32_t& ReadbackManager::FirstSlotAt(uint64_t guest_addr) {
+	// The upper bits of the product, as counters often lie a round number of bytes apart.
+	const uint64_t hash = guest_addr / SLOT_GRANULE * 0x9E3779B97F4A7C15u >> 32;
+	return m_slot_heads[hash & (m_slot_heads.size() - 1)];
+}
+
+void ReadbackManager::LinkSlot(uint32_t index) {
+	auto& first         = FirstSlotAt(m_slots[index].guest_addr);
+	m_slot_links[index] = {.newer = NO_SLOT, .older = first};
+	if (first != NO_SLOT) {
+		m_slot_links[first].newer = index;
+	}
+	first = index;
+}
+
+// The slot has the address it was linked with.
+void ReadbackManager::UnlinkSlot(uint32_t index) {
+	const SlotLink link = m_slot_links[index];
+	if (link.older != NO_SLOT) {
+		m_slot_links[link.older].newer = link.newer;
+	}
+	if (link.newer != NO_SLOT) {
+		m_slot_links[link.newer].older = link.older;
+	} else {
+		FirstSlotAt(m_slots[index].guest_addr) = link.older;
+	}
 }
 
 std::optional<uint32_t> ReadbackManager::AllocateSlot(uint64_t guest_addr, uint32_t width,
@@ -328,6 +354,9 @@ std::optional<uint32_t> ReadbackManager::AllocateSlot(uint64_t guest_addr, uint3
 	}
 	const uint32_t index = m_ring_next;
 	auto&          slot  = m_slots[index];
+	if (slot.width != 0) { // Else it was never used, and is in no list.
+		UnlinkSlot(index);
+	}
 	slot.guest_addr      = guest_addr;
 	slot.width           = width;
 	slot.mapping_gen     = mapping_gen;
@@ -336,6 +365,7 @@ std::optional<uint32_t> ReadbackManager::AllocateSlot(uint64_t guest_addr, uint3
 	slot.completion_tick = completion_tick;
 	slot.in_use          = true;
 	slot.invalidated     = false;
+	LinkSlot(index);
 	m_ring_next          = index + 1 == m_slots.size() ? 0 : index + 1;
 	out_byte_offset      = index * m_ring_stride;
 	return index;
@@ -351,10 +381,9 @@ bool ReadbackManager::TryReadExact(
 	}
 	bool stale = false;
 	// The newest first, as that is the one that is nearly always asked for.
-	const auto count = static_cast<uint32_t>(m_slots.size());
-	for (uint32_t i = 1; i <= count; i++) {
-		const auto& slot = m_slots[(m_ring_next + count - i) % count];
-		if (!slot.in_use || slot.guest_addr != guest_addr || slot.width != width) [[likely]] {
+	for (uint32_t i = FirstSlotAt(guest_addr); i != NO_SLOT; i = m_slot_links[i].older) {
+		const auto& slot = m_slots[i];
+		if (!slot.in_use || slot.guest_addr != guest_addr || slot.width != width) {
 			continue;
 		}
 		if (slot.invalidated || slot.mapping_gen != expected_mapping_gen ||
@@ -381,9 +410,25 @@ bool ReadbackManager::TryReadExact(
 }
 
 void ReadbackManager::InvalidateRange(GuestRange range) {
+	if (range.Empty()) {
+		return;
+	}
 	std::scoped_lock lock {m_ring_mutex};
-	for (auto& slot: m_slots) {
-		slot.invalidated |= slot.in_use && GuestRange {slot.guest_addr, slot.width}.Overlaps(range);
+	const auto       invalidate = [&](ScalarSlot& slot) {
+        slot.invalidated |= slot.in_use && GuestRange {slot.guest_addr, slot.width}.Overlaps(range);
+	};
+	// A word of 8 bytes reaches into the range from up to 7 bytes before it.
+	const uint64_t before = std::min<uint64_t>(range.address, SLOT_GRANULE - 1);
+	const uint64_t first  = (range.address - before) / SLOT_GRANULE;
+	const uint64_t last   = (End(range) - 1) / SLOT_GRANULE;
+	if (last - first >= m_slots.size()) {
+		std::ranges::for_each(m_slots, invalidate);
+		return;
+	}
+	for (uint64_t granule = first; granule <= last; granule++) {
+		for (uint32_t i = FirstSlotAt(granule * SLOT_GRANULE); i != NO_SLOT; i = m_slot_links[i].older) {
+			invalidate(m_slots[i]);
+		}
 	}
 }
 
@@ -412,7 +457,7 @@ ReadbackStats ReadbackManager::GetStats() const {
 	{
 		std::scoped_lock lock {m_lazy_mutex};
 		stats.lazy_promotions     = m_lazy_promotions;
-		stats.active_lazy_entries = m_lazy.size();
+		stats.active_lazy_entries = m_lazy.Size();
 	}
 	std::scoped_lock lock {m_ring_mutex};
 	stats.ring_hits        = m_ring_hits;

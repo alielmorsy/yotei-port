@@ -31,6 +31,7 @@
 #include "graphics/gpu_v2/memory/memoryTests.inc"
 #include "graphics/gpu_v2/public/guestMemoryTests.inc"
 #include "graphics/gpu_v2/trace/traceReplayTests.inc"
+#include "graphics/gpu_v2/vmem/vmemTests.inc"
 
 namespace Kyty::GpuV2 {
 
@@ -39,6 +40,19 @@ struct PushDescriptorTrackerTestAccess {
 	static void ForgetEffective(PushDescriptorTracker& tracker, BindPoint point) {
 		PushDescriptorTracker::Clear(tracker.m_points[static_cast<size_t>(point)].effective);
 	}
+};
+
+struct GpuV2BackendTestAccess {
+	// Whether a thread is bringing bytes back. Once this returns, it either waits for the GPU or is done.
+	static bool Bringing(GpuV2Backend& backend) {
+		std::scoped_lock lock {backend.m_mutex};
+		return backend.m_bringing;
+	}
+	static uint64_t LastWriter(GpuV2Backend& backend) {
+		std::scoped_lock lock {backend.m_mutex};
+		return backend.m_last_seq;
+	}
+	static ReadbackManager& Readbacks(GpuV2Backend& backend) { return backend.m_parts->readbacks; }
 };
 
 } // namespace Kyty::GpuV2
@@ -167,7 +181,10 @@ TEST(GpuV2Pipe, RefusesWhatDoesNotFitAndStartsAgain) {
 	std::atomic<uint32_t> bytes {0};
 	const auto            consumer = [&](const PacketHeader* header, const void*) { bytes += header->PayloadBytes(); };
 	EXPECT_FALSE(pipe.Start({}));
+	EXPECT_FALSE(pipe.Accepts(4));
 	ASSERT_TRUE(pipe.Start(consumer));
+	EXPECT_TRUE(pipe.Accepts(pipe.MaxPayloadBytes()));
+	EXPECT_FALSE(pipe.Accepts(pipe.MaxPayloadBytes() + 1u));
 	EXPECT_FALSE(pipe.Start(consumer));
 	const std::vector<uint8_t> payload(pipe.MaxPayloadBytes() + 1u);
 	EXPECT_FALSE(pipe.Push(PacketKind::Custom, payload.data(), pipe.MaxPayloadBytes() + 1u));
@@ -175,6 +192,7 @@ TEST(GpuV2Pipe, RefusesWhatDoesNotFitAndStartsAgain) {
 		EXPECT_TRUE(pipe.Push(PacketKind::Custom, payload.data(), pipe.MaxPayloadBytes()));
 	}
 	pipe.Stop(); // Lets the consumer finish.
+	EXPECT_FALSE(pipe.Accepts(4));
 	EXPECT_EQ(bytes, 20u * pipe.MaxPayloadBytes());
 	ASSERT_TRUE(pipe.Start(consumer));
 	EXPECT_TRUE(pipe.Push(PacketKind::Custom, payload.data(), 4));
@@ -215,6 +233,42 @@ TEST(GpuV2IntervalMap, SplitsAndCuts) {
 
 // ---------------------------------------------------------------------------------------------------------
 // AccessLog and DirtyMap, against models that note every single word
+
+TEST(GpuV2IntervalMap, FirstPieceIsTheFirstOfForEach) {
+	IntervalMap<int> map;
+	EXPECT_FALSE(map.FirstPiece({0, 100}));
+	map.Set({10, 10}, 1);
+	map.Set({20, 10}, 2);
+	EXPECT_EQ(map.FirstPiece({0, 100}), (std::pair {GuestRange {10, 10}, 1}));
+	EXPECT_EQ(map.FirstPiece({15, 2}), (std::pair {GuestRange {15, 2}, 1}));
+	EXPECT_EQ(map.FirstPiece({20, 100}), (std::pair {GuestRange {20, 10}, 2}));
+	EXPECT_FALSE(map.FirstPiece({30, 100}));
+}
+
+TEST(GpuV2PageGuard, OnlyBelievesWhatWorkedAndForgetsOpenPages) {
+	constexpr uint64_t AT = 0x100000;
+	FakeGuestMemory    memory;
+	PageGuard          guard(memory);
+	const uint32_t     word = 1;
+	guard.Set({AT, 2 * PAGE}, PageGuard::Closed); // Not mapped, so it fails.
+	EXPECT_EQ(guard.ClosedPages(), 0u);
+	ASSERT_TRUE(memory.MapRegion(AT, 4 * PAGE));
+	EXPECT_TRUE(memory.GuestWrite(AT, &word, 4));
+	guard.Set({AT, 2 * PAGE}, PageGuard::Closed); // Has to ask again.
+	EXPECT_EQ(guard.ClosedPages(), 2u);
+	EXPECT_FALSE(memory.GuestWrite(AT, &word, 4));
+	guard.Set({AT, PAGE}, PageGuard::Open);
+	EXPECT_EQ(guard.ClosedPages(), 1u);
+	EXPECT_TRUE(memory.GuestWrite(AT, &word, 4));
+	guard.Set({AT, 4 * PAGE}, PageGuard::Open);
+	EXPECT_EQ(guard.ClosedPages(), 0u);
+	guard.Add({AT, PAGE}, PageGuard::NoWrite);
+	guard.Add({AT, PAGE}, PageGuard::NoRead);
+	uint32_t got = 0;
+	EXPECT_FALSE(memory.GuestRead(AT, &got, 4));
+	guard.OpenAll();
+	EXPECT_TRUE(memory.GuestWrite(AT, &word, 4));
+}
 
 TEST(GpuV2AccessLog, AgreesWithAModelOfEveryWord) {
 	std::mt19937                 random(7);
@@ -1219,6 +1273,269 @@ TEST_F(GpuV2Integration, StoresToALinearImageReachIt) {
 			expected[64] = Load(IMAGE + 256);
 		}
 	}
+	backend->EndFrame();
+}
+
+// Stores of single bytes: Vulkan only copies whole texels, and each of them once.
+TEST_F(GpuV2Integration, StoresOfPartsOfTexelsReachALinearImage) {
+	constexpr uint64_t COLOR = BASE + 0x40000;
+	constexpr uint64_t IMAGE = BASE + 0x410;
+	constexpr uint64_t COPY  = BASE + 0x20000;
+	constexpr uint32_t PIXEL = 0xFF336699u;
+	constexpr uint64_t ROW   = VkExecutor::IMAGE_DIM * 4;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x30000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	ASSERT_TRUE(Store(COLOR, PIXEL));
+	ASSERT_TRUE(Store(COLOR + 64, 0));
+	backend->BeginFrame(0);
+	ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+	// Three bytes of the texel are on the GPU only, so this one has to go the long way.
+	const uint8_t first = 0x11;
+	EXPECT_FALSE(backend->StoreInPlace(IMAGE + 1, &first, 1));
+	EXPECT_FALSE(backend->StoreInPlace(IMAGE - 2, &PIXEL, 4));
+	EXPECT_EQ(Load(IMAGE), PIXEL);
+	ASSERT_EQ(Load(IMAGE + VkExecutor::IMAGE_BYTES - 4), PIXEL);
+
+	std::vector<uint8_t> expected(VkExecutor::IMAGE_BYTES);
+	std::vector<uint8_t> got(VkExecutor::IMAGE_BYTES);
+	ASSERT_TRUE(memory->Read(IMAGE, expected.data(), expected.size()));
+	const auto store = [&](uint64_t offset, uint32_t size, uint32_t seed) {
+		std::array<uint8_t, 600> bytes {};
+		for (uint32_t i = 0; i < size; ++i) {
+			bytes[i] = static_cast<uint8_t>(seed * 37 + i * 5 + 1);
+		}
+		EXPECT_TRUE(backend->StoreInPlace(IMAGE + offset, bytes.data(), size));
+		std::memcpy(expected.data() + offset, bytes.data(), size);
+	};
+	std::mt19937 random(11);
+	for (uint32_t round = 0; round < 4; ++round) {
+		SCOPED_TRACE(round);
+		store(1, 1, round);                                // One byte.
+		store(3, 1, round + 1);                            // Another one of the same texel.
+		store(8 + 2, 2, round + 2);                        // Two.
+		store(16 + 1, 2, round + 3);
+		store(24 + 3, 2, round + 4);                       // Over the border of two texels,
+		store(ROW * 2 - 1, 2, round + 5);                  // and of two rows.
+		store(ROW * 4 + 1, 1, round + 6);
+		store(ROW * 6 + 3, 2 * ROW + 6, round + 7);        // Whole rows between two parts.
+		store(VkExecutor::IMAGE_BYTES - 1, 1, round + 8);  // The last byte.
+		for (uint32_t i = 0; i < 40; ++i) {
+			store(random() % (VkExecutor::IMAGE_BYTES - 8), 1 + random() % 7, random());
+		}
+		auto sample        = SampleInto(COPY, COLOR + 64);
+		sample.image_count = 2;
+		sample.images[1]   = {.image_id = IMAGE, .guest_address = IMAGE, .binding = 1, .sampler_id = 1};
+		ASSERT_TRUE(backend->SubmitDraw(sample));
+		backend->ArmLazyLinearImage(COPY, {COPY, VkExecutor::IMAGE_BYTES});
+		ReadbackResult result;
+		ASSERT_TRUE(backend->RequestReadback(COPY, got.data(), static_cast<uint32_t>(got.size()), &result));
+		EXPECT_TRUE(got == expected);
+	}
+	backend->EndFrame();
+}
+
+TEST_F(GpuV2Integration, ARefusedHotPageKeepsWhatIsNotedAboutIt) {
+	constexpr uint64_t COLOR = BASE + 0x40000;
+	constexpr uint64_t IMAGE = BASE + 0x400;
+	constexpr uint64_t WORD  = BASE + 0x40;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x10000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	ASSERT_TRUE(Store(COLOR, 0xFF102030u));
+	backend->BeginFrame(0);
+	ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+	EXPECT_EQ(Load(IMAGE), 0xFF102030u);
+	ASSERT_TRUE(Write(WORD, 5, true));
+	const uint64_t writer = GpuV2BackendTestAccess::LastWriter(*backend);
+	uint32_t       value  = 0;
+	EXPECT_TRUE(Read(WORD, value).from_scalar_ring);
+	EXPECT_FALSE(backend->OpenHotPage({BASE + 0x100, 4})); // The image needs to see each store.
+	value = 0;
+	EXPECT_TRUE(GpuV2BackendTestAccess::Readbacks(*backend).TryReadExact(
+	    WORD, 4, memory->MappingGeneration(WORD), writer, UINT64_MAX, UINT64_MAX, &value, {}));
+	EXPECT_EQ(value, 5u);
+	backend->EndFrame();
+}
+
+TEST_F(GpuV2Integration, AStoreInPlaceLeavesTheImageBesideItLazy) {
+	constexpr uint64_t COLOR = BASE + 0x40000;
+	constexpr uint64_t IMAGE = BASE + 0x400;
+	constexpr uint32_t PIXEL = 0xFF102030u;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x10000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	ASSERT_TRUE(Store(COLOR, PIXEL));
+	backend->BeginFrame(0);
+	ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+	const std::array<uint32_t, 2> words {77, 78};
+	ASSERT_TRUE(backend->StoreInPlace(BASE + 0x100, &words[0], 4));
+	ASSERT_TRUE(backend->StoreInPlace(IMAGE + 8, &words[1], 4)); // A texel of it is new.
+	for (uint32_t frame = 1; frame < 5; ++frame) { // A copy ahead of the read would come in these.
+		backend->EndFrame();
+		backend->WaitIdle();
+		backend->BeginFrame(frame);
+	}
+	auto& readbacks = GpuV2BackendTestAccess::Readbacks(*backend);
+	EXPECT_TRUE(readbacks.HasLazyCovering({IMAGE, 4}));
+	EXPECT_EQ(backend->GetStats().readback_lazy_promotions, 0u);
+	EXPECT_TRUE(Closed(IMAGE + VkExecutor::IMAGE_BYTES - 4));
+	EXPECT_EQ(backend->GetStats().readback_lazy_promotions, 1u);
+	EXPECT_EQ(Load(IMAGE + 4), PIXEL);
+	EXPECT_EQ(Load(IMAGE + 8), 78u);
+	EXPECT_EQ(Load(BASE + 0x100), 77u);
+	backend->EndFrame();
+}
+
+// The work that a reader waits for takes a while, and nobody else may have to wait for it.
+TEST_F(GpuV2Integration, NobodyWaitsForTheReaderOfAnotherThread) {
+	constexpr uint64_t COLOR = BASE + 0x80000;
+	constexpr uint64_t WORD  = BASE + 0x40;
+	constexpr uint64_t IMAGE = BASE + 0x20000;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x40000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	ASSERT_TRUE(Store(COLOR, 0xFF102030u));
+	backend->BeginFrame(0);
+	auto* const self = this;
+	uint32_t    turn = 0;
+	// Reads `address` on another thread, calls `meanwhile` while that waits, and returns what was read.
+	const auto read_during = [&](uint64_t address, const auto& meanwhile) {
+		uint32_t          value = 0;
+		std::atomic<bool> done {false};
+		std::thread       reader([&] {
+			EXPECT_TRUE(self->Read(address, value).ok);
+			done = true;
+		});
+		while (!GpuV2BackendTestAccess::Bringing(*backend) && !done) {
+			std::this_thread::yield();
+		}
+		meanwhile();
+		EXPECT_FALSE(done);
+		reader.join();
+		return value;
+	};
+	const auto slow_work = [&](bool async) {
+		for (uint32_t i = 0; i < 2; ++i) {
+			ASSERT_TRUE(Write(BASE + 0x800, i, false, async, 3'000'000));
+		}
+	};
+	for (const bool ring: {false, true}) {
+		for (const bool async: {false, true}) {
+			SCOPED_TRACE((ring ? "ring " : "copy ") + std::to_string(async));
+			++turn;
+			slow_work(async);
+			ASSERT_TRUE(Write(WORD, turn, ring, async));
+			EXPECT_EQ(read_during(WORD,
+			                      [&] {
+				                      EXPECT_TRUE(Write(BASE + 0x3000, turn));
+				                      EXPECT_TRUE(backend->StoreInPlace(BASE + 0x100, &turn, 4));
+				                      EXPECT_TRUE(backend->SubmitAsyncLabel(
+				                          {.guest_addr = BASE + 0x200, .value = turn, .after_compute = false}));
+				                      // Joins the buffer that is read from with the next one.
+				                      DispatchDesc wide;
+				                      wide.buffer_count = 1;
+				                      wide.buffers[0]   = {
+                                            .guest_address = BASE + 0xFF00, .size = 0x200, .binding = 0, .writable = true};
+				                      SetConstants(wide, ComputeConstants {.value = turn});
+				                      EXPECT_TRUE(backend->SubmitDispatch(wide));
+			                      }),
+			          turn);
+			EXPECT_EQ(Load(BASE + 0x100), turn);
+			EXPECT_EQ(Load(BASE + 0x200), turn);
+			EXPECT_EQ(Load(BASE + 0x3000), turn);
+			EXPECT_EQ(Load(BASE + 0xFF00), turn);
+
+			// What comes during the wait replaces what was waited for.
+			slow_work(async);
+			ASSERT_TRUE(Write(WORD, 1000, ring, async));
+			const uint32_t stored = 2000 + turn;
+			EXPECT_EQ(read_during(WORD, [&] { EXPECT_TRUE(backend->StoreInPlace(WORD, &stored, 4)); }), stored);
+			EXPECT_EQ(Load(WORD), stored);
+			slow_work(async);
+			ASSERT_TRUE(Write(WORD, 1001, ring, async));
+			EXPECT_EQ(read_during(WORD, [&] { EXPECT_TRUE(Write(WORD, 3000 + turn, ring, async)); }), 3000 + turn);
+			EXPECT_EQ(Load(WORD), 3000 + turn);
+		}
+	}
+	// An image, which the other queue samples meanwhile. The copy changes its layout.
+	slow_work(false);
+	ASSERT_TRUE(WriteImage(IMAGE, COLOR));
+	EXPECT_EQ(read_during(IMAGE,
+	                      [&] {
+		                      DispatchDesc sample;
+		                      sample.async_eligible = true;
+		                      sample.buffer_count   = 1;
+		                      sample.buffers[0]     = {
+                                  .guest_address = BASE + 0x3000, .size = 4, .binding = 0, .writable = true};
+		                      sample.image_count = 1;
+		                      sample.images[0]   = {
+                                  .image_id = IMAGE, .guest_address = IMAGE, .binding = VkExecutor::DISPATCH_IMAGE};
+		                      SetConstants(sample, ComputeConstants {.value = 9});
+		                      EXPECT_TRUE(backend->SubmitDispatch(sample));
+	                      }),
+	          0xFF102030u);
+	EXPECT_EQ(Load(BASE + 0x3000), 9u);
+
+	// Memory that goes away, and then the whole backend: both let the reader finish first.
+	const auto shared = backend;
+	const auto guest  = memory;
+	slow_work(false);
+	ASSERT_TRUE(Write(COLOR + 64, 41));
+	EXPECT_TRUE(Ends([=] {
+		uint32_t    value = 0;
+		std::thread reader([&] { shared->RequestReadback(COLOR + 64, &value, 4, nullptr); });
+		while (!GpuV2BackendTestAccess::Bringing(*shared)) {
+			std::this_thread::yield();
+		}
+		shared->NotifyUnmap({COLOR, PAGE});
+		guest->UnmapRegion(COLOR);
+		reader.join();
+		EXPECT_EQ(value, 41u);
+	}));
+	slow_work(false);
+	ASSERT_TRUE(Write(WORD, 42));
+	EXPECT_EQ(backend->ValidationErrors(), 0u);
+	EXPECT_EQ(backend->FailedOps(), 0u);
+	EXPECT_TRUE(Ends([=] {
+		uint32_t    value = 0;
+		std::thread reader([&] { shared->RequestReadback(WORD, &value, 4, nullptr); });
+		while (!GpuV2BackendTestAccess::Bringing(*shared)) {
+			std::this_thread::yield();
+		}
+		shared->Shutdown();
+		reader.join();
+		EXPECT_EQ(value, 42u);
+	}));
+}
+
+TEST_F(GpuV2Integration, UnmappingEmptiesTheHeapSlotsOfItsImages) {
+	constexpr uint64_t COLOR = BASE + 0x40000;
+	constexpr uint64_t OLD   = BASE + 0x20000;
+	ASSERT_TRUE(memory->MapRegion(BASE, 0x10000));
+	ASSERT_TRUE(memory->MapRegion(OLD, 0x10000));
+	ASSERT_TRUE(memory->MapRegion(COLOR, PAGE));
+	START_OR_SKIP(Config());
+	ASSERT_TRUE(Store(COLOR, 0x7F7F7F7Fu));
+	ASSERT_TRUE(Store(COLOR + 64, 0));
+	backend->BeginFrame(0);
+	ASSERT_TRUE(WriteImage(OLD, COLOR));
+	ASSERT_TRUE(backend->RegisterImageHeapSlot(3, OLD, OLD));
+	auto draw           = SampleInto(BASE, COLOR + 64);
+	draw.use_image_heap = true;
+	std::ranges::fill(draw.heap_image_indices, 0u);
+	draw.heap_image_indices[0] = 3;
+	ASSERT_TRUE(backend->SubmitDraw(draw));
+	backend->ArmLazyLinearImage(BASE, {BASE, VkExecutor::IMAGE_BYTES});
+	EXPECT_EQ(Load(BASE), 0x7F7F7F7Fu);
+	backend->NotifyUnmap({OLD, 0x10000});
+	ASSERT_TRUE(memory->UnmapRegion(OLD) && memory->MapRegion(OLD, 0x10000));
+	// The slot is empty: it samples black, and the image is no longer refused as the target.
+	ASSERT_TRUE(backend->SubmitDraw(draw));
+	backend->ArmLazyLinearImage(BASE, {BASE, VkExecutor::IMAGE_BYTES});
+	EXPECT_EQ(Load(BASE), 0u);
+	draw.images[0] = {.image_id = OLD, .guest_address = OLD, .writable = true};
+	EXPECT_TRUE(backend->SubmitDraw(draw));
 	backend->EndFrame();
 }
 

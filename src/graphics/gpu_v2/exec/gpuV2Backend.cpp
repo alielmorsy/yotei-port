@@ -68,7 +68,8 @@ bool GpuV2Backend::Initialize(const GpuV2Config& config, IGuestMemory& memory, s
 void GpuV2Backend::Shutdown() {
 	std::thread labels;
 	{
-		std::scoped_lock lock {m_mutex};
+		std::unique_lock lock {m_mutex};
+		WaitForBringing(lock);
 		if (m_parts == nullptr) {
 			return;
 		}
@@ -85,7 +86,8 @@ void GpuV2Backend::Shutdown() {
 	if (labels.joinable()) {
 		labels.join();
 	}
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
+	WaitForBringing(lock);
 	if (m_parts == nullptr) {
 		return; // Another thread was faster.
 	}
@@ -204,22 +206,30 @@ bool GpuV2Backend::PushCustom(CustomPacket kind, const void* payload, uint32_t s
 }
 
 // An image that the GPU wrote is not in the buffer that covers its memory, so it takes the way over the guest.
-bool GpuV2Backend::PrepareBuffers(const BufferBinding* buffers, uint32_t count) {
-	for (uint32_t i = 0; i < count; ++i) {
-		const GuestRange range {buffers[i].guest_address, buffers[i].size};
-		if (!Usable(range)) {
-			return false;
-		}
-		if (!m_images_at.Overlaps(range)) [[likely]] {
-			continue;
-		}
-		bool image = false;
-		m_owned.ForEach(range,
-		                [&](const GuestRange&, const Owner& owner) { image |= owner.kind != OwnerKind::Buffer; });
-		if (image) [[unlikely]] {
-			ReadbackResult ignored;
-			if (!BringBack(range, m_parts->memory.MappingGeneration(range.address), ignored)) {
-				return false;
+bool GpuV2Backend::PrepareBuffers(Lock& lock, std::initializer_list<std::span<const BufferBinding>> lists) {
+	// Once one was brought back, those before it may have changed.
+	for (bool again = true; again;) {
+		again = false;
+		for (const auto& list: lists) {
+			for (const auto& buffer: list) {
+				const GuestRange range {buffer.guest_address, buffer.size};
+				if (!Usable(range)) {
+					return false;
+				}
+				if (!m_images_at.Overlaps(range)) [[likely]] {
+					continue;
+				}
+				bool image = false;
+				m_owned.ForEach(range, [&](const GuestRange&, const Owner& owner) {
+					image |= owner.kind != OwnerKind::Buffer;
+				});
+				if (image) [[unlikely]] {
+					ReadbackResult ignored;
+					if (!BringBack(lock, range, m_parts->memory.MappingGeneration(range.address), ignored)) {
+						return false;
+					}
+					again = true;
+				}
 			}
 		}
 	}
@@ -276,12 +286,14 @@ bool GpuV2Backend::ValidDraw(const Desc& desc) const {
 }
 
 bool GpuV2Backend::SubmitDraw(const DrawDesc& desc) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	if (m_parts == nullptr || !ValidDraw(desc)) {
 		return false;
 	}
 	CopyDeferred();
-	if (!PrepareBuffers(desc.buffers.data(), desc.buffer_count)) {
+	// The slots of the heap may have changed while it waited.
+	if (!PrepareBuffers(lock, {{desc.buffers.data(), desc.buffer_count}}) ||
+	    (desc.use_image_heap && !ValidDraw(desc))) {
 		return false;
 	}
 	const DrawPacket packet {desc, m_next_op++};
@@ -290,7 +302,7 @@ bool GpuV2Backend::SubmitDraw(const DrawDesc& desc) {
 }
 
 bool GpuV2Backend::SubmitDrawIndirect(const IndirectDrawDesc& desc) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	if (m_parts == nullptr || !ValidDraw(desc) || desc.draw_count == 0 ||
 	    (desc.draw_count > 1 && (desc.stride < sizeof(VkDrawIndirectCommand) || desc.stride % 4 != 0)) ||
 	    (desc.count_addr != 0 && (!m_parts->vk.SupportsDrawIndirectCount() ||
@@ -301,8 +313,9 @@ bool GpuV2Backend::SubmitDrawIndirect(const IndirectDrawDesc& desc) {
 	const auto          arguments = IndirectDrawArguments(desc);
 	const BufferBinding args {.guest_address = arguments.address, .size = arguments.size};
 	const BufferBinding count {.guest_address = desc.count_addr, .size = sizeof(uint32_t)};
-	if (!PrepareBuffers(desc.buffers.data(), desc.buffer_count) || !PrepareBuffers(&args, 1) ||
-	    (desc.count_addr != 0 && !PrepareBuffers(&count, 1))) {
+	if (!PrepareBuffers(lock, {{desc.buffers.data(), desc.buffer_count}, {&args, 1},
+	                           {&count, desc.count_addr != 0 ? size_t {1} : 0}}) ||
+	    (desc.use_image_heap && !ValidDraw(desc))) {
 		return false;
 	}
 	const DrawIndirectPacket packet {desc, m_next_op++};
@@ -312,7 +325,8 @@ bool GpuV2Backend::SubmitDrawIndirect(const IndirectDrawDesc& desc) {
 
 // Checks the dispatch and notes what it writes.
 template <typename Packet, typename Desc>
-bool GpuV2Backend::CommitDispatch(const Desc& desc, Packet& packet) {
+bool GpuV2Backend::CommitDispatch(Lock& lock, const Desc& desc, Packet& packet,
+                                  std::span<const BufferBinding> arguments) {
 	if (desc.buffer_count == 0 || desc.buffer_count > 2 || desc.image_count > 1) {
 		return false;
 	}
@@ -340,7 +354,9 @@ bool GpuV2Backend::CommitDispatch(const Desc& desc, Packet& packet) {
 		return false;
 	}
 	CopyDeferred();
-	if (!PrepareBuffers(desc.buffers.data(), desc.buffer_count)) {
+	// Nothing takes the write back once it is noted, so the pipe has to take the packet then.
+	if (!PrepareBuffers(lock, {{desc.buffers.data(), desc.buffer_count}, arguments}) ||
+	    !m_parts->pipe.Accepts(sizeof(packet))) {
 		return false;
 	}
 	packet.desc        = desc;
@@ -354,22 +370,21 @@ bool GpuV2Backend::CommitDispatch(const Desc& desc, Packet& packet) {
 }
 
 bool GpuV2Backend::SubmitDispatch(const DispatchDesc& desc) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	DispatchPacket   packet;
-	return m_parts != nullptr && CommitDispatch(desc, packet) &&
+	return m_parts != nullptr && CommitDispatch(lock, desc, packet) &&
 	       m_parts->pipe.Push(PacketKind::Dispatch, &packet, sizeof(packet));
 }
 
 bool GpuV2Backend::SubmitDispatchIndirect(const IndirectDispatchDesc& desc) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	if (m_parts == nullptr ||
 	    (desc.convert_thread_counts && (desc.local_x == 0 || desc.local_y == 0 || desc.local_z == 0))) {
 		return false;
 	}
-	CopyDeferred();
 	const BufferBinding    args {.guest_address = desc.args_addr, .size = sizeof(VkDispatchIndirectCommand)};
 	DispatchIndirectPacket packet;
-	return PrepareBuffers(&args, 1) && CommitDispatch(desc, packet) &&
+	return CommitDispatch(lock, desc, packet, {&args, 1}) &&
 	       PushCustom(CustomPacket::DispatchIndirect, &packet, sizeof(packet));
 }
 
@@ -384,13 +399,13 @@ bool GpuV2Backend::RegisterImageHeapSlot(uint32_t slot, uint64_t image_id, uint6
 }
 
 bool GpuV2Backend::SubmitUpload(const UploadDesc& desc) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	if (m_parts == nullptr) {
 		return false;
 	}
 	CopyDeferred();
 	const BufferBinding buffer {.guest_address = desc.range.address, .size = desc.range.size};
-	if (!PrepareBuffers(&buffer, 1) ||
+	if (!PrepareBuffers(lock, {{&buffer, 1}}) ||
 	    (desc.mapping_gen != 0 &&
 	     desc.mapping_gen != m_parts->memory.MappingGeneration(desc.range.address))) {
 		return false; // Meant for memory that is gone.
@@ -401,7 +416,8 @@ bool GpuV2Backend::SubmitUpload(const UploadDesc& desc) {
 
 void GpuV2Backend::ArmLazyLinearImage(uint64_t image_id, GuestRange range) {
 	std::scoped_lock lock {m_mutex};
-	if (m_parts == nullptr || range.size > VkExecutor::IMAGE_BYTES || !Usable(range)) {
+	if (m_parts == nullptr || range.size > VkExecutor::IMAGE_BYTES || !Usable(range) ||
+	    !m_parts->pipe.Accepts(sizeof(ImageWritePacket))) {
 		return;
 	}
 	const uint64_t mapping_gen = m_parts->memory.MappingGeneration(range.address);
@@ -518,13 +534,65 @@ void GpuV2Backend::StoreLabel(const Label& label) {
 		return; // The GPU wrote there after the label, and its value is the one to be seen.
 	}
 	m_deferred |= m_parts->readbacks.ReleaseForAsyncStore(word);
-	m_owned.Erase(word);
-	m_parts->tracker.HandleCpuWrite(word, label.mapping_gen);
-	for (const uint64_t image: m_parts->readbacks.NotifyCpuStoreRange(word, label.mapping_gen)) {
-		m_parts->executor.MarkImageDirty(image, word, m_next_op);
+	StorePastProtection(word, label.mapping_gen, &label.desc.value);
+}
+
+void GpuV2Backend::StorePastProtection(GuestRange range, uint64_t mapping_gen, const void* data) {
+	m_owned.Erase(range);
+	m_parts->tracker.HandleCpuWrite(range, mapping_gen);
+	for (const uint64_t image: m_parts->readbacks.NotifyCpuStoreRange(range, mapping_gen)) {
+		m_parts->executor.MarkImageDirty(image, range, m_next_op);
 	}
-	m_parts->memory.Write(word.address, &label.desc.value, word.size);
-	m_parts->executor.MarkCpuDirty(word, m_next_op);
+	m_parts->memory.Write(range.address, data, range.size);
+	m_parts->executor.MarkCpuDirty(range, m_next_op);
+}
+
+// The copy of a store to a linear image takes whole texels from guest memory. Whether that has old bytes there.
+bool GpuV2Backend::CutsOwnedTexel(GuestRange range, uint64_t mapping_gen) const {
+	constexpr uint64_t TEXEL = VkExecutor::TEXEL_BYTES;
+	const uint64_t     end   = range.address + range.size;
+	const GuestRange   head {range.address / TEXEL * TEXEL, range.address % TEXEL};
+	const GuestRange   tail {end, (TEXEL - end % TEXEL) % TEXEL};
+	return (m_owned.Overlaps(head) || m_owned.Overlaps(tail)) &&
+	       m_parts->readbacks.HasTrackedLinearImage({head.address, tail.address + tail.size - head.address},
+	                                                mapping_gen);
+}
+
+bool GpuV2Backend::StoreInPlace(uint64_t guest_addr, const void* data, uint64_t size) {
+	std::scoped_lock lock {m_mutex};
+	if (m_parts == nullptr || size == 0 || !m_parts->memory.IsMapped(guest_addr, size)) {
+		return false;
+	}
+	const GuestRange range {guest_addr, size};
+	const uint64_t   mapping_gen = m_parts->memory.MappingGeneration(guest_addr);
+	const bool       owned       = m_owned.Overlaps(range);
+	if (CutsOwnedTexel(range, mapping_gen)) [[unlikely]] {
+		return false;
+	}
+	StorePastProtection(range, mapping_gen, data);
+	if (owned) {
+		Expose(range); // It may have been the last the GPU had there.
+	}
+	return true;
+}
+
+bool GpuV2Backend::OpenHotPage(GuestRange written) {
+	std::scoped_lock lock {m_mutex};
+	if (m_parts == nullptr || written.Empty()) {
+		return false;
+	}
+	CopyDeferred();
+	const uint64_t mapping_gen = m_parts->memory.MappingGeneration(written.address);
+	const auto     page        = PageGuard::WholePages(written);
+	if (m_owned.Overlaps(page) || !m_parts->tracker.IsPageSafeToExpose(page.address, page.size, mapping_gen) ||
+	    m_parts->readbacks.HasTrackedLinearImage(page, mapping_gen)) {
+		return false;
+	}
+	// Nobody sees the stores that come now, so what is noted about the page ends here.
+	(void)m_parts->readbacks.NotifyCpuStoreRange(page, mapping_gen);
+	m_parts->executor.MarkCpuDirty(page, m_next_op);
+	m_parts->guard.Set(page, PageGuard::Open);
+	return true;
 }
 
 // The images that lay in the page of a label. They are copied back with the work that comes now.
@@ -576,17 +644,38 @@ void GpuV2Backend::Release(GuestRange range, uint64_t seq) {
 		// Only a part of the write. For the tracker it is as if the CPU had stored these bytes.
 		tracker.HandleCpuWrite(range, m_parts->memory.MappingGeneration(range.address));
 	}
+	Expose(range);
+}
+
+// Lets the guest load from those pages in which nothing of the GPU is missing any more.
+void GpuV2Backend::Expose(GuestRange range) {
 	const auto pages = PageGuard::WholePages(range);
 	for (uint64_t page = pages.address; page < pages.address + pages.size; page += PageGuard::PAGE_BYTES) {
 		const GuestRange whole {page, PageGuard::PAGE_BYTES};
 		if (!m_owned.Overlaps(whole) &&
-		    tracker.IsPageSafeToExpose(page, whole.size, m_parts->memory.MappingGeneration(page))) {
+		    m_parts->tracker.IsPageSafeToExpose(page, whole.size, m_parts->memory.MappingGeneration(page))) {
 			m_parts->guard.Set(whole, PageGuard::NoWrite);
 		}
 	}
 }
 
-bool GpuV2Backend::WaitForWriter(uint64_t seq, GuestRange range, uint64_t mapping_gen) {
+// For waits that need nothing but the card. Before it goes on, the caller has to look again at all it knew.
+template <typename Fn>
+void GpuV2Backend::WaitUnlocked(Lock& lock, Fn&& wait) {
+	if (m_keep_lock) [[unlikely]] {
+		wait();
+		return;
+	}
+	lock.unlock();
+	wait();
+	lock.lock();
+}
+
+void GpuV2Backend::WaitForBringing(Lock& lock) {
+	m_bringing_done.wait(lock, [&] { return !m_bringing; });
+}
+
+bool GpuV2Backend::WaitForWriter(Lock& lock, uint64_t seq, GuestRange range, uint64_t mapping_gen) {
 	auto& tracker = m_parts->tracker;
 	auto  record  = tracker.LatestWriteCovering(range, mapping_gen);
 	if (record && record->writer_seq == seq && record->state < WriteState::Submitted) {
@@ -597,7 +686,9 @@ bool GpuV2Backend::WaitForWriter(uint64_t seq, GuestRange range, uint64_t mappin
 		return false;
 	}
 	if (record->state == WriteState::Submitted) {
-		if (!m_parts->vk.WaitTimeline(record->queue, record->tick)) {
+		bool done = false;
+		WaitUnlocked(lock, [&] { done = m_parts->vk.WaitTimeline(record->queue, record->tick); });
+		if (!done) {
 			return false;
 		}
 		m_parts->executor.Poll();
@@ -605,8 +696,14 @@ bool GpuV2Backend::WaitForWriter(uint64_t seq, GuestRange range, uint64_t mappin
 	return true;
 }
 
-bool GpuV2Backend::ReadScalar(GuestRange range, uint64_t seq, uint64_t mapping_gen) {
-	if (!WaitForWriter(seq, range, mapping_gen)) {
+// False too if something else is there after the wait.
+bool GpuV2Backend::ReadScalar(Lock& lock, GuestRange range, uint64_t seq, uint64_t mapping_gen) {
+	if (!WaitForWriter(lock, seq, range, mapping_gen) ||
+	    m_parts->memory.MappingGeneration(range.address) != mapping_gen) {
+		return false;
+	}
+	const auto owned = m_owned.FirstPiece(range);
+	if (!owned || owned->first != range || owned->second.seq != seq) {
 		return false;
 	}
 	std::array<uint8_t, 8> word {};
@@ -623,23 +720,52 @@ bool GpuV2Backend::ReadScalar(GuestRange range, uint64_t seq, uint64_t mapping_g
 	return true;
 }
 
-bool GpuV2Backend::BringImages(GuestRange range, uint64_t mapping_gen) {
-	const auto download = [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
-		SubmitAll(DrainReadback);
-		return m_parts->executor.ReadImage(entry.image_id, dst, size);
-	};
-	const auto publish = [&](const LazyImageEntry& entry, const void* src, uint64_t /*size*/) {
-		const auto* bytes = static_cast<const uint8_t*>(src);
-		for (const auto& piece: OwnedPieces(entry.range)) {
-			if (piece.owner.seq != entry.writer_seq) {
-				continue;
-			}
-			m_parts->memory.Write(piece.range.address, bytes + (piece.range.address - entry.range.address),
-			                      piece.range.size);
+// Puts those of the range's bytes in guest memory that this write still owns.
+void GpuV2Backend::WriteOwned(GuestRange range, uint64_t seq, const uint8_t* bytes) {
+	for (const auto& piece: OwnedPieces(range)) {
+		if (piece.owner.seq != seq) {
+			continue; // Something newer is there.
+		}
+		m_parts->memory.Write(piece.range.address, bytes + (piece.range.address - range.address), piece.range.size);
+		if (piece.owner.kind != OwnerKind::Buffer) {
 			// A buffer there still has what was in guest memory before.
 			m_parts->executor.MarkCpuDirty(piece.range, m_next_op);
-			Release(piece.range, entry.writer_seq);
 		}
+		Release(piece.range, seq);
+	}
+}
+
+// At most READBACK_BYTES. True if the copy came, even if newer bytes had replaced all of it meanwhile.
+bool GpuV2Backend::ReadBuffer(Lock& lock, GuestRange range, uint64_t seq, uint64_t mapping_gen) {
+	auto& executor = m_parts->executor;
+	SubmitAll(DrainReadback);
+	if (!executor.StartReadBuffer(range)) {
+		return false;
+	}
+	std::vector<uint8_t> bytes(range.size);
+	bool                 read = false;
+	WaitUnlocked(lock, [&] { read = executor.FinishRead(bytes.data(), bytes.size()); });
+	if (!read || m_parts->memory.MappingGeneration(range.address) != mapping_gen) {
+		return false;
+	}
+	m_demand_reads++;
+	WriteOwned(range, seq, bytes.data());
+	return true;
+}
+
+bool GpuV2Backend::BringImages(Lock& lock, GuestRange range, uint64_t mapping_gen) {
+	// The manager holds none of its locks here, and publishes with m_mutex held.
+	const auto download = [&](const LazyImageEntry& entry, void* dst, uint64_t size) {
+		SubmitAll(DrainReadback);
+		if (!m_parts->executor.StartReadImage(entry.image_id, size)) {
+			return false;
+		}
+		bool read = false;
+		WaitUnlocked(lock, [&] { read = m_parts->executor.FinishRead(dst, size); });
+		return read;
+	};
+	const auto publish = [&](const LazyImageEntry& entry, const void* src, uint64_t /*size*/) {
+		WriteOwned(entry.range, entry.writer_seq, static_cast<const uint8_t*>(src));
 	};
 	bool promoted = false;
 	return m_parts->readbacks.HandleCpuReadFault(range, mapping_gen, download, promoted, publish);
@@ -647,61 +773,80 @@ bool GpuV2Backend::BringImages(GuestRange range, uint64_t mapping_gen) {
 
 void GpuV2Backend::PublishCopies() {
 	for (const auto& copy: m_parts->executor.TakeCopiedImages()) {
-		for (const auto& piece: OwnedPieces(copy.range)) {
-			if (piece.owner.seq != copy.writer_seq) {
-				continue; // Something newer is there.
+		WriteOwned(copy.range, copy.writer_seq, copy.bytes.data());
+	}
+}
+
+bool GpuV2Backend::BringPieces(Lock& lock, GuestRange range, uint64_t mapping_gen, ReadbackResult& result) {
+	const uint64_t                               asked    = m_last_seq;
+	bool                                         try_ring = true;
+	std::optional<std::pair<GuestRange, Owner>> before;
+	for (;;) {
+		CopyDeferred(); // Labels may have come during the last wait.
+		if (m_parts->memory.MappingGeneration(range.address) != mapping_gen) {
+			return false;
+		}
+		const auto piece = m_owned.FirstPiece(range);
+		if (!piece) {
+			return true;
+		}
+		const auto [at, owner] = *piece;
+		if (before && before->first.address == at.address && before->second.seq == owner.seq &&
+		    before->second.kind == owner.kind) {
+			return false; // It cannot be had.
+		}
+		result.writer_seq = std::max(result.writer_seq, owner.seq);
+		m_keep_lock       = owner.seq > asked; // Else a thread that writes again and again keeps this one here.
+		if (try_ring && owner.scalar && at == range && (range.size == 4 || range.size == 8)) {
+			try_ring                = false;
+			result.from_scalar_ring = ReadScalar(lock, range, owner.seq, mapping_gen);
+			continue;
+		}
+		before = piece;
+		switch (owner.kind) {
+			case OwnerKind::LazyImage: result.from_lazy_image |= BringImages(lock, range, mapping_gen); break;
+			case OwnerKind::CopiedImage: {
+				m_parts->pipe.Drain(DrainReadback);
+				if (const uint64_t tick = m_parts->executor.SubmitCopiedImage(owner.seq); tick != 0) {
+					WaitUnlocked(lock, [&] { (void)m_parts->vk.WaitTimeline(QueueKind::Graphics, tick); });
+					m_parts->pipe.Drain(DrainReadback);
+				}
+				m_parts->executor.CollectCopies();
+				PublishCopies();
+				break;
 			}
-			m_parts->memory.Write(piece.range.address,
-			                      copy.bytes.data() + (piece.range.address - copy.range.address),
-			                      piece.range.size);
-			m_parts->executor.MarkCpuDirty(piece.range, m_next_op);
-			Release(piece.range, copy.writer_seq);
+			case OwnerKind::Buffer:
+				if (!ReadBuffer(lock, {at.address, std::min(at.size, VkExecutor::READBACK_BYTES)}, owner.seq,
+				                mapping_gen)) {
+					return false;
+				}
+				break;
 		}
 	}
 }
 
-bool GpuV2Backend::BringBack(GuestRange range, uint64_t mapping_gen, ReadbackResult& result) {
-	const auto pieces = OwnedPieces(range);
-	for (const auto& piece: pieces) {
-		result.writer_seq = std::max(result.writer_seq, piece.owner.seq);
+bool GpuV2Backend::BringBack(Lock& lock, GuestRange range, uint64_t mapping_gen, ReadbackResult& result) {
+	WaitForBringing(lock);
+	if (m_parts == nullptr) {
+		return false;
 	}
-	if (pieces.size() == 1 && pieces[0].owner.scalar && pieces[0].range == range &&
-	    (range.size == 4 || range.size == 8) && ReadScalar(range, pieces[0].owner.seq, mapping_gen)) {
-		result.from_scalar_ring = true;
-		return true;
-	}
-	if (std::ranges::any_of(pieces, [](const auto& piece) { return piece.owner.kind == OwnerKind::LazyImage; })) {
-		result.from_lazy_image = BringImages(range, mapping_gen);
-	}
-	for (const auto& piece: pieces) {
-		if (piece.owner.kind == OwnerKind::CopiedImage) {
-			m_parts->pipe.Drain(DrainReadback);
-			m_parts->executor.WaitCopiedImage(piece.owner.seq);
-			PublishCopies();
-		} else if (piece.owner.kind == OwnerKind::Buffer) {
-			// The loops above never change what a buffer owns.
-			std::vector<uint8_t> bytes(piece.range.size);
-			SubmitAll(DrainReadback);
-			if (!m_parts->executor.ReadBuffer(piece.range, bytes.data())) {
-				return false;
-			}
-			m_demand_reads++;
-			m_parts->memory.Write(piece.range.address, bytes.data(), bytes.size());
-			Release(piece.range, piece.owner.seq);
-		}
-	}
-	return !m_owned.Overlaps(range);
+	m_bringing    = true;
+	const bool ok = BringPieces(lock, range, mapping_gen, result);
+	m_keep_lock   = false;
+	m_bringing    = false;
+	m_bringing_done.notify_all();
+	return ok;
 }
 
 bool GpuV2Backend::RequestReadback(uint64_t guest_addr, void* dst, uint32_t size, ReadbackResult* out_result) {
 	const uint64_t   start = NowNs();
 	ReadbackResult   result;
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	const GuestRange range {guest_addr, size};
 	if (m_parts != nullptr && size != 0 && m_parts->memory.IsMapped(guest_addr, size)) {
 		CopyDeferred();
 		const bool owned = m_owned.Overlaps(range);
-		result.ok        = !owned || BringBack(range, m_parts->memory.MappingGeneration(guest_addr), result);
+		result.ok        = !owned || BringBack(lock, range, m_parts->memory.MappingGeneration(guest_addr), result);
 		result.ok        = result.ok && m_parts->memory.Read(guest_addr, dst, size);
 		result.wait_us   = static_cast<double>(NowNs() - start) / 1e3;
 		if (owned) {
@@ -716,26 +861,24 @@ bool GpuV2Backend::RequestReadback(uint64_t guest_addr, void* dst, uint32_t size
 }
 
 void GpuV2Backend::NotifyCpuWriteFault(GuestRange range) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
 	if (m_parts == nullptr || range.Empty()) {
 		return;
 	}
 	CopyDeferred();
 	const uint64_t mapping_gen = m_parts->memory.MappingGeneration(range.address);
 	const auto     pages       = PageGuard::WholePages(range);
-	auto&          readbacks   = m_parts->readbacks;
-	m_owned.Erase(range);
-	m_parts->tracker.HandleCpuWrite(range, mapping_gen);
-	(void)readbacks.NotifyCpuStoreRange(range, mapping_gen);
 	if (m_owned.Overlaps(pages)) {
-		// The pages open as a whole, so the GPU's bytes beside the store have to be there first.
+		// The pages open as a whole, so the GPU's bytes have to be there first. Those in `range` too: an addition
+		// needs them, and the GPU may have written them after the caller looked at the page.
 		ReadbackResult ignored;
-		if (!BringBack(pages, mapping_gen, ignored)) {
+		if (!BringBack(lock, pages, mapping_gen, ignored)) {
 			return; // Better a guest that hangs here than one that reads wrong bytes.
 		}
 	}
+	m_parts->tracker.HandleCpuWrite(range, mapping_gen);
 	// Later stores to these pages do not fault, so all of their bytes count as new, for the images there too.
-	for (const uint64_t image: readbacks.NotifyCpuStoreRange(pages, mapping_gen)) {
+	for (const uint64_t image: m_parts->readbacks.NotifyCpuStoreRange(pages, mapping_gen)) {
 		m_parts->executor.MarkImageDirty(image, pages, m_next_op);
 	}
 	m_parts->executor.MarkCpuDirty(pages, m_next_op);
@@ -743,12 +886,15 @@ void GpuV2Backend::NotifyCpuWriteFault(GuestRange range) {
 }
 
 void GpuV2Backend::NotifyUnmap(GuestRange range) {
-	std::scoped_lock lock {m_mutex};
+	std::unique_lock lock {m_mutex};
+	WaitForBringing(lock); // The bytes would land in memory that is gone.
 	if (m_parts == nullptr || range.Empty()) {
 		return;
 	}
 	m_parts->pipe.Drain(DrainGuestRequest);
-	m_parts->executor.DropRange(range, m_next_op);
+	for (const uint32_t slot: m_parts->executor.DropRange(range, m_next_op)) {
+		m_heap_images[slot] = 0;
+	}
 	m_parts->tracker.HandleUnmap(range);
 	m_parts->readbacks.HandleUnmap(range);
 	m_parts->guard.Forget(range);

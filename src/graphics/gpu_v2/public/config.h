@@ -36,6 +36,13 @@ struct GpuV2Config {
 	bool     scalar_publish_ring  = true;
 	uint32_t scalar_ring_slots    = 256;
 
+	// Page protection and page faults of guest memory.
+	bool     vmem_late_closes           = true; // Another thread closes pages, several with one call.
+	uint32_t vmem_protect_max_gap_pages = 64;   // Closed pages between two others that one call covers, 0..1024.
+	bool     vmem_load_in_place         = true; // Loads beside bytes the GPU wrote leave the page closed.
+	bool     vmem_store_in_place        = true; // So do stores.
+	bool     vmem_fast_writes           = true; // Copies and fills of the guest's libraries cause no faults.
+
 	// Correlated CPU/GPU profiling.
 	bool     gpu_profile_groups = true;
 	bool     gpu_debug_labels   = false;

@@ -58,7 +58,10 @@ void TlsfHeap::Reset(uint32_t size, uint32_t granularity) {
 
 // The first list from `first` on that is not empty.
 uint32_t TlsfHeap::FindList(uint32_t first) const {
-	uint32_t row  = first / 32;
+	uint32_t row = first / 32;
+	if (row >= ROWS) { // Behind the last list.
+		return NONE;
+	}
 	uint32_t bits = m_list_bits[row] & (~0u << (first % 32));
 	if (bits == 0) {
 		const uint32_t rows = m_row_bits & (~0u << (row + 1));

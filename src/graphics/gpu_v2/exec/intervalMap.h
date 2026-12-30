@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace Kyty::GpuV2 {
@@ -69,6 +70,17 @@ public:
 			const uint64_t from = std::max(it->first, range.address);
 			fn(GuestRange {from, std::min(it->second.end, end) - from}, it->second.value);
 		}
+	}
+
+	// The first piece that ForEach would give.
+	[[nodiscard]] std::optional<std::pair<GuestRange, T>> FirstPiece(GuestRange range) const {
+		if (!Overlaps(range)) {
+			return std::nullopt;
+		}
+		const auto     it   = First(range.address);
+		const uint64_t from = std::max(it->first, range.address);
+		const uint64_t end  = std::min(it->second.end, range.address + range.size);
+		return std::pair {GuestRange {from, end - from}, it->second.value};
 	}
 
 	[[nodiscard]] bool Overlaps(GuestRange range) const {

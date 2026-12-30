@@ -29,6 +29,7 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.scalar_ring_slots = std::clamp(gpu.scalar_ring_slots, 1u, 65536u);
 	gpu.upload_ring_mb    = std::clamp(gpu.upload_ring_mb, 4u, 256u);
 	gpu.image_heap_slots  = std::clamp(gpu.image_heap_slots, 64u, 65536u);
+	gpu.vmem_protect_max_gap_pages = std::min(gpu.vmem_protect_max_gap_pages, 1024u);
 }
 
 void Load(const ConfigOptions& cfg) {

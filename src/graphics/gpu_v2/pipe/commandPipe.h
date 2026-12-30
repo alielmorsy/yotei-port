@@ -98,6 +98,8 @@ public:
 	// running, the payload is above MaxPayloadBytes(), or this is the consumer's thread.
 	[[nodiscard]] bool Push(PacketKind kind, const void* payload, uint32_t payload_bytes,
 	                        uint16_t flags = 0);
+	// Whether Push() takes a packet of this size, for what has to be done before it and cannot be undone.
+	[[nodiscard]] bool Accepts(uint32_t payload_bytes) const noexcept;
 	// Waits until the consumer has handled every packet. Does nothing on the consumer's thread.
 	void Drain(uint32_t reason = DrainOther);
 

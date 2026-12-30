@@ -1,12 +1,13 @@
 #pragma once
 
+#include "graphics/gpu_v2/memory/intervalIndex.h"
 #include "graphics/gpu_v2/public/config.h"
 #include "graphics/gpu_v2/public/types.h"
 
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -102,6 +103,8 @@ public:
 	// use. Forgets copies back and ring words that the store replaces. Of an image that is replaced in part,
 	// the other bytes may exist on the GPU only, so copy it back with HandleCpuReadFault first.
 	std::vector<uint64_t> NotifyCpuStoreRange(GuestRange range, uint64_t mapping_gen);
+	// Whether NotifyCpuStoreRange would return an image. Changes nothing.
+	bool HasTrackedLinearImage(GuestRange range, uint64_t mapping_gen) const;
 	// Call before the memory goes away: waits until no PublishCallback writes there. Also does the
 	// ring.
 	void HandleUnmap(GuestRange range);
@@ -139,22 +142,27 @@ private:
 		bool           cancelled  = false; // Its memory was unmapped.
 		bool           replaced   = false; // A newer write covers all of it.
 		bool           publishing = false;
+		bool           landed     = false; // At the end: its bytes are in guest memory, or newer ones.
 	};
-	using LazyMap =
-	    std::map<std::pair<uint64_t, uint64_t>, LazyImageEntry>; // By address and writer_seq.
+	using LazyImages   = IntervalIndex<LazyImageEntry>; // By writer_seq.
+	using LinearImages = IntervalIndex<uint64_t>;       // The mapping_gen by image_id.
 
-	struct LinearImage {
-		uint64_t size        = 0;
-		uint64_t mapping_gen = 0;
+	static constexpr uint32_t NO_SLOT = UINT32_MAX;
+	// Of a slot in the list of those with the same hash. The newest is the first one.
+	struct SlotLink {
+		uint32_t newer = NO_SLOT;
+		uint32_t older = NO_SLOT;
 	};
 
 	void              TrackLocked(uint64_t image_id, GuestRange range, uint64_t mapping_gen);
-	template <typename Fn>
-	void ForEachTracked(GuestRange range, Fn&& fn);
-	LazyMap::iterator FindOldestLazy(GuestRange range);
+	const LazyImageEntry* FindOldestLazy(GuestRange range) const;
 	bool              IsDownloading(GuestRange range) const;
 	template <typename Fn>
-	void ForEachLazy(GuestRange range, Fn&& fn);
+	void EraseLazyIf(GuestRange range, Fn&& fn);
+
+	uint32_t& FirstSlotAt(uint64_t guest_addr);
+	void      LinkSlot(uint32_t index);
+	void      UnlinkSlot(uint32_t index);
 
 	// Never taken together.
 	mutable std::mutex m_lazy_mutex;
@@ -162,16 +170,14 @@ private:
 
 	std::condition_variable                 m_download_done;
 	bool                                    m_lazy_enabled = false;
-	LazyMap                                 m_lazy;
-	uint64_t                                m_largest_lazy = 0;
-	std::vector<Download*>                  m_downloads; // Each lives on the stack of its thread.
+	LazyImages                              m_lazy;
+	std::vector<std::shared_ptr<Download>>  m_downloads; // Those that wait for one keep it.
 	std::vector<LazyImageEntry>             m_deferred;
 	std::set<std::pair<uint64_t, uint64_t>> m_promoted; // Address and mapping_gen.
 	uint64_t                                m_lazy_promotions = 0;
 
-	std::map<std::pair<uint64_t, uint64_t>, LinearImage> m_tracked; // By address and image_id.
-	std::unordered_map<uint64_t, uint64_t>               m_tracked_at; // Address by image_id.
-	uint64_t                                             m_largest_tracked = 0;
+	LinearImages                             m_tracked;
+	std::unordered_map<uint64_t, GuestRange> m_tracked_at; // By image_id.
 
 	bool                    m_ring_enabled   = false;
 	uint32_t                m_ring_max_slots = 0;
@@ -179,6 +185,8 @@ private:
 	uint64_t                m_ring_stride    = MIN_SLOT_STRIDE;
 	uint32_t                m_ring_next      = 0;
 	std::vector<ScalarSlot> m_slots;
+	std::vector<SlotLink>   m_slot_links; // By slot.
+	std::vector<uint32_t>   m_slot_heads; // By the hash of the address. As many as a power of two.
 	uint64_t                m_ring_hits        = 0;
 	uint64_t                m_stale_rejections = 0;
 	uint64_t                m_demand_fallbacks = 0;

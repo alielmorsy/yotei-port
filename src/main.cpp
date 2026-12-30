@@ -75,6 +75,12 @@ static void PrintUsage() {
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
 	::printf("  --no-gpu-scalar-publish-ring         Read back single values like everything else.\n");
 	::printf("  --gpu-scalar-ring-slots <num>        Values that ring holds. Default: 256.\n");
+	::printf("  --no-gpu-vmem-late-closes            Close guest pages at once, each with its own call.\n");
+	::printf("  --gpu-vmem-protect-max-gap-pages <0-1024>  Closed pages between two others that one call\n"
+	         "                                       may cover. Default: 64.\n");
+	::printf("  --no-gpu-vmem-load-in-place          Open a page for a load beside bytes of the card.\n");
+	::printf("  --no-gpu-vmem-store-in-place         Likewise for a store.\n");
+	::printf("  --no-gpu-vmem-fast-writes            Let the game's memory copies fault like other stores.\n");
 	::printf("  --no-gpu-profile-groups              Do not time the passes on the card.\n");
 	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
 	::printf("  --gpu-cpu-sample-stride <num>        Time 1 in <num> draws and dispatches on the\n"
@@ -308,6 +314,10 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
     {"--gpu-scalar-publish-ring", nullptr, true, &GpuV2Config::scalar_publish_ring},
+    {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
+    {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
+    {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},
+    {"--gpu-vmem-fast-writes", nullptr, true, &GpuV2Config::vmem_fast_writes},
     {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
     {"--gpu-debug-labels", nullptr, true, &GpuV2Config::gpu_debug_labels},
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -328,6 +338,7 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-pipe-capacity-mb", &GpuV2Config::pipe_capacity_mb},
     {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
     {"--gpu-scalar-ring-slots", &GpuV2Config::scalar_ring_slots},
+    {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
     {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},
 };
 

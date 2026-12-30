@@ -396,19 +396,18 @@ bool VkExecutor::CreateFixedResources(const GpuV2Config& config, std::string* er
 	                          err)) {
 		return fail("cannot make the upload ring");
 	}
-	for (size_t queue = 0; queue < m_sync_pools.size(); ++queue) {
-		m_sync_pools[queue] =
-		    m_vk.CreateCommandPool(static_cast<QueueKind>(queue), VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
-		if (m_sync_pools[queue] == VK_NULL_HANDLE) {
+	for (size_t i = 0; i < m_alone_pools.size(); ++i) {
+		m_alone_pools[i] = m_vk.CreateCommandPool(ALONE_QUEUES[i], VK_COMMAND_POOL_CREATE_TRANSIENT_BIT);
+		if (m_alone_pools[i] == VK_NULL_HANDLE) {
 			return fail("cannot make a command pool");
 		}
-		m_sync_cmds[queue] = m_vk.AllocateCommandBuffer(m_sync_pools[queue]);
-		if (m_sync_cmds[queue] == VK_NULL_HANDLE) {
+		m_alone_cmds[i] = m_vk.AllocateCommandBuffer(m_alone_pools[i]);
+		if (m_alone_cmds[i] == VK_NULL_HANDLE) {
 			return fail("cannot make a command buffer");
 		}
 	}
 	const VkFenceCreateInfo fence {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-	if (fn.vkCreateFence(device, &fence, nullptr, &m_sync_fence) != VK_SUCCESS) {
+	if (fn.vkCreateFence(device, &fence, nullptr, &m_read_fence) != VK_SUCCESS) {
 		return fail("cannot make a fence");
 	}
 
@@ -507,12 +506,12 @@ void VkExecutor::Shutdown() {
 		}
 		slot = {};
 	}
-	for (auto& pool: m_sync_pools) {
+	for (auto& pool: m_alone_pools) {
 		fn.vkDestroyCommandPool(device, pool, nullptr);
 		pool = VK_NULL_HANDLE;
 	}
-	fn.vkDestroyFence(device, m_sync_fence, nullptr);
-	m_sync_fence = VK_NULL_HANDLE;
+	fn.vkDestroyFence(device, m_read_fence, nullptr);
+	m_read_fence = VK_NULL_HANDLE;
 	for (size_t i = 0; i < 2; ++i) {
 		fn.vkDestroyPipeline(device, m_pipelines[i], nullptr);
 		fn.vkDestroyPipelineLayout(device, m_layouts[i], nullptr);
@@ -762,33 +761,17 @@ bool VkExecutor::Prepare(Stream& stream, std::span<const AccessRequest> requests
 	return true;
 }
 
-bool VkExecutor::RunSync(QueueKind queue, uint64_t wait_gfx, uint64_t wait_compute,
-                         const std::function<void(VkCommandBuffer)>& record) {
-	const auto&                    fn    = m_vk.Fn();
-	const auto                     index = static_cast<size_t>(queue);
-	const auto                     cmd   = m_sync_cmds[index];
+bool VkExecutor::RecordAlone(size_t pool, const std::function<void(VkCommandBuffer)>& record) {
+	const auto&                    fn  = m_vk.Fn();
+	const auto                     cmd = m_alone_cmds[pool];
 	const VkCommandBufferBeginInfo begin {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
 	                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-	if (fn.vkResetCommandPool(m_vk.Device(), m_sync_pools[index], 0) != VK_SUCCESS ||
+	if (fn.vkResetCommandPool(m_vk.Device(), m_alone_pools[pool], 0) != VK_SUCCESS ||
 	    fn.vkBeginCommandBuffer(cmd, &begin) != VK_SUCCESS) {
 		return Fail("cannot begin a command buffer");
 	}
 	record(cmd);
-	if (fn.vkEndCommandBuffer(cmd) != VK_SUCCESS) {
-		return Fail("cannot end a command buffer");
-	}
-	if (queue == QueueKind::Transfer) {
-		if (!m_vk.SubmitTransfer(cmd, wait_gfx, wait_compute, m_sync_fence)) {
-			return Fail("a transfer submission failed");
-		}
-		const bool done =
-		    fn.vkWaitForFences(m_vk.Device(), 1, &m_sync_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
-		fn.vkResetFences(m_vk.Device(), 1, &m_sync_fence);
-		return done || Fail("waiting for a transfer failed");
-	}
-	const uint64_t tick = queue == QueueKind::Graphics ? m_vk.SubmitGraphics(cmd, wait_compute)
-	                                                   : m_vk.SubmitCompute(cmd, wait_gfx);
-	return (tick != 0 && m_vk.WaitTimeline(queue, tick)) || Fail("a submission failed");
+	return fn.vkEndCommandBuffer(cmd) == VK_SUCCESS || Fail("cannot end a command buffer");
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -841,9 +824,8 @@ bool VkExecutor::EnsureBacking(GuestRange range) {
 	if (!old.empty()) {
 		// shortcut: joining buffers waits for both queues, record the copy in the stream if games do it often.
 		Flush();
-		const uint64_t gfx     = m_vk.SubmittedTimeline(QueueKind::Graphics);
 		const uint64_t compute = m_vk.SubmittedTimeline(QueueKind::AsyncCompute);
-		const bool     copied  = RunSync(QueueKind::Graphics, gfx, compute, [&](VkCommandBuffer cmd) {
+		const bool     made    = RecordAlone(JOIN_POOL, [&](VkCommandBuffer cmd) {
 			const VkMemoryBarrier barrier {.sType         = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
 			                                       .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
 			                                       .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
@@ -855,10 +837,12 @@ bool VkExecutor::EnsureBacking(GuestRange range) {
 				m_vk.Fn().vkCmdCopyBuffer(cmd, part.buffer, backing.buffer, 1, &region);
 			}
 		});
-		if (!copied) {
+		const uint64_t tick = made ? m_vk.SubmitGraphics(m_alone_cmds[JOIN_POOL], compute) : 0;
+		if (tick == 0 || !m_vk.WaitTimeline(QueueKind::Graphics, tick)) {
 			m_slabs.DestroyBuffer(backing.buffer, backing.alloc);
-			return false;
+			return Fail("cannot join buffers");
 		}
+		m_reading.wait(true, std::memory_order_acquire); // It may copy from an old one. It only waits for the GPU.
 		ForgetBackings();
 		for (const auto& part: old) {
 			m_slabs.DestroyBuffer(part.buffer, part.alloc);
@@ -1001,6 +985,20 @@ bool VkExecutor::UploadDirtyImage(Stream& stream, uint64_t image_id, Image& imag
 	if (m_pieces.empty()) {
 		return true;
 	}
+	// Vulkan copies whole texels, each once. So the pieces, which come by address, grow to these and are joined
+	// where they meet. What they gain is right in guest memory: StoreInPlace() of the backend sees to that.
+	size_t joined = 0;
+	for (const auto& piece: m_pieces) {
+		const uint64_t begin = piece.address / TEXEL_BYTES * TEXEL_BYTES;
+		const uint64_t end   = AlignUp(piece.address + piece.size, TEXEL_BYTES);
+		auto* const    last  = joined != 0 ? &m_pieces[joined - 1] : nullptr;
+		if (last != nullptr && begin <= last->address + last->size) {
+			last->size = std::max(last->address + last->size, end) - last->address;
+		} else {
+			m_pieces[joined++] = {begin, end - begin};
+		}
+	}
+	m_pieces.resize(joined);
 	for (const auto& piece: m_pieces) {
 		m_guard.Add(piece, PageGuard::NoWrite);
 	}
@@ -1027,27 +1025,32 @@ bool VkExecutor::UploadDirtyImage(Stream& stream, uint64_t image_id, Image& imag
 		m_image_regions.clear();
 		return true;
 	};
-	constexpr uint64_t ROW = uint64_t {IMAGE_DIM} * 4;
+	constexpr uint64_t ROW     = uint64_t {IMAGE_DIM} * TEXEL_BYTES;
+	const uint64_t     largest = LargestUpload() / TEXEL_BYTES * TEXEL_BYTES;
 	for (const auto& piece: m_pieces) {
-		UploadSlice slice;
-		if (!Stage(piece, slice, record)) {
-			return false;
-		}
-		source = slice.buffer;
-		// Whole rows go together. The first and the last one may be cut.
-		for (uint64_t done = 0; done < piece.size;) {
-			const uint64_t at     = piece.address + done - image.linear.address;
-			const uint64_t column = at % ROW;
-			const uint64_t left   = piece.size - done;
-			const uint64_t rows   = column == 0 && left >= ROW ? left / ROW : 1;
-			const uint64_t bytes  = rows > 1 ? rows * ROW : std::min(left, ROW - column);
-			m_image_regions.push_back(
-			    {.bufferOffset     = slice.offset + done,
-			     .imageSubresource = COLOR_LAYERS,
-			     .imageOffset = {static_cast<int32_t>(column / 4), static_cast<int32_t>(at / ROW), 0},
-			     .imageExtent = {static_cast<uint32_t>(rows > 1 ? IMAGE_DIM : bytes / 4),
-			                     static_cast<uint32_t>(rows), 1}});
-			done += bytes;
+		for (uint64_t staged = 0; staged < piece.size;) {
+			const GuestRange part {piece.address + staged, std::min(piece.size - staged, largest)};
+			UploadSlice      slice;
+			if (!Stage(part, slice, record)) {
+				return false;
+			}
+			source = slice.buffer;
+			// Whole rows go together. The first and the last one may be cut.
+			for (uint64_t done = 0; done < part.size;) {
+				const uint64_t at     = part.address + done - image.linear.address;
+				const uint64_t column = at % ROW;
+				const uint64_t left   = part.size - done;
+				const uint64_t rows   = column == 0 && left >= ROW ? left / ROW : 1;
+				const uint64_t bytes  = rows > 1 ? rows * ROW : std::min(left, ROW - column);
+				m_image_regions.push_back({.bufferOffset     = slice.offset + done,
+				                           .imageSubresource = COLOR_LAYERS,
+				                           .imageOffset      = {static_cast<int32_t>(column / TEXEL_BYTES),
+				                                                static_cast<int32_t>(at / ROW), 0},
+				                           .imageExtent = {static_cast<uint32_t>(rows > 1 ? IMAGE_DIM : bytes / TEXEL_BYTES),
+				                                           static_cast<uint32_t>(rows), 1}});
+				done += bytes;
+			}
+			staged += part.size;
 		}
 	}
 	if (!record()) {
@@ -1083,9 +1086,9 @@ bool VkExecutor::CopySpace(uint64_t alignment, VkDeviceSize& offset) {
 	return true;
 }
 
-bool VkExecutor::ReadBuffer(GuestRange range, void* dst) {
+bool VkExecutor::StartReadBuffer(GuestRange range) {
 	const auto* backing = FindBacking(range);
-	if (backing == nullptr) {
+	if (backing == nullptr || range.size > READBACK_BYTES) {
 		return Fail("the GPU has no buffer for a readback");
 	}
 	Flush();
@@ -1094,39 +1097,62 @@ bool VkExecutor::ReadBuffer(GuestRange range, void* dst) {
 	for (size_t queue = 0; queue < ticks.size(); ++queue) {
 		ticks[queue] = std::max(ticks[queue], m_streams[queue].writes.Latest(range, 0).tick);
 	}
-	for (uint64_t done = 0; done < range.size;) {
-		const uint64_t size = std::min(range.size - done, READBACK_BYTES);
-		const bool     ok   = RunSync(QueueKind::Transfer, ticks[GFX], ticks[ASYNC], [&](VkCommandBuffer cmd) {
-			const VkBufferCopy region {range.address + done - backing->base, 0, size};
-			m_vk.Fn().vkCmdCopyBuffer(cmd, backing->buffer, m_readback_buffer, 1, &region);
-			BufferBarrier(m_vk.Fn(), cmd, m_readback_buffer, 0, size, VK_PIPELINE_STAGE_TRANSFER_BIT,
-			                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
-		});
-		if (!ok) {
-			return false;
-		}
-		m_slabs.InvalidateHostRange(m_readback_alloc, 0, size);
-		std::memcpy(static_cast<uint8_t*>(dst) + done, m_readback_alloc.mapped, size);
-		done += size;
+	const bool recorded = RecordAlone(READ_BUFFER_POOL, [&](VkCommandBuffer cmd) {
+		const VkBufferCopy region {range.address - backing->base, 0, range.size};
+		m_vk.Fn().vkCmdCopyBuffer(cmd, backing->buffer, m_readback_buffer, 1, &region);
+		BufferBarrier(m_vk.Fn(), cmd, m_readback_buffer, 0, range.size, VK_PIPELINE_STAGE_TRANSFER_BIT,
+		              VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+	});
+	if (!recorded) {
+		return false;
 	}
+	if (!m_vk.SubmitTransfer(m_alone_cmds[READ_BUFFER_POOL], ticks[GFX], ticks[ASYNC], m_read_fence)) {
+		return Fail("a transfer submission failed");
+	}
+	m_read_tick = 0;
+	m_reading.store(true, std::memory_order_release);
 	return true;
 }
 
-bool VkExecutor::ReadImage(uint64_t image_id, void* dst, uint64_t size) {
+bool VkExecutor::StartReadImage(uint64_t image_id, uint64_t size) {
 	const auto it = m_images.find(image_id);
 	if (it == m_images.end() || size > IMAGE_BYTES) {
 		return Fail("a readback of an image that is not there");
 	}
+	auto& image = it->second;
 	Flush();
+	const bool recorded = RecordAlone(READ_IMAGE_POOL, [&](VkCommandBuffer cmd) {
+		CopyImageOut(m_vk.Fn(), cmd, image.image, m_readback_buffer, 0);
+	});
 	// The async queue may be sampling it, and the copy changes its layout.
-	const bool ok = RunSync(QueueKind::Graphics, 0, m_vk.SubmittedTimeline(QueueKind::AsyncCompute),
-	                        [&](VkCommandBuffer cmd) {
-		                        CopyImageOut(m_vk.Fn(), cmd, it->second.image, m_readback_buffer, 0);
-							});
-	if (!ok) {
-		return false;
+	const uint64_t tick = recorded ? m_vk.SubmitGraphics(m_alone_cmds[READ_IMAGE_POOL],
+	                                                     m_vk.SubmittedTimeline(QueueKind::AsyncCompute))
+	                               : 0;
+	if (tick == 0) {
+		return Fail("a submission failed");
 	}
-	m_slabs.InvalidateHostRange(m_readback_alloc, 0, IMAGE_BYTES);
+	// For the same reason that queue has to wait for the copy before its next use of the image.
+	image.writes[GFX] = {tick, m_streams[GFX].epoch};
+	m_read_tick       = tick;
+	m_reading.store(true, std::memory_order_release);
+	return true;
+}
+
+bool VkExecutor::FinishRead(void* dst, uint64_t size) {
+	const auto& fn   = m_vk.Fn();
+	bool        done = false;
+	if (m_read_tick != 0) {
+		done = m_vk.WaitTimeline(QueueKind::Graphics, m_read_tick);
+	} else {
+		done = fn.vkWaitForFences(m_vk.Device(), 1, &m_read_fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+		fn.vkResetFences(m_vk.Device(), 1, &m_read_fence);
+	}
+	m_reading.store(false, std::memory_order_release);
+	m_reading.notify_all();
+	if (!done) {
+		return Fail("waiting for a readback failed");
+	}
+	m_slabs.InvalidateHostRange(m_readback_alloc, 0, size);
 	std::memcpy(dst, m_readback_alloc.mapped, size);
 	return true;
 }
@@ -1147,15 +1173,10 @@ void VkExecutor::CollectCopies() {
 	});
 }
 
-void VkExecutor::WaitCopiedImage(uint64_t writer_seq) {
+uint64_t VkExecutor::SubmitCopiedImage(uint64_t writer_seq) {
 	Flush();
-	for (const auto& copy: m_copies) {
-		if (copy.writer_seq == writer_seq) {
-			m_vk.WaitTimeline(QueueKind::Graphics, copy.tick);
-			break;
-		}
-	}
-	CollectCopies();
+	const auto copy = std::ranges::find(m_copies, writer_seq, &PendingCopy::writer_seq);
+	return copy != m_copies.end() ? copy->tick : 0;
 }
 
 std::vector<CopiedImage> VkExecutor::TakeCopiedImages() {
@@ -1163,8 +1184,23 @@ std::vector<CopiedImage> VkExecutor::TakeCopiedImages() {
 	return std::exchange(m_copied, {});
 }
 
-void VkExecutor::DropRange(GuestRange range, uint64_t next_op) {
+std::vector<uint32_t> VkExecutor::DropRange(GuestRange range, uint64_t next_op) {
 	Flush();
+	std::vector<uint32_t> emptied;
+	for (uint32_t i = 0; i < m_heap.size(); ++i) {
+		auto&          slot    = m_heap[i];
+		const uint64_t address = slot.image != nullptr ? slot.image->guest_address : slot.guest_address;
+		if (slot.image_id == 0 || !range.Overlaps({address, 1})) {
+			continue;
+		}
+		// Else a later draw with the slot would bring the image back, for memory that is something else now.
+		slot.image_id      = 0;
+		slot.guest_address = 0;
+		if (slot.image != nullptr) {
+			ChangeHeapSlot(slot, nullptr);
+		}
+		emptied.push_back(i);
+	}
 	const std::array ticks {m_vk.SubmittedTimeline(QueueKind::Graphics),
 	                        m_vk.SubmittedTimeline(QueueKind::AsyncCompute)};
 	ForgetBackings();
@@ -1173,11 +1209,6 @@ void VkExecutor::DropRange(GuestRange range, uint64_t next_op) {
 		const auto& image = entry.second;
 		if (!range.Overlaps({image.guest_address, 1})) {
 			return false;
-		}
-		for (auto& slot: m_heap) {
-			if (slot.image == &image) {
-				ChangeHeapSlot(slot, nullptr);
-			}
 		}
 		{
 			std::scoped_lock lock {m_dirty_images_mutex};
@@ -1198,6 +1229,7 @@ void VkExecutor::DropRange(GuestRange range, uint64_t next_op) {
 	});
 	// A buffer that also holds memory beyond the range stays, but its bytes in here are worthless.
 	MarkCpuDirty(range, next_op);
+	return emptied;
 }
 
 void VkExecutor::Destroy(Garbage& garbage) {
