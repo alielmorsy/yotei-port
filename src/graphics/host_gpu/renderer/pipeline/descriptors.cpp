@@ -431,6 +431,11 @@ uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::
 	return steps;
 }
 
+// Whether an image could hold newer texels for a buffer, which only the GPU thread can tell.
+static bool ReadsTexels(const ShaderRecompiler::IR::BufferResource& resource) {
+	return resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled());
+}
+
 // joined: the buffer of a range that JoinWrites has noted, or null.
 static vk::DescriptorBufferInfo
 NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource& source,
@@ -452,8 +457,7 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	    joined != nullptr
 	        ? std::pair {joined, joined->Offset(address)}
 	        : context.GetBufferCache().ObtainBuffer(
-	              address, size, resource.written,
-	              resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, written_parts);
+	              address, size, resource.written, ReadsTexels(resource), id, written_parts);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -1425,8 +1429,8 @@ void CopyBinding(TextureBinding& to, const TextureBinding& from) {
 }
 
 // Without the lock of fetch_add: nobody else counts there, and a count lost to a print does no harm.
-static void CountOnGpuThread(PerfDiag::Counter& count) {
-	count.store(count.load(std::memory_order_relaxed) + 1u, std::memory_order_relaxed);
+static void CountOnGpuThread(PerfDiag::Counter& count, uint32_t by = 1) {
+	count.store(count.load(std::memory_order_relaxed) + by, std::memory_order_relaxed);
 }
 
 // What ResolveTexture binds as null without a lookup, and without checking a storage image. Tables of
@@ -1440,8 +1444,34 @@ static bool IsPlainNull(const ShaderRecompiler::IR::ImageResource&   resource,
 	return descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format());
 }
 
+// Any thread: what NativeStorageBuffer gives for the buffers of a stage that are only read, where BufferCache
+// has them at hand.
+static void FinishBuffers(const RenderContext& context, BufferCache& buffers, const ShaderStageRuntime& runtime,
+                          PreparedBindings& prepared) {
+	const auto& graphics  = context.GetGraphics();
+	const auto  alignment = graphics.StorageMinAlignment();
+	const auto  max_range = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	prepared.finished.assign(prepared.buffer_sources.size(), {});
+	for (const auto& resource: runtime.module->info.info.buffers) {
+		if (resource.descriptor_index == UINT32_MAX || resource.written || resource.atomic || ReadsTexels(resource)) {
+			continue;
+		}
+		const auto& [address, size, id] = prepared.buffer_sources[resource.descriptor_index];
+		vk::Buffer buffer;
+		uint64_t   offset = 0;
+		if (!buffers.PeekReadable(address, size, buffer, offset)) {
+			continue;
+		}
+		const auto rest = offset - Common::AlignDown(offset, alignment);
+		if (rest < 256 && size <= max_range - rest) [[likely]] {
+			prepared.finished[resource.descriptor_index] = {{buffer, offset - rest, size + rest},
+			                                                static_cast<uint32_t>(rest), true};
+		}
+	}
+}
+
 void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window,
-                                 PreparedBindings& prepared) const {
+                                 PreparedBindings& prepared, bool finishes) const {
 	KYTY_PROFILER_FUNCTION();
 	const auto& program  = runtime.module->info;
 	const auto& snapshot = *runtime.resources;
@@ -1449,6 +1479,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 	StageImages stage_images {runtime};
 	prepared.images_cache_valid = false;
 	prepared.buffers_table      = 0;
+	prepared.finished.clear();
 	// Before the lookups: they hold as long as the GPU thread still finds these.
 	auto&      buffers = m_context.GetBufferCache();
 	const auto table   = buffers.PageTableChanges();
@@ -1537,6 +1568,9 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 			}
 		}
 		prepared.buffers_table = all ? table : 0u;
+		if (all && finishes && !ranges.empty()) {
+			FinishBuffers(m_context, buffers, runtime, prepared);
+		}
 	}
 }
 
@@ -2064,6 +2098,24 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (writes.size() > 1) {
 		JoinWrites(m_context, writes, joined_buffers);
 	}
+	const auto* ahead = prepared.runtime->ahead;
+	if (ahead != nullptr && ahead->finished.empty()) {
+		ahead = nullptr;
+	}
+	uint32_t taken = 0, left = 0;
+	// A draw thread's result for the buffer, unless one was made or freed since, also for this very stage.
+	const auto finished = [&](const auto& resource) -> const PreparedBindings::FinishedBuffer* {
+		if (ahead == nullptr || resource.written || prepared.buffer_sources[resource.descriptor_index].size == 0) {
+			return nullptr;
+		}
+		const auto& found = ahead->finished[resource.descriptor_index];
+		if (!found.ready || ahead->buffers_table != m_context.GetBufferCache().PageTableChanges()) {
+			left++;
+			return nullptr;
+		}
+		taken++;
+		return &found;
+	};
 	auto stride_dword = layout.MemoryStrideDword();
 	for (const auto& resource: program.info.buffers) {
 		const auto index = resource.descriptor_index;
@@ -2090,12 +2142,29 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (WaitLog::g_touch) [[unlikely]] {
 			WaitLog::t_binding = index;
 		}
-		prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
-		                                              resource, buffer_offset, written_parts, joined);
+		if (const auto* found = finished(resource); found != nullptr && g_finish_buffers != 2) [[likely]] {
+			prepared.buffers[index] = found->info;
+			buffer_offset           = found->offset;
+		} else {
+			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
+			                                              resource, buffer_offset, written_parts, joined);
+			if (found != nullptr && (found->info != prepared.buffers[index] || found->offset != buffer_offset)) [[unlikely]] {
+				// A small range of a page that was stored to since is bound as a copy.
+				const auto& [address, size, id] = prepared.buffer_sources[index];
+				const bool stored = m_context.GetBufferCache().IsRegionCpuModified(address, size);
+				auto&      stats  = PerfDiag::GetStats();
+				CountOnGpuThread(stored ? stats.finished_stored : stats.finished_wrong);
+			}
+		}
 		pack_memory_offset(index, buffer_offset);
 		// Null bindings allow 0 bytes, not the shared null buffer's 16, so no store reaches it.
 		prepared.shader_data[layout.MemorySizeDword() + index] =
 		    static_cast<uint32_t>(prepared.buffer_sources[index].size + buffer_offset);
+	}
+	if (ahead != nullptr) {
+		auto& stats = PerfDiag::GetStats();
+		CountOnGpuThread(stats.finished_buffers, taken);
+		CountOnGpuThread(stats.unfinished_buffers, left);
 	}
 	if (checked && !checked->unwritten.Empty()) [[unlikely]] {
 		auto&       unwritten = checked->unwritten;

@@ -451,7 +451,9 @@ public:
 	// Any thread, while the GPU thread records: fills what PrepareBindings and FindBuffers would find for a
 	// stage of a draw or dispatch noted in the draw window, as far as it is known already. Both check that
 	// nothing changed since, and do the rest. Touches no image, buffer or guest memory.
-	void LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window, PreparedBindings& prepared) const;
+	// finishes: also the buffers that are only read. Then all stores before the draw have to be made.
+	void LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window, PreparedBindings& prepared,
+	                 bool finishes = false) const;
 	// The bindings to prepare for a stage: those of LookUpAhead if their images still hold, else own, which
 	// keeps the images of a whole stage from one draw to the next.
 	[[nodiscard]] PreparedBindings& BindingsOf(const ShaderStageRuntime& stage, PreparedBindings& own) const;

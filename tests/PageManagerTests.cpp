@@ -1,6 +1,7 @@
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 
 #include <atomic>
 #include <barrier>
@@ -299,6 +300,13 @@ void TestHotPages() {
   hot.NoteWrite(page * 6, 8, 50);
   hot.Forget(4 + Libs::Graphics::HotPages::IdleFrames);
   Check(hot.Size() == 0 && !hot.AnyWritten(), "an idle page stayed hot");
+  Check(hot.TakeCooled() == std::pair {2u, 0u}, "pages that cooled down were not counted");
+  hot.NoteWait(page * 6, 5 + Libs::Graphics::HotPages::IdleFrames);
+  Check(hot.TakeCooled() == std::pair {0u, 1u}, "a page read again was not counted");
+  hot.Forget(5 + 2 * Libs::Graphics::HotPages::IdleFrames + 1);
+  hot.NoteWait(page * 4, 6 + 2 * Libs::Graphics::HotPages::IdleFrames);
+  Check(hot.TakeCooled() == std::pair {0u, 0u}, "a page read again much later counted");
+  hot.Forget(7 + 3 * Libs::Graphics::HotPages::IdleFrames);
 
   // A page still being written neither holds up a finished one nor gets lost.
   for (const uint64_t address : {page * 4, page * 6})
@@ -1097,6 +1105,32 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 
 } // namespace Libs::LibKernel::Memory
 
+void TestUploadCheck() {
+  constexpr uint64_t page = TRACKER_PAGE_SIZE;
+  std::vector<uint8_t> memory(page * 4);
+  Libs::Graphics::UploadCheck check;
+  // Returns whether the upload held anything new.
+  const auto upload = [&](uint64_t address, uint64_t size, uint64_t frame) {
+    check.Note(address, size, frame, [&](uint64_t from, void *data, uint64_t bytes) {
+      std::memcpy(data, memory.data() + from, bytes);
+      return true;
+    });
+    return check.EndUpload();
+  };
+  Check(upload(0, page * 2, 1) && !upload(0, page * 2, 1), "an upload of the same bytes was new");
+  memory[page + 70] = 1;
+  memory[page + 200] = 1;
+  Check(upload(0, page * 2, 2), "a changed byte was missed");
+  check.NoteWrite(page + 8, 4);
+  Check(!upload(0, page, 3) && upload(page, page, 3) && !upload(page, page, 4),
+        "a write of the card concerned the wrong page or lasted");
+  Check(upload(page * 2 + 16, 32, 4) && upload(page * 2 + 16, 32, 4), "a part of a page was compared");
+  const auto &counts = check.Blocks().at(0);
+  Check(counts.pages == 11 && counts.unknown == 4 && counts.written == 1 && counts.same == 5 &&
+            counts.lines == 2 && counts.again == 2,
+        "the pages of uploads were counted wrong");
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -1115,6 +1149,7 @@ int main(int argc, char **argv) {
   TestStamps();
   TestCrossRegionRange();
   TestHotPages();
+  TestUploadCheck();
   TestBatchedWatcherRanges();
   TestRegionMaskWatcherRanges();
   TestRegionEndpointBatching();

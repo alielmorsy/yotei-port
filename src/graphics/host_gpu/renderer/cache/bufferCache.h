@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/transferSubmits.h"
+#include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
 
 #include <array>
@@ -128,6 +129,13 @@ public:
 	// Any thread: what FindBuffer would find without a search, or nothing. It holds while PageTableChanges
 	// stays the one read before the call.
 	[[nodiscard]] BufferId PeekBuffer(uint64_t vaddr, uint64_t size) noexcept;
+	// Any thread: where a range lies that a draw only reads, if ObtainBuffer would have nothing to do for it but
+	// find the buffer: it was used in this frame, and no page of the range waits for an upload. Not for texels.
+	// Holds as long as that of PeekBuffer, also if the guest stores to the pages meanwhile: what the draw has to
+	// see was stored before its packet was read.
+	[[nodiscard]] bool PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset);
+	// Any thread.
+	[[nodiscard]] vk::Buffer NullHandle() const noexcept { return m_null_handle; }
 	// GPU thread, to check that: the buffer around the address by the table itself.
 	[[nodiscard]] BufferId OwnerOf(uint64_t vaddr) const {
 		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
@@ -335,7 +343,7 @@ private:
 	// The noted lookup of a registered buffer that holds the range, or null.
 	[[nodiscard]] const PageLookup* FindPageLookup(uint64_t vaddr, uint64_t size) const;
 	// tick: of the collector, if the buffer was touched for it, else Untouched.
-	void NoteLookup(uint64_t page, uint64_t end, BufferId id, uint64_t tick) noexcept;
+	void NoteLookup(uint64_t page, const Buffer& buffer, BufferId id, uint64_t tick) noexcept;
 	[[nodiscard]] uint64_t CurrentTick() const;
 	// Hot pages last written before this tick can be copied. Nobody waits for them yet, so a copy
 	// that would have to wait for the GPU itself is not worth a place in the queue.
@@ -362,7 +370,7 @@ private:
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
-	                  uint64_t total_size);
+	                  uint64_t total_size, PerfDiag::UploadFor use);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous and transfer downloads publish before returning; asynchronous callers wait
 	// before reuse. A transfer download needs the range's writes submitted by write_tick.
@@ -449,6 +457,8 @@ private:
 		uint64_t       tick     = 0;
 		GuestTransfer* transfer = nullptr;
 		bool           unwritten = false; // The transfer itself waits for the GPU's writes.
+		bool           recorded  = false; // Which were not even submitted.
+		uint64_t       writer    = 0;     // Diagnostics: the shader.
 	};
 	// Whether ReadMemoryOnGpuThread can run for a waiting thread in the middle of a packet.
 	[[nodiscard]] bool CanReadInsidePacket(uint64_t vaddr, uint64_t size);
@@ -558,6 +568,8 @@ private:
 	uint32_t                                          m_hot_polls = 0;
 	// Pages whose unfinished writes made the GPU thread wait.
 	RangeSet                                          m_awaited_pages;
+	// Pages that another thread has waited for while the card still had to write them. GPU thread.
+	RangeSet                                          m_processor_pages;
 	uint64_t                                          m_upload_position = 0; // At the last GC.
 	uint64_t                                          m_stream_position = 0; // Likewise.
 	// Memory behind each BDA_BACKING_SIZE of a sparse page table; empty if it is not sparse.
@@ -579,9 +591,18 @@ private:
 	std::unique_ptr<StreamBuffer>                     m_device_buffer;
 	// After the staging buffer it writes to. Null with KYTY_UPLOAD_JOBS=0.
 	std::unique_ptr<UploadJobs>                       m_upload_jobs;
+	std::unique_ptr<UploadCheck>                      m_upload_check; // KYTY_UPLOAD_JOBS=2.
+	uint64_t                                          m_upload_check_printed = 0; // At this m_gc_tick.
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);
+	// Of the buffer in the same slot, for PeekReadable: other threads must not look at m_slot_buffers, which grows.
+	struct PageBuffer {
+		VkBuffer handle = nullptr;
+		uint64_t begin  = 0;
+	};
+	std::vector<PageBuffer>                           m_page_buffers = std::vector<PageBuffer>(PAGE_LOOKUPS);
+	vk::Buffer                                        m_null_handle;
 	// ObtainBuffer's reads of this frame, for diagnostics: by a noted lookup, without one, and those of them
 	// whose slot another page used in this frame.
 	uint64_t                                          m_lookups_used  = 0;

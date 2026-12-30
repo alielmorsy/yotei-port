@@ -78,6 +78,8 @@ private:
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
+		// Diagnostics: since when nothing but its turn is missing, as far as that was seen.
+		std::chrono::steady_clock::time_point ready_since {};
 		// The store it is stopped before until dispatches on the card's compute queue are done, if any, and
 		// whether that one goes ahead since another queue waits for it.
 		GuestRange                stopped_store;

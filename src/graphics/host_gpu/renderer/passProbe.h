@@ -35,6 +35,9 @@ struct PreparedBindings;
 // counts of indirect dispatches. Writes _probe_<frame>.txt with a line for each, in the
 // order of execution: NaN and Inf texels, and the smallest, largest and mean value of each channel. All on
 // the GPU thread. Callers test s_active before anything else.
+// With a file _gbuffer beside _probe, which it deletes too, it also writes the pictures of the passes with 7
+// color targets, the last ones of the G-buffer, and their depth, as the card has them:
+// _probe_<frame>_<step>_<target or depth>_<address>_<format>_<width>x<height>.raw.
 // A file _cull runs the CullTest over the next 540 frames instead, whose result goes to the log.
 class PassProbe {
 public:
@@ -86,6 +89,8 @@ private:
 
 	void                   Create();
 	void                   EndPass();
+	// Copies the first level of an image into a file.
+	void                   Picture(Common::SlotId id, const std::string& target);
 	// CullTest: puts "visible" over what the game's tests just wrote.
 	void                   ReplaceAnswers(const PreparedBindings& stage);
 	// What the shader reads by address, if it finds the address in its first two user data dwords.
@@ -110,6 +115,8 @@ private:
 	std::string             m_name;     // Of the current one, or of the last draw of the noted pass.
 	std::vector<Target>     m_targets;  // Of the noted pass.
 	uint32_t                m_draws = 0;
+	Common::SlotId          m_depth;            // Of the noted pass.
+	bool                    m_pictures = false; // There was a file _gbuffer.
 	std::vector<std::byte>  m_registers;
 	std::optional<CullTest> m_cull; // While it runs, s_active is set and nothing is examined.
 };

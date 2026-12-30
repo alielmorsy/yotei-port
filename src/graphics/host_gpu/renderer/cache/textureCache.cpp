@@ -556,6 +556,7 @@ void TextureCache::RegisterImage(ImageId id) {
 	ForEachPage(data.address, data.size, [this, &entry](uint64_t page) {
 		m_image_page_table[page].entries.push_back(entry);
 	});
+	m_image_pages.Add(data.address, data.size); // Before anything reads its bytes.
 	image.registered = true;
 	image.lru_id     = m_lru_cache.Insert(id, m_gc_tick);
 	image.used_tick  = image.listed_tick = m_gc_tick;
@@ -592,6 +593,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 		}
 		entries.erase(entry);
 	});
+	m_image_pages.Remove(image.info.data.address, image.info.data.size);
 	if (image.kept) {
 		m_kept_textures.Free(image.lru_id);
 		m_kept_bytes -= KeptSize(image);
@@ -851,6 +853,8 @@ void TextureCache::TrackImage(ImageId id) {
 	}
 	image.track_addr     = image_begin;
 	image.track_addr_end = image_end;
+	// A store past the protection looks for watchers without a lock. If it saw none, its bytes are read below.
+	std::atomic_thread_fence(std::memory_order_seq_cst);
 	MarkDirtyIfEdgesModified(image);
 	image.head_hash = 0;
 	image.tail_hash = 0;
@@ -1090,6 +1094,7 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	const auto known = m_cpu_read_images.find(info.data.address);
 	if (known != m_cpu_read_images.end()) {
 		known->second.written = m_gc_tick;
+		m_scheduler.GetComputeRuns().NoteForProcessor(m_scheduler.GuestQueue());
 	}
 	if (m_lazy_linear_readback && m_readback_linear_images && !m_readback_storage_images &&
 	    !info.IsTiled() && !image.depth_id && image.SafeToDownload() && CanDownload(image) &&
@@ -2499,6 +2504,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	ImageId result {};
 	{
 		std::scoped_lock lock {m_lock};
+		m_lock.HoldFor(LockUse::FindImage);
 		Common::SmallVector<ImageId, 8> candidates;
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
@@ -2664,6 +2670,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 
 void TextureCache::UpdateImage(ImageId id) {
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::LoadImage);
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
 	RefreshImage(id);
@@ -2705,6 +2712,7 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 
 vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::LoadImage);
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
@@ -2763,6 +2771,7 @@ bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
 		return true; // Without the lock: most dispatches of a heavy scene have none.
 	}
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::LoadImage);
 	for (const auto& texture: textures) {
 		if (!texture.image_id) {
 			continue;
@@ -2783,6 +2792,7 @@ bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
 
 vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) {
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::LoadImage);
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: color target requires rediscovery before final acquisition\n");
@@ -2808,6 +2818,7 @@ static ImageSubresourceRange StencilPlaneRange(const ImageInfo& image, const Ima
 
 vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, bool uses_stencil) {
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::LoadImage);
 	auto&            image = m_slot_images[id];
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: depth target requires rediscovery before final acquisition\n");
@@ -3564,6 +3575,9 @@ void TextureCache::WaitImageDownloads(uint64_t address, uint64_t size) {
 }
 
 bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+	if (!MayConcern(address, size)) {
+		return false;
+	}
 	std::scoped_lock lock {m_lock};
 	bool             found = DropMetaFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
@@ -3664,7 +3678,18 @@ bool TextureCache::HasCleanTrackedImage(uint64_t address, uint64_t size) {
 	return found;
 }
 
+bool TextureCache::MayConcern(uint64_t address, uint64_t size) const noexcept {
+	if (m_image_pages.Any(address, size) || MayOverlapMetaFills(address, size)) {
+		return true;
+	}
+	g_game_lock_waits.images_unlocked.fetch_add(1, std::memory_order_relaxed);
+	return false;
+}
+
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
+	if (!MayConcern(address, size)) {
+		return;
+	}
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -4029,6 +4054,7 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 
 void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::Statistics);
 	uint64_t total_imgs   = 0;
 	uint64_t total_bytes  = 0;
 	uint64_t pinned_imgs  = 0;
@@ -4278,6 +4304,7 @@ void TextureCache::NextFrame() {
 
 void TextureCache::Evict() {
 	std::scoped_lock lock {m_lock};
+	m_lock.HoldFor(LockUse::Collect);
 	const uint64_t   tick = m_gc_tick - 1u; // Of the frame that ended last.
 	TrimRetiredImages();
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());

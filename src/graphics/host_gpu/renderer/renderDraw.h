@@ -12,7 +12,9 @@ class UserConfig;
 class Shader;
 } // namespace HW
 
+class BufferCache;
 struct DrawIndirectArgs;
+struct PreparedVertexBuffers;
 struct ShaderVertexInputInfo;
 struct VertexRanges;
 
@@ -26,6 +28,9 @@ ResolveDrawOffsets(uint32_t index_offset, const ShaderVertexInputInfo& vs_input_
 
 // Reads only the arguments and the memory map, so any thread may call it.
 void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRanges& vertices);
+// Any thread: the buffers of these ranges, if BufferCache::PeekReadable has all of them.
+[[nodiscard]] bool FinishVertexBuffers(BufferCache& cache, const ShaderVertexInputInfo& vs_input_info,
+                                       const VertexRanges& vertices, PreparedVertexBuffers& prepared);
 
 } // namespace Libs::Graphics
 

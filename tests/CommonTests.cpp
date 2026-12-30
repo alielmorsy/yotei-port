@@ -506,7 +506,9 @@ TEST(LongFrames, NamesTheLargestPartAndWhatIsLeft) {
 	frame.allocated_bytes = 26u << 20u;
 	frame.freed           = 1;
 	frame.freed_bytes     = 16u << 20u;
+	frame.page_faults     = (26u + 218u) << 8u;
 	const auto line = Describe(frame);
+	EXPECT_NE(line.find("62464 page faults (218 MB more than allocated)"), std::string::npos) << line;
 	EXPECT_NE(line.find("video memory allocated 3x 26 MB, freed 1x 16 MB"), std::string::npos) << line;
 	EXPECT_NE(line.find("300 ms, GPU thread: readbacks"), std::string::npos) << line;
 	EXPECT_NE(line.find("GPU thread: readbacks 180, running 70, unknown 30, unmaps 20"), std::string::npos) << line;
@@ -524,6 +526,14 @@ TEST(LongFrames, NamesTheLargestPartAndWhatIsLeft) {
 	Attribute(frame);
 	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Ran), 0.0f);
 	EXPECT_FLOAT_EQ(frame.Of(Who::Gpu, Part::Unknown), 0.0f);
+}
+
+TEST(LongFrames, FewerPageFaultsThanAllocatedAreNone) {
+	Common::LongFrames::Frame frame;
+	frame.page_faults     = 10;
+	frame.allocated_bytes = 26u << 20u;
+	const auto line = Describe(frame);
+	EXPECT_NE(line.find("10 page faults (0 MB more than allocated)"), std::string::npos) << line;
 }
 
 TEST(LongFrames, FollowsAWaitToTheOtherThread) {
@@ -590,6 +600,22 @@ TEST(LongFrames, SummaryCountsPastTheLastLine) {
 	EXPECT_NE(text.find("400 ms at 250.0 s"), std::string::npos) << text;
 	EXPECT_NE(text.find("391 ms at 241.0 s"), std::string::npos) << text;
 	EXPECT_EQ(text.find("390 ms at"), std::string::npos) << text;
+}
+
+TEST(LongFrames, SumsThePartsOfAThread) {
+	using namespace Common::LongFrames;
+	PartSums sums;
+	Frame    frame;
+	frame.ms                         = 40;
+	frame.Of(Who::Game, Part::Ran)   = 25;
+	frame.Of(Who::Game, Part::Files) = 0.02f;
+	frame.Of(Who::Gpu, Part::Card)   = 9;
+	sums.Add(frame, Who::Game);
+	frame.ms                            = 50;
+	frame.Of(Who::Game, Part::Readback) = 60;
+	sums.Add(frame, Who::Game);
+	EXPECT_EQ(sums.Text(), "2 frames of 45.0 ms | readbacks 30.0 | running 25.0");
+	EXPECT_EQ(PartSums {}.Text(), "0 frames of 0.0 ms");
 }
 
 TEST(LongFrames, OnlyTheOutermostPartOfAWatchedThreadCounts) {

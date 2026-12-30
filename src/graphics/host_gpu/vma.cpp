@@ -53,16 +53,20 @@ namespace Libs::Graphics {
 // allocated while the card is full stays in system memory, although textures of the host heap that
 // the driver placed on the card could make room. VMA cannot do this: its shared blocks have 0.5.
 static uint32_t g_device_local_types = 0;
+// Types for textures in system memory that the driver keeps on the card while there is room.
+static uint32_t g_texture_types    = 0;
+static float    g_texture_priority = 0.5f;
 
 static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice                     device,
                                                            const VkMemoryAllocateInfo*  info,
                                                            const VkAllocationCallbacks* callbacks,
                                                            VkDeviceMemory*              memory) {
-	const bool local = (g_device_local_types >> info->memoryTypeIndex & 1u) != 0;
+	const bool local   = (g_device_local_types >> info->memoryTypeIndex & 1u) != 0;
+	const bool texture = (g_texture_types >> info->memoryTypeIndex & 1u) != 0;
 	const VkMemoryPriorityAllocateInfoEXT priority {
 	    .sType    = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
 	    .pNext    = info->pNext,
-	    .priority = local ? 1.0f : 0.5f};
+	    .priority = local ? 1.0f : texture ? g_texture_priority : 0.5f};
 	auto prioritized  = *info;
 	prioritized.pNext = &priority;
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &prioritized, callbacks, memory);
@@ -117,9 +121,15 @@ bool GraphicContext::CreateAllocator() {
 	if (memory_priority_enabled && !DisabledByEnvironment("KYTY_MEMORY_PRIORITY")) {
 #endif
 		g_device_local_types = 0;
+		g_texture_types      = 0;
 		for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
 			g_device_local_types |= static_cast<uint32_t>(IsDeviceLocal(type)) << type;
+			g_texture_types |=
+			    static_cast<uint32_t>(!physical_device_memory_properties.memoryTypes[type].propertyFlags) << type;
 		}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		g_texture_priority = static_cast<float>(Config::GetGpuBackendConfig().texture_priority) / 100.0f;
+#endif
 		functions.vkAllocateMemory = AllocateWithPriority;
 	}
 	DeviceLostDebug::HookAllocator(functions);

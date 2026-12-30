@@ -113,6 +113,18 @@ struct Frame {
 void                      Attribute(Frame& frame);
 [[nodiscard]] std::string Describe(const Frame& frame);
 
+// The parts of one thread over some frames.
+class PartSums {
+public:
+	void                      Add(const Frame& frame, Who who);
+	[[nodiscard]] std::string Text() const; // In ms per frame, the largest first.
+
+private:
+	std::array<double, PartCount> m_parts {};
+	double                        m_ms     = 0;
+	uint32_t                      m_frames = 0;
+};
+
 class Summary {
 public:
 	static constexpr uint32_t MaxLines = 200;
@@ -183,6 +195,12 @@ inline uint64_t Ticks() noexcept {
 
 // The calling thread is this one from now on. Does nothing if it already is another.
 void Watch(Who who) noexcept;
+[[nodiscard]] inline bool IsThread(Who who) noexcept {
+	return Detail::t_track == &Detail::g_tracks[static_cast<size_t>(who)];
+}
+[[nodiscard]] inline bool IsWatched(Who who) noexcept {
+	return Detail::t_track == &Detail::g_tracks[static_cast<size_t>(who)];
+}
 
 // Its lifetime counts for `part` if the thread is watched. Runs: a part in which the thread mostly runs
 // or spins, so that this time on a core is not taken for the rest of the frame's. Costs two system calls.
@@ -261,6 +279,16 @@ inline void NoteCard(bool over_budget) noexcept {
 void OnFlip();
 // At shutdown.
 void PrintSummary();
+// Of this process on all cards, by Windows' performance counters: what really lies where. Vulkan and DXGI count what
+// Windows moved out of video memory as still there. The first call opens the counters on another thread, which takes
+// 0.4 s; until then, and where there are none, both are 0. Later ones take about 0.1 ms.
+struct VideoMemory {
+	uint64_t on_card   = 0;
+	uint64_t in_system = 0;
+};
+[[nodiscard]] VideoMemory QueryVideoMemory();
+// Where the time of the thread that ends the game's frames went, on average of the frames since the last call.
+[[nodiscard]] std::string TakeGameParts();
 
 } // namespace Common::LongFrames
 

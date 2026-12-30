@@ -65,6 +65,8 @@ static void PrintUsage() {
 	::printf("  --gpu-vram-budget-mb <num>           Video memory to use at most; 0 is all that the system\n"
 	         "                                       offers. Default: 0.\n");
 	::printf("  --no-gpu-memory-priority             Do not tell the driver which memory matters most.\n");
+	::printf("  --gpu-texture-priority <0-100>       How much textures matter there; targets have 100, DLSS 50.\n"
+	         "                                       Default: 50.\n");
 	::printf("  --gpu-pipe-capacity-mb <num>         Size of the command ring, rounded up to a power\n"
 	         "                                       of two. Default: 16.\n");
 	::printf("  --gpu-pipe-spin-us <0-10000>         Time its thread stays awake idle. Default: 100.\n");
@@ -325,6 +327,8 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
     {"--gpu-general-layouts", nullptr, true, &GpuV2Config::general_layouts},
     {"--gpu-true-card-times", nullptr, true, &GpuV2Config::true_card_times},
+    {"--gpu-signal-sections", nullptr, true, &GpuV2Config::signal_sections},
+    {"--gpu-skip-unread-passes", nullptr, true, &GpuV2Config::skip_unread_passes},
     {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
     {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
     {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},
@@ -345,13 +349,18 @@ struct GpuNumber {
 static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-device-block-mb", &GpuV2Config::device_block_mb},
     {"--gpu-vram-budget-mb", &GpuV2Config::vram_budget_mb},
+    {"--gpu-texture-priority", &GpuV2Config::texture_priority},
     {"--gpu-image-heap-slots", &GpuV2Config::image_heap_slots},
     {"--gpu-pipe-capacity-mb", &GpuV2Config::pipe_capacity_mb},
     {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
     {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
+    {"--gpu-vmem-open-after-writes", &GpuV2Config::vmem_open_after_writes},
+    {"--gpu-store-runs", &GpuV2Config::store_runs},
     {"--gpu-draw-batch", &GpuV2Config::draw_batch},
     {"--gpu-draw-worth-waking", &GpuV2Config::draw_worth_waking},
     {"--gpu-draw-priority", &GpuV2Config::draw_priority},
+    {"--gpu-finish-buffers", &GpuV2Config::finish_buffers},
+    {"--gpu-processor-lists-first", &GpuV2Config::processor_lists_first},
     {"--gpu-fault-window-kb", &GpuV2Config::fault_window_kb},
     {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},
 };

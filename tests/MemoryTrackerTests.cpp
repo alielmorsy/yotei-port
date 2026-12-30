@@ -3,6 +3,7 @@
 #include "graphics/host_gpu/gpuRanges.h"
 #include "graphics/host_gpu/hostStores.h"
 #include "graphics/host_gpu/memoryTracker.h"
+#include "graphics/host_gpu/pageCounts.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cullTest.h"
 #include "loader/x64InstructionEmulator.h"
@@ -2020,6 +2021,227 @@ void TestStorePastExTwoWriterRace() {
   Release(memory);
 }
 
+// A page that is known to be dirty and closed takes stores while another thread holds its region.
+void TestNotedPagesNeedNoLock() {
+  using Result = MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(2);
+  const auto page = reinterpret_cast<uint64_t>(memory);
+  PageManager pages;
+  MemoryTracker tracker(pages);
+  const auto none = [](uint64_t, uint64_t) {};
+  const auto upload = [&](bool written) {
+    tracker.ForEachUploadRange(page, 2 * page_size, written, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+  };
+  upload(false);
+  Check(StorePast(tracker, page, 16) == Result::MarkedDirty, "a clean page was not marked");
+  bool inside = false;
+  const auto outer = tracker.StorePast(page + page_size, 16, [&] { // Clean, so with the lock.
+    std::thread other([&] { inside = StorePast(tracker, page, 16) == Result::AlreadyDirty; });
+    other.join(); // Would never end if it took the lock.
+    return true;
+  }, none);
+  Check(inside && outer == Result::MarkedDirty, "a store to a noted page took the lock");
+  // An open page is not noted, though it is dirty.
+  Check(tracker.TryInvalidateCpuRegion(page, page_size, [](bool) {}) &&
+            StorePast(tracker, page, 16) == Result::MarkedDirty,
+        "a store to an open page was not told of");
+  tracker.MarkRegionAsCpuModified(page, 2 * page_size);
+  Release(memory);
+}
+
+// The GPU thread uploads the page of such a store, reads it back and unmarks it, as soon as it can. It waits
+// until the bytes are there, and the store is made once.
+void TestUploadDuringUnlockedStore() {
+  using Result = MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  auto *memory = Allocate(1);
+  const auto page = reinterpret_cast<uint64_t>(memory);
+  PageManager pages;
+  MemoryTracker tracker(pages);
+  std::atomic<int> bytes{1}, buffer{0};
+  const auto upload = [&](bool written) {
+    tracker.ForEachUploadRange(
+        page, page_size, written, [&](uint64_t, uint64_t) noexcept { buffer = bytes.load(); }, []() noexcept {});
+  };
+  upload(false);
+  enum class Way { Upload, Readback, Opened };
+  for (const auto way : {Way::Upload, Way::Readback, Way::Opened}) {
+    Check(StorePast(tracker, page, 16) == Result::MarkedDirty, "a clean page was not marked");
+    const int value = bytes + 1;
+    uint32_t stores = 0;
+    std::atomic<bool> uploaded{false};
+    bool early = false;
+    std::thread gpu;
+    const auto result = tracker.StorePast(page, 16, [&] {
+      stores++;
+      gpu = std::thread([&] {
+        if (way == Way::Opened) { // As a write fault of another thread. The page is no longer noted then.
+          (void)tracker.TryInvalidateCpuRegion(page, page_size, [](bool) {});
+        }
+        upload(way == Way::Readback);
+        if (way == Way::Readback) {
+          bytes = buffer.load();
+          tracker.UnmarkRegionAsGpuModified(page, page_size);
+        }
+        uploaded = true;
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      early = uploaded;
+      bytes = value;
+      return true;
+    }, [](uint64_t, uint64_t) {});
+    gpu.join();
+    Check(result == Result::AlreadyDirty && stores == 1 && !early, "an upload did not wait for a store");
+    Check(bytes == value && buffer == value, "a store during an upload was lost");
+    Check(!tracker.IsRegionCpuModified(page, 1), "the page is still dirty after its upload");
+  }
+  tracker.MarkRegionAsCpuModified(page, page_size);
+  Release(memory);
+}
+
+// A lock of the guest that goes from thread to thread, while others upload its region: a store that is made
+// again after another thread has seen it would undo the next one.
+void TestUnlockedStoresAreMadeOnce() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint32_t Writers = 2, Stores = 100000;
+  auto *memory = Allocate(2);
+  const auto page = reinterpret_cast<uint64_t>(memory);
+  PageManager pages;
+  MemoryTracker tracker(pages);
+  std::atomic<uint32_t> value{0};
+  std::atomic<bool> done{false};
+  std::jthread uploads([&] {
+    for (uint32_t turn = 0; !done; ++turn) { // The page itself, or only its neighbour.
+      tracker.ForEachUploadRange(page + turn % 2 * page_size, page_size, turn % 8 == 0,
+                                 [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+      if (turn % 8 == 0) {
+        tracker.UnmarkRegionAsGpuModified(page, page_size);
+      }
+      (void)StorePast(tracker, page + page_size, 16);
+    }
+  });
+  {
+    std::vector<std::jthread> writers;
+    for (uint32_t writer = 0; writer < Writers; ++writer) {
+      writers.emplace_back([&, writer] {
+        for (uint32_t next = writer; next < Stores; next += Writers) {
+          for (uint32_t now = value; now != next; now = value) {
+            Check(now < next, "a store came back over a newer one");
+            std::this_thread::yield();
+          }
+          uint32_t stores = 0;
+          while (tracker.StorePast(page, 16, [&] {
+                   stores++;
+                   value = next + 1;
+                   return true;
+                 }, [](uint64_t, uint64_t) {}) == MemoryTracker::StorePastResult::BlockedByGpu) {
+            Check(stores == 0, "a refused store was made");
+          }
+          Check(stores == 1, "a store was made twice");
+        }
+      });
+    }
+  }
+  done = true;
+  uploads.join();
+  Check(value == Stores, "the last store did not win");
+  tracker.MarkRegionAsCpuModified(page, 2 * page_size);
+  Release(memory);
+}
+
+// One thread uploads whenever it can. Each store has to be in the buffer after the next upload, whichever way
+// it went, and a second writer must not return before the first one has queued the page.
+void TestUnlockedStoresAgainstUploads() {
+  using Result = MemoryTracker::StorePastResult;
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint32_t Writers = 3, Stores = 100000;
+  auto *memory = Allocate(1);
+  const auto page = reinterpret_cast<uint64_t>(memory);
+  PageManager pages;
+  MemoryTracker tracker(pages);
+  std::array<std::atomic<uint32_t>, Writers> bytes{}, told{};
+  std::array<uint32_t, Writers> buffer{};
+  std::atomic<bool> queued{true};
+  std::atomic<uint32_t> running{Writers}, unlocked{0};
+  std::vector<std::jthread> threads;
+  for (uint32_t writer = 0; writer < Writers; ++writer) {
+    threads.emplace_back([&, writer] {
+      for (uint32_t value = 1; value <= Stores; ++value) {
+        const auto result = tracker.StorePast(page, 16, [&] {
+          bytes[writer].store(value, std::memory_order_relaxed);
+          return true;
+        }, [&](uint64_t, uint64_t) { queued = true; });
+        unlocked += result == Result::AlreadyDirty;
+        told[writer] = value; // The packet that uses it.
+      }
+      running--;
+    });
+  }
+  for (bool last = false; !last;) {
+    last = running == 0;
+    std::array<uint32_t, Writers> expected{};
+    for (uint32_t writer = 0; writer < Writers; ++writer) {
+      expected[writer] = told[writer];
+    }
+    if (queued.exchange(false)) {
+      bool dirty = false;
+      tracker.ForEachUploadRange(page, page_size, false, [&](uint64_t, uint64_t) noexcept { dirty = true; },
+                                 []() noexcept {});
+      for (uint32_t writer = 0; dirty && writer < Writers; ++writer) {
+        buffer[writer] = bytes[writer].load(std::memory_order_relaxed);
+      }
+    }
+    for (uint32_t writer = 0; writer < Writers; ++writer) {
+      Check(buffer[writer] >= expected[writer], "an upload missed a store that needed no lock");
+    }
+  }
+  threads.clear();
+  Check(unlocked != 0, "every store marked its page");
+  tracker.MarkRegionAsCpuModified(page, page_size);
+  Release(memory);
+}
+
+void TestPageCounts() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint64_t Base = 0x5001760000;
+  Libs::Graphics::PageCounts counts;
+  Check(!counts.Any(Base, 1), "a page is taken at first");
+  counts.Add(Base + 0x10, page_size); // Two pages.
+  counts.Add(Base + page_size + 0x800, 0x100);
+  Check(counts.Any(Base, 1) && counts.Any(Base + 2 * page_size - 1, 1) && counts.Any(Base - page_size, 2 * page_size) &&
+            !counts.Any(Base - 1, 1) && !counts.Any(Base + 2 * page_size, page_size),
+        "the pages of a range are wrong");
+  counts.Remove(Base + 0x10, page_size);
+  Check(!counts.Any(Base, page_size) && counts.Any(Base + page_size, 1), "a page went with one of its two ranges");
+  counts.Remove(Base + page_size + 0x800, 0x100);
+  Check(!counts.Any(Base, 2 * page_size), "a page stays taken");
+  Check(counts.Any(TRACKER_ADDRESS_SIZE, 1), "a range outside of the table is taken for free");
+
+  // Either who stores sees the new range, or who added it sees the store.
+  constexpr uint32_t Rounds = 200000;
+  std::atomic<uint32_t> value{0}, stored{0}, added{0};
+  bool taken = false;
+  std::jthread store([&] {
+    for (uint32_t round = 1; round <= Rounds; ++round) {
+      while (added.load(std::memory_order_acquire) != round - 1) {
+      }
+      value.store(round, std::memory_order_relaxed);
+      taken = counts.Any(Base, 1);
+      stored.store(round, std::memory_order_release);
+    }
+  });
+  for (uint32_t round = 1; round <= Rounds; ++round) {
+    counts.Add(Base, 1);
+    const bool seen = value.load(std::memory_order_relaxed) == round;
+    while (stored.load(std::memory_order_acquire) != round) {
+    }
+    Check(taken || seen, "a store and a new range missed each other");
+    counts.Remove(Base, 1);
+    added.store(round, std::memory_order_release);
+  }
+}
+
 void TestGpuWriteTicks() {
   auto ticks = std::make_unique<Libs::Graphics::GpuWriteTicks>();
   constexpr uint64_t Block = 0x10000;
@@ -2205,9 +2427,9 @@ public:
     gpu_thread.join();
     Check(std::memcmp(gpu.data(), backing, Size) == 0, "the GPU copy and guest memory differ");
     std::printf("MemoryTrackerTests: %u stores in place, %u pages published, %u opened, %u ranges closed ahead, "
-                "%u own stores, %u stores kept in place, %u read back when finished\n",
+                "%u own stores, %u stores kept in place, %u read back when finished, %u past the protection\n",
                 emulated.load(), published.load(), opened.load(), closed.load(), own_stores, kept.load(),
-                read_finished.load());
+                read_finished.load(), past.load());
     Check(own_stores > 0 && closed > 0, "the store test closed nothing or stored nothing of its own");
     Check(Covered(), "the store test did not reach every path");
     tracker.MarkRegionAsCpuModified(base, Size);
@@ -2318,7 +2540,9 @@ private:
     for (uint32_t count = 1; count <= 20000 || (!Covered() && count <= 20000000); ++count) {
       const auto index = random() % own.size();
       const auto word = GuestWord(thread, static_cast<uint32_t>(index));
-      words[word] = count;
+      if (count % 4 != 0 || !StorePast(word, count)) {
+        words[word] = count;
+      }
       own[index] = count;
       if (count % 8 == 0) {
         // The packet comes after the store, so the GPU must see it.
@@ -2335,6 +2559,24 @@ private:
         seen[gpu_word] = value;
       }
     }
+  }
+
+  // As RenderContext::TryDirectGuestWrite. False on a page with GPU-written bytes.
+  bool StorePast(uint32_t word, uint32_t value) {
+    using enum MemoryTracker::StorePastResult;
+    const auto offset = word * 4ull;
+    const auto result = tracker.StorePast(
+        base + offset, 4,
+        [&] {
+          std::memcpy(backing + offset, &value, 4);
+          return true;
+        },
+        [&](uint64_t address, uint64_t) {
+          std::lock_guard lock(queue_mutex);
+          queued.Add(address & ~(PageBytes - 1), PageBytes);
+        });
+    past += result != BlockedByGpu;
+    return result != BlockedByGpu;
   }
 
   void ApplyStores() {
@@ -2517,6 +2759,7 @@ private:
   std::deque<std::function<void()>> commands;
   std::deque<Packet> packets;
   std::atomic<uint32_t> emulated{0};
+  std::atomic<uint32_t> past{0};
   std::atomic<uint32_t> published{0};
   std::atomic<uint32_t> opened{0};
   std::atomic<uint32_t> kept{0};
@@ -2630,6 +2873,33 @@ void TestContendedLockIsTimed() {
   enabled = false;
   Check(waited() == 0, "TrackingSpinLock: a wait was counted without statistics");
   enabled = saved;
+  // The thread that ends the game's frames also tells which work waited, and for what.
+  using namespace Libs::Graphics;
+  auto &sum = g_game_lock_waits.sums[static_cast<size_t>(LockKind::Textures)][static_cast<size_t>(LockCall::WriteFault)][0]
+                                    [static_cast<size_t>(LockUse::Collect)];
+  enabled = true;
+  sum.waits.exchange(0);
+  for (uint32_t round = 0; round < 100 && sum.waits == 0; ++round) {
+    TrackingSpinLock textures(LockKind::Textures);
+    std::atomic_bool asks{false};
+    textures.lock();
+    textures.HoldFor(LockUse::Collect);
+    std::jthread waiter([&] {
+      Frames::Watch(Frames::Who::Game);
+      const LockCallScope call(LockCall::WriteFault);
+      asks = true;
+      textures.lock();
+      textures.unlock();
+    });
+    while (!asks) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    textures.unlock();
+  }
+  enabled = saved;
+  Check(sum.waits == 1 && sum.ns != 0 && t_lock_call == LockCall::Other,
+        "a wait of the game's thread was not counted for its work and its holder");
   std::puts("[host]    ContendedLockIsTimed                             ok");
 }
 
@@ -2784,6 +3054,11 @@ int main(int argc, char **argv) {
   TestStorePastEx();
   TestStorePastExMissingAndOpen();
   TestStorePastExTwoWriterRace();
+  TestNotedPagesNeedNoLock();
+  TestUploadDuringUnlockedStore();
+  TestUnlockedStoresAreMadeOnce();
+  TestUnlockedStoresAgainstUploads();
+  TestPageCounts();
   TestGpuWriteTicks();
   TestStoreLimit();
   TestStoreOrders();

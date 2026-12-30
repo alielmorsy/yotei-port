@@ -872,6 +872,9 @@ void GuestGpu::Enqueue(Submission submission) {
 	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	if (PerfDiag::g_enabled && submission.type == SubmissionType::Commands && m_queues[submission.queue_id].empty()) {
+		submission.ready_since = std::chrono::steady_clock::now();
+	}
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	WatchQueues();
@@ -1097,6 +1100,9 @@ void GuestGpu::ThreadRun(void* data) {
 		g_yielded_to_compute = false;
 		g_stopped_store      = {};
 		g_store_released     = std::exchange(submission.store_released, false);
+		const auto ready     = std::exchange(submission.ready_since, {});
+		const bool was_ready = ready != std::chrono::steady_clock::time_point {};
+		const auto waited    = was_ready ? std::chrono::steady_clock::now() - ready : std::chrono::nanoseconds {};
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
@@ -1106,6 +1112,9 @@ void GuestGpu::ThreadRun(void* data) {
 		Common::LockGuard lock(gpu->m_queue_mutex);
 		if (complete || submission.execution.MadeProgress()) {
 			gpu->WatchQueues();
+			if (was_ready) {
+				PerfDiag::RecordListWait(submission.queue_id, waited);
+			}
 		}
 		if (!complete) {
 			submission.blocked        = !g_yielded_to_compute;
@@ -1119,6 +1128,10 @@ void GuestGpu::ThreadRun(void* data) {
 				if (!queue.empty()) {
 					queue.front().blocked = false;
 				}
+			}
+			if (auto& queue = gpu->m_queues[submission.queue_id];
+			    PerfDiag::g_enabled && !queue.empty() && queue.front().type == SubmissionType::Commands) {
+				queue.front().ready_since = std::chrono::steady_clock::now();
 			}
 		}
 		gpu->m_processing = false;
@@ -1582,34 +1595,37 @@ bool CommandProcessor::OthersWait(const GuestRange& range) {
 	if (g_gpu_state == nullptr) {
 		return false;
 	}
-	// Only a graphics list lets others take their turn, and is asked for it only while nothing is noted.
-	const auto own    = GetScheduler().GuestQueue();
-	const bool yields = own == 0;
-	std::array<Pm4Execution::Wait, GuestGpu::QueueCount> waits;
-	size_t                                               count = 0;
-	{
+	const auto own = GetScheduler().GuestQueue();
+	if (range.size != 0) {
 		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 		for (uint32_t id = 0; id < GuestGpu::QueueCount; id++) {
 			const auto& queue = g_gpu_state->m_queues[id];
-			if (id == own || queue.empty()) {
+			if (id == own || queue.empty() || !queue.front().blocked) {
 				continue;
 			}
-			const auto& list = queue.front();
-			const auto& wait = list.execution.m_wait;
-			if (!list.blocked) {
-				if (yields) return true;
-			} else if (wait.size != 0) {
-				if (range.size != 0 && wait.address < range.End() && range.address < wait.address + wait.size) {
-					return true;
-				}
-				if (yields) waits[count++] = wait;
+			const auto& wait = queue.front().execution.m_wait;
+			if (wait.size != 0 && wait.address < range.End() && range.address < wait.address + wait.size) {
+				return true;
 			}
 		}
 	}
-	// One whose label came since is ready too, which only FindReadyList would notice. Without the mutex, as there.
-	return std::ranges::any_of(std::span(waits).first(count), [](const auto& wait) {
-		return HasLabelValue(wait.address, wait.ref, wait.mask, wait.func, wait.size);
-	});
+	// Only a graphics list lets others take their turn, and is asked for it only while nothing is noted.
+	return own == 0 && HasTurn(FindReadyList());
+}
+
+bool CommandProcessor::HasTurn(ReadyList ready) {
+	static_assert(std::tuple_size_v<decltype(PerfDiag::Stats::list_waits)> == GuestGpu::QueueCount);
+	// One that runs on the graphics queue anyway gains nothing by it, but the guest may wait for what it writes,
+	// or this list in a loop, so it does not wait for longer than this.
+	constexpr auto LongestWait = std::chrono::milliseconds(2);
+	if (ready != ReadyList::OnGraphics) {
+		return ready != ReadyList::None;
+	}
+	const auto now = std::chrono::steady_clock::now();
+	if (m_ready_since == std::chrono::steady_clock::time_point {}) {
+		m_ready_since = now;
+	}
+	return now - m_ready_since >= LongestWait;
 }
 
 CommandProcessor::ReadyList CommandProcessor::FindReadyList() {
@@ -1617,7 +1633,9 @@ CommandProcessor::ReadyList CommandProcessor::FindReadyList() {
 	size_t                                                                    count = 0;
 	auto       found = ReadyList::None;
 	const auto finds = [&, &runs = GetScheduler().GetComputeRuns()](uint32_t id) {
-		found = runs.Expects(id) ? ReadyList::OnCompute : std::max(found, ReadyList::OnGraphics);
+		found = std::max(found, runs.Expects(id)           ? ReadyList::OnCompute
+		                        : runs.ServesProcessor(id) ? ReadyList::ForProcessor
+		                                                   : ReadyList::OnGraphics);
 	};
 	{
 		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
@@ -1660,7 +1678,9 @@ CommandProcessor::ReadyList CommandProcessor::FindReadyList() {
 		// Only this thread takes lists from the front.
 		Common::LockGuard lock(g_gpu_state->m_queue_mutex);
 		for (size_t i = 0; i < ready; i++) {
-			g_gpu_state->m_queues[waits[i].first].front().blocked = false;
+			auto& list   = g_gpu_state->m_queues[waits[i].first].front();
+			list.blocked = false;
+			if (PerfDiag::g_enabled) list.ready_since = std::chrono::steady_clock::now();
 			finds(waits[i].first);
 		}
 	}
@@ -1675,12 +1695,10 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	auto*              draw_runs                 = m_renderer.GetDrawRuns();
 	const bool         use_pipe                  = g_gpu_state != nullptr && g_gpu_state->HasDrawPipe();
 	uint32_t           packets_since_yield_check = 0;
+	m_ready_since = {};
 	// Whether a list of a compute queue takes its turn before the next packet. Only between passes, and while
-	// nothing is noted. One that runs on the graphics queue anyway gains nothing by that, but the guest may
-	// wait for what it writes, or this list in a loop, so it does not wait for longer than this.
-	constexpr auto                        LongestWait = std::chrono::milliseconds(2);
-	std::chrono::steady_clock::time_point waits_since {};
-	const auto                            yields = [&] {
+	// nothing is noted.
+	const auto yields = [&] {
 		if (packets_since_yield_check < YieldCheckInterval || !execution.m_made_progress ||
 		    execution.m_awaiting_since != std::chrono::steady_clock::time_point {} || IsAsyncComputeQueue() ||
 		    g_gpu_state == nullptr || m_pipe_active || GetScheduler().Buffer().OpenPass() != 0) {
@@ -1688,19 +1706,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		}
 		packets_since_yield_check = 0;
 		const auto ready          = FindReadyList();
-		if (ready == ReadyList::None) [[likely]] {
+		if (!HasTurn(ready)) [[likely]] {
 			return false;
 		}
 		auto& stats = PerfDiag::GetStats();
 		if (ready == ReadyList::OnGraphics) {
-			const auto now = std::chrono::steady_clock::now();
-			if (waits_since == std::chrono::steady_clock::time_point {}) {
-				waits_since = now;
-			}
-			if (now - waits_since < LongestWait) {
-				return false;
-			}
 			stats.long_waits.fetch_add(1, std::memory_order_relaxed);
+		} else if (ready == ReadyList::ForProcessor) {
+			stats.processor_yields.fetch_add(1, std::memory_order_relaxed);
 		}
 		g_yielded_to_compute = true;
 		stats.list_yields.fetch_add(1, std::memory_order_relaxed);
@@ -2231,6 +2244,7 @@ void CommandProcessor::RepeatStores() {
 		GetScheduler().NoteGuestSignal();
 		const auto dwords = KYTY_PM4_LEN(packet[0]);
 		(void)g_cp_op_func[opcode](*this, packet[0] & ~1u, packet + 1, dwords, dwords);
+		runs.StoreMade();
 		GetScheduler().NoteGuestSignal(); // It may have submitted before.
 		m_renderer.GetPageManager().FinishCloses();
 	}

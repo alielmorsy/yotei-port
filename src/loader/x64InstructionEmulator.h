@@ -83,6 +83,24 @@ using BlockWriter = size_t (*)(uint64_t vaddr, const void* data, uint64_t size) 
 [[nodiscard]] bool TryEmulateEmitterCopy(void* native_context, LoadReader read, BlockWriter write,
                                          uint32_t moved = 0);
 
+// What EmulateStoreRun did, for a check: the stores in order.
+struct EmulatedStore {
+	uint64_t pc      = 0;
+	uint64_t address = 0;
+	uint32_t size    = 0;
+	std::array<uint8_t, 32> bytes {};
+};
+constexpr uint32_t MaxStoreRun = 32; // Instructions.
+// After a store that TryEmulateStore completed: also completes the instructions behind it, as long as they
+// are such stores to the same page, plain loads (as of TryEmulateLoad) or moves and LEA of registers, up to
+// MaxStoreRun or the end of the page of code. So a structure that is filled or copied costs one fault, not
+// one for each store. `read` may refuse a load, which ends the run before it. Returns the number of stores.
+[[nodiscard]] uint32_t EmulateStoreRun(void* native_context, uint64_t stored_vaddr, LoadReader read,
+                                       StoreWriter write);
+// Finds out which stores that would be, and changes nothing.
+[[nodiscard]] uint32_t PredictStoreRun(void* native_context, uint64_t stored_vaddr, LoadReader read,
+                                       std::array<EmulatedStore, MaxStoreRun>& stores);
+
 // The copy and fill loops of the guest's libc, known by their code. The loop at the faulting store
 // still writes from there to the address returned; 0 if there is none. `readable` tells whether
 // code can be read.

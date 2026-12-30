@@ -6476,6 +6476,190 @@ void TestStoreEmulation() {
 	std::printf("[host]    %-48s ok (%.2f us a store)\n", test, cost.count() / rounds);
 }
 
+struct StoreRuns {
+	uint32_t faults    = 0;
+	uint32_t together  = 0; // Stores made with the one that faulted.
+	uint32_t predicted = 0;
+	bool     agree     = true;
+} g_runs;
+
+// Beside the target only what the test allocated is read.
+bool ReadForStoreRun(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	if (vaddr - reinterpret_cast<uint64_t>(g_store.target) < g_store.size) {
+		return false; // Closed.
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
+
+LONG CALLBACK StoreRunHandler(EXCEPTION_POINTERS* exception) {
+	namespace Emulator = Loader::X64InstructionEmulator;
+	const auto& record = *exception->ExceptionRecord;
+	if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.ExceptionInformation[0] != 1 ||
+	    !Emulator::TryEmulateStore(exception->ContextRecord, record.ExceptionInformation[1], WriteEmulatedStore)) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	g_runs.faults++;
+	std::array<Emulator::EmulatedStore, Emulator::MaxStoreRun> stores {};
+	const auto before = *exception->ContextRecord;
+	const auto count  = Emulator::PredictStoreRun(exception->ContextRecord, record.ExceptionInformation[1],
+	                                              ReadForStoreRun, stores);
+	const auto& after = *exception->ContextRecord;
+	g_runs.agree &= after.Rip == before.Rip && std::memcmp(&after.Rax, &before.Rax, 16 * sizeof(after.Rax)) == 0 &&
+	                std::memcmp(&after.Xmm0, &before.Xmm0, 16 * sizeof(after.Xmm0)) == 0;
+	const auto done = Emulator::EmulateStoreRun(exception->ContextRecord, record.ExceptionInformation[1],
+	                                            ReadForStoreRun, WriteEmulatedStore);
+	g_runs.agree &= done == count;
+	for (uint32_t i = 0; i < count; ++i) {
+		const auto offset = stores[i].address - reinterpret_cast<uint64_t>(g_store.target);
+		g_runs.agree &= offset < g_store.size && stores[i].size <= g_store.size - offset &&
+		                std::memcmp(g_store.memory + offset, stores[i].bytes.data(), stores[i].size) == 0;
+	}
+	g_runs.together += done;
+	g_runs.predicted += count;
+	return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// The stores behind a faulting one are made with it, and leave the same behind as when they run.
+void TestStoreRuns() {
+	const char*        test = "StoreRuns";
+	constexpr uint64_t page = 4096, size = 3 * page;
+	const auto         allocate = [&] {
+		return static_cast<uint8_t*>(VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+	};
+	auto* expected = allocate();
+	auto* source   = allocate();
+	g_store        = {.target = allocate(), .memory = allocate(), .size = size};
+	for (uint64_t i = 0; i < size; ++i) {
+		source[i] = static_cast<uint8_t>(i * 41 + (i >> 8) + 5);
+	}
+	auto* handler = AddVectoredExceptionHandler(1, StoreRunHandler);
+	Check(test, handler != nullptr, "failed to install the store run handler");
+
+	using Code = Xbyak::CodeGenerator;
+	struct Case {
+		const char* name;
+		void (*emit)(Code&);
+		uint64_t offset;
+		uint32_t faults, together;
+	};
+	const auto copy = [](Code& c) { // As at 0x1368e64 of Ghost of Yotei 1.512.
+		c.vmovups(c.ymm0, c.ptr[c.rsi + 0x90]);
+		c.vmovups(c.ptr[c.rdi + 0x90], c.ymm0);
+		c.vmovups(c.ymm0, c.ptr[c.rsi + 0x80]);
+		c.vmovups(c.ptr[c.rdi + 0x80], c.ymm0);
+		for (int i = 0; i < 4; ++i) c.vmovups(Xbyak::Ymm(i), c.ptr[c.rsi + i * 0x20]);
+		for (int i = 3; i >= 0; --i) c.vmovups(c.ptr[c.rdi + i * 0x20], Xbyak::Ymm(i));
+	};
+	const std::vector<Case> cases {
+	    {"copy of a structure", copy, 0x100, 1, 5},
+	    {"arguments of a draw", // As at 0x11c433a.
+	     [](Code& c) {
+		     c.vmovups(c.ptr[c.rdi], c.xmm0);
+		     c.mov(c.dword[c.rdi + 0x10], 0);
+	     },
+	     0x7fc, 1, 1},
+	    {"registers between",
+	     [](Code& c) {
+		     c.mov(c.qword[c.rdi], c.rax);
+		     c.lea(c.rax, c.ptr[c.rax + c.rbx * 4 + 7]);
+		     c.mov(c.ebx, c.eax);
+		     c.mov(c.qword[c.rdi + 8], c.rax);
+		     c.movsxd(c.rbx, c.dword[c.rsi + 5]);
+		     c.mov(c.rdx, c.rbx);
+		     c.mov(c.ecx, -2);
+		     c.mov(c.word[c.rdi + 16], c.dx);
+		     c.movzx(c.eax, c.byte[c.rsi + 9]);
+		     c.mov(c.byte[c.rdi + 18], c.al);
+	     },
+	     0x20, 1, 3},
+	    {"no upper halves before",
+	     [](Code& c) {
+		     c.vzeroupper();
+		     c.mov(c.dword[c.rdi], c.eax);
+		     c.vmovups(c.ymm2, c.ptr[c.rsi]);
+		     c.vmovups(c.ptr[c.rdi + 4], c.ymm2);
+	     },
+	     0x40, 1, 1},
+	    {"into the next page",
+	     [](Code& c) {
+		     c.mov(c.qword[c.rdi], c.rax);
+		     c.mov(c.qword[c.rdi + 8], c.rbx);
+		     c.mov(c.qword[c.rdi + 16], c.rax);
+	     },
+	     page - 16, 2, 1},
+	    {"over the end of the page",
+	     [](Code& c) {
+		     c.mov(c.qword[c.rdi], c.rax);
+		     c.mov(c.qword[c.rdi + 8], c.rbx);
+	     },
+	     page - 12, 2, 0},
+	    {"flags end it",
+	     [](Code& c) {
+		     c.mov(c.dword[c.rdi], c.eax);
+		     c.add(c.eax, 3);
+		     c.mov(c.dword[c.rdi + 4], c.eax);
+	     },
+	     0x80, 2, 0},
+	    {"five loads in a row and more end it",
+	     [](Code& c) {
+		     c.mov(c.dword[c.rdi], c.eax);
+		     for (int i = 0; i < 8; ++i) c.mov(c.eax, c.dword[c.rsi + i * 4]);
+		     c.mov(c.dword[c.rdi + 4], c.eax);
+	     },
+	     0x80, 2, 0},
+	};
+	const auto protect = [&](DWORD mode) {
+		DWORD old = 0;
+		Check(test, VirtualProtect(g_store.target, size, mode, &old) != 0, "protect the target");
+	};
+	for (const auto& item: cases) {
+		// void(target, source, registers out) in the host's calling convention.
+		Code code(4096);
+		code.push(code.rdi);
+		code.push(code.rsi);
+		code.push(code.rbx);
+		code.push(code.r8);
+		code.mov(code.rdi, code.rcx);
+		code.mov(code.rsi, code.rdx);
+		for (int i = 0; i < 4; ++i) code.vmovups(Xbyak::Ymm(i), code.ptr[code.rsi + 0x200 + i * 32]);
+		code.mov(code.rax, 0x1122334455667788ull);
+		code.mov(code.rbx, 0x99aabbccddeeff01ull);
+		item.emit(code);
+		code.pop(code.r8);
+		code.mov(code.ptr[code.r8], code.rax);
+		code.mov(code.ptr[code.r8 + 8], code.rbx);
+		code.mov(code.ptr[code.r8 + 16], code.rcx);
+		code.mov(code.ptr[code.r8 + 24], code.rdx);
+		for (int i = 0; i < 4; ++i) code.vmovups(code.ptr[code.r8 + 32 + i * 32], Xbyak::Ymm(i));
+		code.vzeroupper();
+		code.pop(code.rbx);
+		code.pop(code.rsi);
+		code.pop(code.rdi);
+		code.ret();
+		const auto run = code.getCode<void (*)(uint8_t*, const uint8_t*, uint64_t*)>();
+		std::memset(expected, 0xcc, size);
+		std::memset(g_store.memory, 0xcc, size);
+		protect(PAGE_NOACCESS);
+		g_store.refuse = false;
+		g_runs         = {};
+		std::array<uint64_t, 20> want {}, got {};
+		// RCX and RDX still hold the arguments where a case does not set them.
+		run(expected + item.offset, source, want.data());
+		run(g_store.target + item.offset, source, got.data());
+		want[2] -= want[2] == reinterpret_cast<uint64_t>(expected + item.offset) ? want[2] : 0;
+		got[2] -= got[2] == reinterpret_cast<uint64_t>(g_store.target + item.offset) ? got[2] : 0;
+		protect(PAGE_READWRITE);
+		Check(test, want == got && std::memcmp(expected, g_store.memory, size) == 0, item.name);
+		Check(test, g_runs.agree && g_runs.faults == item.faults && g_runs.together == item.together, item.name);
+	}
+	RemoveVectoredExceptionHandler(handler);
+	for (auto* memory: {expected, source, g_store.target, g_store.memory}) {
+		VirtualFree(memory, 0, MEM_RELEASE);
+	}
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 struct LoadState {
 	uint8_t* target = nullptr;
 	uint8_t* memory = nullptr;
@@ -8007,6 +8191,7 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (argc == 2 && std::strcmp(argv[1], "--store-emulation-only") == 0) {
 		RunTest(TestStoreEmulation);
+		RunTest(TestStoreRuns);
 		RunTest(TestLoadEmulation);
 		RunTest(TestEmitterCopy);
 		RunTest(TestLoopEmulation);
@@ -8037,6 +8222,7 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestStoreEmulation);
+	RunTest(TestStoreRuns);
 	RunTest(TestLoadEmulation);
 	RunTest(TestEmitterCopy);
 	RunTest(TestLoopEmulation);

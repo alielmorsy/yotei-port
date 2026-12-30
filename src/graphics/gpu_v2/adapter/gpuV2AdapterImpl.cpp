@@ -78,12 +78,12 @@ void GpuV2Adapter::LogStartupBanner(std::FILE* out) const {
 	                                                                                 : "verify";
 	fmt::print(out,
 	           "GPU: backend V2 active ({}; asyncCompute={} ({} compute queue) pushDescriptorMode={} deviceBlockMb={} "
-	           "strictBudgetGc={} vramBudgetMb={} memoryPriority={} "
+	           "strictBudgetGc={} vramBudgetMb={} memoryPriority={} texturePriority={} "
 	           "cpuSampleStride={} vmem: lateCloses={} protectMaxGapPages={} loadInPlace={} storeInPlace={} "
 	           "fastWrites={})\n",
 	           m_impl->vk.DeviceName(), cfg.async_compute, m_impl->vk.HasDedicatedCompute() ? "separate" : "no separate",
 	           push, cfg.device_block_mb, cfg.strict_budget_gc, cfg.vram_budget_mb, cfg.enable_memory_priority,
-	           cfg.cpu_sample_stride, cfg.vmem_late_closes,
+	           cfg.texture_priority, cfg.cpu_sample_stride, cfg.vmem_late_closes,
 	           cfg.vmem_protect_max_gap_pages, cfg.vmem_load_in_place, cfg.vmem_store_in_place, cfg.vmem_fast_writes);
 }
 

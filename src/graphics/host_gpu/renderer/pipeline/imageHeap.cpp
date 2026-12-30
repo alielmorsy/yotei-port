@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -422,6 +423,11 @@ void ImageHeap::Watch(const Memory& memory, size_t begin, size_t end) {
 	}
 	const auto [address, limit] = PageRange(memory.base, memory.size, begin, end);
 	m_page_manager.UpdatePageWatchers<track>(address, limit - address);
+	if constexpr (track) {
+		m_watched_pages.Add(address, limit - address); // Before the table is read.
+	} else {
+		m_watched_pages.Remove(address, limit - address);
+	}
 }
 
 void ImageHeap::Unwatch(const Memory& memory) {
@@ -450,6 +456,10 @@ bool ImageHeap::HasCleanWatchedTable(uint64_t address, uint64_t size) {
 }
 
 void ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
+	if (!m_watched_pages.Any(address, size)) {
+		g_game_lock_waits.tables_unlocked.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	std::scoped_lock lock {m_mutex};
 	for (auto& memory: m_memories) {
 		// Watches cover whole pages, so a write next to the table must unwatch its page too.

@@ -163,6 +163,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.place       = place;
 	draw.opcode      = opcode;
 	draw.window      = Window();
+	draw.stores      = m_stores_noted;
 	draw.flushes     = TakeFlushes();
 	if (dispatch) {
 		draw.shaders.SetCs(registers.shaders.GetCs());
@@ -244,7 +245,7 @@ EarlyList& DrawRuns::AddEarlyList() {
 
 void DrawRuns::DropFromEarlyList() {
 	const auto* list = NextEarlyList();
-	EXIT_IF(list == nullptr || list->before != m_recorded || list->stores != m_stores_made);
+	EXIT_IF(list == nullptr || list->before != m_recorded || list->stores != m_stores_made.load(std::memory_order_relaxed));
 	// No thread may begin another one, and those at work have to finish before the slots are used again.
 	auto claimed = m_claimed.load(std::memory_order_relaxed);
 	while (claimed < m_added &&
@@ -256,7 +257,7 @@ void DrawRuns::DropFromEarlyList() {
 	m_recorded = m_added;
 	m_waking   = false;
 	m_stores.resize(m_stores_done);
-	m_stores_noted  = m_stores_made;
+	m_stores_noted  = m_stores_made.load(std::memory_order_relaxed);
 	m_flushes       = list->flushes;
 	m_open_flushes  = m_flushes.count;
 	m_early.clear();
@@ -363,8 +364,11 @@ void DrawRuns::CloseForReaders(uint64_t window) {
 #endif
 }
 
-void DrawRuns::LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings) const {
-	m_context.GetRenderExecutor().LookUpAhead(stage, window, bindings);
+void DrawRuns::LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings, bool finishes) const {
+	m_context.GetRenderExecutor().LookUpAhead(stage, window, bindings, finishes);
+	if (m_plants_difference && g_finish_buffers == 2) [[unlikely]] {
+		for (auto& found: bindings.finished) found.info.offset += m_context.GetGraphics().StorageMinAlignment();
+	}
 	stage.ahead = &bindings;
 }
 
@@ -373,7 +377,11 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 	auto& draw               = slot.draw;
 	// Not while the GPU thread waits for this very draw.
 	const auto looks_up      = [&] { return g_look_ahead != 0 && m_at.load(std::memory_order_relaxed) < number; };
-	draw.state.vertex_ranges = nullptr;
+	// A noted store that is still to come may go to one of the buffers.
+	const bool finishes      = g_finish_buffers != 0 && g_front_copies != 2 &&
+	                           m_stores_made.load(std::memory_order_acquire) >= draw.stores;
+	draw.state.vertex_ranges  = nullptr;
+	draw.state.vertex_buffers = nullptr;
 	bool       by_address    = false;
 	const auto reads         = [](const ShaderStageRuntime& stage) { return stage.module->info.info.uses_dma; };
 	try {
@@ -394,7 +402,7 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 				DescribeBuffers(m_context.GetGraphics(), {&only, 1u}, stage, draw.vertex_stage_buffers);
 				stage.buffer_ranges = &draw.vertex_stage_buffers;
 			}
-			if (draw.ready && looks_up()) LookUp(draw.compute.stage, draw.window, draw.vertex_bindings);
+			if (draw.ready && looks_up()) LookUp(draw.compute.stage, draw.window, draw.vertex_bindings, finishes);
 		} else {
 			const bool found = m_context.GetPipelineCache().FindGraphicsPrograms(
 			    {*draw.context, draw.user_config, draw.shaders}, draw.place, finder, draw.tables,
@@ -404,8 +412,13 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 			if (found && m_describes) Describe(draw);
 			if (found && looks_up()) {
 				auto& pixel = draw.state.ps_input_info.stage;
-				LookUp(draw.state.vertex_info[0].stage, draw.window, draw.vertex_bindings);
-				if (draw.state.ps_active) LookUp(pixel, draw.window, draw.pixel_bindings);
+				LookUp(draw.state.vertex_info[0].stage, draw.window, draw.vertex_bindings, finishes);
+				if (draw.state.ps_active) LookUp(pixel, draw.window, draw.pixel_bindings, finishes);
+				if (finishes && draw.state.vertex_ranges != nullptr &&
+				    FinishVertexBuffers(m_context.GetBufferCache(), draw.state.vertex_info[0], draw.vertex_buffers,
+				                        draw.finished_vertices)) {
+					draw.state.vertex_buffers = &draw.finished_vertices;
+				}
 			}
 			draw.ready = found;
 		}

@@ -572,34 +572,100 @@
               "a ready compute list did not begin right behind a noted run, or one without a hurry did");
     }
     {
-      // A ready compute list ends a run at the next label, so that it is not passed over for as long as there are
-      // dispatches: once while nobody has noticed yet that its label came, then as one that has to wait for its time.
-      volatile u32 label = 0, begun = 0, last = 0;
+      // A compute list gets ready while a graphics list has labels noted within its runs. One that makes what the
+      // processor reads ends the run at the first label. Any other lets the runs go on for its 2 ms, and ends one
+      // then: not at every label.
+      constexpr u32 Labels = 400;
+      constexpr u32 Reader = 1;
+      const u32 id = queue - 0x20u + 1u;
+      const auto old_before = std::exchange(ComputeRuns::s_lists_before, 1000u); // So this queue does not move.
+      gpu.SendCommandSync([&] { for (u32 i = 0; i < 16; ++i) scheduler.GetComputeRuns().EndList(id); });
+      for (const bool reads : {false, true}) {
+        volatile u32 label = 0, begun = 0, last = 0;
+        finish();
+        List waiting, list;
+        wait(waiting, &label, 1);
+        release(waiting, &begun, 1);
+        gpu.SubmitCompute(queue, waiting);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        gpu.SendCommandSync([&] { if (reads) scheduler.GetComputeRuns().NoteForProcessor(id); });
+        const auto writes = [&](volatile u32 *to, u32 value) {
+          list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(to), high(to), value});
+        };
+        writes(&label, 1);
+        for (u32 i = 1; i <= Labels; ++i) {
+          for (u32 k = 0; k < 20; ++k) dispatch(list, plain, 0, 1 + k);
+          writes(&last, i);
+        }
+        dispatch(list, plain, 0, 1);
+        const auto awaited = stats.run_stores_awaited.load(), first = stats.processor_yields.load();
+        const auto old_labels = std::exchange(g_async_order_labels, 1); // Else no store of a packet is noted.
+        gpu.Submit(list);
+        Require(name, "labels beside a ready list", reaches(begun, 1, Long) && reaches(last, Labels, Long),
+                "a list was lost");
+        finish();
+        g_async_order_labels = old_labels;
+        const auto ended = stats.run_stores_awaited.load() - awaited;
+        // Two if the first came before the list may be left again.
+        Require(name, "run beside a ready list",
+                g_dispatch_runs == 0 || !DrawRuns::s_notes_stores || (ended >= 1 && ended <= 2),
+                "a ready list ended " + std::to_string(ended) + " runs");
+        Require(name, "turn for the processor",
+                stats.processor_yields.load() - first == (reads ? 1u : 0u),
+                "a list that makes what the processor reads had no turn at once, or another one had");
+      }
+      ComputeRuns::s_lists_before = old_before;
+      ComputeRuns runs;
+      runs.NoteForProcessor(Reader);
+      const bool serves = runs.ServesProcessor(Reader) && !runs.ServesProcessor(Reader + 1);
+      for (u32 i = 0; i < 100; ++i) runs.EndList(Reader);
+      Require(name, "queue for the processor", serves && !runs.ServesProcessor(Reader),
+              "a queue does not count as one for the processor, or does so for ever");
+      runs.NoteForProcessor(Reader);
+      const int old_lists = g_processor_lists;
+      g_processor_lists = 0;
+      const bool off = !runs.ServesProcessor(Reader);
+      g_processor_lists = old_lists;
+      Require(name, "no queue for the processor", off, "a list for the processor goes first though that is off");
+    }
+    for (const int first : {1, 2}) {
+      // The processor waits for a buffer that the compute queue still has to write. From then on lists of the guest
+      // queue that write it go first, if those of buffers do.
+      const int old_lists = g_processor_lists;
+      g_processor_lists = first;
+      volatile u32 done = 0;
+      const u32 id = queue - 0x20u + 1u, from = 30, to = 31;
+      store(from, 40);
       finish();
-      List waiting, list;
-      wait(waiting, &label, 1);
-      release(waiting, &begun, 1);
-      gpu.SubmitCompute(queue, waiting);
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
-      const auto writes = [&](volatile u32 *to, u32 value) {
-        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(to), high(to), value});
-      };
-      writes(&label, 1);
-      for (u32 i = 0; i < 100; ++i) dispatch(list, plain, 0, 1 + i % 20);
-      writes(&last, 1);
-      for (u32 i = 0; i < 10; ++i) dispatch(list, plain, 0, 1 + i);
-      writes(&last, 2);
-      dispatch(list, plain, 0, 1);
-      const auto awaited = stats.run_stores_awaited.load();
-      const auto old_labels = std::exchange(g_async_order_labels, 1); // Else no store of a packet is noted.
-      gpu.Submit(list);
-      Require(name, "labels behind a ready list", reaches(begun, 1, Long) && reaches(last, 2, Long), "a list was lost");
+      bool serves = false;
+      const auto age = [&] { for (u32 i = 0; i < 16; ++i) scheduler.GetComputeRuns().EndList(id); };
+      gpu.SendCommandSync([&] {
+        age();
+        serves = scheduler.GetComputeRuns().ServesProcessor(id);
+      });
+      Require(name, "queue before a wait", !serves, "a queue counts as one for the processor for ever");
+      const auto recorded = stats.async_dispatches.load();
+      List list, again;
+      dispatch(list, cloth, from, to);
+      close();
+      gpu.SubmitCompute(queue, list);
+      while (async && stats.async_dispatches.load() == recorded) std::this_thread::yield();
+      u32 value = 0;
+      std::jthread reader([&] { value = read(to); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      open();
+      reader.join();
+      dispatch(again, cloth, from, to);
+      release(again, &done, 1);
+      gpu.SubmitCompute(queue, again);
+      Require(name, "list after a wait", reaches(done, 1, Long), "a label was lost");
+      gpu.SendCommandSync([&] { serves = scheduler.GetComputeRuns().ServesProcessor(id); });
+      g_processor_lists = old_lists;
+      // Without the compute queue nothing holds up the first list, so there may be no wait.
+      Require(name, "queue after a wait", !async || serves == (first == 2),
+              "a buffer that the processor waited for does not bring its queue forward, or does so though that is off");
+      Require(name, "read of a wait", !async || value == 50, "a readback missed the write: " + std::to_string(value));
       finish();
-      g_async_order_labels = old_labels;
-      const bool moves = scheduler.GetComputeRuns().Expects(queue - 0x20u + 1u);
-      const auto ended = stats.run_stores_awaited.load() - awaited;
-      Require(name, "run beside a ready list", g_dispatch_runs == 0 || !DrawRuns::s_notes_stores || ended >= (moves ? 1u : 2u),
-              "a run went on past a label though a compute list was ready, ended " + std::to_string(ended));
     }
     bool cut = false;
     for (u32 round = 0; round < 20 && !cut; ++round) {

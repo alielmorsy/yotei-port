@@ -1,6 +1,7 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMPUTERUNS_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMPUTERUNS_H_
 
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include <cstddef>
@@ -41,13 +42,25 @@ public:
 		       found->second.stays == Stay::None;
 	}
 
+	// An open list of the queue wrote what the guest's processor reads: an image, or a buffer it has waited for.
+	void NoteForProcessor(uint32_t queue) { m_queues[queue].for_processor = ListsAfterIt; }
+	// Whether the queue's lists do that. The processor waits for it, and with it the next frame.
+	[[nodiscard]] bool ServesProcessor(uint32_t queue) const {
+		const auto found = m_queues.find(queue);
+		return g_processor_lists != 0 && found != m_queues.end() && found->second.for_processor != 0;
+	}
+
 	// The guest queue's list has ended.
 	void EndList(uint32_t queue) {
 		const auto found = m_queues.find(queue);
-		if (found == m_queues.end() || found->second.dispatches == 0) {
+		if (found == m_queues.end()) {
 			return;
 		}
 		auto& run = found->second;
+		run.for_processor -= run.for_processor != 0 ? 1 : 0;
+		if (run.dispatches == 0) {
+			return;
+		}
 		PerfDiag::GetStats().compute_lists[static_cast<size_t>(run.stays)].fetch_add(1, std::memory_order_relaxed);
 		if (run.stays == Stay::None || run.stays == Stay::Unproven) {
 			run.good_lists += run.dispatches >= s_least_dispatches ? 1 : 0;
@@ -59,10 +72,12 @@ public:
 	}
 
 private:
+	static constexpr uint32_t ListsAfterIt = 16; // Some frames of a queue with a few lists in each.
 	struct Run {
 		uint32_t good_lists = 0;
 		uint32_t dispatches = 0; // Of the open list.
 		Stay     stays      = Stay::None;
+		uint32_t for_processor = 0; // Lists left until it counts as one that does not.
 	};
 	std::unordered_map<uint32_t, Run> m_queues;
 };

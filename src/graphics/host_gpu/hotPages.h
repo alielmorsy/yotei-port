@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -21,6 +22,7 @@ public:
 	// Pages of tables stay longer: without their copies ahead a shader's dispatches are prepared one by one.
 	static constexpr uint64_t TableIdleFrames = 4096;
 	static constexpr uint64_t MaxTablePages   = 256; // More in one write is not only the table.
+	static constexpr uint64_t ReturnFrames    = 64;  // A page read again so soon was forgotten too early.
 
 	// A thread waits for the page. It is hot from the second frame this happens in.
 	void NoteWait(uint64_t page, uint64_t frame) {
@@ -47,6 +49,8 @@ public:
 			}
 			m_addresses.insert(m_addresses.begin() + static_cast<ptrdiff_t>(at), page);
 			m_pages.insert(m_pages.begin() + static_cast<ptrdiff_t>(at), Page {.last_wait = frame});
+			m_returned += static_cast<uint32_t>(
+			    std::erase_if(m_past, [&](const auto& past) { return past.first == page; }));
 			return;
 		}
 		m_pages[at].hot |= m_pages[at].last_wait != frame;
@@ -144,6 +148,10 @@ public:
 		for (size_t at = 0; at < m_pages.size(); ++at) {
 			if (frame - m_pages[at].last_wait > (m_pages[at].table ? TableIdleFrames : IdleFrames)) {
 				std::erase(m_written, m_addresses[at]);
+				if (m_pages[at].hot && !m_pages[at].table) {
+					m_past.emplace_back(m_addresses[at], frame);
+					m_cooled++;
+				}
 				continue;
 			}
 			m_addresses[kept] = m_addresses[at];
@@ -151,6 +159,13 @@ public:
 		}
 		m_addresses.resize(kept);
 		m_pages.resize(kept);
+		std::erase_if(m_past, [&](const auto& past) { return frame - past.second > ReturnFrames; });
+	}
+
+	// Hot pages, not of tables, that Forget dropped since the last call, and those of them that a thread waited
+	// for again within ReturnFrames. The others were copied for nobody, at least in the end.
+	[[nodiscard]] std::pair<uint32_t, uint32_t> TakeCooled() noexcept {
+		return {std::exchange(m_cooled, 0), std::exchange(m_returned, 0)};
 	}
 
 private:
@@ -173,6 +188,8 @@ private:
 	std::vector<uint64_t> m_addresses;
 	std::vector<Page>     m_pages;   // One per address.
 	std::vector<uint64_t> m_written; // Hot pages with writes not yet copied, in order.
+	std::vector<std::pair<uint64_t, uint64_t>> m_past; // See TakeCooled: the page and when Forget dropped it.
+	uint32_t                                   m_cooled = 0, m_returned = 0;
 };
 
 } // namespace Libs::Graphics

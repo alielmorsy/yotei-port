@@ -131,6 +131,8 @@ struct PassProbe::Frame {
 	Chunks            records;
 	Chunks            results; // Copies of the records for the CPU.
 	Chunks            data;
+	Chunks            pictures;
+	std::vector<std::string> picture_names;
 	uint32_t          record_count = 0;
 	uint32_t          data_count   = 0;
 };
@@ -214,6 +216,7 @@ void PassProbe::EndFrame(uint64_t next) {
 	if (!m_layout) {
 		Create();
 	}
+	m_pictures      = std::filesystem::remove("_gbuffer", error);
 	m_frame         = std::make_unique<Frame>();
 	m_frame->number = next;
 	m_step          = 0;
@@ -259,7 +262,7 @@ void PassProbe::Finish() {
 
 void PassProbe::Write(const Frame& frame) {
 	const auto name = fmt::format("_probe_{}.txt", frame.number);
-	for (const auto* chunks: {&frame.results, &frame.data}) {
+	for (const auto* chunks: {&frame.results, &frame.data, &frame.pictures}) {
 		for (const auto& chunk: *chunks) {
 			chunk->Invalidate(0, chunk->Size());
 		}
@@ -293,6 +296,11 @@ void PassProbe::Write(const Frame& frame) {
 	std::ofstream file(name, std::ios::binary);
 	file << text;
 	file.close();
+	for (size_t i = 0; i < frame.pictures.size(); ++i) {
+		const auto    pixels = frame.pictures[i]->Mapped();
+		std::ofstream picture(frame.picture_names[i], std::ios::binary);
+		picture.write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+	}
 	Log::WriteToConsoleAndLog(file ? fmt::format("Pass probe: wrote {}\n", name)
 	                               : fmt::format("Pass probe: cannot write {}\n", name));
 }
@@ -364,6 +372,7 @@ void PassProbe::EndDraw(const DrawTargets& targets, std::span<PreparedBindings* 
 	for (const auto& color: std::span {targets.colors, targets.color_count}) {
 		m_targets.push_back({color.image_id, images[color.image_id].serial, color.desc.view_info});
 	}
+	m_depth = targets.depth.image_id;
 	m_draws++;
 	if (alone) {
 		EndPass();
@@ -378,15 +387,52 @@ void PassProbe::EndPass() {
 	if (m_draws > 1) {
 		m_name = fmt::format("pass of {} draws, last {}", m_draws, m_name);
 	}
-	m_draws = 0;
-	for (const auto& target: std::exchange(m_targets, {})) {
+	m_draws             = 0;
+	const auto targets  = std::exchange(m_targets, {});
+	const bool pictures = m_pictures && targets.size() == 7;
+	if (pictures) {
+		Picture(m_depth, "depth");
+	}
+	for (const auto& target: targets) {
 		const auto* image = m_context.GetTextureCache().m_slot_images.try_get(target.id);
 		if (image == nullptr || image->serial != target.serial) {
 			Note("out not examined: the image was replaced since");
 			continue;
 		}
 		Examine(target.id, target.view, true);
+		if (pictures) {
+			Picture(target.id, std::to_string(&target - targets.data()));
+		}
 	}
+}
+
+void PassProbe::Picture(Common::SlotId id, const std::string& target) {
+	auto* image = id ? m_context.GetTextureCache().m_slot_images.try_get(id) : nullptr;
+	if (image == nullptr || !image->backing.image || image->backing.samples != 1 ||
+	    !image->backing.subresource_states.empty() ||
+	    image->backing.state.layout == vk::ImageLayout::eUndefined) {
+		Note("no picture of target " + target);
+		return;
+	}
+	const auto& backing = image->backing;
+	const auto  before  = backing.state; // Put back: a draw being prepared may rely on it.
+	const bool  depth   = image->info.IsDepth();
+	const auto  size    = uint64_t {backing.extent.width} * backing.extent.height *
+	                  (depth ? sizeof(float) : vk::blockSize(backing.format));
+	auto&       scheduler = m_context.GetCommandScheduler();
+	auto&       frame     = *m_frame;
+	frame.pictures.push_back(std::make_unique<Buffer>(m_context.GetGraphics(), scheduler,
+	                                                  MemoryUsage::Download, 0,
+	                                                  vk::BufferUsageFlagBits::eTransferDst, size));
+	frame.picture_names.push_back(fmt::format(
+	    "_probe_{}_{}_{}_{:x}_{}_{}x{}.raw", frame.number, m_step, target, image->info.data.address,
+	    vk::to_string(backing.format), backing.extent.width, backing.extent.height));
+	const vk::BufferImageCopy copy {
+	    .imageSubresource = {depth ? vk::ImageAspectFlagBits::eDepth : vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+	    .imageExtent      = {backing.extent.width, backing.extent.height, 1}};
+	image->Download({&copy, 1}, frame.pictures.back()->Handle(), 0, size);
+	image->Transit(before.layout, before.access_mask, {}, scheduler.Current().Handle());
+	s_recorded++;
 }
 
 void PassProbe::Inputs(std::span<PreparedBindings* const> stages) {

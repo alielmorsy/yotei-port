@@ -76,6 +76,7 @@ struct NotedDraw {
 	TableReadAhead::Place                     place;
 	uint32_t                                  opcode  = 0;
 	uint64_t                                  window  = 0; // BufferCache::DrawWindow() of its packet.
+	uint64_t                                  stores  = 0; // Noted before it since the start.
 	NotedFlushes                              flushes;     // Before its packet, but behind the last noted store.
 	// Registers of the draw. Draws share a context while it does not change, see DrawRuns::Add. A dispatch has
 	// only the compute part of the shaders: the rest is of whatever had the slot before, and the context null.
@@ -93,6 +94,7 @@ struct NotedDraw {
 	std::vector<ShaderBufferRange>            vertex_stage_buffers;
 	std::vector<ShaderBufferRange>            pixel_stage_buffers;
 	VertexRanges                              vertex_buffers;
+	PreparedVertexBuffers                     finished_vertices;
 	// What RenderExecutor::LookUpAhead found; the stages point to them. That of a dispatch is the first.
 	PreparedBindings                          vertex_bindings;
 	PreparedBindings                          pixel_bindings;
@@ -139,10 +141,9 @@ public:
 		return m_stores_done != m_stores.size() && m_stores[m_stores_done].before <= m_recorded
 		           ? &m_stores[m_stores_done] : nullptr;
 	}
-	void               StoreDone() noexcept {
-		m_stores[m_stores_done++].until = m_added;
-		m_stores_made++;
-	}
+	void               StoreDone() noexcept { m_stores[m_stores_done++].until = m_added; }
+	// After that, once its packet has run too.
+	void               StoreMade() noexcept { m_stores_made.fetch_add(1, std::memory_order_release); }
 	// Notes that a list is read early at this place, for the caller to fill in the rest. Only in a run of dispatches.
 	[[nodiscard]] EarlyList& AddEarlyList();
 	[[nodiscard]] bool       HasEarlyLists() const noexcept { return m_early_checked != m_early.size(); }
@@ -150,7 +151,7 @@ public:
 	// The next list to look at again, if all before it is recorded and stored; else null. It comes before NextStore.
 	[[nodiscard]] const EarlyList* NextEarlyList() const noexcept {
 		return HasEarlyLists() && m_early[m_early_checked].before <= m_recorded &&
-		               m_early[m_early_checked].stores <= m_stores_made
+		               m_early[m_early_checked].stores <= m_stores_made.load(std::memory_order_relaxed)
 		           ? &m_early[m_early_checked] : nullptr;
 	}
 	void               EarlyListHolds() noexcept { m_early_checked++; }
@@ -215,7 +216,7 @@ private:
 	// Whether the draw reads by address.
 	[[nodiscard]] bool Prepare(uint64_t number, PipelineCache::Finder& finder) const;
 	void               Describe(NotedDraw& draw) const;
-	void               LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings) const;
+	void               LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings, bool finishes) const;
 	// Closes the pages the guest wrote, for the first call of each draw window. It takes locks that the
 	// GPU thread and the guest's faults spin for, so the caller holds none.
 	void               CloseForReaders(uint64_t window);
@@ -233,7 +234,8 @@ private:
 	uint32_t                                            m_open_flushes = 0; // Of the whole run.
 	std::vector<NotedStore>                             m_stores; // Of this run. Those made come first.
 	size_t                                              m_stores_done = 0;
-	uint64_t                                            m_stores_noted = 0, m_stores_made = 0; // Since the start.
+	uint64_t                                            m_stores_noted = 0; // Since the start.
+	std::atomic<uint64_t>                               m_stores_made {0};
 	std::vector<EarlyList>                              m_early; // Those that hold come first.
 	size_t                                              m_early_checked = 0;
 	bool                                                m_waking   = false; // Since the last draw was recorded.

@@ -220,6 +220,18 @@ struct VertexRanges {
 	uint32_t                                             count = 0;
 };
 
+// What vkCmdBindVertexBuffers2 gets for them.
+struct PreparedVertexBuffers {
+	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
+
+	// Filled only up to count.
+	std::array<vk::Buffer, MaxBuffers>     buffers;
+	std::array<vk::DeviceSize, MaxBuffers> offsets;
+	std::array<vk::DeviceSize, MaxBuffers> sizes;
+	uint32_t                               count = 0;
+	uint64_t                               table = 0; // BufferCache::PageTableChanges for which a draw thread found them.
+};
+
 enum class TessDropReason : uint8_t {
 	None,
 	Disabled,
@@ -249,6 +261,8 @@ struct DrawRenderState {
 	bool                                 indirect_draw = false;
 	// What DescribeVertexBuffers gives, if another thread has called it already.
 	const VertexRanges*                  vertex_ranges = nullptr;
+	// And what FinishVertexBuffers found for them, if anything.
+	const PreparedVertexBuffers*         vertex_buffers = nullptr;
 
 	[[nodiscard]] std::span<const ShaderVertexInputInfo> VertexStages() const {
 		return {vertex_info.data(), vertex_info[1].stage ? 3u : 1u};

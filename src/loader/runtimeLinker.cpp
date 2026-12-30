@@ -43,6 +43,7 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -726,6 +727,80 @@ static void StoreParticleRecord(uint64_t vaddr, const void* data, size_t size) {
 	            size - done);
 }
 
+// gpuBackend.storeRuns: 0 off, 1 on, 2 lets every store fault, and compares it with what a run would store.
+static uint32_t StoreRunMode() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return Config::GetGpuBackendConfig().store_runs;
+#else
+	return 0;
+#endif
+}
+
+// A page closed to loads keeps its own way, which may wait for the card.
+static bool LoadForStoreRun(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	if (Libs::LibKernel::Memory::PageWatchState(vaddr, size) == Libs::LibKernel::Memory::WatchKind::Access) {
+		return false;
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
+
+static bool EmulateFaultedStore(const Common::HostException::ExceptionInfo& info) {
+	namespace Emulator = Loader::X64InstructionEmulator;
+	using Libs::LibKernel::Memory::StoreInPlace;
+	const auto mode  = StoreRunMode();
+	const auto vaddr = info.access_violation_vaddr;
+	if (mode != 2) [[likely]] {
+		if (!Emulator::TryEmulateStore(info.native_context, vaddr, StoreInPlace)) {
+			return false;
+		}
+		if (mode != 0) {
+			Libs::Graphics::PerfDiag::GetStats().store_run_stores.fetch_add(
+			    Emulator::EmulateStoreRun(info.native_context, vaddr, LoadForStoreRun, StoreInPlace),
+			    std::memory_order_relaxed);
+		}
+		return true;
+	}
+	struct Expected {
+		std::array<Emulator::EmulatedStore, Emulator::MaxStoreRun> stores {};
+		uint32_t                                                   next = 0, count = 0;
+		uint64_t                                                   pc = 0; // Of the store at hand.
+	};
+	thread_local Expected expected;
+	expected.pc         = info.exception_address;
+	const auto compared = [](uint64_t address, const void* data, uint64_t size) noexcept {
+		if (!StoreInPlace(address, data, size)) {
+			return false;
+		}
+		// Those that found their page open are left out.
+		auto& next = expected.next;
+		while (next < expected.count && expected.stores[next].pc != expected.pc) {
+			++next;
+		}
+		if (next == expected.count) {
+			return true;
+		}
+		const auto& store = expected.stores[next++];
+		auto&       stats = Libs::Graphics::PerfDiag::GetStats();
+		stats.store_run_checked.fetch_add(1, std::memory_order_relaxed);
+		if ((store.address != address || store.size != size ||
+		     std::memcmp(store.bytes.data(), data, size) != 0) &&
+		    stats.store_run_wrong.fetch_add(1, std::memory_order_relaxed) < 16) {
+			std::fprintf(stderr, "[STORE_RUNS] store at 0x%" PRIx64 " to 0x%" PRIx64 ", expected to 0x%" PRIx64 "\n",
+			             store.pc, address, store.address);
+		}
+		return true;
+	};
+	if (!Emulator::TryEmulateStore(info.native_context, vaddr, compared)) {
+		return false;
+	}
+	if (expected.next == expected.count) {
+		expected.next  = 0;
+		expected.count = Emulator::PredictStoreRun(info.native_context, vaddr, LoadForStoreRun, expected.stores);
+	}
+	return true;
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -770,6 +845,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Unknown: return false;
 		}
 		const Libs::Graphics::WaitLog::PcScope pc_scope(info->exception_address);
+		std::optional<Libs::Graphics::PerfDiag::WriteFaultTimer> timed;
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// Walkers ask before they load, so this is unmapped memory, a page that closed in
@@ -819,6 +895,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		if (access == GpuAccess::Write) {
 			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
+			timed.emplace();
 			if (auto end = Loader::X64InstructionEmulator::LoopStoreEnd(
 			        info->native_context, info->access_violation_vaddr, IsReadableRange);
 			    end != 0) {
@@ -838,9 +915,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		if (access == GpuAccess::Write &&
 		    Libs::LibKernel::Memory::CanStoreInPlace(info->exception_address,
 		                                             info->access_violation_vaddr) &&
-		    Loader::X64InstructionEmulator::TryEmulateStore(info->native_context,
-		                                                    info->access_violation_vaddr,
-		                                                    Libs::LibKernel::Memory::StoreInPlace)) {
+		    EmulateFaultedStore(*info)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}

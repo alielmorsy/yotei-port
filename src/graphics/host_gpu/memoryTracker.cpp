@@ -3,6 +3,12 @@
 #include "common/alignment.h"
 #include "common/assert.h"
 
+#include <algorithm>
+#include <array>
+#include <functional>
+#include <string>
+#include <vector>
+
 namespace Libs::Graphics {
 
 static_assert(std::atomic<void*>::is_always_lock_free);
@@ -108,6 +114,61 @@ void MemoryTracker::UnmarkRegionAsGpuModified(uint64_t vaddr, uint64_t size) {
 		std::scoped_lock lock(manager->lock);
 		manager->ChangeState<DirtySource::Gpu, false>(offset, bytes);
 	});
+}
+
+void MemoryTracker::PrintLockWaits(std::FILE* out) {
+	constexpr std::array<const char*, static_cast<size_t>(LockKind::Count)> kinds {"tracker", "textures"};
+	constexpr std::array<const char*, static_cast<size_t>(LockCall::Count)> calls {
+	    "other", "copy or fill", "store in place", "write fault", "readback", "write by the host"};
+	struct Line {
+		uint64_t    ns, waits, longest, long_ns;
+		std::string name;
+	};
+	auto&             all = g_game_lock_waits;
+	std::vector<Line> lines;
+	uint64_t          ns = 0, waits = 0, long_ns = 0;
+	for (size_t kind = 0; kind < kinds.size(); ++kind) {
+		for (size_t call = 0; call < calls.size(); ++call) {
+			for (size_t gpu = 0; gpu < 2; ++gpu) {
+				for (size_t use = 0; use < LockUseNames.size(); ++use) {
+					auto& sum = all.sums[kind][call][gpu][use];
+					if (sum.waits.load(std::memory_order_relaxed) == 0) {
+						continue;
+					}
+					Line line {.ns      = sum.ns.exchange(0, std::memory_order_relaxed),
+					           .waits   = sum.waits.exchange(0, std::memory_order_relaxed),
+					           .longest = sum.longest_ns.exchange(0, std::memory_order_relaxed),
+					           .long_ns = sum.long_ns.exchange(0, std::memory_order_relaxed),
+					           .name    = std::string(kinds[kind]) + ", " + calls[call] + ", held by " +
+					                   (gpu != 0 ? "the GPU thread for " : "another thread for ") + LockUseNames[use]};
+					ns += line.ns;
+					waits += line.waits;
+					long_ns += line.long_ns;
+					lines.push_back(std::move(line));
+				}
+			}
+		}
+	}
+	std::ranges::sort(lines, std::greater {}, &Line::ns);
+	std::fprintf(out,
+	             "  GAME_LOCK_WAITS of the thread that ends the game's frames, for the memory tracker and the textures: "
+	             "x%llu %.2f ms, of them above 20 us %.2f ms\n",
+	             static_cast<unsigned long long>(waits), static_cast<double>(ns) / 1e6,
+	             static_cast<double>(long_ns) / 1e6);
+	for (size_t line = 0; line < std::min<size_t>(lines.size(), 8); ++line) {
+		const auto& sum = lines[line];
+		std::fprintf(out, "    %s: x%llu %.2f ms, above 20 us %.2f, longest %.3f\n", sum.name.c_str(),
+		             static_cast<unsigned long long>(sum.waits), static_cast<double>(sum.ns) / 1e6,
+		             static_cast<double>(sum.long_ns) / 1e6, static_cast<double>(sum.longest) / 1e6);
+	}
+	const auto take = [](PerfDiag::Counter& counter) {
+		return static_cast<unsigned long long>(counter.exchange(0, std::memory_order_relaxed));
+	};
+	std::fprintf(out,
+	             "    without a lock, all threads: stores past the protection %llu | stores beside "
+	             "images %llu, beside image tables %llu\n",
+	             take(all.stores_unlocked), take(all.images_unlocked),
+	             take(all.tables_unlocked));
 }
 
 } // namespace Libs::Graphics

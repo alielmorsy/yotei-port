@@ -28,9 +28,14 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.pipe_spin_us      = std::min(gpu.pipe_spin_us, 10000u);
 	gpu.image_heap_slots  = std::clamp(gpu.image_heap_slots, 64u, 65536u);
 	gpu.vmem_protect_max_gap_pages = std::min(gpu.vmem_protect_max_gap_pages, 1024u);
+	gpu.vmem_open_after_writes     = std::clamp(gpu.vmem_open_after_writes, 2u, 65536u);
+	gpu.store_runs        = std::min(gpu.store_runs, 2u);
 	gpu.draw_batch        = std::clamp(gpu.draw_batch, 1u, 8u);
 	gpu.draw_worth_waking = std::clamp(gpu.draw_worth_waking, 1u, 16u);
 	gpu.draw_priority     = std::min(gpu.draw_priority, 2u);
+	gpu.texture_priority  = std::min(gpu.texture_priority, 100u);
+	gpu.finish_buffers    = std::min(gpu.finish_buffers, 2u);
+	gpu.processor_lists_first = std::min(gpu.processor_lists_first, 2u);
 	gpu.fault_window_kb   = std::min(gpu.fault_window_kb, 256u);
 }
 

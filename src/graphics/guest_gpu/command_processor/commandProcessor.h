@@ -180,10 +180,14 @@ private:
 	static constexpr uint8_t PipeDirtyAll            = 0x0fu;
 
 	void ProcessPm4(Pm4Execution& execution);
-	// Whether a list of a compute queue can go on, best one that will run on the card's compute queue. Queues
-	// that wait for a label another one has written meanwhile are released for it.
-	enum class ReadyList : uint8_t { None, OnGraphics, OnCompute };
+	// Whether a list of a compute queue can go on, best one that will run on the card's compute queue, then one
+	// that makes what the guest's processor reads. Queues that wait for a label another one has written meanwhile
+	// are released for it.
+	enum class ReadyList : uint8_t { None, OnGraphics, ForProcessor, OnCompute };
 	[[nodiscard]] ReadyList FindReadyList();
+	// Whether such a list takes its turn now. One without a hurry waits first, counted from the first call in
+	// this list for one.
+	[[nodiscard]] bool      HasTurn(ReadyList ready);
 	// What the GPU thread does between two packets, or two draws of a run.
 	void ProcessBetweenPackets();
 	void FinishCloses(const uint32_t* packet, uint32_t opcode);
@@ -194,7 +198,7 @@ private:
 	// EarlyList. Notes what there is before it.
 	bool ReadsEarly(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);
 	void GoBackTo(const EarlyList& list);
-	// Whether a list of another queue waits for a store to these bytes, or is ready to take its turn.
+	// Whether a list of another queue waits for a store to these bytes, or has its turn.
 	[[nodiscard]] bool OthersWait(const GuestRange& range);
 	// Notes the draw for other threads to prepare, or returns false: then it has to be done now, with
 	// no draw left noted.
@@ -256,6 +260,7 @@ private:
 	bool            m_context_changed             = true; // Since the last noted draw.
 	// RecordNotedDraws went back to an earlier packet: the one at hand is not done, and will be read again.
 	bool            m_rewound                     = false;
+	std::chrono::steady_clock::time_point m_ready_since {}; // See HasTurn.
 	uint8_t         m_pipe_dirty                  = PipeDirtyAll;
 	bool            m_pipe_active                 = false;
 	const uint32_t* m_current_packet              = nullptr;

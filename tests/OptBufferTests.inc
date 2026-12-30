@@ -228,8 +228,8 @@
         return counter.load() - before;
       };
       // Records a read of the slot's first word, as a draw or dispatch would.
-      auto results = CreateHostBuffer(name, 17 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
-                                      std::vector<u32>(17, 0xdeadbeefu));
+      auto results = CreateHostBuffer(name, 21 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
+                                      std::vector<u32>(21, 0xdeadbeefu));
       const auto read = [&](u32 index, u32 result) {
         const auto [buffer, offset] = bind(index);
         scheduler.EndRendering();
@@ -357,8 +357,27 @@
       scheduler.Finish();
       Require(name, "next submission", !scheduler.InLaterSection(), "a section outlasted its submission");
 
-      const auto words = ReadBuffer(name, results, 17);
-      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8, 10, 11, 12, 14, 13, 15, 16, 17, 18};
+      // With gpuBackend.signalSections a later section asks for a signal of its own, as the first one does.
+      g_signal_sections = 1;
+      Require(name, "sections by signals", gained(stats.front_sections, [&] {
+                write(0, 19);
+                read(0, 17);
+                scheduler.NoteGuestSignal();
+                write(0, 20);
+                read(0, 18); // Begins one.
+                write(1, 21);
+                read(1, 19); // Joins it: nothing in it read these bytes, and no signal came.
+                scheduler.NoteGuestSignal();
+                write(1, 22);
+                read(1, 20); // Begins another, or the read before would see it.
+              }) == 2,
+              "a store without a signal began a section, or one after a signal did not");
+      g_signal_sections = 0;
+      scheduler.Finish();
+
+      const auto words = ReadBuffer(name, results, 21);
+      const std::vector<u32> expected{1,  2,  3,  4,  0,  0xffffffffu, 7,  8,  10, 11, 12,
+                                      14, 13, 15, 16, 17, 18,          19, 20, 21, 22};
       for (u32 i = 0; i < expected.size(); ++i) {
         Require(name, "contents", words[i] == expected[i],
                 "read " + std::to_string(i) + " gave " + std::to_string(words[i]) + " instead of " +

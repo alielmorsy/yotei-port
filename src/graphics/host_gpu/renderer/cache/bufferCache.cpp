@@ -60,6 +60,8 @@ constexpr uint64_t MiB           = 1024 * 1024;
 constexpr uint64_t GdsBufferSize = 64 * 1024;
 // GPU-modified ranges come as many small scattered islands, so a readback widens to a window.
 constexpr uint64_t DownloadWindowSize = 512 * 1024;
+// A larger write says little about whether the guest's processor waits for it: it only has such pages in it.
+constexpr uint64_t LargestForProcessor = 64 * 1024;
 
 bool CopyHotPagesEnabled() {
 	static const bool enabled = [] {
@@ -440,6 +442,9 @@ bool BufferCache::LogGpuWrites() {
 	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
 		m_hot_pages.NoteWrite(begin, end - begin, tick);
 		m_write_ticks.Note(begin, end - begin, tick);
+		if (m_upload_check != nullptr) [[unlikely]] {
+			m_upload_check->NoteWrite(begin, end - begin);
+		}
 	});
 	if (m_write_log.empty() || m_write_log.back().tick != tick) {
 		m_write_log.push_back({tick, std::exchange(m_unstamped_writes, {})});
@@ -968,7 +973,7 @@ void BufferCache::CopyHostStores() {
 		std::lock_guard lock(m_bda_sync_mutex);
 		stores.ForEach([&](uint64_t begin, uint64_t end) { NoteSectionStore(begin, end - begin); });
 	}
-	UploadCopies(uploads, copies, total_size);
+	UploadCopies(uploads, copies, total_size, PerfDiag::UploadFor::Stores);
 	// Only now: an image read from a buffer before this copy lacks the stores.
 	stores.ForEach([&](uint64_t begin, uint64_t end) {
 		m_texture_cache.InvalidateMemory(begin, end - begin);
@@ -1184,6 +1189,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	if (g_upload_jobs != 0) {
 		m_upload_jobs = std::make_unique<UploadJobs>(UploadJobs::Threads());
 		m_scheduler.SetUploadJobs(m_upload_jobs.get());
+		if (g_upload_jobs == 2) [[unlikely]] {
+			m_upload_check = std::make_unique<UploadCheck>();
+		}
 	}
 	m_scheduler.BeginCommand();
 	auto* fault_buffer = m_fault_manager.GetFaultBuffer();
@@ -1223,7 +1231,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
-	SetVulkanObjectNameF(m_graphics.device, GetBuffer(null_id).Handle(), "Kyty.NullBuffer");
+	m_null_handle = GetBuffer(null_id).Handle();
+	SetVulkanObjectNameF(m_graphics.device, m_null_handle, "Kyty.NullBuffer");
 	ParseInPlaceRanges();
 	if (!m_graphics.CanReportMemoryUsage()) {
 		return;
@@ -1418,6 +1427,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 	const bool         other_thread =
 	    m_graphics.transfer_queue != nullptr && !GuestGpu::IsGpuThread();
 	GuestWait wait;
+	PerfDiag::ReadWait timed {vaddr, other_thread};
 	// KYTY_WAIT_LOG, of another thread: what it waited for, and whether that was data the card wrote.
 	std::optional<WaitLog::Wait> log;
 	bool                         card_data  = false;
@@ -1434,6 +1444,7 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		bool       done      = false;
 		const bool may_defer = other_thread && attempt < MaxDeferrals;
 		const auto sent = log ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		timed.Asks();
 		m_scheduler.Context().GetGpu().SendReadbackSync([&](bool inside_packet) {
 			PerfDiag::ScopedWaitReason scope(reason);
 			if (other_thread && !inside_packet) {
@@ -1473,12 +1484,17 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 			}
 			return true;
 		});
+		timed.Answered();
 		if (done) {
 			if (card_data) [[unlikely]] {
 				WaitLog::Log(*log);
 			}
 			return;
 		}
+		timed.Waits(wait.recorded ? PerfDiag::ReadWait::Recorded : wait.unwritten || wait.transfer == nullptr
+		                                                              ? PerfDiag::ReadWait::Submitted
+		                                                              : PerfDiag::ReadWait::Copy,
+		            wait.writer);
 		PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::GuestOffGpuThread);
 		if (wait.transfer != nullptr) {
 			const auto start = std::chrono::steady_clock::now();
@@ -1573,6 +1589,14 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 		if (wait != nullptr) {
 			if (!m_gpu_modified_ranges.Intersects(vaddr, size)) {
 				PerfDiag::GetStats().readbacks_beside.fetch_add(1, std::memory_order_relaxed);
+			}
+			if (pending) {
+				const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+				if (g_processor_lists >= 2) {
+					m_processor_pages.Add(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first);
+				}
+				wait->recorded = recording;
+				wait->writer   = PerfDiag::g_enabled ? PerfDiag::LatestGpuWrite(vaddr, size).hash : 0u;
 			}
 			if (recording) {
 				PerfDiag::GetStats().readbacks_recorded.fetch_add(1, std::memory_order_relaxed);
@@ -1702,19 +1726,50 @@ const BufferCache::PageLookup* BufferCache::FindPageLookup(uint64_t vaddr, uint6
 	return lookup.page == page && size - 1 < lookup.end - vaddr ? &lookup : nullptr;
 }
 
-void BufferCache::NoteLookup(uint64_t page, uint64_t end, BufferId id, uint64_t tick) noexcept {
-	auto& lookup = m_page_lookups[page % PAGE_LOOKUPS];
-	lookup.tick  = tick;
+void BufferCache::NoteLookup(uint64_t page, const Buffer& buffer, BufferId id, uint64_t tick) noexcept {
+	auto&      lookup = m_page_lookups[page % PAGE_LOOKUPS];
+	const auto end    = buffer.CpuAddress() + buffer.Size();
 	if (lookup.page == page && lookup.end == end && lookup.id == id) [[likely]] {
+		std::atomic_ref(lookup.tick).store(tick, std::memory_order_relaxed);
 		return;
 	}
 	const auto version = lookup.version;
 	std::atomic_ref(lookup.version).store(version + 1u, std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_release);
+	std::atomic_ref(lookup.tick).store(tick, std::memory_order_relaxed);
 	std::atomic_ref(lookup.page).store(page, std::memory_order_relaxed);
 	std::atomic_ref(lookup.end).store(end, std::memory_order_relaxed);
 	std::atomic_ref(lookup.id.index).store(id.index, std::memory_order_relaxed);
+	auto& found = m_page_buffers[page % PAGE_LOOKUPS];
+	std::atomic_ref(found.handle).store(static_cast<VkBuffer>(buffer.Handle()), std::memory_order_relaxed);
+	std::atomic_ref(found.begin).store(buffer.CpuAddress(), std::memory_order_relaxed);
 	std::atomic_ref(lookup.version).store(version + 2u, std::memory_order_release);
+}
+
+bool BufferCache::PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset) {
+	if (vaddr == 0 || size == 0 || m_in_place_range_count != 0) [[unlikely]] {
+		return false;
+	}
+	const auto page    = vaddr >> CACHING_PAGEBITS;
+	auto&      lookup  = m_page_lookups[page % PAGE_LOOKUPS];
+	auto&      found   = m_page_buffers[page % PAGE_LOOKUPS];
+	const auto version = std::atomic_ref(lookup.version).load(std::memory_order_acquire);
+	const bool same    = std::atomic_ref(lookup.page).load(std::memory_order_relaxed) == page;
+	const auto end     = std::atomic_ref(lookup.end).load(std::memory_order_relaxed);
+	const auto tick    = std::atomic_ref(lookup.tick).load(std::memory_order_relaxed);
+	const auto handle  = std::atomic_ref(found.handle).load(std::memory_order_relaxed);
+	const auto begin   = std::atomic_ref(found.begin).load(std::memory_order_relaxed);
+	std::atomic_thread_fence(std::memory_order_acquire);
+	const bool stable = (version & 1u) == 0 &&
+	                    std::atomic_ref(lookup.version).load(std::memory_order_relaxed) == version;
+	// The tick changes only at the end of a frame, when no draw waits.
+	if (!stable || !same || size - 1 >= end - vaddr || tick != m_gc_tick || handle == nullptr ||
+	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+		return false;
+	}
+	buffer = vk::Buffer(handle);
+	offset = vaddr - begin;
+	return true;
 }
 
 BufferId BufferCache::PeekBuffer(uint64_t vaddr, uint64_t size) noexcept {
@@ -1768,7 +1823,7 @@ BufferId BufferCache::FindBuffer(uint64_t vaddr, uint64_t size) {
 			// noting them, and no draw thread would ever find the buffers of a shader that reads one. A lookup
 			// that ObtainBuffer used in this frame keeps its place.
 			if (const auto page = vaddr >> CACHING_PAGEBITS; m_page_lookups[page % PAGE_LOOKUPS].tick != m_gc_tick) {
-				NoteLookup(page, buffer.CpuAddress() + buffer.Size(), *owner, Untouched);
+				NoteLookup(page, buffer, *owner, Untouched);
 			}
 			return *owner;
 		}
@@ -2145,7 +2200,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 	    },
 	    [&]() noexcept {
 		    const BufferUpload upload {&buffer, copies.size()};
-		    UploadCopies({&upload, 1}, copies, total_size);
+		    UploadCopies({&upload, 1}, copies, total_size, PerfDiag::UploadFor::Binding);
 	    });
 	if (is_texel_buffer && !is_written) {
 		return SynchronizeBufferFromImage(buffer, vaddr, size);
@@ -2281,7 +2336,8 @@ bool BufferCache::UploadFirst(const Buffer& source, std::span<const BufferUpload
 	// - Unmapped memory, stores past the protection and those of other threads are noted like opened pages.
 	// - The compute queue's part of the submission comes after all of its uploads, wherever they are, and its
 	//   labels are held until it is done. Its parts before this submission were never ordered against them.
-	const bool known   = m_scheduler.GuestSignalled() || m_scheduler.InLaterSection();
+	const bool signalled = m_scheduler.GuestSignalled();
+	const bool known     = signalled || (m_scheduler.InLaterSection() && g_signal_sections == 0);
 	bool       written = false, stored = false, ordered = false;
 	for_all([&](uint64_t address, uint64_t size) {
 		written = written || WrittenInSection(address, size);
@@ -2294,6 +2350,7 @@ bool BufferCache::UploadFirst(const Buffer& source, std::span<const BufferUpload
 	}
 	if (stored) {
 		// Behind all that is recorded. Uploads of what is stored by now can join it.
+		if (!signalled) stats.front_unsignalled.fetch_add(1, std::memory_order_relaxed);
 		BeginSection();
 		ordered = false;
 	}
@@ -2316,9 +2373,24 @@ bool BufferCache::UploadFirst(const Buffer& source, std::span<const BufferUpload
 }
 
 void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
-                               std::span<vk::BufferCopy> copies, uint64_t total_size) {
+                               std::span<vk::BufferCopy> copies, uint64_t total_size,
+                               PerfDiag::UploadFor use) {
 	if (copies.empty()) {
 		return;
+	}
+	auto& counts = PerfDiag::GetStats().uploads_for[static_cast<size_t>(use)];
+	counts.uploads.fetch_add(1, std::memory_order_relaxed);
+	counts.bytes.fetch_add(total_size, std::memory_order_relaxed);
+	if (m_upload_check != nullptr && use != PerfDiag::UploadFor::Stores) [[unlikely]] {
+		size_t first = 0;
+		for (const auto& upload: uploads) {
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
+				m_upload_check->Note(upload.buffer->CpuAddress() + copy.dstOffset, copy.size, m_gc_tick,
+				                     LibKernel::Memory::TryReadBacking);
+			}
+			first = upload.end;
+		}
+		(void)m_upload_check->EndUpload();
 	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::BufferUploadBytes, total_size);
 	Common::LongFrames::AddUpload(total_size);
@@ -2376,7 +2448,9 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	// (ReleaseStores).
 	const CommandScheduler::HoistScope hoist(m_scheduler);
 	m_scheduler.NoteUpload();
+	const auto sections = m_scheduler.SectionCount();
 	if (UploadFirst(*source.first, uploads, copies)) [[likely]] {
+		counts.sections.fetch_add(m_scheduler.SectionCount() - sections, std::memory_order_relaxed);
 		return;
 	}
 	size_t noted = 0;
@@ -2472,7 +2546,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 					m_lookups_taken +=
 					    slot.page != page && slot.page != UINT64_MAX && slot.tick == m_gc_tick ? 1u
 					                                                                           : 0u;
-					NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
+					NoteLookup(page, buffer, id, m_gc_tick);
 					buffer.in_place_reads++;
 					return {&buffer, buffer.Offset(vaddr)};
 				}
@@ -2517,7 +2591,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		m_lookups_done++;
 		m_lookups_taken += slot.page != page && slot.page != UINT64_MAX && slot.tick == m_gc_tick ? 1u : 0u;
 	}
-	NoteLookup(page, buffer.CpuAddress() + buffer.Size(), id, m_gc_tick);
+	NoteLookup(page, buffer, id, m_gc_tick);
 	// If every page gets a write, one call closes them all, and only what is written is noted. Not for
 	// texels: SynchronizeBuffer takes an image's bytes over only for a range that is not written.
 	bool whole = is_written && written_parts.empty();
@@ -2537,6 +2611,10 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		const DispatchRepeats::PartScope noting(DispatchRepeats::Part::Writes);
 		if (WaitLog::g_enabled) [[unlikely]] {
 			WaitLog::NoteWrite(address, bytes, m_scheduler.CurrentTick(), m_scheduler.GuestQueue());
+		}
+		if (const auto queue = m_scheduler.GuestQueue(); queue != 0 && bytes <= LargestForProcessor &&
+		                                                 m_processor_pages.Intersects(address, bytes)) {
+			m_scheduler.GetComputeRuns().NoteForProcessor(queue);
 		}
 		if (RepeatsKnownWrite(address, bytes)) {
 			return;
@@ -3090,17 +3168,19 @@ void BufferCache::DumpDiagStats(FILE* out) {
 	             static_cast<unsigned long long>(m_wrong_known_writes));
 	std::fprintf(out, "  LONG_LOCK_WAITS of the GPU thread for the memory tracker and the textures, above 20 us, by what "
 	                  "the lock was held for:");
-	constexpr std::array<const char*, static_cast<size_t>(LockUse::Count)> uses {"other", "a store", "opening pages",
-	                                                                            "closing ahead"};
-	for (size_t use = 0; use < uses.size(); ++use) {
+	for (size_t use = 0; use < LockUseNames.size(); ++use) {
 		auto& sum = g_long_lock_waits.by_use[use];
-		std::fprintf(out, " %s x%llu %.2f ms, longest %.2f |", uses[use],
+		std::fprintf(out, " %s x%llu %.2f ms, longest %.2f |", LockUseNames[use],
 		             static_cast<unsigned long long>(sum.waits.exchange(0, std::memory_order_relaxed)),
 		             static_cast<double>(sum.ns.exchange(0, std::memory_order_relaxed)) / 1e6,
 		             static_cast<double>(sum.longest_ns.exchange(0, std::memory_order_relaxed)) / 1e6);
 	}
 	std::fprintf(out, " lent the holder its priority x%llu\n",
 	             static_cast<unsigned long long>(g_long_lock_waits.lent.exchange(0, std::memory_order_relaxed)));
+	MemoryTracker::PrintLockWaits(out);
+	if (m_upload_check != nullptr) [[unlikely]] {
+		m_upload_check->Print(out, m_gc_tick - std::exchange(m_upload_check_printed, m_gc_tick));
+	}
 }
 
 void BufferCache::RunGarbageCollector() {
@@ -3110,6 +3190,7 @@ void BufferCache::RunGarbageCollector() {
 	if (tick % 256 == 0) {
 		// Forget pages the GPU thread no longer waits for.
 		m_awaited_pages = {};
+		m_processor_pages = {};
 	}
 	if (m_in_place_range_count != 0 && tick != 0 && tick % 300 == 0) [[unlikely]] {
 		for (const auto& [vaddr, id]: m_buffers) {
@@ -3124,6 +3205,9 @@ void BufferCache::RunGarbageCollector() {
 	m_hot_pages.Forget(tick);
 	auto& stats = PerfDiag::GetStats();
 	stats.hot_pages.store(m_hot_pages.Size(), std::memory_order_relaxed);
+	const auto [cooled, returned] = m_hot_pages.TakeCooled();
+	stats.hot_cooled.fetch_add(cooled, std::memory_order_relaxed);
+	stats.hot_returned.fetch_add(returned, std::memory_order_relaxed);
 	stats.lookups_used.fetch_add(std::exchange(m_lookups_used, 0), std::memory_order_relaxed);
 	stats.lookups_done.fetch_add(std::exchange(m_lookups_done, 0), std::memory_order_relaxed);
 	stats.lookups_taken.fetch_add(std::exchange(m_lookups_taken, 0), std::memory_order_relaxed);
@@ -3362,7 +3446,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	stats.bda_upload_bytes.fetch_add(total_size, std::memory_order_relaxed);
 	stats.bda_upload_copies.fetch_add(copies.size(), std::memory_order_relaxed);
 	stats.bda_buffers_joined.fetch_add(joined, std::memory_order_relaxed);
-	UploadCopies(uploads, copies, total_size);
+	UploadCopies(uploads, copies, total_size, PerfDiag::UploadFor::Sync);
 	PerfDiag::RecordBdaSync(!queued.Empty(), std::chrono::steady_clock::now() - start);
 }
 

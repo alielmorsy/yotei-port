@@ -106,6 +106,14 @@ struct PreparedBindings {
 	std::vector<uint32_t>                 shader_data;
 	// BufferCache::PageTableChanges for which LookUpAhead found buffer_sources; 0: it did not.
 	uint64_t                              buffers_table = 0;
+	// By descriptor index, what the draw thread that filled buffer_sources finished of them, as far as it could. It
+	// holds as long as they do. Empty if none.
+	struct FinishedBuffer {
+		vk::DescriptorBufferInfo info;
+		uint32_t                 offset = 0; // Of the range within that, see NativeStorageBuffer.
+		bool                     ready  = false;
+	};
+	std::vector<FinishedBuffer>           finished;
 };
 
 // The shader with which Ghost of Yotei compresses the levels of cube faces: each thread writes the

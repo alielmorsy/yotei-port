@@ -19,6 +19,9 @@ struct GpuV2Config {
 	// GPU-written images stay until their memory is unmapped or the card is full.
 	bool     keep_render_targets    = true;
 	bool     enable_memory_priority = true; // VK_EXT_memory_priority, where the driver has it.
+	// Of textures in system memory that the driver keeps on the card, 0..100. Buffers and targets have 100, and
+	// 50 is what the memory of DLSS and of the driver has.
+	uint32_t texture_priority       = 50;
 	uint32_t upload_ring_mb         = 32;   // 4..256 MiB. Only of the demo's executor, no setting.
 
 	// Stage A -> Stage B CommandPipe.
@@ -36,6 +39,7 @@ struct GpuV2Config {
 	uint32_t draw_batch        = 2;     // Draws a thread takes at once, 1..8.
 	uint32_t draw_worth_waking = 4;     // Draws in a run that sleeping threads are woken for, 1..16.
 	uint32_t draw_priority     = 1;     // 0 normal, 1 above normal, 2 highest.
+	uint32_t finish_buffers    = 0;     // They also find buffers that are only read: 0 off, 1 on, 2 checked.
 	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
 
 	// Memory coherence and readbacks.
@@ -44,9 +48,18 @@ struct GpuV2Config {
 	// Images that the CPU reads are copied back before a compute queue's label tells of them, and its reads wait
 	// for that. Otherwise at the end of the frame, and the CPU sees old ones.
 	bool     prompt_image_readback = true;
+	// Which lists of the guest's compute queues take their turn at once, as its processor waits for what they
+	// write: 0 none, 1 those that write images it reads, 2 also those that write buffers it has waited for. Others
+	// may wait for 2 ms.
+	uint32_t processor_lists_first = 2;
 	bool     image_fills          = false; // Clears motion vectors by their DCC, as the console does.
 	// Storage images that shaders also sample keep one layout, so fewer barriers part the dispatches.
 	bool     general_layouts      = false;
+	// An upload of bytes stored since a later section of a submission began goes ahead of it if the guest got no
+	// signal since, as in the first section. Otherwise each begins another section, with a full barrier.
+	bool     signal_sections      = false;
+	// Passes of the game's own upscaler that only it reads stay out while DLSS or FSR takes its place.
+	bool     skip_unread_passes   = true;
 	bool     scalar_publish_ring  = true; // These two are the demo's too.
 	uint32_t scalar_ring_slots    = 256;
 
@@ -56,6 +69,11 @@ struct GpuV2Config {
 	bool     vmem_load_in_place         = true; // Loads beside bytes the GPU wrote leave the page closed.
 	bool     vmem_store_in_place        = true; // So do stores.
 	bool     vmem_fast_writes           = true; // Copies and fills of the guest's libraries cause no faults.
+	// So many of them to one closed page open it, 2..65536. Opening and closing it again are two system calls,
+	// and a write to a closed page takes a lock.
+	uint32_t vmem_open_after_writes     = 16;
+	// A store that faults is made together with those behind it to the same page: 0 off, 1 on, 2 checked.
+	uint32_t store_runs                 = 0;
 
 	// The guest's time stamps tell when the card gets to them, not when the emulator reads their packet. A game
 	// that chooses its resolution or effects by them then does as on the console.

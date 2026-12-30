@@ -213,6 +213,59 @@ inline int g_submit_in_pass = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
+// The draw threads also finish the buffers that a draw or dispatch only reads (BufferCache::PeekReadable), so that
+// the GPU thread just takes them. 2 lets it find them itself as well and counts the ones that differ.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// From gpuBackend.finish_buffers, like g_async_compute below.
+struct FinishBuffersSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().finish_buffers);
+	}
+	FinishBuffersSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline FinishBuffersSetting g_finish_buffers;
+#else
+inline int g_finish_buffers = 0;
+#endif
+
+// See processor_lists_first in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct ProcessorListsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().processor_lists_first);
+	}
+	ProcessorListsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline ProcessorListsSetting g_processor_lists;
+#else
+inline int g_processor_lists = 2;
+#endif
+
+// See signal_sections in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct SignalSectionsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().signal_sections);
+	}
+	SignalSectionsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline SignalSectionsSetting g_signal_sections;
+#else
+inline int g_signal_sections = 0;
+#endif
+
 // Lists that the guest sends to its async compute queues run on a compute queue of the card, beside graphics
 // work, with KYTY_ASYNC_COMPUTE=1, if ComputeRuns takes them. 0 and unset leave everything on the graphics
 // queue. Read when the device is created. Not constant for the tests.

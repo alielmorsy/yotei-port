@@ -2015,6 +2015,177 @@ void CheckSlowLog() {
   Require(name, "room", room, "a frequent part crowded out a rare one, or was never left out");
 }
 
+// Draw threads finish the buffers that dispatches only read. In each round, one of the words is stored by a packet
+// between two dispatches, and a buffer is made that takes the place of the one with the words, which a dispatch then
+// writes to: those behind must read all of that.
+void CheckFinishedBuffers(VulkanHarness &vulkan) {
+  constexpr const char *name = "FinishedBuffers";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x400000, step = 0x40;
+  constexpr uint64_t commands_at = base + 0x10000, output = base + 0x100000, sources = base + 0x200000;
+  constexpr uint64_t page = BufferCache::CACHING_PAGESIZE, apart = 4 * page;
+  constexpr u32 count = 60, rounds = 6, stored = 12, grown = 30, written = 32;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+  // Copies a word from s[8:11] to s[4:7].
+  std::vector<u32> code{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, false, false),
+                        EncodeMubuf1(1, 2, 0), EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+  AppendEnd(&code);
+  std::memcpy(mapped, code.data(), code.size() * sizeof(u32));
+  ShaderMapUserData(base, {.type = Prospero::ShaderBinaryType::kCs,
+                           .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  const auto low = [](uint64_t address) { return static_cast<u32>(address); };
+  const auto high = [](uint64_t address) { return static_cast<u32>(address >> 32u); };
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
+  const int mode = g_finish_buffers;
+  auto &stats = PerfDiag::GetStats();
+  uint64_t used[3]{}, wrong[3]{}, planted = 0;
+  // Off, on, checked, on, checked, and checked with wrong results.
+  for (u32 round = 0; round < rounds; ++round) {
+    const bool plants = round + 1 == rounds;
+    const int now = plants ? 2 : round == 0 ? 0 : 2 - static_cast<int>(round % 2);
+    g_finish_buffers = now;
+    const uint64_t source = sources + round * apart;
+    // In pages of the guest apart: the word that a packet stores, the one that a dispatch writes, and all others.
+    const auto from = [&](u32 i) {
+      return source + (i == stored + 1 ? 0x1000u : i == written + 1 ? 0x2000u : 0u) + i * step;
+    };
+    const auto value = [&](u32 i) { return round * 1000u + i + 1u; };
+    std::vector<u32> list{KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO, low(base >> 8u), low(base >> 40u),
+                          KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 12u << 1u};
+    const auto dispatch = [&](uint64_t to, u32 bytes, uint64_t read) {
+      // With bounds mode 0 instead of 3, every load without a stride is out of bounds and gives 0.
+      const u32 format = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+      list.insert(list.end(), {KYTY_PM4(10, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0 + 4, low(to), high(to),
+                               bytes, format, low(read), high(read), 4u, format,
+                               KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+    };
+    for (u32 i = 0; i < count; ++i) {
+      if (i == stored + 1) {
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(from(i)), high(from(i)), value(i)});
+      }
+      if (i == grown) {
+        dispatch(source + 2 * page - step, static_cast<u32>(2 * step), from(i)); // Beyond the end of the buffer.
+      } else {
+        dispatch(i == written ? from(written + 1) : output + i * step, 4u, from(i));
+      }
+      // The next dispatch reads what this one writes, which needs an order: a flush of the dispatches.
+      if (i == written) list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u});
+    }
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 12});
+      for (u32 i = 0; i < count; ++i) {
+        *reinterpret_cast<u32 *>(from(i)) = i == stored + 1 || i == written + 1 ? 1u : value(i);
+      }
+      std::memcpy(reinterpret_cast<void *>(commands_at), list.data(), list.size() * sizeof(u32));
+      auto &cache = context.GetBufferCache();
+      cache.EndDrawWindow(); // As before every list.
+      cache.ApplyHostStores();
+      vk::Buffer buffer;
+      uint64_t offset = 0;
+      const bool early = cache.PeekReadable(source, 4, buffer, offset);
+      // More than a page, which gets no copy but a buffer.
+      const auto whole = cache.ObtainBuffer(source, 2 * page, false);
+      const bool found_small = cache.PeekReadable(source + 8, 4, buffer, offset) &&
+                               buffer == whole.first->Handle() && offset == whole.second + 8;
+      Require(name, "lookup", !early && found_small && !cache.PeekReadable(0, 4, buffer, offset),
+              "a buffer was found before its upload, or not after it");
+      if (round == 0) {
+        // Two buffers in one range, one without bytes, and one that lies behind them.
+        ShaderVertexInputInfo info;
+        info.buffers_num = 4;
+        info.buffers[0].addr = source;
+        info.buffers[1].addr = source + 0x80;
+        info.buffers[3].addr = source + 0x400;
+        VertexRanges ranges;
+        ranges.sizes[0] = ranges.sizes[1] = 0x100, ranges.sizes[2] = 0, ranges.sizes[3] = 0x40;
+        ranges.ranges[0] = {source, source + 0x180}, ranges.ranges[1] = {source + 0x400, source + 0x440};
+        ranges.count = 2;
+        PreparedVertexBuffers found;
+        const bool all = FinishVertexBuffers(cache, info, ranges, found);
+        const auto handle = whole.first->Handle();
+        Require(name, "vertex buffers",
+                all && found.count == 4 && found.table == cache.PageTableChanges() && found.buffers[0] == handle &&
+                    found.buffers[1] == handle && found.buffers[2] == cache.NullHandle() &&
+                    found.buffers[3] == handle && found.offsets[0] == whole.second &&
+                    found.offsets[1] == whole.second + 0x80 && found.offsets[3] == whole.second + 0x400 &&
+                    found.sizes[1] == 0x100 && found.sizes[2] == 0 && found.sizes[3] == 0x40,
+                "the vertex buffers of a draw were found wrong");
+        // Stored to by the CPU, and not uploaded since.
+        ranges.ranges[1] = {commands_at, commands_at + 0x40};
+        Require(name, "vertex buffers not ready", !FinishVertexBuffers(cache, info, ranges, found),
+                "vertex buffers were finished though one of them waits for its upload");
+      }
+      stats.finished_buffers = stats.finished_wrong = 0;
+      DrawRunsTestAccess::PlantDifference(*runs, plants);
+      const std::span commands{reinterpret_cast<const u32 *>(commands_at), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+              "the command processor did not finish the packets");
+      ahead->End(true);
+      DrawRunsTestAccess::PlantDifference(*runs, false);
+      used[now] += stats.finished_buffers.exchange(0);
+      (plants ? planted : wrong[now]) += stats.finished_wrong.exchange(0);
+      cache.ReadMemory(output, count * step);
+      for (u32 i = 0; i < count; ++i) {
+        if (i == grown || i == written) continue;
+        u32 got = 0;
+        LibKernel::Memory::TryReadBacking(output + i * step, &got, sizeof(got));
+        const auto wanted = value(i == written + 1 ? written : i);
+        Require(name, "words", got == wanted,
+                "round " + std::to_string(round) + " word " + std::to_string(i) + " expected " + Hex(wanted) +
+                    ", got " + Hex(got));
+      }
+    });
+  }
+  g_finish_buffers = mode;
+  std::printf("%s: used %llu, checked %llu, planted %llu\n", name, static_cast<unsigned long long>(used[1]),
+              static_cast<unsigned long long>(used[2]), static_cast<unsigned long long>(planted));
+  Require(name, "used", used[0] == 0 && used[1] != 0 && used[2] != 0,
+          "no buffer that a draw thread finished was used, or one was with it off");
+  Require(name, "check", wrong[1] == 0 && wrong[2] == 0 && planted != 0,
+          "a finished buffer was wrong, or the check mode missed the wrong ones");
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
   CheckDispatchRepeats();
@@ -2029,6 +2200,22 @@ void CheckRuns(VulkanHarness &vulkan) {
   CheckStoresInRuns(vulkan);
   CheckRunsWithHostWords(vulkan);
   CheckReadbackRuns(vulkan);
+  const char *const ranges = std::getenv("KYTY_DRAW_RANGES");
+  if (dispatches != 0 && looks != 0 && g_front_copies != 2 && (ranges == nullptr || std::strcmp(ranges, "0") != 0)) {
+    CheckFinishedBuffers(vulkan);
+    const int finishes = g_finish_buffers;
+    for (const int mode : {1, 2}) {
+      g_finish_buffers = mode;
+      CheckDrawRuns(vulkan);
+      CheckDrawRuns(vulkan, true);
+      CheckDispatchRuns(vulkan);
+      CheckListsFromRuns(vulkan);
+      CheckStoresInRuns(vulkan);
+    }
+    g_finish_buffers = finishes;
+    Require("FinishedBuffers", "other runs", PerfDiag::GetStats().finished_wrong == 0,
+            "a buffer that a draw thread finished was wrong");
+  }
   if (reads == 1 && dispatches == 1) {
     g_worker_reads = g_dispatch_runs = 2;
     if (looks == 1) g_look_ahead = 2;

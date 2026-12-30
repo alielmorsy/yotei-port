@@ -10,6 +10,7 @@
 #include <chrono>
 #include <fmt/format.h>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <mutex>
 #include <string_view>
@@ -21,7 +22,10 @@
 #include <windows.h> // IWYU pragma: keep
 // clang-format off
 #include <psapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 // clang-format on
+#pragma comment(lib, "pdh.lib")
 #endif
 
 namespace Common::LongFrames {
@@ -199,8 +203,9 @@ struct Lines {
 	std::atomic<uint32_t>                count {0};
 };
 Lines      g_lines;
-std::mutex g_summary_mutex; // Of the present thread, and taken by another only at shutdown.
+std::mutex g_summary_mutex; // Of the present thread, and taken by another only for a page of the log and at shutdown.
 Summary    g_summary;
+PartSums   g_game_parts;
 bool       g_summary_printed = false;
 
 // A console that somebody selects text in, or a slow disk, must not keep the present thread waiting.
@@ -209,8 +214,13 @@ void WriteLines() {
 	for (uint32_t written = 0; written < Summary::MaxLines;) {
 		g_lines.count.wait(written, std::memory_order_acquire);
 		for (const auto end = g_lines.count.load(std::memory_order_acquire); written < end; ++written) {
-			Log::WriteToConsoleAndLog(fmt::format("{}, {:.1f} GB of RAM free\n", Describe(g_lines.frames[written]),
-			                                      static_cast<double>(FreeMemoryBytes()) / (1u << 30u)));
+			const auto memory = QueryVideoMemory();
+			const auto places = memory.on_card == 0
+			                        ? std::string {}
+			                        : fmt::format(", by Windows {} MB on the card and {} MB in system memory",
+			                                      memory.on_card >> 20u, memory.in_system >> 20u);
+			Log::WriteToConsoleAndLog(fmt::format("{}{}, {:.1f} GB of RAM free\n", Describe(g_lines.frames[written]),
+			                                      places, static_cast<double>(FreeMemoryBytes()) / (1u << 30u)));
 		}
 	}
 }
@@ -339,12 +349,39 @@ std::string Describe(const Frame& frame) {
 	if (frame.paused_ms >= 1.0f) {
 		fmt::format_to(std::back_inserter(text), " | game paused {:.0f}", frame.paused_ms);
 	}
+	// Windows faults in the pages of new video memory. Many more hint at blocks that it moved out of the card.
+	const auto faulted = frame.page_faults * 4096;
 	fmt::format_to(std::back_inserter(text),
-	               " | longest wait for one submission {:.0f}, uploads {} MB, files {} MB, {} page faults, video memory "
-	               "allocated {}x {} MB, freed {}x {} MB{}", frame.submission_ms,
-	               frame.upload_bytes >> 20u, frame.file_bytes >> 20u, frame.page_faults, frame.allocated,
+	               " | longest wait for one submission {:.0f}, uploads {} MB, files {} MB, {} page faults ({} MB more "
+	               "than allocated), video memory allocated {}x {} MB, freed {}x {} MB{}", frame.submission_ms,
+	               frame.upload_bytes >> 20u, frame.file_bytes >> 20u, frame.page_faults,
+	               (faulted - std::min(faulted, frame.allocated_bytes)) >> 20u, frame.allocated,
 	               frame.allocated_bytes >> 20u, frame.freed, frame.freed_bytes >> 20u,
 	               frame.card_over_budget ? ", video memory over its budget" : "");
+	return text;
+}
+
+void PartSums::Add(const Frame& frame, Who who) {
+	for (size_t part = 0; part < PartCount; ++part) {
+		m_parts[part] += frame.parts[static_cast<size_t>(who)][part];
+	}
+	m_ms += frame.ms;
+	m_frames++;
+}
+
+std::string PartSums::Text() const {
+	const double                         frames = std::max(m_frames, 1u);
+	std::vector<std::pair<double, Part>> parts;
+	for (size_t part = 0; part < PartCount; ++part) {
+		if (const auto ms = m_parts[part] / frames; ms >= 0.05) {
+			parts.emplace_back(ms, static_cast<Part>(part));
+		}
+	}
+	std::ranges::stable_sort(parts, std::greater {}, &std::pair<double, Part>::first);
+	std::string text = fmt::format("{} frames of {:.1f} ms", m_frames, m_ms / frames);
+	for (const auto& [ms, part]: parts) {
+		fmt::format_to(std::back_inserter(text), " | {} {:.1f}", Name(part), ms);
+	}
 	return text;
 }
 
@@ -416,16 +453,85 @@ void OnFlip() {
 	if (last.ticks != 0) {
 		const auto ms = std::chrono::duration<double, std::milli>(now.time - last.time).count();
 		const bool is_long = IsLong(ms, average_ms);
+		const auto frame   = Compare(last, now);
 		{
 			std::scoped_lock lock(g_summary_mutex);
+			g_game_parts.Add(frame, Who::Game);
 			g_summary.Count(is_long, now.allocated != last.allocated || now.freed != last.freed);
 		}
 		if (is_long) [[unlikely]] {
-			Note(Compare(last, now));
+			Note(frame);
 		}
 		average_ms = average_ms > 0 ? average_ms * 0.95 + ms * 0.05 : ms;
 	}
 	last = now;
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+namespace {
+
+struct MemoryCounters {
+	PDH_HQUERY                  query = nullptr; // Null if there are none.
+	std::array<PDH_HCOUNTER, 2> counters {};     // On the card, in system memory.
+};
+
+MemoryCounters OpenMemoryCounters() {
+	MemoryCounters opened;
+	if (PdhOpenQueryW(nullptr, 0, &opened.query) != ERROR_SUCCESS) {
+		return {};
+	}
+	// One instance per card.
+	const auto prefix = L"\\GPU Process Memory(pid_" + std::to_wstring(GetCurrentProcessId()) + L"_*)\\";
+	if (PdhAddEnglishCounterW(opened.query, (prefix + L"Dedicated Usage").c_str(), 0, &opened.counters[0]) !=
+	        ERROR_SUCCESS ||
+	    PdhAddEnglishCounterW(opened.query, (prefix + L"Shared Usage").c_str(), 0, &opened.counters[1]) !=
+	        ERROR_SUCCESS) {
+		PdhCloseQuery(opened.query);
+		return {};
+	}
+	return opened;
+}
+
+uint64_t SumOf(PDH_HCOUNTER counter) {
+	DWORD bytes = 0, count = 0;
+	if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &bytes, &count, nullptr) !=
+	    static_cast<PDH_STATUS>(PDH_MORE_DATA)) {
+		return 0;
+	}
+	// The names lie behind the items.
+	std::vector<PDH_FMT_COUNTERVALUE_ITEM_W> items(bytes / sizeof(PDH_FMT_COUNTERVALUE_ITEM_W) + 1);
+	if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_LARGE, &bytes, &count, items.data()) != ERROR_SUCCESS) {
+		return 0;
+	}
+	uint64_t sum = 0;
+	for (DWORD item = 0; item < count; ++item) {
+		sum += static_cast<uint64_t>(items[item].FmtValue.largeValue);
+	}
+	return sum;
+}
+
+} // namespace
+#endif
+
+VideoMemory QueryVideoMemory() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static std::mutex       mutex;
+	const std::scoped_lock  lock(mutex);
+	static const auto       opening = std::async(std::launch::async, OpenMemoryCounters).share();
+	if (opening.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+		return {};
+	}
+	const auto& [query, counters] = opening.get();
+	if (query != nullptr && PdhCollectQueryData(query) == ERROR_SUCCESS) {
+		return {.on_card = SumOf(counters[0]), .in_system = SumOf(counters[1])};
+	}
+#endif
+	return {};
+}
+
+std::string TakeGameParts() {
+	std::scoped_lock lock(g_summary_mutex);
+	return std::exchange(g_game_parts, {}).Text();
 }
 
 void PrintSummary() {

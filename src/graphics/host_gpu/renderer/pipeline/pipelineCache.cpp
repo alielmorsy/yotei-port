@@ -2137,7 +2137,8 @@ bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTab
 		return false;
 	}
 	if (tables.MapChanged()) [[unlikely]] {
-		state.vertex_ranges = nullptr;
+		state.vertex_ranges  = nullptr;
+		state.vertex_buffers = nullptr;
 		for (auto* stage: {&state.vertex_info[0].stage, &state.ps_input_info.stage}) {
 			stage->buffer_ranges = nullptr;
 			stage->ahead         = nullptr;

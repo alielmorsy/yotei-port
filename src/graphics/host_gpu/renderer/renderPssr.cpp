@@ -528,6 +528,13 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 		case Fsr3::SHADING_CHANGE:
 		case Fsr3::PREPARE_REACTIVITY:
 		case Fsr3::LUMA_INSTABILITY: break;
+		case Fsr3::PREPARE_REACTIVITY_2_002:
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+			if (!Config::GetGpuBackendConfig().skip_unread_passes) {
+				return false;
+			}
+#endif
+			break;
 		case Fsr3::ACCUMULATE:
 		case Fsr3::ACCUMULATE_2_002: {
 			auto request = std::exchange(m_fsr3_request, std::nullopt);

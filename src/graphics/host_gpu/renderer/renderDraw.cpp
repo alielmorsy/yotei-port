@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandTimes.h"
@@ -892,16 +893,6 @@ static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputI
 	return size;
 }
 
-struct PreparedVertexBuffers {
-	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
-
-	// Filled only up to count.
-	std::array<vk::Buffer, MaxBuffers>     buffers;
-	std::array<vk::DeviceSize, MaxBuffers> offsets;
-	std::array<vk::DeviceSize, MaxBuffers> sizes;
-	uint32_t                               count = 0;
-};
-
 void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRanges& vertices) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
@@ -950,32 +941,16 @@ void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRan
 	vertices.count = merged_count;
 }
 
-static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
-                                 const VertexRanges* known, PreparedVertexBuffers& prepared) {
-	VertexRanges own;
-	if (known == nullptr) {
-		DescribeVertexBuffers(vs_input_info, own);
-		known = &own;
-	}
-	const auto merged_ranges = std::span(known->ranges).first(known->count);
-
-	auto& cache = buffer.GetContext().GetBufferCache();
-	std::array<std::pair<Buffer*, uint64_t>, ShaderVertexInputInfo::RES_MAX> acquired;
-	for (size_t i = 0; i < merged_ranges.size(); i++) {
-		const auto& range = merged_ranges[i];
-		acquired[i]       = cache.ObtainBuffer(range.begin, range.end - range.begin, false);
-	}
-
-	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
-	prepared.count         = static_cast<uint32_t>(vs_input_info.buffers_num);
-	vk::Buffer null_buffer = nullptr;
+// Gives each slot its place in the merged ranges, whose buffers and offsets these are.
+static void PlaceVertexBuffers(const ShaderVertexInputInfo& vs_input_info, const VertexRanges& known,
+                               std::span<const std::pair<vk::Buffer, uint64_t>> acquired, vk::Buffer null_buffer,
+                               PreparedVertexBuffers& prepared) {
+	const auto merged_ranges = std::span(known.ranges).first(known.count);
+	prepared.count           = static_cast<uint32_t>(vs_input_info.buffers_num);
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
-		const auto  size   = known->sizes[i];
+		const auto  size   = known.sizes[i];
 		if (size == 0) {
-			if (null_buffer == nullptr) {
-				null_buffer = cache.GetBuffer(NULL_BUFFER_ID).Handle();
-			}
 			prepared.buffers[i] = null_buffer;
 			prepared.offsets[i] = 0;
 			prepared.sizes[i]   = 0;
@@ -991,10 +966,68 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		}
 
 		const auto& [host, offset] = acquired[static_cast<size_t>(range - merged_ranges.begin())];
-		prepared.buffers[i]        = host->Handle();
+		prepared.buffers[i]        = host;
 		prepared.offsets[i]        = offset + vertex.addr - range->begin;
 		prepared.sizes[i]          = std::min(size, range->end - vertex.addr);
 	}
+}
+
+static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                 const VertexRanges* known, PreparedVertexBuffers& prepared) {
+	VertexRanges own;
+	if (known == nullptr) {
+		DescribeVertexBuffers(vs_input_info, own);
+		known = &own;
+	}
+	auto& cache = buffer.GetContext().GetBufferCache();
+	std::array<std::pair<vk::Buffer, uint64_t>, ShaderVertexInputInfo::RES_MAX> acquired;
+	for (size_t i = 0; i < known->count; i++) {
+		const auto& range          = known->ranges[i];
+		const auto [found, offset] = cache.ObtainBuffer(range.begin, range.end - range.begin, false);
+		acquired[i]                = {found->Handle(), offset};
+	}
+	PlaceVertexBuffers(vs_input_info, *known, acquired, cache.NullHandle(), prepared);
+}
+
+bool FinishVertexBuffers(BufferCache& cache, const ShaderVertexInputInfo& vs_input_info,
+                         const VertexRanges& vertices, PreparedVertexBuffers& prepared) {
+	prepared.table = cache.PageTableChanges(); // Before the lookups.
+	std::array<std::pair<vk::Buffer, uint64_t>, ShaderVertexInputInfo::RES_MAX> found;
+	for (size_t i = 0; i < vertices.count; i++) {
+		const auto& range = vertices.ranges[i];
+		if (!cache.PeekReadable(range.begin, range.end - range.begin, found[i].first, found[i].second)) {
+			return false;
+		}
+	}
+	PlaceVertexBuffers(vs_input_info, vertices, found, cache.NullHandle(), prepared);
+	return true;
+}
+
+// What a draw thread found, if it still holds, else null. In the check mode always null, and the buffers that this
+// thread finds are compared with it.
+static const PreparedVertexBuffers* TakeVertexBuffers(CommandBuffer& buffer, const DrawRenderState& state) {
+	auto&       cache = buffer.GetContext().GetBufferCache();
+	const auto* found = state.vertex_buffers;
+	if (found == nullptr || found->table != cache.PageTableChanges()) {
+		return nullptr;
+	}
+	auto& stats = PerfDiag::GetStats();
+	stats.finished_vertices.fetch_add(1, std::memory_order_relaxed);
+	if (g_finish_buffers != 2) [[likely]] {
+		return found;
+	}
+	PreparedVertexBuffers own;
+	AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, own);
+	const auto same = [&](const auto& a, const auto& b) { return std::equal(a.begin(), a.begin() + own.count, b.begin()); };
+	if (own.count != found->count || !same(own.buffers, found->buffers) || !same(own.offsets, found->offsets) ||
+	    !same(own.sizes, found->sizes)) {
+		const auto ranges = std::span(state.vertex_ranges->ranges).first(state.vertex_ranges->count);
+		const bool stored = std::ranges::any_of(ranges, [&](const auto& range) {
+			return cache.IsRegionCpuModified(range.begin, range.end - range.begin);
+		});
+		(stored ? stats.finished_stored : stats.finished_wrong).fetch_add(1, std::memory_order_relaxed);
+	}
+	return nullptr;
 }
 
 static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology) {
@@ -2004,13 +2037,18 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	laps.Lap(3);
 #endif
 	PreparedVertexBuffers        vertex_bindings;
+	const PreparedVertexBuffers* vertex_buffers = &vertex_bindings;
 	PreparedIndexBuffer          index_binding;
 	vk::DeviceAddress            mesh_indices = 0;
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	const auto                   acquire_buffers = [&] {
 		if (!mesh_active) {
-			AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
+			vertex_buffers = TakeVertexBuffers(buffer, state);
+			if (vertex_buffers == nullptr) {
+				AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
+				vertex_buffers = &vertex_bindings;
+			}
 			index_binding = PrepareIndexBuffer(buffer, index_source);
 		} else if (draw.indexed) {
 			const auto [indices, offset] =
@@ -2126,7 +2164,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool synced    = buffer.IsSynced(); // Handle forgets it.
 	auto       vk_buffer = buffer.Handle();
 	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(vk_buffer, *vertex_buffers);
 	}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(2);
@@ -2229,7 +2267,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 #endif
 	if (DrawStats::Enabled()) [[unlikely]] {
 		RecordDrawStatsCold(buffer, m_context, draw, state, emit, index_source, pipeline,
-		                    rendering, dynamic_state, stages, vertex_bindings, index_binding,
+		                    rendering, dynamic_state, stages, *vertex_buffers, index_binding,
 		                    mesh_indices, task_params, mesh_active, mesh_task, shader_write_stages,
 		                    pass_before_stats, ended_for_stats);
 	}

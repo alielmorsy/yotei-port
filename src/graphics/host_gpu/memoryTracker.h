@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <memory>
 #include <mutex>
 #include <type_traits>
@@ -74,6 +75,8 @@ public:
 	// fault, nor take a lock under which others come here. It returns whether it stored.
 	// Without a store or a mark if one of the pages has GPU-modified bytes. AlreadyDirty: every page
 	// was dirty and closed. on_marked runs per region otherwise, still with the lock.
+	// Stores to pages known to be so go without the lock, beside each other; only uploads wait for them.
+	// `store` never runs twice: another thread may have seen its bytes and stored newer ones.
 	template <typename Store, typename OnMarked>
 	[[nodiscard]] StorePastResult StorePast(uint64_t vaddr, uint64_t size, Store&& store,
 	                                        OnMarked&& on_marked) {
@@ -84,6 +87,12 @@ public:
 		// Without a region the GPU thread could make one meanwhile.
 		auto* const lower = GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE);
 		auto* const upper = first != size ? GetOrCreateRegion(vaddr / TRACKER_REGION_SIZE + 1u) : nullptr;
+		if (upper == nullptr && lower->BeginStore(offset, size)) [[likely]] {
+			const bool stored = store();
+			lower->EndStore();
+			g_game_lock_waits.stores_unlocked.fetch_add(1, std::memory_order_relaxed);
+			return stored ? StorePastResult::AlreadyDirty : StorePastResult::NotStored;
+		}
 		// In ascending order, as ForEachUploadRange.
 		std::unique_lock lower_lock(lower->lock);
 		std::unique_lock<TrackingSpinLock> upper_lock;
@@ -107,6 +116,7 @@ public:
 			on_marked(vaddr + first, size - first);
 			marked = true;
 		}
+		lower->NoteStored(offset, first);
 		return marked ? StorePastResult::MarkedDirty : StorePastResult::AlreadyDirty;
 	}
 	// Non-blocking page open for hot closed pages; returns false if any page is GPU-dirty.
@@ -200,6 +210,7 @@ public:
 				return;
 			}
 			manager->lock.lock();
+			manager->lock.HoldFor(LockUse::Upload);
 			manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 			if (!is_written) {
 				manager->lock.unlock();
@@ -227,12 +238,16 @@ public:
 				return;
 			}
 			if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+				manager->lock.HoldFor(LockUse::Upload);
 				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 				return;
 			}
 			busy(address, bytes);
 		});
 	}
+
+	// GAME_LOCK_WAITS and what needed no lock, since the last call.
+	static void PrintLockWaits(std::FILE* out);
 
 private:
 	static constexpr size_t REGION_COUNT = TRACKER_ADDRESS_SIZE / TRACKER_REGION_SIZE;
