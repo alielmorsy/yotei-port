@@ -83,11 +83,13 @@ public:
 		}
 	}
 	// Around a draw with patches, inside its pass. While groups are timed it counts what the stages do. Returns
-	// the query for EndPatches, or NoQuery.
+	// the query for EndPatches, or NoQuery. in_query: an occlusion query is open, and no second one can be, so
+	// that the pixels that were written are not counted.
 	static constexpr uint32_t NoQuery = UINT32_MAX;
-	[[nodiscard]] uint32_t    BeginPatches(vk::CommandBuffer command, uint64_t shader);
+	[[nodiscard]] uint32_t    BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query);
 	void                      EndPatches(vk::CommandBuffer command, uint32_t query);
-	// Whether the device has pipelineStatisticsQuery on. Set when it is made, and only for Mode::Groups.
+	// Whether the device has pipelineStatisticsQuery and occlusionQueryPrecise on. Set when it is made, and only
+	// for Mode::Groups.
 	inline static bool s_counts_stages = false;
 	// The time the card has worked since the start, as far as it is known.
 	[[nodiscard]] double CardBusyMs();
@@ -117,6 +119,10 @@ private:
 		PerfDiag::ComputeBarrier     cause = PerfDiag::ComputeBarrier::Count; // Of the barrier before it.
 		std::string                  marker; // The guest's, with KYTY_GUEST_MARKERS.
 	};
+	struct PatchDraw {
+		uint64_t shader        = 0;
+		bool     counts_writes = false;
+	};
 	struct Block {
 		uint64_t          tick  = 0; // 0 while its queries are unused.
 		bool              waits = false;
@@ -124,7 +130,7 @@ private:
 		uint64_t          recorded = 0;
 		Spent             spent {};
 		std::vector<Span> spans; // The first is the submission's own.
-		std::vector<uint64_t> patch_shaders; // By query in m_patch_pool.
+		std::vector<PatchDraw> patch_draws; // By query in m_patch_pool and m_written_pool.
 	};
 	// Of one queue. A block's queries are the begin and end of its spans; with groups the begin and end of the
 	// submission, then the begins of the groups.
@@ -178,7 +184,8 @@ private:
 	const bool          m_labels;       // Names each draw and dispatch by shader hash for Nsight Graphics.
 	const bool          m_spans_wanted; // Labels, or a mode that times more than submissions.
 	std::array<Lane, 2> m_lanes;
-	vk::QueryPool       m_patch_pool = nullptr; // Of the graphics lane, PatchDraws per block.
+	vk::QueryPool       m_patch_pool   = nullptr; // Of the graphics lane, PatchDraws per block.
+	vk::QueryPool       m_written_pool = nullptr; // The same. Occlusion queries.
 	uint32_t            m_spans = 0; // Per block; 0 before the first use.
 	GpuProfile          m_profile;
 	uint64_t            m_last_end = 0;

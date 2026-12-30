@@ -1117,7 +1117,7 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
   g_note_readbacks = 0;
   expect("turned off", run("turned off", count, Writes::Before), 0, 0);
   // Without the switch 16 windows in a row without a wait end it, as in PipelineCache::DispatchDone, and the next
-  // wait brings it back at once.
+  // wait brings it back at once. After a second without one, a single window is enough.
   const auto expect_noted = [&](const char *check, u32 wanted) {
     Require(name, check, noted == (g_dispatch_runs == 0 ? 0u : wanted),
             fmt::format("{} dispatches were noted instead of {}", noted, wanted));
@@ -1132,6 +1132,13 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
   expect_noted("late read", count);
   (void)run("after a late read", count, Writes::None);
   expect_noted("after a late read", 0);
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  (void)run("rare late read", count, Writes::Before);
+  expect_noted("rare late read", 0);
+  for (u32 i = 0; i < 2; ++i) (void)run("one clean window", 2, Writes::None);
+  (void)run("after a rare late read", count, Writes::None);
+  expect_noted("after a rare late read", count);
+  (void)run("late once more", count, Writes::Before); // The rest expects a program that waits.
   g_note_readbacks = 1;
   const auto all = run("all noted", count, Writes::Before);
   Require(name, "all noted", all.first == (g_dispatch_runs == 0 ? 0u : count), "a dispatch was not noted");

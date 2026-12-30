@@ -1554,12 +1554,8 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 			// The shader's table was there before, so the next one can be copied ahead. All of it that this
 			// window brings along: reads of those pages will not come here to tell.
 			m_gpu_modified_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
-				if (vaddr < first || vaddr >= last) {
-					return;
-				}
-				for (auto page = Common::AlignDown(first, TRACKER_PAGE_SIZE); page < last;
-				     page += TRACKER_PAGE_SIZE) {
-					m_hot_pages.NoteWait(page, m_gc_tick);
+				if (first <= vaddr && vaddr < last) {
+					m_hot_pages.NoteTable(Common::AlignDown(first, TRACKER_PAGE_SIZE), last, m_gc_tick);
 				}
 			});
 		}

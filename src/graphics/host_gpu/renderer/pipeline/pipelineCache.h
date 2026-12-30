@@ -517,6 +517,10 @@ private:
 		// Draw windows in a row with a dispatch and without such a wait. Enough of them end needs_readbacks,
 		// and it is not 0 again until the next wait.
 		uint32_t                                     clean_windows   = 0;
+		// Such waits with less than a second from one to the next, and the last one.
+		uint32_t                                     late_reads      = 0;
+		std::chrono::steady_clock::time_point        last_late_read;
+		void                                         NoteLateRead();
 		// Of such a program: the draw window of its last dispatch that was not noted, and in how many more
 		// windows none is noted, after one that had to wait.
 		uint64_t                                     readable_window = UINT64_MAX;
@@ -530,7 +534,8 @@ private:
 			size_t                                       modules = 0; // As many as there were.
 			size_t                                       module  = 0;
 		};
-		static constexpr size_t                      MaxServed = 8;
+		// Some shaders take turns between dozens of variants, and a search is dear.
+		static constexpr size_t                      MaxServed = 128;
 		std::vector<Served>                          served;
 		size_t                                       next_served = 0;
 		std::vector<uint32_t>                        serving_inputs; // Scratch.

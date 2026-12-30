@@ -1767,6 +1767,88 @@ static void TraceDraw(TextureCache& textures, const DrawRenderState& state,
 	}
 }
 
+// For draws that GPU_PATCHES counts: how each pixel shader blends, once, and now and then what the alpha of a
+// target of 16-bit floats holds after a draw that blended into it. Smoke is opaque where its layers cover all.
+static void ReportOpacity(RenderContext& context, CommandBuffer& buffer, const DrawTargets& targets,
+                          uint64_t shader) {
+	using Clock = std::chrono::steady_clock;
+	constexpr auto Period = std::chrono::seconds(10);
+	static std::unordered_map<uint64_t, Clock::time_point> next; // By shader. GPU thread.
+	if (targets.color_count == 0) {
+		return;
+	}
+	const auto& color             = targets.colors[0];
+	const auto& hw                = buffer.GetRegisters();
+	const auto& blend             = hw.GetBlendControl(color.target_slot);
+	const auto  now               = Clock::now();
+	const auto  [due, first_time] = next.try_emplace(shader, now);
+	if (first_time) {
+		const bool own = blend.separate_alpha_blend;
+		std::fprintf(stderr,
+		             "GPU_BLEND pixel shader 0x%016llx, target %u of %u: %s, source factor, operation, target factor "
+		             "of color %u %u %u, of alpha %u %u %u, channel mask 0x%x (factors: 0 zero, 1 one, 4 source "
+		             "alpha, 5 one minus source alpha; operation 0 adds)\n",
+		             static_cast<unsigned long long>(shader), color.target_slot, targets.color_count,
+		             blend.enable ? "blends" : "no blending", blend.color_srcblend, blend.color_comb_fcn,
+		             blend.color_destblend, own ? blend.alpha_srcblend : blend.color_srcblend,
+		             own ? blend.alpha_comb_fcn : blend.color_comb_fcn,
+		             own ? blend.alpha_destblend : blend.color_destblend,
+		             hw.GetRenderTargetMask() >> (color.target_slot * 4u) & 0xfu);
+	}
+	auto& image = context.GetTextureCache().GetImage(color.image_id);
+	if (now < due->second || !blend.enable || targets.color_count != 1 || color.guest_mip_level != 0 ||
+	    image.backing.image == nullptr || image.backing.samples != 1 ||
+	    image.backing.format != vk::Format::eR16G16B16A16Sfloat) {
+		return;
+	}
+	due->second            = now + Period;
+	auto&      scheduler   = context.GetCommandScheduler();
+	const auto width       = image.backing.extent.width;
+	const auto height      = image.backing.extent.height;
+	const auto size        = uint64_t {width} * height * sizeof(uint64_t);
+	auto       copied      = std::make_unique<Buffer>(context.GetGraphics(), scheduler, MemoryUsage::Download, 0,
+	                                                  vk::BufferUsageFlagBits::eTransferDst, size);
+	const vk::BufferImageCopy region {.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+	                                  .imageExtent      = {width, height, 1}};
+	image.Download({&region, 1}, copied->Handle(), 0, size); // Ends the pass.
+	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer,
+	                                  .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eHost,
+	                                  .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+	scheduler.Current().Handle().pipelineBarrier2(
+	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	scheduler.DeferOperation([copied = std::move(copied), shader, width, height] {
+		copied->Invalidate(0, copied->Size());
+		const auto*   texels = reinterpret_cast<const std::array<uint16_t, 4>*>(copied->Mapped().data());
+		const auto    count  = size_t {width} * height;
+		size_t        clear = 0, dense = 0, full = 0, broken = 0;
+		double        sum   = 0;
+		for (size_t i = 0; i < count; ++i) {
+			if (std::ranges::any_of(texels[i], [](uint16_t half) { return (half & 0x7c00u) == 0x7c00u; })) {
+				broken++;
+				continue;
+			}
+			const auto half     = texels[i][3];
+			const auto exponent = half >> 10u & 0x1fu;
+			const auto fraction = static_cast<float>(half & 0x3ffu) / 1024.0f;
+			const auto value    = std::ldexp(exponent != 0 ? 1.0f + fraction : fraction,
+			                                 static_cast<int>(std::max(exponent, 1u)) - 15);
+			const auto alpha    = (half & 0x8000u) != 0 ? -value : value;
+			sum += alpha;
+			clear += alpha < 0.002f ? 1 : 0;
+			dense += alpha > 0.9f ? 1 : 0;
+			full += alpha > 0.998f ? 1 : 0;
+		}
+		const auto good  = static_cast<double>(std::max<size_t>(count - broken, 1));
+		const auto share = [&](size_t part) { return static_cast<double>(part) * 100.0 / good; };
+		std::fprintf(stderr,
+		             "GPU_OPACITY after pixel shader 0x%016llx, %ux%u: alpha mean %.3f, below 0.002 %.1f %%, above "
+		             "0.9 %.1f %%, above 0.998 %.1f %% | %zu texels with NaN or Inf\n",
+		             static_cast<unsigned long long>(shader), width, height, sum / good, share(clear),
+		             share(dense), share(full), broken);
+	});
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -2087,7 +2169,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	                                                  : state.vertex_info[0].stage.module->info.shader_hash;
 	const auto    span              = gpu_timer.BeginSpan(timed_as, false, buffer.OpenPass());
 	const auto    patches           = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch
-	                                      ? gpu_timer.BeginPatches(vk_buffer, timed_as)
+	                                      ? gpu_timer.BeginPatches(vk_buffer, timed_as, occlusion_query >= 0)
 	                                      : GpuTimer::NoQuery;
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
@@ -2127,6 +2209,9 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	if (shader_write_stages) {
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+	}
+	if (patches != GpuTimer::NoQuery) [[unlikely]] {
+		ReportOpacity(m_context, buffer, m_targets, timed_as);
 	}
 	if (state.ps_active) {
 		NoteFrameGenerationPass(state.ps_input_info.stage);

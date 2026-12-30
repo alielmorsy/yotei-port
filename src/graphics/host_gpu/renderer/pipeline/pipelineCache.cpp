@@ -812,6 +812,14 @@ void PipelineCache::LogRefusedShader(uint64_t address) {
 	Log::WriteToConsoleAndLog(text);
 }
 
+void PipelineCache::Program::NoteLateRead() {
+	const auto now  = std::chrono::steady_clock::now();
+	late_reads      = now - last_late_read < std::chrono::seconds(1) ? late_reads + 1u : 1u;
+	last_late_read  = now;
+	needs_readbacks = true;
+	clean_windows   = 0;
+}
+
 bool PipelineCache::Program::SharesModules() const {
 	// Every way to a module goes through FitsPushData or compares the whole window, so one that serves
 	// another variant has its push data where a new one would have it.
@@ -1183,8 +1191,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					    cached.resource_plan, runtime, *missing, cached.resources,
 					    cached.specialization);
 					if (!missing->empty()) {
-						waited               = true;
-						cached.clean_windows = 0;
+						waited = true;
+						cached.NoteLateRead();
 						CountReadbackRun(params.hash, &ReadbackRun::late);
 						return;
 					}
@@ -1198,8 +1206,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				    runtime, push_data, m_readers,
 				    materialized ? std::optional {hash} : std::nullopt);
 				if (needed) [[unlikely]] {
-					cached.needs_readbacks = true;
-					cached.clean_windows   = 0;
+					cached.NoteLateRead();
 					if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
 						CountReadbackRun(params.hash, &ReadbackRun::late);
 					}
@@ -2259,7 +2266,8 @@ bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, uint8_t t
 }
 
 void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t window, uint64_t work) {
-	constexpr uint32_t CleanWindows = 16;
+	// Two reads can be late at once, as a large table is read in two parts.
+	constexpr uint32_t FewLateReads = 2, CleanWindows = 16;
 	// Its words are written right before each use. Noting it was measured to be slower.
 	constexpr uint64_t NeverClean = 0x3e9ec76bb9964bffull;
 	auto* const        entry      = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
@@ -2274,7 +2282,7 @@ void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t win
 	const bool first = std::exchange(program.readable_window, window) != window;
 	// The first dispatch of the window ends the count of the one before, which may have waited later on.
 	if (g_note_readbacks == 0 && first && entry->first.hash != NeverClean &&
-	    ++program.clean_windows > CleanWindows) [[unlikely]] {
+	    ++program.clean_windows > (program.late_reads <= FewLateReads ? 1u : CleanWindows)) {
 		program.needs_readbacks = false;
 		return;
 	}

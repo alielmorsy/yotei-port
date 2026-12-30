@@ -10,6 +10,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -59,8 +60,13 @@ public:
 			(distinct == 1 ? total.alone : total.shared) += ticks;
 		}
 	}
-	void AddPatches(uint64_t shader, const Patches& counted) {
-		auto& [sum, draws] = m_patches[shader];
+	// written: how many of the pixels passed all tests and the shader's own discards, where that was counted.
+	void AddPatches(uint64_t shader, const Patches& counted, std::optional<uint64_t> written = {}) {
+		auto& [sum, draws, passed, passed_of] = m_patches[shader];
+		if (written) {
+			passed += *written;
+			passed_of += counted.pixels;
+		}
 		sum.triangles += counted.triangles;
 		sum.drawn += counted.drawn;
 		sum.pixels += counted.pixels;
@@ -160,12 +166,17 @@ public:
 			        "from overlapping the next, so their times may be a little longer:\n";
 		}
 		for (const auto& [shader, counted]: m_patches) {
-			const auto& [sum, draws] = counted;
+			const auto& [sum, draws, passed, passed_of] = counted;
 			std::format_to(out,
 			               "    0x{:016x}: {:.1f} draws, {:.0f} patches, {:.0f} evaluated vertices, {:.0f} triangles, "
-			               "{:.0f} of them after clipping, {:.0f} pixel shader runs\n",
+			               "{:.0f} of them after clipping, {:.0f} pixel shader runs",
 			               shader, each(draws), each(sum.patches), each(sum.vertices), each(sum.triangles),
 			               each(sum.drawn), each(sum.pixels));
+			if (passed_of != 0) {
+				std::format_to(out, ", {:.1f} % of them wrote",
+				               static_cast<double>(passed) * 100.0 / static_cast<double>(passed_of));
+			}
+			text += '\n';
 		}
 		if (!m_markers.empty()) {
 			constexpr size_t                                                        MaxMarkers = 60;
@@ -221,7 +232,11 @@ private:
 
 	std::array<Lane, static_cast<size_t>(Queue::Count)>            m_lanes;
 	std::map<Key, Shader>                                          m_shaders;
-	std::map<uint64_t, std::pair<Patches, uint64_t>>               m_patches; // With the number of draws.
+	struct PatchSums {
+		Patches  sum;
+		uint64_t draws = 0, passed = 0, passed_of = 0;
+	};
+	std::map<uint64_t, PatchSums>                                  m_patches;
 	std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> m_markers; // Ticks, spans.
 	std::vector<Use>                                               m_sorted;
 	uint64_t                                                       m_graphics = 0, m_compute = 0, m_beside = 0;

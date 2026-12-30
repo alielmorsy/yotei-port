@@ -3846,6 +3846,8 @@ public:
     profile.AddBetween(graphics, GpuTimer::RayTracing, 0);
     profile.AddPatches(0xc, {.triangles = 40, .drawn = 30, .pixels = 500, .patches = 10, .vertices = 60});
     profile.AddPatches(0xc, {.triangles = 4, .drawn = 2, .pixels = 100, .patches = 2, .vertices = 20});
+    profile.AddPatches(0xd, {.pixels = 400}, 100);
+    profile.AddPatches(0xd, {.pixels = 600}); // Within a query of the guest.
     profile.AddBusy(1370, 300, 100);
     profile.AddFrames(1, 1.5);
     profile.AddFrames(1, 2.5);
@@ -3871,6 +3873,7 @@ public:
           "dispatches in 0.5 groups\n");
     shows("0x000000000000000c: 1.0 draws, 6 patches, 40 evaluated vertices, 22 triangles, 16 of them after clipping, "
           "300 pixel shader runs\n");
+    shows("500 pixel shader runs, 25.0 % of them wrote\n");
     Require(name, "no patches", GpuProfile{}.Text(0.01).find("GPU_PATCHES") == std::string::npos, "has patches");
     Require(name, "nothing recorded", text.find("ray tracing") == std::string::npos, text);
     const auto shorter = profile.Text(0.01, 1);

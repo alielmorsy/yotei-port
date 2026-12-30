@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <format>
+#include <optional>
 
 namespace Libs::Graphics {
 
@@ -39,6 +40,7 @@ GpuTimer::~GpuTimer() {
 		m_scheduler.Graphics().device.destroyQueryPool(lane.pool, nullptr);
 	}
 	m_scheduler.Graphics().device.destroyQueryPool(m_patch_pool, nullptr);
+	m_scheduler.Graphics().device.destroyQueryPool(m_written_pool, nullptr);
 }
 
 GpuTimer::Spent GpuTimer::SpentNs() {
@@ -77,9 +79,10 @@ void GpuTimer::StartBlock(Lane& lane, vk::CommandBuffer command) {
 	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, lane.pool, first);
 	if (&lane == &Graphics() && m_patch_pool != nullptr) [[unlikely]] {
 		command.resetQueryPool(m_patch_pool, lane.next * PatchDraws, PatchDraws);
+		command.resetQueryPool(m_written_pool, lane.next * PatchDraws, PatchDraws);
 	}
 	lane.Next().spans.assign(1, {});
-	lane.Next().patch_shaders.clear();
+	lane.Next().patch_draws.clear();
 	lane.open = true;
 }
 
@@ -105,6 +108,11 @@ void GpuTimer::BeginBuffer() {
 			                          Bit::eTessellationEvaluationShaderInvocations};
 			RequireVulkanSuccess(m_scheduler.Graphics().device.createQueryPool(&info, nullptr, &m_patch_pool),
 			                     "create queries of patches");
+			const vk::QueryPoolCreateInfo written {.queryType  = vk::QueryType::eOcclusion,
+			                                       .queryCount = info.queryCount};
+			RequireVulkanSuccess(
+			    m_scheduler.Graphics().device.createQueryPool(&written, nullptr, &m_written_pool),
+			    "create queries of written pixels");
 		}
 	}
 	if (lane.Next().tick != 0) {
@@ -241,20 +249,26 @@ void GpuTimer::CloseSpan(uint32_t span, Queue queue) {
 	}
 }
 
-uint32_t GpuTimer::BeginPatches(vk::CommandBuffer command, uint64_t shader) {
+uint32_t GpuTimer::BeginPatches(vk::CommandBuffer command, uint64_t shader, bool in_query) {
 	auto& lane = Graphics();
-	if (m_patch_pool == nullptr || !lane.open || lane.Next().patch_shaders.size() == PatchDraws) [[likely]] {
+	if (m_patch_pool == nullptr || !lane.open || lane.Next().patch_draws.size() == PatchDraws) [[likely]] {
 		return NoQuery;
 	}
-	auto&      shaders = lane.Next().patch_shaders;
-	const auto query   = lane.next * PatchDraws + static_cast<uint32_t>(shaders.size());
-	shaders.push_back(shader);
+	auto&      draws = lane.Next().patch_draws;
+	const auto query = lane.next * PatchDraws + static_cast<uint32_t>(draws.size());
+	draws.push_back({shader, !in_query});
 	command.beginQuery(m_patch_pool, query, {});
+	if (!in_query) {
+		command.beginQuery(m_written_pool, query, vk::QueryControlFlagBits::ePrecise);
+	}
 	return query;
 }
 
 void GpuTimer::EndPatches(vk::CommandBuffer command, uint32_t query) {
 	if (query != NoQuery) [[unlikely]] {
+		if (Graphics().Next().patch_draws.back().counts_writes) {
+			command.endQuery(m_written_pool, query);
+		}
 		command.endQuery(m_patch_pool, query);
 	}
 }
@@ -365,21 +379,30 @@ void GpuTimer::CollectSpans(Queue queue, const Block& block, const std::vector<u
 }
 
 void GpuTimer::CollectPatches() {
-	const auto& lane    = Graphics();
-	const auto& shaders = lane.blocks[lane.oldest].patch_shaders;
-	if (shaders.empty()) {
+	const auto& lane  = Graphics();
+	const auto& draws = lane.blocks[lane.oldest].patch_draws;
+	if (draws.empty()) {
 		return;
 	}
 	using Patches = GpuProfile::Patches;
 	static_assert(sizeof(Patches) == 5 * sizeof(uint64_t)); // As many as the pool counts.
-	std::vector<Patches> counted(shaders.size());
-	RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-	                         m_patch_pool, lane.oldest * PatchDraws, static_cast<uint32_t>(counted.size()),
+	std::vector<Patches> counted(draws.size());
+	const auto           device = m_scheduler.Graphics().device;
+	const auto           first  = lane.oldest * PatchDraws;
+	RequireVulkanSuccess(device.getQueryPoolResults(
+	                         m_patch_pool, first, static_cast<uint32_t>(counted.size()),
 	                         counted.size() * sizeof(Patches), counted.data(), sizeof(Patches),
 	                         vk::QueryResultFlagBits::e64),
 	                     "read queries of patches");
-	for (size_t i = 0; i < shaders.size(); ++i) {
-		m_profile.AddPatches(shaders[i], counted[i]);
+	for (uint32_t i = 0; i < draws.size(); ++i) {
+		std::optional<uint64_t> written;
+		if (draws[i].counts_writes) {
+			RequireVulkanSuccess(device.getQueryPoolResults(m_written_pool, first + i, 1, sizeof(uint64_t),
+			                                                &written.emplace(), sizeof(uint64_t),
+			                                                vk::QueryResultFlagBits::e64),
+			                     "read queries of written pixels");
+		}
+		m_profile.AddPatches(draws[i].shader, counted[i], written);
 	}
 }
 

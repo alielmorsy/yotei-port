@@ -697,7 +697,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.fillModeNonSolid                      = VK_TRUE;
 	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
 	GpuTimer::s_counts_stages =
-	    GpuTimer::Setting() == GpuTimer::Mode::Groups && supported2.features.pipelineStatisticsQuery;
+	    GpuTimer::Setting() == GpuTimer::Mode::Groups && supported2.features.pipelineStatisticsQuery &&
+	    supported2.features.occlusionQueryPrecise;
 	device_features.pipelineStatisticsQuery = GpuTimer::s_counts_stages;
 	// Storage image sample counts beyond 1x require the feature.
 	if (!device_features.shaderStorageImageMultisample) {
@@ -710,7 +711,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
 	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
-	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
+	device_features.occlusionQueryPrecise =
+	    graphics.occlusion_query_precise_enabled || GpuTimer::s_counts_stages;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
