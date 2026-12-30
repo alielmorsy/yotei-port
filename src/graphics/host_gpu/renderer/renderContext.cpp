@@ -842,6 +842,7 @@ void RenderContext::PrepareBda() {
 
 void RenderContext::RunGarbageCollector() {
 	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
+	m_occlusion_queries.EndFrame();
 	m_render_executor.EndFrame();
 	m_command_scheduler.EndTrialFrame();
 	// In every frame, also beside the compute queue: until a page is reported, all shaders that read it by

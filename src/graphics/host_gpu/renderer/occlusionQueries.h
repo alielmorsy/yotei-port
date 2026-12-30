@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -53,7 +54,10 @@ public:
 
 	// A PIXEL_PIPE_STAT_DUMP to address, after the draws recorded so far.
 	void Dump(uint64_t address);
-	// Waits for the GPU to run the dumps and writes their counters.
+	// The queries that follow are the first of a new frame.
+	void EndFrame() { m_place = 0; }
+	// Writes the counters of the dumps. Waits for the GPU to run them only if no earlier result is
+	// known.
 	void Publish() {
 		if (!m_dumps.empty()) {
 			PublishDumps();
@@ -77,8 +81,22 @@ private:
 		uint64_t uncounted;
 	};
 
+	// A guest query whose counters the guest has, with the samples of an earlier one in its place.
+	struct LateQuery {
+		uint64_t tick;
+		uint64_t first, last; // Host queries.
+		uint32_t place;       // Among those of its frame.
+		uint64_t given;
+	};
+	static constexpr uint32_t MaxPlaces = 8;
+
 	int32_t BeginQuery(vk::CommandBuffer command);
 	void    PublishDumps();
+	// Reads the results of the host queries before last, whose submissions are done.
+	void ReadResults(uint64_t last);
+	// Takes the late queries that are done, or all once a wait made them so.
+	void TakeLate(bool all);
+	bool PublishLate();
 
 	CommandScheduler&        m_scheduler;
 	vk::Device               m_device;
@@ -91,6 +109,13 @@ private:
 	uint64_t                 m_read      = 0;
 	uint64_t                 m_samples   = 0;
 	uint64_t                 m_uncounted = 0;
+
+	std::vector<LateQuery>          m_late;
+	std::array<uint64_t, MaxPlaces> m_known {}; // The samples of the newest finished one, by place.
+	std::array<bool, MaxPlaces>     m_is_known {};
+	uint32_t                        m_place = 0;
+	uint64_t m_given = 0, m_waited = 0, m_taken = 0, m_other_side = 0, m_age_sum = 0;
+	uint64_t                        m_next_print = 100;
 };
 
 } // namespace Libs::Graphics
