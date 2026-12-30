@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -26,6 +27,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -464,13 +466,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
 	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
 	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
-	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT>
+	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT,
+	                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority,
-	       unused_attachments, depth_bias_control] = supported;
+	       unused_attachments, depth_bias_control, maximal_reconvergence] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	if (const char* in_place = std::getenv("KYTY_IN_PLACE");
@@ -543,6 +546,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!add(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
+	}
+	if (!add(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>();
 	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 #ifdef KYTY_DEBUG_VALID_BUILD
@@ -640,6 +646,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.conditional_rendering_enabled = conditional_rendering.conditionalRendering;
 	graphics.memory_priority_enabled       = memory_priority.memoryPriority;
 	graphics.unused_attachments_enabled = unused_attachments.dynamicRenderingUnusedAttachments;
+	ShaderRecompiler::IR::g_threads_reconverge = maximal_reconvergence.shaderMaximalReconvergence;
+	LOGF("Vulkan maximal reconvergence support: %s\n",
+	     maximal_reconvergence.shaderMaximalReconvergence ? "true" : "false");
 	LOGF("Vulkan unused attachments support: %s\n",
 	     graphics.unused_attachments_enabled ? "true" : "false");
 	LOGF("Vulkan memory priority support: %s\n",
@@ -687,6 +696,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.multiViewport                        = VK_TRUE;
 	device_features.fillModeNonSolid                      = VK_TRUE;
 	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
+	GpuTimer::s_counts_stages =
+	    GpuTimer::Setting() == GpuTimer::Mode::Groups && supported2.features.pipelineStatisticsQuery;
+	device_features.pipelineStatisticsQuery = GpuTimer::s_counts_stages;
 	// Storage image sample counts beyond 1x require the feature.
 	if (!device_features.shaderStorageImageMultisample) {
 		graphics.physical_device_properties.limits.storageImageSampleCounts =
@@ -813,7 +825,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
-	    memory_priority, unused_attachments, depth_bias_control,
+	    memory_priority, unused_attachments, depth_bias_control, maximal_reconvergence,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -866,6 +878,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!graphics.unused_attachments_enabled) {
 		create.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
+	}
+	if (!maximal_reconvergence.shaderMaximalReconvergence) {
+		create.unlink<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>();
 	}
 	if (!ray_query_enabled) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
