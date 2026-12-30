@@ -96,6 +96,7 @@ private:
 	enum class Progress : uint32_t { Waiting, Done };
 	struct alignas(64) Slot {
 		std::atomic<Progress> progress {Progress::Waiting};
+		std::atomic<uint32_t> owner {0}; // The thread that prepares it, for LockBoost.
 		NotedDraw             draw;
 	};
 

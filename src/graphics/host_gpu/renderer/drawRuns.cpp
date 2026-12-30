@@ -4,6 +4,7 @@
 #include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/lockBoost.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -88,6 +89,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	auto& draw = slot.draw;
 	const bool dispatch = std::holds_alternative<DispatchArgs>(args);
 	slot.progress.store(Progress::Waiting, std::memory_order_relaxed);
+	slot.owner.store(0, std::memory_order_relaxed);
 	if (Empty()) {
 		m_waking     = false;
 		m_first      = m_added;
@@ -149,7 +151,11 @@ NotedDraw& DrawRuns::Next() {
 	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
 		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::DrawThreads);
 		const auto start = std::chrono::steady_clock::now();
-		while (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) Pause();
+		LockBoost::Wait                 wait;
+		while (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) {
+			Pause();
+			wait.Spin(slot.owner);
+		}
 		const auto waited = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 		                                              std::chrono::steady_clock::now() - start)
 		                                              .count());
@@ -277,6 +283,9 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 			const auto last = std::min(end, first + DrawsAtOnce);
 			if (m_claimed.compare_exchange_weak(first, last, std::memory_order_acquire)) {
 				std::optional<uint64_t> window; // Of a draw that reads by address.
+				for (auto draw = first; draw < last; ++draw) {
+					At(draw).owner.store(LockBoost::Self(), std::memory_order_relaxed);
+				}
 				{
 					const std::shared_lock lock {readers};
 					for (auto draw = first; draw < last; ++draw) {

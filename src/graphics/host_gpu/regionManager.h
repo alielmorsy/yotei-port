@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_REGIONMANAGER_H_
 
 #include "common/assert.h"
+#include "graphics/host_gpu/lockBoost.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 
@@ -31,7 +32,12 @@ class TrackingSpinLock final {
 public:
 	void lock() noexcept {
 		const auto thread = CurrentThread();
-		while (m_lock.test_and_set(std::memory_order_acquire)) {
+		if (!m_lock.test_and_set(std::memory_order_acquire)) [[likely]] {
+			m_owner.store(thread, std::memory_order_relaxed);
+			return;
+		}
+		LockBoost::Wait wait;
+		do {
 			EXIT_NOT_IMPLEMENTED(m_owner.load(std::memory_order_relaxed) == thread);
 			// Wait on reads, so the holder's cache line is not written until the lock is free.
 			while (m_lock.test(std::memory_order_relaxed)) {
@@ -42,8 +48,9 @@ public:
 #elif defined(__aarch64__)
 				asm volatile("yield");
 #endif
+				wait.Spin(m_owner);
 			}
-		}
+		} while (m_lock.test_and_set(std::memory_order_acquire));
 		m_owner.store(thread, std::memory_order_relaxed);
 	}
 	[[nodiscard]] bool try_lock() noexcept {
