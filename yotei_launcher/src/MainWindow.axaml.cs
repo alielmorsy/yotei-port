@@ -360,13 +360,14 @@ public partial class MainWindow : Window
         UpdateText.Text = present == null
             ? $"Version {release.Number} is out. Do you want to install it now?"
             : $"Version {release.Number} is out. You have {present}. Do you want to update now?";
-        UpdateMeta.Text = $"{release.Date.ToLocalTime().ToString("d MMMM yyyy", System.Globalization.CultureInfo.InvariantCulture)} \u00b7 {SaveLine.Megabytes(release.Package.Size)}";
+        UpdateMeta.Text = SaveLine.Megabytes(release.Package.Size);
         UpdateAccept.Content = present == null ? "Install now" : "Update now";
         shortcutsArmed = Shortcuts.IsVisible = false;
         UpdateOverlay.IsVisible = true;
+        UpdateLeaves.Start();
         Dispatcher.UIThread.Post(() => { if (UpdateOverlay.IsVisible) UpdateAccept.Focus(NavigationMethod.Tab); });
     }
-    void HideUpdateDialog() { UpdateOverlay.IsVisible = false; offeredUpdate = null; }
+    void HideUpdateDialog() { UpdateLeaves.Stop(); UpdateOverlay.IsVisible = false; offeredUpdate = null; }
     void OnUpdateLater(object? sender, RoutedEventArgs e) => HideUpdateDialog();
     async void OnUpdateNotes(object? sender, RoutedEventArgs e) { if (offeredUpdate is { } release) await model.Browse(release.Notes); }
     async void OnUpdateAccept(object? sender, RoutedEventArgs e)
