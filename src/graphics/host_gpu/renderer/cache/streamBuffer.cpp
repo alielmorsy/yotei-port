@@ -74,10 +74,11 @@ void FillBufferCreateInfo(vk::BufferCreateInfo& buffer_info, const GraphicContex
 	uint32_t family_count = 1;
 	// Readbacks copy game buffers into download memory on the transfer queue.
 	if (graphics.transfer_queue != nullptr &&
-	    (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download)) {
+	    (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download ||
+	     (usage == MemoryUsage::Upload && g_upload_queue != 0))) {
 		families[family_count++] = graphics.transfer_queue_family;
 	}
-	// Uploads are copied on the graphics queue only.
+	// Uploads are copied on the graphics queue, and with gpuBackend.uploadQueue also on the transfer queue.
 	if (graphics.async_compute && usage != MemoryUsage::Upload) {
 		families[family_count++] = graphics.compute_queue_family;
 	}

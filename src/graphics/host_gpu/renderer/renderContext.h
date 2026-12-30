@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/queryResults.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
@@ -119,6 +120,10 @@ public:
 	// Null without threads for it, or when nothing reads the tables ahead.
 	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+	// If enabled, it answers all queries and GetOcclusionQueries gets none.
+	QueryResults&       GetQueryResults() { return m_query_results; }
+	// Whether a guest query counts the samples of a draw.
+	[[nodiscard]] bool  QueryOpen() const { return m_query_results.Open() || m_occlusion_queries.Open(); }
 	// GPU thread, before the guest can see that the card ran the dumps of queries.
 	void                PublishQueries() {
 		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::OcclusionQuery);
@@ -220,6 +225,7 @@ private:
 	ImageHeap                 m_image_heap;
 	PipelineCache             m_pipeline_cache; // Warm-up needs the image heap's descriptor layout.
 	OcclusionQueries          m_occlusion_queries;
+	QueryResults              m_query_results;
 	std::unique_ptr<DrawRuns> m_draw_runs; // While there is a GPU thread.
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;

@@ -76,6 +76,7 @@ static void PrintUsage() {
 	::printf("  --gpu-image-heap-slots <64-65536>    Images the shaders can pick from. Default: 1024.\n");
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
 	::printf("  --no-gpu-prompt-image-readback       Give the CPU the card's images only after the frame.\n");
+	::printf("  --no-gpu-queries-on-card             Write the results of occlusion queries on the CPU.\n");
 	::printf("  --gpu-image-fills                    Clear motion vectors as the console does, not from\n"
 	         "                                       memory. Experimental.\n");
 	::printf("  --gpu-true-card-times                Tell the game how long the card really works. It may then\n"
@@ -85,6 +86,7 @@ static void PrintUsage() {
 	         "                                       may cover. Default: 64.\n");
 	::printf("  --no-gpu-vmem-load-in-place          Open a page for a load beside bytes of the card.\n");
 	::printf("  --no-gpu-vmem-store-in-place         Likewise for a store.\n");
+	::printf("  --no-gpu-vmem-open-unlocked          Open guest pages with the lock of their region held.\n");
 	::printf("  --no-gpu-vmem-fast-writes            Let the game's memory copies fault like other stores.\n");
 	::printf("  --gpu-draw-batch <1-8>               Draws a preparing thread takes at once. Default: 2.\n");
 	::printf("  --gpu-draw-worth-waking <1-16>       Draws in a row that wake those threads. Default: 4.\n");
@@ -324,6 +326,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
     {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
     {"--gpu-prompt-image-readback", nullptr, true, &GpuV2Config::prompt_image_readback},
+    {"--gpu-queries-on-card", nullptr, true, &GpuV2Config::queries_on_card},
     {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
     {"--gpu-general-layouts", nullptr, true, &GpuV2Config::general_layouts},
     {"--gpu-true-card-times", nullptr, true, &GpuV2Config::true_card_times},
@@ -332,6 +335,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
     {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
     {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},
+    {"--gpu-vmem-open-unlocked", nullptr, true, &GpuV2Config::vmem_open_unlocked},
     {"--gpu-vmem-fast-writes", nullptr, true, &GpuV2Config::vmem_fast_writes},
     {"--gpu-draw-pipe", nullptr, true, &GpuV2Config::draw_pipe},
     {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
@@ -356,6 +360,7 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
     {"--gpu-vmem-open-after-writes", &GpuV2Config::vmem_open_after_writes},
     {"--gpu-store-runs", &GpuV2Config::store_runs},
+    {"--gpu-upload-queue", &GpuV2Config::upload_queue},
     {"--gpu-draw-batch", &GpuV2Config::draw_batch},
     {"--gpu-draw-worth-waking", &GpuV2Config::draw_worth_waking},
     {"--gpu-draw-priority", &GpuV2Config::draw_priority},

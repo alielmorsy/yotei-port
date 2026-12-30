@@ -48,16 +48,22 @@ struct GpuV2Config {
 	// Images that the CPU reads are copied back before a compute queue's label tells of them, and its reads wait
 	// for that. Otherwise at the end of the frame, and the CPU sees old ones.
 	bool     prompt_image_readback = true;
+	// With graphics.occlusionQueries: the card writes the counters of a query in the order of the packets, so a
+	// shader right behind reads them and nothing waits. Otherwise the CPU writes them, too late for such a one.
+	bool     queries_on_card       = true;
 	// Which lists of the guest's compute queues take their turn at once, as its processor waits for what they
 	// write: 0 none, 1 those that write images it reads, 2 also those that write buffers it has waited for. Others
-	// may wait for 2 ms.
-	uint32_t processor_lists_first = 2;
+	// may wait for 2 ms. 3 also submits the work on such a buffer ahead of the label that tells of it.
+	uint32_t processor_lists_first = 3;
 	bool     image_fills          = false; // Clears motion vectors by their DCC, as the console does.
 	// Storage images that shaders also sample keep one layout, so fewer barriers part the dispatches.
 	bool     general_layouts      = false;
 	// An upload of bytes stored since a later section of a submission began goes ahead of it if the guest got no
 	// signal since, as in the first section. Otherwise each begins another section, with a full barrier.
 	bool     signal_sections      = false;
+	// Uploads of buffers from 256 KB cross PCIe on the transfer queue into 32 MB on the card, and the graphics
+	// queue copies them from there: 0 off, 1 on, 2 checked.
+	uint32_t upload_queue         = 0;
 	// Passes of the game's own upscaler that only it reads stay out while DLSS or FSR takes its place.
 	bool     skip_unread_passes   = true;
 	bool     scalar_publish_ring  = true; // These two are the demo's too.
@@ -66,6 +72,8 @@ struct GpuV2Config {
 	// Page protection and page faults of guest memory.
 	bool     vmem_late_closes           = true; // Another thread closes pages, several with one call.
 	uint32_t vmem_protect_max_gap_pages = 64;   // Closed pages between two others that one call covers, 0..1024.
+	// A page opens after its region's lock is given back, so that other pages of the region need not wait.
+	bool     vmem_open_unlocked         = true;
 	bool     vmem_load_in_place         = true; // Loads beside bytes the GPU wrote leave the page closed.
 	bool     vmem_store_in_place        = true; // So do stores.
 	bool     vmem_fast_writes           = true; // Copies and fills of the guest's libraries cause no faults.

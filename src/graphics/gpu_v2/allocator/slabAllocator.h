@@ -62,6 +62,23 @@ struct SlabHeapStats {
 	uint64_t block_bytes  = 0;
 };
 
+// What the blocks of the card, or those of system memory, hold beyond what is in use.
+struct SlabHoles {
+	struct Shared {
+		uint32_t blocks = 0;
+		uint64_t holes  = 0;
+		uint64_t loose  = 0; // Of those: in blocks less than three quarters full.
+	};
+	uint32_t kept_blocks  = 0; // Large ones without a user.
+	uint64_t kept         = 0;
+	uint64_t oversize     = 0; // Of large ones that took a smaller user.
+	uint32_t empty_blocks = 0; // Shared ones without a user.
+	uint64_t empty        = 0;
+	Shared   small, large;     // The others, of the configured size and of 64 MiB.
+
+	uint64_t Bytes() const { return kept + oversize + empty + small.holes + large.holes; }
+};
+
 // The host's own ways to the driver, and what it wants to hear about. All may be empty.
 struct SlabHooks {
 	PFN_vkAllocateMemory allocate = nullptr;
@@ -157,6 +174,7 @@ public:
 	void                  QueryHeapStats(std::array<SlabHeapStats, VK_MAX_MEMORY_HEAPS>& heaps) const;
 	// Of the shared slabs of one type of memory: without blocks for a single allocation.
 	SlabHeapStats         QuerySharedStats(uint32_t type) const;
+	SlabHoles             QueryHoles(bool host) const;
 	// Live VkDeviceMemory objects.
 	uint32_t              BlockCount() const;
 	// Makes slabs ahead: of `slab_bytes` of a type of memory. False if the driver has no more.

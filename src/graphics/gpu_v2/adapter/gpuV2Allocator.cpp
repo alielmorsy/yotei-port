@@ -133,6 +133,22 @@ SlabUsage GetSharedUsage(VmaAllocator allocator, uint32_t memory_type) {
 	return {stats.active_bytes, stats.block_bytes};
 }
 
+void PrintHoles(VmaAllocator allocator, std::FILE* out) {
+	const auto mb = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+	const auto& slabs = Get(allocator).slabs;
+	for (const bool host: {false, true}) {
+		const auto holes = slabs.QueryHoles(host);
+		std::fprintf(out,
+		             "  HOLES in blocks of %s: %.1f MB = %u large ones without a user %.1f + others larger than asked "
+		             "%.1f + %u empty shared ones %.1f + %u shared ones of %.0f MB %.1f (in loose ones %.1f) + %u of 64 MB "
+		             "%.1f (in loose ones %.1f)\n",
+		             host ? "system memory" : "the card", mb(holes.Bytes()), holes.kept_blocks, mb(holes.kept),
+		             mb(holes.oversize), holes.empty_blocks, mb(holes.empty), holes.small.blocks,
+		             mb(slabs.SlabSize()), mb(holes.small.holes), mb(holes.small.loose), holes.large.blocks,
+		             mb(holes.large.holes), mb(holes.large.loose));
+	}
+}
+
 void TrimSlabs(VmaAllocator allocator, bool over_budget) { Get(allocator).slabs.TrimOne(over_budget); }
 
 void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count) {

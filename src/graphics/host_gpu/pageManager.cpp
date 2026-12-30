@@ -10,6 +10,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/regionManager.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -25,6 +26,7 @@
 #include <mutex>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #if defined(_MSC_VER)
@@ -214,6 +216,10 @@ struct PageManager::Impl {
 		// Pages that nobody may read, though the host still lets them. Changed with the lock held.
 		RegionBits                                      late;
 		bool                                            queued = false; // While `late` is not empty.
+		// Pages without a watcher whose protection FinishOpening still takes away. Set with the lock held.
+		std::array<std::atomic<uint64_t>, REGION_PAGES / 64> opening {};
+		std::atomic<uint32_t>                                openings {0}; // Threads that are at it.
+		std::array<std::atomic<uint32_t>, REGION_PAGES / 64> openers {};   // The last one per word of marks.
 	};
 	static_assert(offsetof(Region, pages) == 0);
 
@@ -298,6 +304,68 @@ struct PageManager::Impl {
 		}
 	}
 
+	// fn(region, first page, last page) until it returns true; whether it did.
+	template <typename Fn>
+	bool ForEachRegion(uint64_t vaddr, uint64_t size, Fn&& fn) const noexcept {
+		if (size == 0 || vaddr >= ADDRESS_SIZE || size > ADDRESS_SIZE - vaddr) [[unlikely]] {
+			return false;
+		}
+		const auto last_page = (vaddr + size - 1u) / PAGE_SIZE;
+		for (auto page = vaddr / PAGE_SIZE; page <= last_page;) {
+			const auto first = page % REGION_PAGES;
+			const auto count = std::min(REGION_PAGES - first, last_page - page + 1u);
+			if (const auto* region = FindRegion(page * PAGE_SIZE);
+			    region != nullptr && fn(*region, first, first + count)) {
+				return true;
+			}
+			page += count;
+		}
+		return false;
+	}
+
+	static constexpr size_t NoWord = SIZE_MAX;
+	// The first word with a mark in the range, or NoWord.
+	static size_t FindOpening(const Region& region, size_t first, size_t last) noexcept {
+		for (auto word = first / 64; word * 64 < last; ++word) {
+			auto bits = region.opening[word].load(std::memory_order_acquire);
+			if (word == first / 64) {
+				bits &= ~uint64_t {0} << (first % 64);
+			}
+			if (last - word * 64 < 64) {
+				bits &= (uint64_t {1} << (last - word * 64)) - 1u;
+			}
+			if (bits != 0) {
+				return word;
+			}
+		}
+		return NoWord;
+	}
+	static bool IsOpening(const Region& region, size_t first, size_t last) noexcept {
+		return region.openings.load(std::memory_order_acquire) != 0 && FindOpening(region, first, last) != NoWord;
+	}
+
+	// With or without the region's locks, as who opens needs neither.
+	void WaitForOpenings(const Region& region, size_t first, size_t last) const noexcept {
+		if (!IsOpening(region, first, last)) [[likely]] {
+			return;
+		}
+		using Clock = std::chrono::steady_clock;
+		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::PageLock);
+		openings_awaited.fetch_add(1, std::memory_order_relaxed);
+		constexpr auto Short = std::chrono::microseconds(20); // Else its thread is off its core.
+		auto           next  = Clock::now() + Short;
+		LentPriority   priority;
+		uint32_t       spins = 0;
+		for (size_t word; (word = FindOpening(region, first, last)) != NoWord;) {
+			if (++spins % 64 == 0 && Clock::now() >= next) [[unlikely]] {
+				(void)priority.LendTo(region.openers[word].load(std::memory_order_relaxed));
+				std::this_thread::yield(); // Also then: two can be at it in one word.
+				next = Clock::now() + Short;
+			}
+			Pause();
+		}
+	}
+
 	template <bool track, bool is_read, bool masked>
 	void UpdateRegionWatchers(Region& region, uint64_t base_addr, size_t first, size_t last,
 	                          const RegionBits* mask = nullptr, bool late = false) {
@@ -325,6 +393,8 @@ struct PageManager::Impl {
 	template <bool track, bool is_read, bool masked>
 	void UpdateLocked(Region& region, uint64_t base_addr, size_t first, size_t last,
 	                  const RegionBits* mask, bool late) {
+		// An opening call that comes after one from here would undo it. New ones need the lock.
+		WaitForOpenings(region, first, last);
 		auto      perms                 = region.pages[first].Perms();
 		uint64_t  range_begin           = 0;
 		uint64_t  range_bytes           = 0;
@@ -650,6 +720,8 @@ struct PageManager::Impl {
 	std::atomic<bool>                       late_hold_call {false}, late_held {false}; // Tests.
 	std::atomic<uint64_t> late_asked {0}, late_made {0}, late_made_by_thread {0}, late_waits {0},
 	    late_wrong {0}, late_passed {0};
+	std::atomic<uint64_t>                   openings_made {0};
+	mutable std::atomic<uint64_t>           openings_awaited {0};
 	std::jthread                            late_thread;
 };
 
@@ -735,6 +807,9 @@ void PageManager::PrintLateCloses(std::FILE* out, uint64_t frames) {
 	             static_cast<double>(counts.made_by_thread) / n, static_cast<double>(counts.waits) / n,
 	             static_cast<double>(counts.passed) / n,
 	             static_cast<unsigned long long>(counts.wrong));
+	std::fprintf(out, "  OPENINGS per frame: %.1f made without the lock of their region, others waited for one %.1f times\n",
+	             static_cast<double>(m_impl->openings_made.exchange(0, std::memory_order_relaxed)) / n,
+	             static_cast<double>(m_impl->openings_awaited.exchange(0, std::memory_order_relaxed)) / n);
 }
 
 void PageManager::HoldLateCloses(bool hold) noexcept {
@@ -822,6 +897,77 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
 	}
 	m_impl->UpdateRegionWatchers<track, is_read, true>(*region, base_addr, first, last, &mask, late);
+}
+
+bool PageManager::OpensUnlocked() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return Config::GetGpuBackendConfig().vmem_open_unlocked;
+#else
+	return false;
+#endif
+}
+
+void PageManager::BeginOpening(uint64_t base_addr, const RegionBits& mask, Opening& opening) {
+	using enum Common::VirtualMemory::Mode;
+	auto* region = m_impl->FindRegion(base_addr);
+	if (region == nullptr) {
+		Fatal("untracking unknown region 0x%016" PRIx64, base_addr);
+	}
+	// Not `protect`: the pages that get open have no read watcher, so no late close is about them.
+	SpinGuard lock(region->lock);
+	for (const auto [first, last]: mask) {
+		for (auto index = first; index < last; ++index) {
+			auto&      page = region->pages[index];
+			const auto old  = page.Perms();
+			(void)page.AddDelta<-1, false>(base_addr + index * PAGE_SIZE);
+			if (old == Read && page.Perms() == ReadWrite) {
+				Impl::SetOdd(region->stamps[index], false); // Before the first store can get through.
+				opening.pages.Set(index);
+			}
+		}
+	}
+	if (opening.pages.None()) {
+		return;
+	}
+	opening.region    = region;
+	opening.base_addr = base_addr;
+	region->openings.fetch_add(1, std::memory_order_relaxed);
+	const auto thread = TrackingSpinLock::CurrentThread();
+	for (const auto [first, last]: opening.pages) {
+		for (auto index = first; index < last; ++index) {
+			region->openers[index / 64].store(thread, std::memory_order_relaxed);
+			region->opening[index / 64].fetch_or(uint64_t {1} << (index % 64), std::memory_order_relaxed);
+		}
+	}
+}
+
+void PageManager::FinishOpening(Opening& opening) noexcept {
+	if (opening.region == nullptr) {
+		return;
+	}
+	auto& region = *static_cast<Impl::Region*>(std::exchange(opening.region, nullptr));
+	for (const auto [first, last]: opening.pages) {
+		m_impl->Protect(opening.base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE,
+		                Common::VirtualMemory::Mode::ReadWrite);
+		for (auto index = first; index < last; ++index) {
+			region.opening[index / 64].fetch_and(~(uint64_t {1} << (index % 64)), std::memory_order_release);
+		}
+	}
+	region.openings.fetch_sub(1, std::memory_order_release);
+	m_impl->openings_made.fetch_add(1, std::memory_order_relaxed);
+}
+
+void PageManager::AwaitOpenings(uint64_t vaddr, uint64_t size) const noexcept {
+	m_impl->ForEachRegion(vaddr, size, [this](const Impl::Region& region, size_t first, size_t last) {
+		m_impl->WaitForOpenings(region, first, last);
+		return false;
+	});
+}
+
+bool PageManager::IsOpening(uint64_t vaddr, uint64_t size) const noexcept {
+	return m_impl->ForEachRegion(vaddr, size, [](const Impl::Region& region, size_t first, size_t last) {
+		return Impl::IsOpening(region, first, last);
+	});
 }
 
 template void PageManager::UpdatePageWatchersForRegion<true, true>(uint64_t, RegionBits&);

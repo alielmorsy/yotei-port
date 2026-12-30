@@ -1506,7 +1506,31 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 	const CommandRecorder::FinishedWork finished; // Who deleted it waited for the recorder.
 	std::unique_lock lock(m_free_mutex);
 	// Once stopped, what is left is still freed.
-	while (m_free_added.wait(lock, stop, [this] { return !m_to_free.empty(); })) {
+	const auto next = [&] {
+		const auto any = [this] { return !m_to_free.empty(); };
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		// Unused blocks leave a full card also if nothing else is freed: the last one to come was too new to go.
+		// But not while the game ends frames: the card stands still for each.
+		constexpr auto NoFrames = std::chrono::seconds(1);
+		while (!m_free_added.wait_for(lock, stop, std::chrono::milliseconds(250), any)) {
+			if (stop.stop_requested()) {
+				return false;
+			}
+			lock.unlock();
+			const std::chrono::steady_clock::time_point frame {
+			    std::chrono::steady_clock::duration(m_last_frame.load(std::memory_order_relaxed))};
+			if (std::chrono::steady_clock::now() - frame >= NoFrames && IsCardFull()) {
+				const Common::LongFrames::Scope freeing(Common::LongFrames::Part::Free);
+				TrimBlocks();
+			}
+			lock.lock();
+		}
+		return true;
+#else
+		return m_free_added.wait(lock, stop, any);
+#endif
+	};
+	while (next()) {
 		const auto freed = std::move(m_to_free.front());
 		lock.unlock();
 		const auto start = std::chrono::steady_clock::now();

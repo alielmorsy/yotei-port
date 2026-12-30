@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/cache/transferSubmits.h"
 #include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
+#include "graphics/host_gpu/renderer/cache/uploadQueue.h"
 
 #include <array>
 #include <atomic>
@@ -255,6 +256,9 @@ public:
 	bool               StampGpuWrites() {
 		return (!m_unstamped_writes.Empty() || !m_repeated_writes.empty()) && LogGpuWrites();
 	}
+	// GPU thread: whether the current tick holds a stamped write of a compute queue to a buffer that the guest's
+	// processor has waited for.
+	[[nodiscard]] bool WroteForProcessor() const noexcept { return m_processor_tick == CurrentTick(); }
 	// Any thread: stores bytes in guest memory without waiting for the GPU-written bytes around
 	// them. False, with nothing stored, if older bytes could still land on top of them.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size);
@@ -570,6 +574,8 @@ private:
 	RangeSet                                          m_awaited_pages;
 	// Pages that another thread has waited for while the card still had to write them. GPU thread.
 	RangeSet                                          m_processor_pages;
+	bool                                              m_wrote_for_processor = false; // Since the last stamp.
+	uint64_t                                          m_processor_tick      = 0; // Of the last such write.
 	uint64_t                                          m_upload_position = 0; // At the last GC.
 	uint64_t                                          m_stream_position = 0; // Likewise.
 	// Memory behind each BDA_BACKING_SIZE of a sparse page table; empty if it is not sparse.
@@ -591,6 +597,7 @@ private:
 	std::unique_ptr<StreamBuffer>                     m_device_buffer;
 	// After the staging buffer it writes to. Null with KYTY_UPLOAD_JOBS=0.
 	std::unique_ptr<UploadJobs>                       m_upload_jobs;
+	std::unique_ptr<UploadQueue>                      m_upload_queue; // After the jobs. Null with uploadQueue 0.
 	std::unique_ptr<UploadCheck>                      m_upload_check; // KYTY_UPLOAD_JOBS=2.
 	uint64_t                                          m_upload_check_printed = 0; // At this m_gc_tick.
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};

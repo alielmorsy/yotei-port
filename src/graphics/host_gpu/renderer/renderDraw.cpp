@@ -1341,7 +1341,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			m_pass.number = 0; // The open pass has the other view.
 			m_target_changes++;
 		}
-		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active;
+		// An occlusion query counts the samples of a draw without targets too.
+		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active ||
+		                        m_context.QueryOpen();
 		if (!has_target) state.tess_drop = TessDropReason::NoTarget;
 		return has_target;
 	}
@@ -1382,7 +1384,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	}
 
-	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
+	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active &&
+	    !m_context.QueryOpen()) [[unlikely]] {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
 		state.tess_drop = TessDropReason::NoTarget;
 		return false;
@@ -1702,7 +1705,7 @@ bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& 
 	auto&       cache    = m_context.GetTextureCache();
 	LeaveOut::Draw info {
 	    .words         = pipeline.words,
-	    .counted       = m_context.GetOcclusionQueries().Open(),
+	    .counted       = m_context.QueryOpen(),
 	    .writes_memory = writes_buffers ||
 	                     std::ranges::any_of(state.VertexStages(), writes_image,
 	                                         &ShaderVertexInputInfo::stage) ||
@@ -2289,7 +2292,10 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eGraphics);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
-	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	auto&         query_results     = m_context.GetQueryResults();
+	const bool    counts_on_card    = query_results.Open();
+	const int32_t occlusion_query   = counts_on_card ? query_results.Begin(vk_buffer)
+	                                                 : occlusion_queries.Begin(vk_buffer);
 	auto&         gpu_timer         = m_context.GetCommandScheduler().GetGpuTimer();
 	const auto&   viewport          = buffer.GetRegisters().GetScreenViewport().viewports[0];
 	const auto    timed_as          = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
@@ -2336,7 +2342,11 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 #endif
 	gpu_timer.EndPatches(vk_buffer, patches);
 	gpu_timer.EndSpan(span);
-	occlusion_queries.End(vk_buffer, occlusion_query);
+	if (counts_on_card) [[unlikely]] {
+		query_results.End(vk_buffer, occlusion_query);
+	} else {
+		occlusion_queries.End(vk_buffer, occlusion_query);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 

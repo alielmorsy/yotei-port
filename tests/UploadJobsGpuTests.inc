@@ -142,6 +142,36 @@
               "a copy saw what the guest stored after a signal");
     });
 
+    // gpuBackend.uploadQueue: large uploads take the transfer queue. Nothing reads the ring before a transfer
+    // that starts late has filled it, whether the copies from it go ahead of the section or stay in place.
+    if (m_runtime_context.transfer_queue != nullptr) {
+      auto &stats = PerfDiag::GetStats();
+      const auto wrong = stats.upload_queue_wrong.load();
+      g_upload_queue = 2;
+      UploadQueue::s_delay_us = 5000;
+      for (const int first : {0, 1}) {
+        g_front_copies = first;
+        const auto checked = stats.upload_queue_checked.load();
+        with_context(0, [&](auto &, auto &cache, auto &&upload, auto &&read) {
+          for (u32 round = 0; round < 3; ++round) {
+            cache.InvalidateMemory(base, size);
+            fill(17 + round);
+            for (uint64_t i = 0; i < count; ++i) upload(i);
+            Require(name, "transfer queue", equals_guest(read()),
+                    "round " + std::to_string(round) + " with front copies " + std::to_string(first) +
+                        " did not upload the guest's bytes");
+          }
+        });
+        Require(name, "transfer queue check",
+                stats.upload_queue_checked.load() >= checked + 3 &&
+                    stats.upload_queue_wrong.load() == wrong,
+                "uploads did not take the transfer queue, or the check found other bytes");
+      }
+      UploadQueue::s_delay_us = 0;
+      g_upload_queue = 0;
+      g_front_copies = 0;
+    }
+
     // The end makes what is pending.
     fill(13);
     std::vector<uint8_t> copied(range);

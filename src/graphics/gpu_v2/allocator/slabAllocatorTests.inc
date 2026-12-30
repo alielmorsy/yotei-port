@@ -518,6 +518,43 @@ TEST_F(GpuV2SlabPacking, EmptySlabsWaitBeforeTheyGo) {
 	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 2u);
 }
 
+TEST_F(GpuV2SlabAllocator, HolesAddUp) {
+	const auto expect_sum = [&] {
+		const auto stats = slabs.GetStats();
+		EXPECT_EQ(slabs.QueryHoles(false).Bytes(), stats.slab_bytes - stats.active_bytes);
+		EXPECT_EQ(slabs.QueryHoles(true).Bytes(), stats.host_bytes - stats.host_active_bytes);
+	};
+	slabs.EndWarmup();
+	const VkDeviceSize          slab = slabs.SlabSize();
+	std::array<SlabAllocation, 4> allocs;
+	ASSERT_TRUE(slabs.AllocateDevice(48 * MIB, 256, allocs[0]));
+	ASSERT_TRUE(slabs.AllocateDevice(slab / 2, 256, allocs[1]));
+	auto holes = slabs.QueryHoles(false);
+	EXPECT_EQ(holes.kept + holes.oversize + holes.empty + holes.large.holes, 0u);
+	EXPECT_EQ(holes.small.blocks, 1u);
+	EXPECT_EQ(holes.small.holes, slab / 2);
+	EXPECT_EQ(holes.small.loose, slab / 2);
+	expect_sum();
+	ASSERT_TRUE(slabs.AllocateDevice(slab / 2, 256, allocs[2]));
+	EXPECT_EQ(slabs.QueryHoles(false).Bytes(), 0u);
+	slabs.FreeDevice(allocs[0]);
+	holes = slabs.QueryHoles(false);
+	EXPECT_EQ(holes.kept_blocks, 1u);
+	EXPECT_EQ(holes.kept, 48u * MIB);
+	expect_sum();
+	ASSERT_TRUE(slabs.AllocateDevice(44 * MIB, 256, allocs[3])); // Takes the kept one.
+	holes = slabs.QueryHoles(false);
+	EXPECT_EQ(holes.kept_blocks, 0u);
+	EXPECT_EQ(holes.oversize, 4u * MIB);
+	slabs.FreeDevice(allocs[1]);
+	slabs.FreeDevice(allocs[2]);
+	holes = slabs.QueryHoles(false);
+	EXPECT_EQ(holes.empty_blocks, 1u);
+	EXPECT_EQ(holes.empty, slab);
+	expect_sum();
+	slabs.FreeDevice(allocs[3]);
+}
+
 TEST_F(GpuV2SlabAllocator, SharedUsageLeavesOutTheRings) {
 	SlabAllocation ring;
 	SlabAllocation small;

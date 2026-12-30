@@ -2863,6 +2863,7 @@ public:
   [[nodiscard]] bool RasterizationSupported() const {
     return m_rasterization_supported;
   }
+  [[nodiscard]] bool CountsSamplesExactly() const { return m_counts_samples_exactly; }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
   [[nodiscard]] u32 SkippedCaseCount() const { return m_skipped_cases; }
   [[nodiscard]] GraphicContext &RuntimeContext() {
@@ -19509,6 +19510,47 @@ public:
     }
     Config::Load({.printf_direction = Config::LogDirection::Silent});
     constexpr uint64_t Limit = uint64_t{LimitMb} << 20u;
+    // On a full card a large block without a user goes by itself, though nothing is freed after it.
+    if (m_memory_budget) {
+      Config::ConfigOptions options;
+      options.printf_direction = Config::LogDirection::Silent;
+      options.gpu_backend.vram_budget_mb = 1;
+      Config::Load(options);
+      GraphicContext graphics;
+      graphics.instance = m_instance;
+      graphics.physical_device = m_physical_device;
+      graphics.physical_device_properties = m_physical_device.getProperties();
+      graphics.physical_device_memory_properties = m_memory_properties;
+      graphics.device = m_device;
+      graphics.queue_family = m_queue_family;
+      graphics.queue = m_queue;
+      graphics.memory_budget_ext_enabled = true;
+      Require(name, "allocator", graphics.CreateAllocator(), "could not create an allocator");
+      const vk::BufferCreateInfo info{.size = 48u << 20u, .usage = vk::BufferUsageFlagBits::eStorageBuffer};
+      VmaAllocationCreateInfo where{};
+      where.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      VkBuffer buffer = VK_NULL_HANDLE;
+      VmaAllocation allocation = nullptr;
+      const bool made = vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo *>(info), &where,
+                                        &buffer, &allocation, nullptr) == VK_SUCCESS;
+      Require(name, "large buffer", made && graphics.IsCardFull(), "no buffer, or the card is not full");
+      const auto blocks = graphics.GetBlocks().second;
+      graphics.NoteFrame();
+      graphics.DeleteBuffer(buffer, allocation);
+      graphics.WaitForFrees();
+      for (int i = 0; i < 80; ++i) { // Longer than it has to be unused.
+        graphics.NoteFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      Require(name, "unused block between frames", graphics.GetBlocks().second == blocks,
+              "it left while the game made frames");
+      for (int i = 0; i < 500 && graphics.GetBlocks().second == blocks; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      Require(name, "unused block", graphics.GetBlocks().second < blocks, "it stayed on a full card");
+      graphics.DestroyAllocator();
+    }
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
     Require(name, "limit", budgets[0] <= Limit || budgets[1] == Limit,
             "the budget is not the one of the config: " + std::to_string(budgets[1] >> 20u) + " of " +
                 std::to_string(budgets[0] >> 20u) + " MB");
@@ -35337,6 +35379,7 @@ private:
     device_features12.shaderSharedInt64Atomics = true;
     device_features12.samplerFilterMinmax = true;
     device_features12.drawIndirectCount = true;
+    device_features12.hostQueryReset = available_features12.hostQueryReset;
     device_features12.vulkanMemoryModel = true;
     device_features12.vulkanMemoryModelDeviceScope = true;
     vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout{};
@@ -35463,6 +35506,8 @@ private:
     device_features.largePoints = m_rasterization_supported;
     device_features.multiViewport = m_rasterization_supported;
     device_features.vertexPipelineStoresAndAtomics = m_rasterization_supported;
+    m_counts_samples_exactly = available_features.occlusionQueryPrecise;
+    device_features.occlusionQueryPrecise = m_counts_samples_exactly;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -35859,6 +35904,7 @@ private:
   vk::Queue m_ready_transfer_queue = nullptr;
   bool m_sparse_buffers = false;
   bool m_sparse_images = false;
+  bool m_counts_samples_exactly = false;
   bool m_maximal_reconvergence = false;
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;
@@ -64101,6 +64147,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 
 #include "OptStateTests.inc"
 #include "LeaveOutGpuTests.inc"
+#include "QueryResultsGpuTests.inc"
 #include "TrimTexturesGpuTests.inc"
 #include "DrawRunsTests.inc"
 #include "ShaderGapsTests.inc"
@@ -71250,8 +71297,10 @@ void CheckComputeDerivativesDevice() {
 void CheckPm4Flip() {
   namespace EventQueue = LibKernel::EventQueue;
   constexpr const char *name = "Pm4Flip";
+  // The results are not in guest memory here, so the card could not write them.
   Config::Load({.printf_direction = Config::LogDirection::Silent,
-                .occlusion_queries_enabled = true});
+                .occlusion_queries_enabled = true,
+                .gpu_backend = {.queries_on_card = false}});
   Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
           "SDL video init failed");
   WindowContext window;
@@ -72276,6 +72325,11 @@ int main(int argc, char **argv) {
     CheckDrawState(vulkan);
     CheckDepthBias(vulkan);
     CheckLeftOutDraws(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--queries-on-card-only") == 0) {
+    VulkanHarness vulkan;
+    CheckQueriesOnCard(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {
@@ -73888,6 +73942,7 @@ int main(int argc, char **argv) {
   CheckDrawState(vulkan);
   CheckDepthBias(vulkan);
   CheckLeftOutDraws(vulkan);
+  CheckQueriesOnCard(vulkan);
   CheckTrimmedTextures(vulkan);
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);

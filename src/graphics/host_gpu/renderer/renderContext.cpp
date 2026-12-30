@@ -9,6 +9,9 @@
 #include "common/emitterCount.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 #include "common/particleCounts.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -17,6 +20,7 @@
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
+#include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
@@ -42,7 +46,8 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	                                          m_buffer_cache, m_resolve_cache),
       m_image_heap(*this, m_page_manager),
       m_pipeline_cache(graphics, &m_image_heap, shader_store, run_warmup, shader_list),
-      m_occlusion_queries(graphics, m_command_scheduler) {
+      m_occlusion_queries(graphics, m_command_scheduler),
+      m_query_results(graphics, m_command_scheduler, m_buffer_cache) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
@@ -947,6 +952,7 @@ void RenderContext::EndFrame() {
 	// table would count as unused for a frame.
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.NextFrame();
+	m_graphics.NoteFrame();
 }
 
 void RenderContext::Evict() {
@@ -1053,6 +1059,10 @@ void RenderContext::FinishFrame() {
 			             windows.on_card / (1024.0 * 1024.0), windows.in_system / (1024.0 * 1024.0),
 			             (windows.in_system - std::min(windows.in_system, host)) / (1024.0 * 1024.0));
 		}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		Kyty::GpuV2::PrintHoles(m_graphics.allocator, out);
+#endif
+		g_fault_sites.Print(out, diag_sec);
 		m_texture_cache.DumpDiagStats(out, diag_sec);
 		m_buffer_cache.DumpDiagStats(out);
 		m_image_heap.DumpDiagStats(out);

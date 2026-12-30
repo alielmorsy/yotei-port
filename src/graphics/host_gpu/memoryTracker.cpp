@@ -91,11 +91,15 @@ void MemoryTracker::MarkRegionAsCpuModified(uint64_t vaddr, uint64_t size) {
 		std::scoped_lock lock(manager->lock);
 		manager->ChangeState<DirtySource::Cpu, true>(offset, bytes);
 	});
+	// The range may be unmapped next, where a protection call would fail.
+	m_page_manager.AwaitOpenings(vaddr, size);
 }
 
 void MemoryTracker::CloseCpuModified(uint64_t vaddr, uint64_t size) {
-	Iterate<false>(vaddr, size, [](RegionManager* manager, uint64_t offset, uint64_t bytes) {
-		if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+	Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+		const auto address = manager->Address() + offset;
+		if (const std::unique_lock lock(manager->lock, std::try_to_lock);
+		    lock && !m_page_manager.IsOpening(address, bytes)) [[likely]] {
 			manager->lock.HoldFor(LockUse::CloseAhead);
 			manager->CloseDirty(offset, bytes);
 		}

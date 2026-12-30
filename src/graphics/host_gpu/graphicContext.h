@@ -179,6 +179,10 @@ struct GraphicContext {
 	[[nodiscard]] static bool     FinishedCopiesFirst();
 	[[nodiscard]] static uint32_t TransferQueueCount(vk::PhysicalDevice device, uint32_t family);
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	// The game has ended a frame. While they come, no unused block leaves by itself.
+	void NoteFrame() noexcept {
+		m_last_frame.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+	}
 	// Bytes of host-heap blocks the host cannot map. NVIDIA charges them to the device heap.
 	[[nodiscard]] uint64_t GetHiddenHostBlocks() const noexcept { return m_hidden_host_blocks; }
 	// The first copy-only queue family, or -1. KYTY_TRANSFER_READBACK=0 hides it.
@@ -340,6 +344,7 @@ private:
 	std::vector<std::pair<VmaPool, uint32_t>> m_blocks; // A pool with one block each, and its memory type.
 	size_t                                    m_first_blocks = 0; // Made ahead. They stay while there is room.
 	std::chrono::steady_clock::time_point     m_last_trim;        // Free thread.
+	std::atomic<std::chrono::steady_clock::rep> m_last_frame {0};
 
 	std::mutex                  m_free_mutex;
 	std::condition_variable_any m_free_added;

@@ -130,12 +130,17 @@ public:
 			const auto bytes   = std::min(TRACKER_REGION_SIZE - offset, remaining);
 			auto*      manager = m_regions[index].load(std::memory_order_acquire);
 			if (manager != nullptr) {
-				std::scoped_lock lock(manager->lock);
-				manager->lock.HoldFor(LockUse::Open);
-				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) [[unlikely]] {
-					return false;
+				PageManager::Opening opening;
+				{
+					std::scoped_lock lock(manager->lock);
+					manager->lock.HoldFor(LockUse::Open);
+					if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) [[unlikely]] {
+						return false;
+					}
+					manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty,
+					                                             m_opens_unlocked ? &opening : nullptr);
 				}
-				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+				m_page_manager.FinishOpening(opening);
 			}
 			remaining -= bytes;
 			offset = 0;
@@ -151,7 +156,9 @@ public:
 	void InvalidateRegion(uint64_t vaddr, uint64_t size, Flush&& on_flush,
 	                      Dirty&& on_dirty = [](bool) {}) noexcept {
 		static_assert(std::is_invocable_v<Flush&>);
+		uint64_t start = vaddr;
 		Iterate<false>(vaddr, size, [&](RegionManager* manager, uint64_t offset, uint64_t bytes) {
+			PageManager::Opening opening;
 			const bool should_flush = [&] {
 				// Perform both the GPU modification check and CPU state change with the lock in
 				// case the GPU thread is racing to mark the page modified. If a flush is needed,
@@ -161,13 +168,19 @@ public:
 				if (manager->IsModified<DirtySource::Gpu>(offset, bytes)) {
 					return true;
 				}
-				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty);
+				manager->ChangeState<DirtySource::Cpu, true>(offset, bytes, on_dirty,
+				                                             m_opens_unlocked ? &opening : nullptr);
 				return false;
 			}();
 			if (should_flush) {
 				on_flush();
 			}
+			m_page_manager.FinishOpening(opening);
 		});
+		// Also what another thread has begun to open: the caller, and the system for it, may store next.
+		if (m_opens_unlocked) {
+			m_page_manager.AwaitOpenings(vaddr, size);
+		}
 	}
 #if KYTY_BUILD == KYTY_BUILD_DEBUG
 	void ValidateGpuDirtyPages(const RangeSet& dirty, uint64_t vaddr, uint64_t size,
@@ -237,7 +250,9 @@ public:
 			if (!manager->IsModified<DirtySource::Cpu>(offset, bytes)) {
 				return;
 			}
-			if (const std::unique_lock lock(manager->lock, std::try_to_lock); lock) [[likely]] {
+			// New openings need the lock. One under way would be waited for with it held.
+			if (const std::unique_lock lock(manager->lock, std::try_to_lock);
+			    lock && !m_page_manager.IsOpening(address, bytes)) [[likely]] {
 				manager->lock.HoldFor(LockUse::Upload);
 				manager->ForEachModifiedRange<DirtySource::Cpu, true>(offset, bytes, range_func);
 				return;
@@ -246,6 +261,8 @@ public:
 		});
 	}
 
+	// Whether pages are opened after the region's lock is given back. Before anything is tracked.
+	void SetOpensUnlocked(bool unlocked) noexcept { m_opens_unlocked = unlocked; }
 	// GAME_LOCK_WAITS and what needed no lock, since the last call.
 	static void PrintLockWaits(std::FILE* out);
 
@@ -289,6 +306,7 @@ private:
 	std::vector<std::unique_ptr<RegionManager>>    m_region_storage;
 	std::mutex                                     m_region_mutex;
 	PageManager&                                   m_page_manager;
+	bool                                           m_opens_unlocked = PageManager::OpensUnlocked();
 };
 
 } // namespace Libs::Graphics

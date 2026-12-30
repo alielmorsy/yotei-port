@@ -778,6 +778,10 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		}
 		return;
 	}
+	// Of an occlusion query, before its begin.
+	if (!write_one_address && m_renderer.GetQueryResults().Clear(dst, {src, dw_num})) {
+		return;
+	}
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
 	for (uint32_t i = 0; i < dw_num; i++) {
@@ -2419,8 +2423,14 @@ void CommandProcessor::SetPredication(uint32_t condition, uint32_t op, uint32_t 
 			EXIT_NOT_IMPLEMENTED(address == nullptr);
 			m_renderer.PublishQueries();
 			// One begin/end pair per DB; bit 63 marks each counter ready.
-			constexpr uint64_t ready_bit = 1ull << 63u;
-			const auto* results = reinterpret_cast<const volatile uint64_t*>(address);
+			constexpr uint64_t       ready_bit = 1ull << 63u;
+			std::array<uint64_t, 32> results {};
+			// The card may have written them.
+			if (!CanRead(reinterpret_cast<uint64_t>(address), sizeof(results))) {
+				return;
+			}
+			LibKernel::Memory::ReadGuestMemory(reinterpret_cast<uint64_t>(address), results.data(),
+			                                   sizeof(results));
 			for (uint32_t db = 0; db < 16u; db++) {
 				const auto begin = results[db * 2u];
 				const auto end   = results[db * 2u + 1u];
@@ -2883,6 +2893,10 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		const CommandScheduler::HoistScope hoist(GetScheduler());
 		if (m_renderer.GetTextureCache().CopyReadImages()) {
 			GetScheduler().Flush();
+		} else if (g_processor_lists >= 3 && m_renderer.GetBufferCache().WroteForProcessor()) {
+			// The guest asks for the buffer right behind the label, and only then would it be submitted.
+			PerfDiag::GetStats().processor_submits.fetch_add(1, std::memory_order_relaxed);
+			GetScheduler().Flush();
 		}
 	}
 	if (WaitLog::g_touch) [[unlikely]] {
@@ -3060,6 +3074,10 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 				m_open_queries++;
 			} else if (m_open_queries != 0) {
 				m_open_queries--;
+			}
+			if (auto& results = m_renderer.GetQueryResults(); results.Enabled()) [[likely]] {
+				results.Dump(event_address);
+				break;
 			}
 			if (auto& queries = m_renderer.GetOcclusionQueries(); queries.Enabled()) {
 				queries.Dump(event_address);

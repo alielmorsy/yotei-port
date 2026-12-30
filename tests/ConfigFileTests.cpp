@@ -118,10 +118,10 @@ TEST_F(ConfigFile, FullExample) {
   },
   "gpuBackend": {
     "deviceBlockMb": 32, "strictBudgetGc": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
-    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "promptImageReadback": false, "imageFills": true, "generalLayouts": true, "trueCardTimes": true, "signalSections": true, "skipUnreadPasses": false,
+    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "promptImageReadback": false, "queriesOnCard": false, "imageFills": true, "generalLayouts": true, "trueCardTimes": true, "signalSections": true, "skipUnreadPasses": false,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "texturePriority": 25, "forceDescriptorPool": true, "imageHeapSlots": 2048,
-    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenAfterWrites": 64, "storeRuns": 2,
+    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "uploadQueue": 1,
     "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "processorListsFirst": 0, "drawPipe": true, "faultWindowKb": 64
   },
   "shaders": {
@@ -163,6 +163,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.async_compute);
 	EXPECT_FALSE(gpu.lazy_linear_readback);
 	EXPECT_FALSE(gpu.prompt_image_readback);
+	EXPECT_FALSE(gpu.queries_on_card);
 	EXPECT_TRUE(gpu.image_fills);
 	EXPECT_TRUE(gpu.general_layouts);
 	EXPECT_TRUE(gpu.true_card_times);
@@ -178,8 +179,10 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.vmem_load_in_place);
 	EXPECT_FALSE(gpu.vmem_store_in_place);
 	EXPECT_FALSE(gpu.vmem_fast_writes);
+	EXPECT_FALSE(gpu.vmem_open_unlocked);
 	EXPECT_EQ(gpu.vmem_open_after_writes, 64u);
 	EXPECT_EQ(gpu.store_runs, 2u);
+	EXPECT_EQ(gpu.upload_queue, 1u);
 	EXPECT_EQ(gpu.draw_batch, 3u);
 	EXPECT_EQ(gpu.draw_worth_waking, 6u);
 	EXPECT_EQ(gpu.draw_priority, 0u);
@@ -277,7 +280,7 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	ASSERT_EQ(LaunchWith(R"({ "gpuBackend": { "deviceBlockMb": 1000, "pipeSpinUs": 7 } })",
 	                     {"--gpu-pipe-spin-us", "99999", "--gpu-pipe-capacity-mb", "9",
 	                      "--gpu-image-heap-slots", "99999", "--gpu-texture-priority", "101", "--gpu-vmem-protect-max-gap-pages", "5000",
-	                      "--no-gpu-vmem-fast-writes", "--gpu-vmem-open-after-writes", "0", "--gpu-store-runs", "9", "--gpu-push-descriptor-mode", "Incremental"}),
+	                      "--no-gpu-vmem-fast-writes", "--gpu-vmem-open-after-writes", "0", "--gpu-store-runs", "9", "--gpu-upload-queue", "9", "--gpu-push-descriptor-mode", "Incremental"}),
 	          0);
 	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Incremental);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
@@ -303,7 +306,8 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_EQ(gpu.vmem_protect_max_gap_pages, 1024u);
 	EXPECT_EQ(gpu.vmem_open_after_writes, 2u);
 	EXPECT_EQ(gpu.store_runs, 2u);
-	EXPECT_TRUE(gpu.vmem_late_closes && gpu.vmem_load_in_place && gpu.vmem_store_in_place &&
+	EXPECT_TRUE(gpu.upload_queue == 2u && Kyty::GpuV2::GpuV2Config {}.upload_queue == 0u);
+	EXPECT_TRUE(gpu.vmem_open_unlocked && gpu.vmem_late_closes && gpu.vmem_load_in_place && gpu.vmem_store_in_place &&
 	            !gpu.vmem_fast_writes);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_protect_max_gap_pages, 64u);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_open_after_writes, 16u);

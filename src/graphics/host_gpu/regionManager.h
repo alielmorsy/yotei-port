@@ -268,8 +268,10 @@ public:
 
 	// noted(watched) runs once the state is changed and before the protection is: whether that
 	// changes for one of the pages, which with source Cpu means that the region watched it.
+	// opening: pages that get CPU-dirty stay closed until the caller has given the lock back and finishes it.
 	template <DirtySource source, bool enable, typename Noted = void (*)(bool)>
-	void ChangeState(uint64_t offset, uint64_t size, Noted&& noted = [](bool) {}) {
+	void ChangeState(uint64_t offset, uint64_t size, Noted&& noted = [](bool) {},
+	                 PageManager::Opening* opening = nullptr) {
 		const auto [start, end] = GetPageRange(offset, size);
 		if constexpr (source == DirtySource::Cpu && enable) {
 			if (m_gpu_dirty.Any(start, end)) {
@@ -299,6 +301,12 @@ public:
 		}
 		noted(!changed.None());
 		if constexpr (source == DirtySource::Cpu) {
+			if (enable && opening != nullptr) {
+				if (!changed.None()) {
+					m_page_manager.BeginOpening(m_cpu_addr, changed, *opening);
+				}
+				return;
+			}
 			UpdateProtection<!enable, false>(changed);
 		} else {
 			UpdateProtection<enable, true>(changed);
@@ -375,7 +383,9 @@ public:
 		}
 		const auto storing = m_storing.fetch_add(1);
 		std::atomic_thread_fence(std::memory_order_seq_cst);
-		m_storer.store(TrackingSpinLock::CurrentThread(), std::memory_order_relaxed);
+		if (storing == 0) { // Later ones may be off again, or refused, while the first is off its core.
+			m_storer.store(TrackingSpinLock::CurrentThread(), std::memory_order_relaxed);
+		}
 		if ((storing & UploadWaits) != 0 || !m_noted.All(start, end)) [[unlikely]] {
 			EndStore();
 			return false;
@@ -383,6 +393,8 @@ public:
 		return true;
 	}
 	void EndStore() noexcept { m_storing.fetch_sub(1); }
+
+	[[nodiscard]] uint64_t Address() const noexcept { return m_cpu_addr; }
 
 	void FetchCpuBits(uint64_t offset) const noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -464,7 +476,7 @@ private:
 	RegionBits   m_noted;  // Of those, the ones that NoteStored was called for.
 	static constexpr uint32_t UploadWaits = 1u << 31u;
 	std::atomic<uint32_t> m_storing {0}; // Stores without the lock, of any noted page, and that bit.
-	std::atomic<uint32_t> m_storer {0};  // The thread of the last one.
+	std::atomic<uint32_t> m_storer {0};  // The thread of the last one that began alone.
 	RegionBits   m_gpu_dirty;
 };
 

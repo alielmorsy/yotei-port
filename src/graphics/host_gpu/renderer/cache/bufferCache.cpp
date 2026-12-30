@@ -417,6 +417,9 @@ void BufferCache::NoteWriteToImages(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::LogGpuWrites() {
 	bool awaited = false;
+	if (std::exchange(m_wrote_for_processor, false)) [[unlikely]] {
+		m_processor_tick = m_scheduler.CurrentTick();
+	}
 	(void)UnstampedWrites();
 	// What is left of these has its tick in the log already.
 	for (const auto& [vaddr, size]: m_repeated_writes) {
@@ -1227,6 +1230,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 		if (m_graphics.ready_transfer_queue != nullptr) {
 			m_ready_submits = TransferSubmits::Create(m_graphics);
 		}
+		if (g_upload_queue != 0) {
+			m_upload_queue = std::make_unique<UploadQueue>(m_graphics, m_scheduler, m_upload_jobs.get(),
+			                                               g_upload_queue == 2);
+			m_scheduler.SetUploadQueue(m_upload_queue.get());
+		}
 	}
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
@@ -1249,6 +1257,8 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 }
 
 BufferCache::~BufferCache() {
+	m_scheduler.SetUploadQueue(nullptr);
+	m_upload_queue.reset();
 	m_scheduler.SetUploadJobs(nullptr);
 	m_upload_jobs.reset();
 	WaitGuestTransfers();
@@ -2448,8 +2458,22 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	// (ReleaseStores).
 	const CommandScheduler::HoistScope hoist(m_scheduler);
 	m_scheduler.NoteUpload();
+	const Buffer* from = source.first;
+	std::optional<std::pair<vk::Buffer, vk::BufferCopy>> check;
+	if (m_upload_queue != nullptr && total_size >= UploadQueue::MinBytes && from == &m_staging_buffer) [[unlikely]] {
+		if (const auto place = m_upload_queue->Start(m_staging_buffer, source.second, total_size)) {
+			for (auto& copy: copies) {
+				copy.srcOffset = copy.srcOffset - source.second + *place;
+			}
+			from  = &m_upload_queue->Ring();
+			check = m_upload_queue->TakeCheck();
+		}
+	}
 	const auto sections = m_scheduler.SectionCount();
-	if (UploadFirst(*source.first, uploads, copies)) [[likely]] {
+	if (UploadFirst(*from, uploads, copies)) [[likely]] {
+		if (check) [[unlikely]] {
+			m_scheduler.CopyFirst(from->Handle(), check->first, {&check->second, 1}, false, true);
+		}
 		counts.sections.fetch_add(m_scheduler.SectionCount() - sections, std::memory_order_relaxed);
 		return;
 	}
@@ -2485,15 +2509,19 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	size_t first = 0;
 	for (const auto& upload: uploads) {
 		GpuTimer::Note(GpuTimer::BufferCopy);
-		native.copyBuffer(source.first->Handle(), upload.buffer->Handle(),
+		native.copyBuffer(from->Handle(), upload.buffer->Handle(),
 		                  static_cast<uint32_t>(upload.end - first), copies.data() + first);
 		first = upload.end;
+	}
+	vk::PipelineStageFlags next = vk::PipelineStageFlagBits::eAllCommands;
+	if (check) [[unlikely]] {
+		native.copyBuffer(from->Handle(), check->first, 1, &check->second);
+		next |= vk::PipelineStageFlagBits::eHost;
 	}
 	const vk::MemoryBarrier after {.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
 	                               .dstAccessMask = vk::AccessFlagBits::eMemoryRead |
 	                                                vk::AccessFlagBits::eMemoryWrite};
-	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-	                       vk::PipelineStageFlagBits::eAllCommands,
+	native.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, next,
 	                       vk::DependencyFlagBits::eByRegion, 1, &after, 0, nullptr, 0, nullptr);
 }
 
@@ -2615,6 +2643,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 		if (const auto queue = m_scheduler.GuestQueue(); queue != 0 && bytes <= LargestForProcessor &&
 		                                                 m_processor_pages.Intersects(address, bytes)) {
 			m_scheduler.GetComputeRuns().NoteForProcessor(queue);
+			m_wrote_for_processor = true;
 		}
 		if (RepeatsKnownWrite(address, bytes)) {
 			return;

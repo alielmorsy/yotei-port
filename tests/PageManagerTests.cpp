@@ -2,6 +2,7 @@
 #include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/uploadCheck.h"
+#include "graphics/host_gpu/renderer/cache/uploadRing.h"
 
 #include <atomic>
 #include <barrier>
@@ -1131,6 +1132,25 @@ void TestUploadCheck() {
         "the pages of uploads were counted wrong");
 }
 
+void TestUploadRing() {
+  Libs::Graphics::UploadRing ring(1024);
+  uint64_t done = 0;
+  const auto take = [&](uint64_t size, uint64_t tick) {
+    return ring.Take(size, tick, [&](uint64_t used) { return used <= done; });
+  };
+  Check(take(300, 1) == 0u && take(256, 2) == 512u, "parts of the ring overlap or are not aligned");
+  Check(!take(512, 3) && !take(2048, 3), "a part in use or a size beyond the ring was given");
+  Check(take(256, 3) == 768u && !take(256, 4), "the end of the ring was not used, or more than all of it");
+  done = 1;
+  Check(take(512, 4) == 0u && !take(256, 5), "a part was not free after its tick, or one still in use was given");
+  done = 3;
+  Check(take(256, 5) == 512u && take(256, 6) == 768u, "parts in the middle were not free again");
+  done = 6;
+  Check(take(512, 7) == 0u && !take(768, 8), "a part went over the end of the ring");
+  done = 7;
+  Check(take(1024, 8) == 0u && !take(1, 9), "an empty ring did not give all of itself");
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
@@ -1150,6 +1170,7 @@ int main(int argc, char **argv) {
   TestCrossRegionRange();
   TestHotPages();
   TestUploadCheck();
+  TestUploadRing();
   TestBatchedWatcherRanges();
   TestRegionMaskWatcherRanges();
   TestRegionEndpointBatching();

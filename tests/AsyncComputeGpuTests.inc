@@ -628,9 +628,9 @@
       g_processor_lists = old_lists;
       Require(name, "no queue for the processor", off, "a list for the processor goes first though that is off");
     }
-    for (const int first : {1, 2}) {
+    for (const int first : {1, 2, 3}) {
       // The processor waits for a buffer that the compute queue still has to write. From then on lists of the guest
-      // queue that write it go first, if those of buffers do.
+      // queue that write it go first, if those of buffers do, and with 3 their work is submitted at the label.
       const int old_lists = g_processor_lists;
       g_processor_lists = first;
       volatile u32 done = 0;
@@ -657,12 +657,16 @@
       reader.join();
       dispatch(again, cloth, from, to);
       release(again, &done, 1);
+      release(again, &done, 2); // Nothing new is recorded for this one.
+      const auto submits = stats.processor_submits.load();
       gpu.SubmitCompute(queue, again);
-      Require(name, "list after a wait", reaches(done, 1, Long), "a label was lost");
+      Require(name, "list after a wait", reaches(done, 2, Long), "a label was lost");
+      Require(name, "submission at a label", !async || stats.processor_submits.load() - submits == (first == 3 ? 1u : 0u),
+              "what the processor waits for was not submitted once at its label, or was though that is off");
       gpu.SendCommandSync([&] { serves = scheduler.GetComputeRuns().ServesProcessor(id); });
       g_processor_lists = old_lists;
       // Without the compute queue nothing holds up the first list, so there may be no wait.
-      Require(name, "queue after a wait", !async || serves == (first == 2),
+      Require(name, "queue after a wait", !async || serves == (first >= 2),
               "a buffer that the processor waited for does not bring its queue forward, or does so though that is off");
       Require(name, "read of a wait", !async || value == 50, "a readback missed the write: " + std::to_string(value));
       finish();

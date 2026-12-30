@@ -323,7 +323,8 @@ struct Stats {
 	Counter                           evicts_late {0}; // Only at the end of the next frame, as there always was a list.
 	Counter                           evicts_at_once {0}; // As the card was full.
 	Counter                           long_waits {0}; // Of list_yields: for a list that stays on the graphics queue.
-	Counter                           processor_yields {0}; // For one that makes images the guest's processor reads.
+	Counter                           processor_yields {0}; // For one that makes what the guest's processor reads.
+	Counter                           processor_submits {0}; // Ahead of the label that tells of such a buffer.
 	// By guest queue: lists that were seen to be ready, and until they began.
 	std::array<Counter, 57>           list_waits {}, list_wait_ns {};
 	Counter                           runs_past_mapping {0}; // Prepared, and kept past a change of the memory map.
@@ -378,6 +379,11 @@ struct Stats {
 	Counter upload_gpu_waits {0}, upload_gpu_wait_ns {0};
 	Counter upload_recorder_waits {0}, upload_recorder_wait_ns {0};
 	std::atomic<uint64_t> upload_wrong {0}; // Since the start, with KYTY_UPLOAD_JOBS=2.
+	// gpuBackend.uploadQueue: packages on the transfer queue, and those without room. Submissions that wait for
+	// one, by whether it was done already.
+	Counter               upload_queue_packages {0}, upload_queue_bytes {0}, upload_queue_full {0};
+	Counter               upload_queue_passed {0}, upload_queue_waited {0};
+	std::atomic<uint64_t> upload_queue_checked {0}, upload_queue_wrong {0}; // Since the start, with 2.
 	Counter                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
 	Counter                           compute_write_barriers {0}; // Before a writer.
 	Counter                           compute_bda_reused {0}; // Of the same window.
@@ -774,7 +780,7 @@ public:
 		Kinds
 	};
 	struct Sum {
-		uint64_t                    ns = 0, game_ns = 0, asked_ns = 0;
+		uint64_t                    ns = 0, game_ns = 0, asked_ns = 0, game_asked_ns = 0;
 		std::array<uint32_t, Kinds> kinds {};
 	};
 	struct Sites {
@@ -798,8 +804,10 @@ public:
 		std::scoped_lock lock {sites.mutex};
 		auto& sum = sites.sums[{m_address >> 16u, m_writer}];
 		sum.ns += ns;
-		sum.game_ns += Common::LongFrames::IsWatched(Common::LongFrames::Who::Game) ? ns : 0;
+		const bool game = Common::LongFrames::IsWatched(Common::LongFrames::Who::Game);
+		sum.game_ns += game ? ns : 0;
 		sum.asked_ns += m_asked_ns;
+		sum.game_asked_ns += game ? m_asked_ns : 0;
 		sum.kinds[m_kind]++;
 	}
 	ReadWait(const ReadWait&)            = delete;
@@ -844,6 +852,7 @@ inline void PrintReadWaits(std::FILE* out, double frames) {
 		all.ns += sum.ns;
 		all.game_ns += sum.game_ns;
 		all.asked_ns += sum.asked_ns;
+		all.game_asked_ns += sum.game_asked_ns;
 	}
 	// Those that hold up the thread that ends the frames come first.
 	std::ranges::sort(top, [](const auto& a, const auto& b) {
@@ -851,9 +860,9 @@ inline void PrintReadWaits(std::FILE* out, double frames) {
 	});
 	std::fprintf(out,
 	             "  READ_WAITS of guest threads for data of the card, ms per frame: %.2f, of them on the game's frame "
-	             "thread %.2f, until the GPU thread answered %.2f. By 64K block and writer, ms of that thread / of "
-	             "all, times: only asked, copied, image, submitted, not submitted:\n",
-	             ms(all.ns), ms(all.game_ns), ms(all.asked_ns));
+	             "thread %.2f, until the GPU thread answered all %.2f, that one %.2f. By 64K block and writer, ms of "
+	             "that thread / of all, times: only asked, copied, image, submitted, not submitted:\n",
+	             ms(all.ns), ms(all.game_ns), ms(all.asked_ns), ms(all.game_asked_ns));
 	top.resize(std::min<size_t>(top.size(), 10));
 	for (const auto& [site, sum]: top) {
 		std::fprintf(out, "    0x%llx0000 by %016llx: %.2f / %.2f, asked %.2f | %.2f %.2f %.2f %.2f %.2f\n",
@@ -1487,6 +1496,19 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.upload_recorder_waits.exchange(0, std::memory_order_relaxed) / frames,
 	             s.upload_recorder_wait_ns.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.upload_wrong.load(std::memory_order_relaxed)));
+	if (s.upload_queue_packages.load(std::memory_order_relaxed) != 0 ||
+	    s.upload_queue_full.load(std::memory_order_relaxed) != 0) {
+		std::fprintf(out,
+		             "\n  UPLOAD_QUEUE per frame: %.1f packages %.2f MB, no room for %.1f | submissions that found "
+		             "them done %.1f, that did not %.1f | checked %llu, wrong %llu",
+		             s.upload_queue_packages.exchange(0, std::memory_order_relaxed) / frames,
+		             s.upload_queue_bytes.exchange(0, std::memory_order_relaxed) / frames / (1024.0 * 1024.0),
+		             s.upload_queue_full.exchange(0, std::memory_order_relaxed) / frames,
+		             s.upload_queue_passed.exchange(0, std::memory_order_relaxed) / frames,
+		             s.upload_queue_waited.exchange(0, std::memory_order_relaxed) / frames,
+		             static_cast<unsigned long long>(s.upload_queue_checked.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(s.upload_queue_wrong.load(std::memory_order_relaxed)));
+	}
 	std::fprintf(out,
 	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f (after another "
 	             "command %.1f, pages waited then %.1f), and the barriers after them:",
@@ -1631,8 +1653,9 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 			             static_cast<double>(ns) / 1e6 / static_cast<double>(waits));
 		}
 	}
-	std::fprintf(out, " graphics list left at once for what the processor reads %.2f\n",
-	             s.processor_yields.exchange(0, std::memory_order_relaxed) / frames);
+	std::fprintf(out, " graphics list left at once for what the processor reads %.2f, submitted at its label %.2f\n",
+	             s.processor_yields.exchange(0, std::memory_order_relaxed) / frames,
+	             s.processor_submits.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
 	             "  CARD_FEED per frame: submitted before a long pass %.2f, while the last submission ran %.2f | "
 	             "graphics list left for a compute list %.2f, right behind a noted run %.2f, after 2 ms for one that "

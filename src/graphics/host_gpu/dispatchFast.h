@@ -246,7 +246,24 @@ struct ProcessorListsSetting {
 };
 inline ProcessorListsSetting g_processor_lists;
 #else
-inline int g_processor_lists = 2;
+inline int g_processor_lists = 3;
+#endif
+
+// See upload_queue in gpu_v2/public/config.h. Tests may assign it before they create a renderer.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct UploadQueueSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().upload_queue);
+	}
+	UploadQueueSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline UploadQueueSetting g_upload_queue;
+#else
+inline int g_upload_queue = 0;
 #endif
 
 // See signal_sections in gpu_v2/public/config.h. Tests may assign it.

@@ -914,6 +914,31 @@ SlabHeapStats SlabAllocator::QuerySharedStats(uint32_t type) const {
 	return stats;
 }
 
+SlabHoles SlabAllocator::QueryHoles(bool host) const {
+	SlabHoles        found;
+	std::scoped_lock lock(m_mutex);
+	for (const auto& slab: m_slabs) {
+		if (slab.memory == VK_NULL_HANDLE || slab.host != host) {
+			continue;
+		}
+		const auto used = slab.UsedBytes();
+		const auto hole = slab.size - used;
+		if (slab.large) {
+			(used == 0 ? found.kept : found.oversize) += hole;
+			found.kept_blocks += used == 0 ? 1 : 0;
+		} else if (used == 0) {
+			found.empty += hole;
+			found.empty_blocks++;
+		} else {
+			auto& shared = slab.size == m_slab_size ? found.small : found.large;
+			shared.blocks++;
+			shared.holes += hole;
+			shared.loose += hole > slab.size / 4 ? hole : 0;
+		}
+	}
+	return found;
+}
+
 SlabStats SlabAllocator::GetStats() const {
 	std::scoped_lock lock(m_mutex);
 	auto             stats = m_stats;

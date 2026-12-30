@@ -31,6 +31,7 @@
 namespace Libs::Graphics {
 
 class CardBurn;
+class UploadQueue;
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 } // namespace Libs::Graphics
 namespace Kyty::GpuV2 {
@@ -124,9 +125,10 @@ public:
 
 	// Copies ahead of everything recorded in the current section, after everything before it. With
 	// ordered, also after the copies this has already taken; without, none of those may touch the bytes.
-	// A submission begins with a section, and BeginSection begins another in it.
+	// A submission begins with a section, and BeginSection begins another in it. for_host: the CPU reads the
+	// destination once the submission is done.
 	void CopyFirst(vk::Buffer source, vk::Buffer destination, std::span<const vk::BufferCopy> regions,
-	               bool ordered);
+	               bool ordered, bool for_host = false);
 	// The guest may learn from now on that work recorded so far is done, or the command processor itself
 	// stores to guest memory. That says nothing about a submission in which nothing is recorded yet.
 	void               NoteGuestSignal() noexcept {
@@ -137,6 +139,8 @@ public:
 	}
 	// The buffer cache's copies to staging memory that other threads make, or null.
 	void               SetUploadJobs(UploadJobs* jobs) noexcept { m_upload_jobs = jobs; }
+	// Submissions wait on the card for the transfers it started before them.
+	void               SetUploadQueue(UploadQueue* queue) noexcept { m_upload_queue = queue; }
 	// GPU thread, before the guest may rewrite memory: makes those that are pending.
 	void               DrainUploads() noexcept {
 		if (m_upload_jobs != nullptr) {
@@ -367,9 +371,12 @@ private:
 	};
 	std::vector<FirstCopy>               m_first_copies;
 	std::vector<vk::BufferCopy>          m_first_regions;
+	bool                                 m_first_for_host  = false;
 	size_t                               m_section_at      = 0; // Its place in m_pending_buffers.
 	std::atomic<uint64_t>                m_sections {0};
 	UploadJobs*                          m_upload_jobs     = nullptr;
+	UploadQueue*                         m_upload_queue    = nullptr;
+	uint64_t                             m_upload_waited   = 0; // Its last transfer that a submission waits for.
 	uint64_t                             m_signal_tick     = 0; // Of the section's last guest signal.
 	uint64_t                             m_address_write_tick = 0; // Of the last NoteAddressWrites.
 	uint64_t                             m_bind_waited     = 0; // Highest GraphicContext::texture_binds.

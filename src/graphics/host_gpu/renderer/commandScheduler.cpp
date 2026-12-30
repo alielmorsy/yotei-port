@@ -12,6 +12,7 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/uploadQueue.h"
 #include "graphics/host_gpu/renderer/cardBurn.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -59,6 +60,9 @@ struct QueuedSubmit {
 	UploadJobs*                      uploads  = nullptr;
 	uint64_t                         upload_jobs = 0;
 	bool                             recorded = false;
+	// Its transfer that the commands read from, or null.
+	UploadQueue*                     queue    = nullptr;
+	uint64_t                         transfer = 0;
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
@@ -98,6 +102,9 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 		wait_info.value     = work.submit.wait_ticks[i];
 		wait_info.stageMask = ToStageFlags2(work.submit.wait_stages[i]);
 		scratch.wait_infos.push_back(wait_info);
+	}
+	if (work.queue != nullptr) [[unlikely]] {
+		work.queue->AddWait(work.transfer, scratch.wait_infos);
 	}
 
 	scratch.signal_infos.clear();
@@ -1119,6 +1126,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		                   PerfDiag::g_cp_opcode);
 	}
 	m_graphics_wait          = 0;
+	const auto transfer      = m_upload_queue != nullptr ? m_upload_queue->Started() : 0;
+	const bool reads         = std::exchange(m_upload_waited, transfer) != transfer;
 	auto&              pages = m_context.GetPageManager();
 	const QueuedSubmit work {&m_graphics,
 	                         &m_submit_scratch,
@@ -1129,7 +1138,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	                         false,
 	                         m_upload_jobs,
 	                         m_upload_jobs != nullptr ? m_upload_jobs->Requested() : 0u,
-	                         m_recorded};
+	                         m_recorded,
+	                         reads ? m_upload_queue : nullptr,
+	                         transfer};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit2, &work, sizeof(work), m_pending_buffers);
 	} else {
@@ -1191,10 +1202,11 @@ void CommandScheduler::BurnCard() {
 }
 
 void CommandScheduler::CopyFirst(vk::Buffer source, vk::Buffer destination,
-                                 std::span<const vk::BufferCopy> regions, bool ordered) {
+                                 std::span<const vk::BufferCopy> regions, bool ordered, bool for_host) {
 	if (regions.empty()) {
 		return;
 	}
+	m_first_for_host = m_first_for_host || for_host;
 	m_first_copies.push_back({source, destination, static_cast<uint32_t>(m_first_regions.size()),
 	                          static_cast<uint32_t>(regions.size()), ordered});
 	m_first_regions.insert(m_first_regions.end(), regions.begin(), regions.end());
@@ -1265,8 +1277,11 @@ vk::CommandBuffer CommandScheduler::RecordFirst() {
 			buffer.copyBuffer(entry.source, entry.destination, entry.count,
 			                  m_first_regions.data() + entry.first);
 		}
-		order(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-		      vk::PipelineStageFlagBits::eAllCommands, any);
+		vk::PipelineStageFlags next = vk::PipelineStageFlagBits::eAllCommands;
+		if (std::exchange(m_first_for_host, false)) [[unlikely]] {
+			next |= vk::PipelineStageFlagBits::eHost;
+		}
+		order(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite, next, any);
 	}
 	RequireVulkanSuccess(buffer.end(), "end first commands");
 	m_first_barriers.clear();

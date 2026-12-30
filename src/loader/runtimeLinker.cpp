@@ -17,6 +17,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -846,6 +847,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		const Libs::Graphics::WaitLog::PcScope pc_scope(info->exception_address);
 		std::optional<Libs::Graphics::PerfDiag::WriteFaultTimer> timed;
+		std::optional<Libs::Graphics::FaultSiteScope>            site;
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// Walkers ask before they load, so this is unmapped memory, a page that closed in
@@ -896,6 +898,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		if (access == GpuAccess::Write) {
 			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
 			timed.emplace();
+			site.emplace(info->exception_address);
 			if (auto end = Loader::X64InstructionEmulator::LoopStoreEnd(
 			        info->native_context, info->access_violation_vaddr, IsReadableRange);
 			    end != 0) {
@@ -918,6 +921,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		    EmulateFaultedStore(*info)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
+		}
+		if (site) {
+			site->Opens();
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
@@ -2197,6 +2203,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 
 	if (!is_shared) {
 		g_tls_main_program = program;
+		Libs::Graphics::g_fault_sites.SetProgram(program->base_vaddr);
 	}
 
 	LOGF("entry = 0x%016" PRIx64 "\n", program->elf->GetEntry() + program->base_vaddr);

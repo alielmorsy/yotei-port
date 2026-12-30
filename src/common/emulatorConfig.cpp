@@ -35,7 +35,8 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.draw_priority     = std::min(gpu.draw_priority, 2u);
 	gpu.texture_priority  = std::min(gpu.texture_priority, 100u);
 	gpu.finish_buffers    = std::min(gpu.finish_buffers, 2u);
-	gpu.processor_lists_first = std::min(gpu.processor_lists_first, 2u);
+	gpu.upload_queue      = std::min(gpu.upload_queue, 2u);
+	gpu.processor_lists_first = std::min(gpu.processor_lists_first, 3u);
 	gpu.fault_window_kb   = std::min(gpu.fault_window_kb, 256u);
 }
 

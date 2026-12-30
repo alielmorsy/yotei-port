@@ -6,6 +6,7 @@
 #include "graphics/host_gpu/pageCounts.h"
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/renderer/cullTest.h"
+#include "graphics/host_gpu/renderer/faultSites.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <algorithm>
@@ -224,8 +225,16 @@ void ResetProtectionLog() {
   g_protection_log.clear();
 }
 
+// While set, a call that opens this page waits before it is made.
+std::atomic<uint64_t> g_held_opening{0};
+std::atomic<bool> g_opening_waits{false};
+
 bool ProtectAddressSpace(uint64_t vaddr, uint64_t size,
                          Common::VirtualMemory::Mode mode) {
+  while (mode == Common::VirtualMemory::Mode::ReadWrite && vaddr == g_held_opening) {
+    g_opening_waits = true;
+    std::this_thread::yield();
+  }
   uint32_t protection = PAGE_NOACCESS;
   if (mode == Common::VirtualMemory::Mode::Read) {
     protection = PAGE_READONLY;
@@ -2202,6 +2211,50 @@ void TestUnlockedStoresAgainstUploads() {
   Release(memory);
 }
 
+void TestFaultSites() {
+  using Libs::Graphics::FaultSites;
+  constexpr uint32_t Threads = 4, Rounds = 1000;
+  // Stands for code. The site i faults i + 1 times per round and thread.
+  alignas(4096) static std::array<uint8_t, 4096> code{};
+  for (size_t i = 0; i < code.size(); ++i) {
+    code[i] = static_cast<uint8_t>(i * 7);
+  }
+  constexpr std::array<uint32_t, 4> At{0, 5, 100, 4090}; // The last one ends with its page.
+  auto sites = std::make_unique<FaultSites>();
+  {
+    std::vector<std::jthread> threads;
+    for (uint32_t thread = 0; thread < Threads; ++thread) {
+      threads.emplace_back([&, thread] {
+        for (uint32_t round = 0; round < Rounds; ++round) {
+          for (uint32_t i = 0; i < At.size(); ++i) {
+            for (uint32_t n = 0; n <= i; ++n) {
+              sites->Note(reinterpret_cast<uint64_t>(&code[At[i]]), thread == 0, i == 1);
+            }
+          }
+        }
+      });
+    }
+  }
+  const auto found = sites->Take();
+  Check(found.size() == At.size() && sites->TakeLost() == 0, "the sites of write faults were not kept apart");
+  for (uint32_t i = 0; i < At.size(); ++i) {
+    const auto &site = found[At.size() - 1 - i]; // The most frequent first.
+    const auto bytes = std::min<size_t>(FaultSites::CodeBytes, code.size() - At[i]);
+    Check(site.pc == reinterpret_cast<uint64_t>(&code[At[i]]) && site.count == (i + 1) * Threads * Rounds &&
+              site.game == (i + 1) * Rounds && site.opened == (i == 1 ? site.count : 0) &&
+              std::memcmp(site.code.data(), &code[At[i]], bytes) == 0,
+          "a site of write faults has wrong counts or code");
+  }
+  // 4, 3, 2 and 1 of 10.
+  Check(FaultSites::Covering(found, &FaultSites::Site::count, 40) == 1 &&
+            FaultSites::Covering(found, &FaultSites::Site::count, 50) == 2 &&
+            FaultSites::Covering(found, &FaultSites::Site::count, 90) == 3 &&
+            FaultSites::Covering(found, &FaultSites::Site::count, 99) == 4 &&
+            FaultSites::Covering({}, &FaultSites::Site::count, 90) == 0,
+        "the share of the most frequent sites is wrong");
+  Check(sites->Take().empty(), "faults were counted twice");
+}
+
 void TestPageCounts() {
   constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   constexpr uint64_t Base = 0x5001760000;
@@ -2241,6 +2294,120 @@ void TestPageCounts() {
     added.store(round, std::memory_order_release);
   }
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// One thread is held just before the call that opens its page. Other pages of the region go on, and whoever
+// closes, opens or is about to unmap that page waits until the call is made, so that none comes too late.
+void TestOpeningOutsideTheLock() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  enum class Other { Closes, Opens, Unmaps };
+  for (const auto way : {Other::Closes, Other::Opens, Other::Unmaps}) {
+    auto *memory = Allocate(2);
+    const auto page = reinterpret_cast<uint64_t>(memory);
+    TrackerHarness harness;
+    auto &tracker = harness.tracker;
+    tracker.SetOpensUnlocked(true);
+    const auto upload = [&](uint64_t address) {
+      tracker.ForEachUploadRange(address, page_size, false, [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+    };
+    const auto open = [&](uint64_t address) { tracker.InvalidateRegion(address, 1, [] {}); };
+    upload(page);
+    upload(page + page_size);
+    g_opening_waits = false;
+    g_held_opening = page;
+    std::jthread opener([&] { open(page); });
+    while (!g_opening_waits) {
+      std::this_thread::yield();
+    }
+    open(page + page_size); // Would never end with the lock held.
+    Check(Protection(memory + page_size) == PAGE_READWRITE, "another page of the region did not open");
+    // Who passes over busy regions returns at once, and leaves the page to a later upload.
+    tracker.CloseCpuModified(page, page_size);
+    uint32_t taken = 0, busy = 0;
+    tracker.ForEachFreeUploadRange(page, page_size, [&](uint64_t, uint64_t) noexcept { taken++; },
+                                   [&](uint64_t address, uint64_t size) {
+                                     busy += address == page && size == page_size ? 1 : 0;
+                                   });
+    Check(taken == 0 && busy == 1 && tracker.IsRegionCpuModified(page, 1),
+          "a page that another thread opens was not passed over");
+    tracker.CloseCpuModified(page + page_size, page_size);
+    Check(Protection(memory + page_size) == PAGE_READONLY, "a page beside it was passed over as well");
+    std::atomic<bool> done{false};
+    std::jthread other([&] {
+      switch (way) {
+      case Other::Closes: upload(page); break;
+      case Other::Opens: open(page); break;
+      case Other::Unmaps: tracker.MarkRegionAsCpuModified(page, page_size); break;
+      }
+      done = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Check(!done, "a thread went on although the page was not open yet");
+    g_held_opening = 0;
+    opener.join();
+    other.join();
+    Check(Protection(memory) == (way == Other::Closes ? PAGE_READONLY : PAGE_READWRITE),
+          "the page has the wrong protection after two threads changed it");
+    Check(tracker.IsRegionCpuModified(page, 1) == (way != Other::Closes), "the page has the wrong state");
+    tracker.MarkRegionAsCpuModified(page, 2 * page_size);
+    Release(memory);
+  }
+}
+
+// Threads open windows of pages while another closes them and unmaps one page now and then. A call for a page
+// that is gone ends the emulator.
+void TestOpeningsWhileUnmapping() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint32_t Pages = 4, Openers = 3, Rounds = 20000;
+  auto *memory = Allocate(Pages);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  tracker.SetOpensUnlocked(true);
+  std::atomic<bool> mapped{true}, stop{false};
+  std::atomic<uint32_t> opened{0};
+  {
+    std::vector<std::jthread> openers;
+    for (uint32_t thread = 0; thread < Openers; ++thread) {
+      openers.emplace_back([&, thread] {
+        for (uint32_t turn = thread; !stop; ++turn) {
+          const auto page = turn % Pages;
+          if (page == 1 && !mapped) {
+            continue; // As HandleFault. Its neighbours are opened with a window over it all the same.
+          }
+          const auto first = turn % 3 == 0 ? 0 : page;
+          tracker.InvalidateRegion(base + first * page_size, (turn % 3 == 0 ? Pages : 1) * page_size, [] {},
+                                   [&](bool watched) { opened += watched; });
+        }
+      });
+    }
+    for (uint32_t round = 0; round < Rounds; ++round) {
+      for (uint32_t page = 0; page < Pages; ++page) {
+        if (page != 1 || mapped) {
+          tracker.ForEachUploadRange(base + page * page_size, page_size, false,
+                                     [](uint64_t, uint64_t) noexcept {}, []() noexcept {});
+        }
+      }
+      if (round % 4 == 0) {
+        mapped = false;
+        tracker.MarkRegionAsCpuModified(base + page_size, page_size);
+        Check(VirtualFree(memory + page_size, page_size, MEM_DECOMMIT) != 0, "VirtualFree failed");
+      } else if (round % 4 == 2) {
+        Check(VirtualAlloc(memory + page_size, page_size, MEM_COMMIT, PAGE_READWRITE) != nullptr,
+              "VirtualAlloc failed");
+        mapped = true;
+      }
+    }
+    stop = true;
+  }
+  Check(opened != 0, "no page was opened");
+  tracker.MarkRegionAsCpuModified(base, Pages * page_size);
+  for (uint32_t page = 0; page < Pages; ++page) {
+    Check((page == 1 && !mapped) || Protection(memory + page * page_size) == PAGE_READWRITE, "a page stayed closed");
+  }
+  Release(memory);
+}
+#endif
 
 void TestGpuWriteTicks() {
   auto ticks = std::make_unique<Libs::Graphics::GpuWriteTicks>();
@@ -2403,7 +2570,8 @@ public:
     Check(Common::HostException::InstallHandler(HandleFault), "install the store test handler");
   }
 
-  void Run() {
+  void Run(bool opens_unlocked) {
+    tracker.SetOpensUnlocked(opens_unlocked);
     queued.Add(base, Size); // As for a new buffer: its pages start open.
     std::jthread gpu_thread([this](std::stop_token stop) { Gpu(stop); });
     // Closes written pages at any moment, as the read-ahead helper does at a submission.
@@ -3059,6 +3227,11 @@ int main(int argc, char **argv) {
   TestUnlockedStoresAreMadeOnce();
   TestUnlockedStoresAgainstUploads();
   TestPageCounts();
+  TestFaultSites();
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  TestOpeningOutsideTheLock();
+  TestOpeningsWhileUnmapping();
+#endif
   TestGpuWriteTicks();
   TestStoreLimit();
   TestStoreOrders();
@@ -3067,7 +3240,7 @@ int main(int argc, char **argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   TestWaiterLendsItsPriority();
   for (uint32_t round = 0; round < 4; ++round) {
-    std::make_unique<StoreModel>()->Run();
+    std::make_unique<StoreModel>()->Run(round % 2 == 0);
   }
 #endif
   TestFatalPaths();
