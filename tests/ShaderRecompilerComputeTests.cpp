@@ -12620,6 +12620,35 @@ public:
       });
     }
 
+    {
+      // A table the GPU thread itself had to read in two frames is copied ahead from then on, with the pages
+      // that came along with the first one.
+      constexpr uint64_t table = base + 0x74000, bytes = 0x3000, last = 0x74000 + bytes - 4;
+      for (u32 frame = 0; frame < 4; ++frame) {
+        on_gpu([&] {
+          (void)cache.ObtainBuffer(table, bytes, true);
+          cache.FillBuffer(table, bytes, 4000 + frame, false);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          while (frame >= 2 && cache.HasGpuDirtyBytes(base + last, 4) &&
+                 std::chrono::steady_clock::now() < deadline) {
+            cache.CopyHotPages();
+            cache.PublishHotCopies();
+          }
+          Require(name, "table copied ahead", cache.HasGpuDirtyBytes(base + last, 4) == (frame < 2),
+                  "the last page of a table was not copied from the third frame on");
+          {
+            PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
+            cache.ReadMemory(table, 4);
+          }
+          Require(name, "table value", read(0x74000) == 4000 + frame && read(last) == 4000 + frame,
+                  "a table copied ahead was stale");
+          cache.RunGarbageCollector();
+        });
+      }
+    }
+
     // A thread that joins a polled copy also finishes it. The slot's next transfer is not a polled one.
     {
       bool polled = false, forgotten = false;

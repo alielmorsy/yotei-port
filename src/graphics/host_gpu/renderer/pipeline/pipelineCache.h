@@ -461,7 +461,7 @@ public:
 	                                      DrawTables& tables, ShaderComputeInputInfo& input_info);
 	[[nodiscard]] bool FinishComputeProgram(const HW::ComputeShaderInfo& regs, DrawTables& tables,
 	                                        const ShaderComputeInputInfo& input_info);
-	// Whether the dispatch's program was used lately and never waited for GPU-written words, or as
+	// Whether the dispatch's program was used lately and has not waited for GPU-written words lately, or as
 	// g_note_readbacks allows. window and work: the draw window and CommandScheduler::WorkCount.
 	[[nodiscard]] bool CanNoteDispatch(const HW::ComputeShaderInfo& regs, uint8_t thread_dimensions,
 	                                   uint64_t window = 0, uint64_t work = 0) const;
@@ -513,7 +513,10 @@ private:
 		bool                                         skip_dispatch = false;
 		// Variants whose compile failed a check, see GetProgram. Of tessellation draws only.
 		std::vector<uint64_t>                        failed;
-		bool                                         needs_readbacks = false; // Seen to wait for them.
+		bool                                         needs_readbacks = false; // Waited for them, see clean_windows.
+		// Draw windows in a row with a dispatch and without such a wait. Enough of them end needs_readbacks,
+		// and it is not 0 again until the next wait.
+		uint32_t                                     clean_windows   = 0;
 		// Of such a program: the draw window of its last dispatch that was not noted, and in how many more
 		// windows none is noted, after one that had to wait.
 		uint64_t                                     readable_window = UINT64_MAX;

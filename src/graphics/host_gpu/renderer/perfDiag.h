@@ -417,6 +417,15 @@ struct WriteHistory {
 		std::array<uint32_t, kComputeBarrierNames.size()> barriers {};
 	};
 	std::map<uint64_t, AddressReader>                                address_readers;
+	// Direct dispatches of a shader that once waited for GPU-written words.
+	struct ReadbackRun {
+		uint32_t noted    = 0;
+		uint32_t prepared = 0; // Of the noted ones, by other threads.
+		uint32_t held     = 0; // Not noted, as a read came too late not long ago.
+		uint32_t others   = 0; // Not noted for any other reason.
+		uint32_t late     = 0; // Reads of words that were not copied back yet.
+	};
+	std::map<uint64_t, ReadbackRun>                                  readback_runs;
 	size_t                                                           next = 0;
 	// By reason, writer and its shader, reading shader and its use of the value.
 	std::map<std::tuple<WaitReason, Writer, uint64_t, uint64_t, uint32_t>, Reads> reads;
@@ -1285,11 +1294,20 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	std::fprintf(out,
 	             "  READBACK_RUNS per frame, of programs that wait for GPU words: noted %.1f, prepared by the GPU "
 	             "thread after all %.1f, waited there for unfinished work %.2f | last shader without a module "
-	             "0x%016llx\n",
+	             "0x%016llx",
 	             s.readbacks_noted.exchange(0, std::memory_order_relaxed) / frames,
 	             s.readbacks_unprepared.exchange(0, std::memory_order_relaxed) / frames,
 	             s.readbacks_waited.exchange(0, std::memory_order_relaxed) / frames,
 	             static_cast<unsigned long long>(s.missed_module.load(std::memory_order_relaxed)));
+	for (const auto& [shader, run]: history.readback_runs) {
+		std::fprintf(out,
+		             " [%016llx prepared ahead %.1f of %.1f noted; one by one %.1f after a late read, %.1f for "
+		             "other reasons; late reads %.2f]",
+		             static_cast<unsigned long long>(shader), run.prepared / frames, run.noted / frames,
+		             run.held / frames, run.others / frames, run.late / frames);
+	}
+	history.readback_runs.clear();
+	std::fprintf(out, "\n");
 	std::fprintf(out,
 	             "  LOOK_AHEAD stages per frame: images used %.1f, looked at one by one %.1f | buffers used %.1f, "
 	             "searched again %.1f | wrong %llu\n",

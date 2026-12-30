@@ -10,16 +10,16 @@
 
 namespace Libs::Graphics {
 
-// Tracker pages host threads keep waiting for. Once the GPU work that writes such a page is
-// submitted, its bytes are copied ahead of the next read. GPU thread only.
+// Tracker pages host threads keep waiting for, or the GPU thread for the tables in them. Once the GPU
+// work that writes such a page is submitted, its bytes are copied ahead of the next read. GPU thread only.
 // The rule follows EagerReadbackPages by Jetsku, KytyPS5 a66ef633 and a3458ee7 (GPL-2.0).
 class HotPages final {
 public:
-	static constexpr size_t   MaxPages       = 2048;
+	static constexpr size_t   MaxPages       = 4096;
 	static constexpr uint64_t IdleFrames     = 256; // Copied pages do not fault, so reads go unseen.
 	static constexpr uint32_t CopiesPerFrame = 4;
 
-	// A host thread waits for the page. It is hot from the second frame this happens in.
+	// A thread waits for the page. It is hot from the second frame this happens in.
 	void NoteWait(uint64_t page, uint64_t frame) {
 		auto at = LowerBound(m_addresses, page);
 		if (at == m_addresses.size() || m_addresses[at] != page) {

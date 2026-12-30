@@ -262,6 +262,14 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
 
+using ReadbackRun = PerfDiag::WriteHistory::ReadbackRun;
+
+void CountReadbackRun(uint64_t shader, uint32_t ReadbackRun::* what) {
+	if (PerfDiag::g_enabled) {
+		PerfDiag::GetWriteHistory().readback_runs[shader].*what += 1u;
+	}
+}
+
 // The host itself reads the flattened words that hold global memory and TLAS addresses.
 void ReadHostSrtWords(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                       ShaderRecompiler::IR::ResourceSnapshot&         resources) {
@@ -1175,7 +1183,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					    cached.resource_plan, runtime, *missing, cached.resources,
 					    cached.specialization);
 					if (!missing->empty()) {
-						waited = true;
+						waited               = true;
+						cached.clean_windows = 0;
+						CountReadbackRun(params.hash, &ReadbackRun::late);
 						return;
 					}
 					materialized &= g_dispatch_fast;
@@ -1187,7 +1197,13 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				module       = cached.FindModule<false>(
 				    runtime, push_data, m_readers,
 				    materialized ? std::optional {hash} : std::nullopt);
-				cached.needs_readbacks |= needed;
+				if (needed) [[unlikely]] {
+					cached.needs_readbacks = true;
+					cached.clean_windows   = 0;
+					if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+						CountReadbackRun(params.hash, &ReadbackRun::late);
+					}
+				}
 				if (std::is_same_v<InputInfo, ShaderComputeInputInfo> && missing == nullptr &&
 				    cached.needs_readbacks) [[unlikely]] {
 					PerfDiag::GetStats().readbacks_unprepared.fetch_add(1, std::memory_order_relaxed);
@@ -2217,6 +2233,13 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 	}
 	EXIT_NOT_IMPLEMENTED(input_info.async_compute && stage.module->info.info.reads_queue_id);
 	ShaderRecompiler::IR::SetLastWalk(*stage.plan);
+	if (PerfDiag::g_enabled) {
+		// Noting it has made the entry, if it ever waited.
+		auto& runs = PerfDiag::GetWriteHistory().readback_runs;
+		if (const auto run = runs.find(stage.plan->shader_hash); run != runs.end()) {
+			run->second.prepared++;
+		}
+	}
 	return true;
 }
 
@@ -2236,12 +2259,25 @@ bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, uint8_t t
 }
 
 void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t window, uint64_t work) {
-	auto* const entry = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
+	constexpr uint32_t CleanWindows = 16;
+	// Its words are written right before each use. Noting it was measured to be slower.
+	constexpr uint64_t NeverClean = 0x3e9ec76bb9964bffull;
+	auto* const        entry      = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
 	if (entry == nullptr || !entry->second.needs_readbacks) [[likely]] {
+		if (entry != nullptr && entry->second.clean_windows != 0) {
+			CountReadbackRun(entry->first.hash, &ReadbackRun::others);
+		}
 		return; // The count of work tells that it was in between.
 	}
-	auto&      program = entry->second;
-	const bool first   = std::exchange(program.readable_window, window) != window;
+	auto& program = entry->second;
+	CountReadbackRun(entry->first.hash, &ReadbackRun::held);
+	const bool first = std::exchange(program.readable_window, window) != window;
+	// The first dispatch of the window ends the count of the one before, which may have waited later on.
+	if (g_note_readbacks == 0 && first && entry->first.hash != NeverClean &&
+	    ++program.clean_windows > CleanWindows) [[unlikely]] {
+		program.needs_readbacks = false;
+		return;
+	}
 	if (first && program.sits_out != 0) [[unlikely]] {
 		program.sits_out--;
 	}
@@ -2253,7 +2289,10 @@ void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t win
 }
 
 void PipelineCache::DispatchNoted(const HW::ComputeShaderInfo& regs) {
-	const auto& program = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program->second;
+	const auto& [key, program] = *m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
+	if (program.needs_readbacks || program.clean_windows != 0) [[unlikely]] {
+		CountReadbackRun(key.hash, &ReadbackRun::noted);
+	}
 	if (m_readable.program == &program) {
 		m_readable.noted++;
 	} else {

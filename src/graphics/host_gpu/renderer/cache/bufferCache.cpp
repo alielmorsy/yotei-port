@@ -1548,6 +1548,21 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 		const bool recording = tick == m_scheduler.CurrentTick();
 		const bool pending   = tick != 0 && !m_scheduler.IsFinished(tick);
 		m_unfinished_reads += wait == nullptr && pending ? 1u : 0u;
+		if (const auto reason = PerfDiag::CurrentWaitReason();
+		    wait == nullptr && !pending && CopyHotPagesEnabled() &&
+		    (reason == PerfDiag::WaitReason::ReadbackSrt || reason == PerfDiag::WaitReason::SrtWalkerFault)) {
+			// The shader's table was there before, so the next one can be copied ahead. All of it that this
+			// window brings along: reads of those pages will not come here to tell.
+			m_gpu_modified_ranges.ForEachInRange(start, end - start, [&](uint64_t first, uint64_t last) {
+				if (vaddr < first || vaddr >= last) {
+					return;
+				}
+				for (auto page = Common::AlignDown(first, TRACKER_PAGE_SIZE); page < last;
+				     page += TRACKER_PAGE_SIZE) {
+					m_hot_pages.NoteWait(page, m_gc_tick);
+				}
+			});
+		}
 		// Of the graphics queue: the copy waits for the compute queue by a tick of its own.
 		const auto known     = m_scheduler.GetMasterSemaphore().KnownGraphicsTick();
 		if (wait != nullptr) {
