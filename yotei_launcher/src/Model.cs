@@ -31,6 +31,8 @@ public sealed partial class Model : INotifyPropertyChanged
     public event Action<string, string?, Action?>? Toasted;
     /// Play was pressed: the leaves blow.
     public event Action? Starting;
+    /// A newer stable release was found at startup.
+    public event Action<Release, Version?>? UpdateOffered;
 
     public Emulator Emulator { get; } = new();
     public Trophies Trophies { get; } = new();

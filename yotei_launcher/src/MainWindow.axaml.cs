@@ -30,6 +30,7 @@ public partial class MainWindow : Window
     Page? page; // null while the launcher rests during play
     readonly bool live;
     bool loaded, asked, closed, shortcutsArmed;
+    Release? offeredUpdate;
 
     bool RoomForHint => model.Pad?.CanShake == true &&
         (now is "play" or "controls" ? ClientSize.Width >= 1040 : ClientSize.Width * (1 - Split) >= 555);
@@ -51,6 +52,7 @@ public partial class MainWindow : Window
         }
         model.Went += Show;
         model.Toasted += Toast;
+        model.UpdateOffered += OfferUpdate;
         model.Starting += () => Leaves.Blow();
         model.PropertyChanged += (_, _) => Follow();
         toastTimer.Tick += (_, _) => { toastTimer.Stop(); ToastBox.IsVisible = false; };
@@ -105,6 +107,7 @@ public partial class MainWindow : Window
         model.Pads.ButtonsChanged -= OnButtons;
         model.Went -= Show;
         model.Toasted -= Toast;
+        model.UpdateOffered -= OfferUpdate;
         model.Close();
         base.OnClosed(e);
     }
@@ -248,7 +251,7 @@ public partial class MainWindow : Window
         if (kind == before) return;
         var ended = before == GameKind.Running;
         before = kind;
-        if (kind == GameKind.Running) Rest(true);
+        if (kind == GameKind.Running) { HideUpdateDialog(); Rest(true); }
         if (ended)
         {
             if (WindowState == WindowState.Minimized) WindowState = open;
@@ -307,7 +310,7 @@ public partial class MainWindow : Window
             shortcutsArmed = Shortcuts.IsVisible = false;
             return;
         }
-        if (!model.Still || page == null || page is ControlsPage { Capturing: true })
+        if (!model.Still || page == null || UpdateOverlay.IsVisible || page is ControlsPage { Capturing: true })
         {
             shortcutsArmed = Shortcuts.IsVisible = false;
             return;
@@ -338,7 +341,42 @@ public partial class MainWindow : Window
         }
     }
 
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape && UpdateOverlay.IsVisible)
+        {
+            HideUpdateDialog();
+            e.Handled = true;
+            return;
+        }
+        base.OnKeyDown(e);
+    }
+
     // ---- small things ----
+    void OfferUpdate(Release release, Version? present)
+    {
+        if (closed || model.Game.Kind == GameKind.Running || model.HasJob) return;
+        offeredUpdate = release;
+        UpdateText.Text = present == null
+            ? $"Version {release.Number} is out. Do you want to install it now?"
+            : $"Version {release.Number} is out. You have {present}. Do you want to update now?";
+        UpdateMeta.Text = $"{release.Date.ToLocalTime().ToString("d MMMM yyyy", System.Globalization.CultureInfo.InvariantCulture)} \u00b7 {SaveLine.Megabytes(release.Package.Size)}";
+        UpdateAccept.Content = present == null ? "Install now" : "Update now";
+        shortcutsArmed = Shortcuts.IsVisible = false;
+        UpdateOverlay.IsVisible = true;
+        Dispatcher.UIThread.Post(() => { if (UpdateOverlay.IsVisible) UpdateAccept.Focus(NavigationMethod.Tab); });
+    }
+    void HideUpdateDialog() { UpdateOverlay.IsVisible = false; offeredUpdate = null; }
+    void OnUpdateLater(object? sender, RoutedEventArgs e) => HideUpdateDialog();
+    async void OnUpdateNotes(object? sender, RoutedEventArgs e) { if (offeredUpdate is { } release) await model.Browse(release.Notes); }
+    async void OnUpdateAccept(object? sender, RoutedEventArgs e)
+    {
+        if (offeredUpdate is not { } release) return;
+        HideUpdateDialog();
+        Show("versions");
+        await model.Install(release);
+    }
+
     void Toast(string text, string? action, Action? run)
     {
         ToastText.Text = text;

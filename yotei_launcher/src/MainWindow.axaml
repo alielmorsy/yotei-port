@@ -79,5 +79,28 @@
         </DockPanel>
       </Border>
     </ThemeVariantScope>
+
+    <ThemeVariantScope RequestedThemeVariant="Dark">
+      <Border x:Name="UpdateOverlay" IsVisible="False" Background="#990E1012" HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
+        <Border x:Name="UpdateDialog" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="14"
+                Padding="28,24" MaxWidth="500" Margin="24" HorizontalAlignment="Center" VerticalAlignment="Center"
+                BoxShadow="0 16 48 0 #80000000" KeyboardNavigation.TabNavigation="Cycle"
+                AutomationProperties.Name="New release available" AutomationProperties.LiveSetting="Polite">
+          <StackPanel Spacing="12" TextElement.Foreground="{DynamicResource Text}">
+            <TextBlock Classes="head" Text="New release available"/>
+            <TextBlock x:Name="UpdateText" FontSize="15.5" TextWrapping="Wrap"/>
+            <TextBlock x:Name="UpdateMeta" Classes="help"/>
+            <TextBlock Classes="help" Text="Your current version is kept in the versions folder. Your saves, settings and game files stay untouched."/>
+            <DockPanel LastChildFill="False" Margin="0,12,0,0">
+              <Button x:Name="UpdateNotes" DockPanel.Dock="Left" Classes="link" Content="What is new" FontSize="14" VerticalAlignment="Center" Click="OnUpdateNotes"/>
+              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="10">
+                <Button x:Name="UpdateLater" Content="Later" MinWidth="88" Click="OnUpdateLater"/>
+                <Button x:Name="UpdateAccept" Classes="ink" Content="Update now" MinWidth="124" Click="OnUpdateAccept"/>
+              </StackPanel>
+            </DockPanel>
+          </StackPanel>
+        </Border>
+      </Border>
+    </ThemeVariantScope>
   </Panel>
 </Window>

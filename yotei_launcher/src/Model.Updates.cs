@@ -110,7 +110,7 @@ public sealed partial class Model
         await ReadVersions();
         if (!S.CheckUpdates) return;
         await Check();
-        if (Newer is { } n && Game.Kind != GameKind.Running) Toast($"Version {n.Number} is out.", "Show", () => Go("versions"));
+        if (Newer is { } n && !closed && Game.Kind != GameKind.Running && !HasJob) UpdateOffered?.Invoke(n, present);
     }
 
     /// What lies in root now.

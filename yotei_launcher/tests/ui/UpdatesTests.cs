@@ -401,7 +401,7 @@ static class UpdatesTests
 
     // ---- the page ----
     static string Words(MainWindow w) => string.Join(" | ", Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(w).OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text));
-    static MainWindow Open(string root, Hub hub, int width = 1280, int height = 800)
+    static MainWindow Open(string root, Hub hub, int width = 1280, int height = 800, string page = "versions")
     {
         // The page works in Emulator.Root, which is fixed for this process.
         foreach (var d in Directory.GetDirectories(Emulator.Root)) Directory.Delete(d, true);
@@ -412,13 +412,15 @@ static class UpdatesTests
         var window = new MainWindow(model, live: false) { Width = width, Height = height };
         window.Show();
         window.Begin();
-        window.Show("versions", null);
+        window.Show(page, null);
         // Checking is initially false while the installed versions are still being read.
         var startup = model.StartUpdates();
         Until(window, () => startup.IsCompleted, "the check ends");
         startup.GetAwaiter().GetResult();
         return window;
     }
+    static bool OfferVisible(MainWindow w) => Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(w).OfType<Border>().Any(b => b.Name == "UpdateOverlay" && b.IsEffectivelyVisible);
+    static void DismissOffer(MainWindow w) { if (OfferVisible(w)) ClickTests.Click(w, Button(w, "Later")); }
     static void Until(MainWindow w, Func<bool> done, string what)
     {
         for (var end = Environment.TickCount64 + 15000; !done(); Tests.Settle(w, 60)) Yes(Environment.TickCount64 < end, "waited too long: " + what);
@@ -432,6 +434,7 @@ static class UpdatesTests
         hub.Pages.Clear();
         var root = Root("page");
         var w = Open(root, hub);
+        Yes(!OfferVisible(w), "no popup when nothing published");
         Yes(Words(w).Contains("Nothing published yet."), "nothing published: " + Words(w));
         Yes(Words(w).Contains("You have 0.3.0"), "the present version: " + Words(w));
         w.Close();
@@ -440,17 +443,29 @@ static class UpdatesTests
         var zip = Zip(Package("0.4.0"));
         hub.Releases(hub.Release("v0.5.0", [1], pre: true), hub.Release("v0.4.0", zip), hub.Release("v0.3.0", [1]), hub.Release("v0.2.0", Zip(Package("0.2.0"))));
         hub.Pages["file/v0.4.0"] = c => { c.Response.ContentLength64 = zip.Length; c.Response.OutputStream.Write(zip, 0, zip.Length / 2); c.Response.OutputStream.Flush(); go.Wait(); c.Response.OutputStream.Write(zip, zip.Length / 2, zip.Length - zip.Length / 2); c.Response.Close(); };
-        w = Open(root, hub);
+        // On startup from Play, a newer release pops up a dialog asking to update.
+        w = Open(root, hub, page: "play");
         var m = (Model)w.DataContext!;
-        Yes(Words(w).Contains("Version 0.4.0 is out.") && Words(w).Contains("Pre-release"), "news: " + Words(w));
-        Same(string.Join(" ", m.VersionLines.Select(l => l.Name + ":" + l.Do)), "0.5.0:Update 0.4.0:Update 0.3.0:In use 0.2.0:Install beside", "lines");
-        ClickTests.Click(w, Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(w).OfType<Button>().First(b => b.DataContext is VersionLine { Name: "0.4.0" } && b.Content as string == "Update"));
-        Until(w, () => m.HasJob && m.JobPart > 0, "progress");
+        Yes(OfferVisible(w), "popup shown for newer release");
+        Yes(Words(w).Contains("New release available") && Words(w).Contains("Version 0.4.0 is out. You have 0.3.0."), "popup text: " + Words(w));
+        w.KeyPress(Avalonia.Input.Key.Escape, Avalonia.Input.RawInputModifiers.None, Avalonia.Input.PhysicalKey.Escape, null);
+        Tests.Settle(w, 80);
+        Yes(!OfferVisible(w), "Escape dismisses popup");
+        w.Close();
+
+        // Accepting the popup switches to Versions and installs the update.
+        w = Open(root, hub, page: "play");
+        m = (Model)w.DataContext!;
+        Yes(OfferVisible(w), "popup shown again");
+        ClickTests.Click(w, Button(w, "Update now"));
+        Until(w, () => m.HasJob && m.JobPart > 0, "progress from popup");
+        Yes(!OfferVisible(w) && Words(w).Contains("Version 0.4.0 is out.") && Words(w).Contains("Pre-release"), "navigated to versions: " + Words(w));
         Yes(!m.CanPlay && !m.MayFetch, "nothing else meanwhile");
         ClickTests.Click(w, Button(w, "Cancel"));
         Until(w, () => !m.HasJob, "cancel");
         Yes(Words(w).Contains("Cancelled. Nothing was changed.") && Updates.Present(Emulator.Root)!.ToString() == "0.3.0", "cancelled");
         go.Set();
+        Same(string.Join(" ", m.VersionLines.Select(l => l.Name + ":" + l.Do)), "0.5.0:Update 0.4.0:Update 0.3.0:In use 0.2.0:Install beside", "lines");
         ClickTests.Click(w, Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(w).OfType<Button>().First(b => b.DataContext is VersionLine { Name: "0.4.0" } && b.Content as string == "Update"));
         Until(w, () => !m.HasJob, "update");
         Yes(m.NeedsRestart && Words(w).Contains("Version 0.4.0 is in place.") && Words(w).Contains("You have 0.4.0"), "updated: " + Words(w));
@@ -465,6 +480,7 @@ static class UpdatesTests
         foreach (var gone in new[] { "dlss", "fsr" }) Directory.Delete(Path.Combine(root, gone), true);
         Offer(hub, Updates.Dlss, "v2.0.0", ("nvngx_dlss.dll", "dlss 2.0.0"u8.ToArray()));
         w = Open(root, hub);
+        DismissOffer(w);
         m = (Model)w.DataContext!;
         w.Show("picture", "Upscaler");
         Tests.Settle(w, 300);
@@ -506,6 +522,8 @@ static class UpdatesTests
         Put(root, ("versions/0.2.0/kyty_emulator.exe", "emulator 0.2.0"));
         Offer(hub, Updates.Dlss, "v2.0.0", ("nvngx_dlss.dll", "dlss 2.0.0"u8.ToArray()));
         w = Open(root, hub);
+        Take(w, "offer");
+        DismissOffer(w);
         Take(w, "news");
         var m = (Model)w.DataContext!;
         var scroll = Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(w).OfType<ScrollViewer>().First(s => s.Name == "Main");
@@ -518,6 +536,7 @@ static class UpdatesTests
         Until(w, () => !m.HasJob, "broken");
         Take(w, "broken"); w.Close();
         w = Open(root, hub, 1040, 680);
+        DismissOffer(w);
         Take(w, "small"); w.Close();
         return 0;
     }
