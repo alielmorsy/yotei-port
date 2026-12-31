@@ -393,6 +393,7 @@ private:
 	uint32_t                             m_work_check      = 0; // Of them before the next check.
 	uint64_t                             m_work_count          = 0; // Of them since the start.
 	uint32_t                             m_pass_change_submits = 0; // Extra pass-change submits in this frame.
+	uint32_t                             m_hot_submits         = 0; // Of the guest's frame, see SubmitRecorded.
 	bool                                 m_next_pass_change    = false;
 	uint64_t                             m_cut_from = 0, m_cut_tick = 0; // See DrawTick.
 	uint64_t                             m_idle_from = 0, m_idle_tick = 0; // See BdaTick.

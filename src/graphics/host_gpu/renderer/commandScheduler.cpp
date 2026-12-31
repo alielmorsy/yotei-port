@@ -539,6 +539,7 @@ void CommandScheduler::CountWork(uint32_t following, bool pass_change) {
 
 void CommandScheduler::EndTrialFrame() {
 	m_pass_change_submits = 0;
+	m_hot_submits         = 0;
 	m_gpu_timer.EndGuestFrame();
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
@@ -556,15 +557,28 @@ void CommandScheduler::EndTrialFrame() {
 
 void CommandScheduler::SubmitRecorded() {
 	constexpr uint32_t MinimumWork = 1;
-	// KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is ahead of it; CountWork submits it
-	// once the GPU gets there. In a heavy place of Ghost of Yotei that left 55 of 370 per frame, but the
-	// waits for the results got longer and the frames no shorter, so it is off.
-	static const bool fewer = ReadSchedulerEnvFlag("KYTY_FEWER_HOT_SUBMITS");
-	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork &&
-	    (!fewer || m_work_tick < 2 || IsFree(m_work_tick - 2))) {
-		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
-		Flush();
+	// So many in a frame go at once. In a fight of Ghost of Yotei the pages that the cloth solver
+	// writes can become such ones, and then each of its some 400 dispatches a frame got a
+	// submission of its own. Dispatches overlap within one only, so the card needed 60 ms for what
+	// takes it 5, and everything waited for it.
+	constexpr uint32_t AtOnce = 6;
+	// Past them, or for all with KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is
+	// ahead of it; CountWork submits it once the GPU gets there. With 0 all go at once. For all of
+	// them it left 55 of 370 per frame in a heavy place, but the waits for the results got longer
+	// and the frames no shorter.
+	static const uint32_t at_once = [] {
+		const char* value = std::getenv("KYTY_FEWER_HOT_SUBMITS");
+		return value == nullptr || value[0] == '\0' ? AtOnce : value[0] == '0' ? UINT32_MAX : 0u;
+	}();
+	if (!m_early_submit || m_work_tick != CurrentTick() || m_work < MinimumWork) {
+		return;
 	}
+	if (m_hot_submits >= at_once && m_work_tick >= 2 && !IsFree(m_work_tick - 2)) {
+		return;
+	}
+	m_hot_submits++;
+	PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
+	Flush();
 }
 
 void CommandScheduler::Finish() {
