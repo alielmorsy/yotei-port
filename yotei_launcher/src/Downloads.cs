@@ -91,6 +91,36 @@ public static class Downloads
         }
     }
 
+    /// The bytes from..from+length-1 of a file that has exactly file.Size bytes. A server that would send the whole file is turned down.
+    public static async Task<byte[]> Part(Remote file, long from, int length, Action<int>? progress, CancellationToken stop)
+    {
+        InvalidDataException Wrong() => new(Tr("fault.notAsDescribed", file.Name));
+        try
+        {
+            using var quiet = CancellationTokenSource.CreateLinkedTokenSource(stop);
+            quiet.CancelAfter(Patience);
+            using var request = new HttpRequestMessage(HttpMethod.Get, file.Url);
+            request.Headers.Range = new(from, from + length - 1);
+            using var answer = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, quiet.Token);
+            if (answer.StatusCode == HttpStatusCode.OK) throw new InvalidDataException(Tr("fault.noRanges", file.Size >> 20));
+            answer.EnsureSuccessStatusCode();
+            var range = answer.Content.Headers.ContentRange;
+            if (answer.StatusCode != HttpStatusCode.PartialContent || range?.From != from || range.Length != file.Size) throw Wrong();
+            using var net = await answer.Content.ReadAsStreamAsync(quiet.Token);
+            var data = new byte[length];
+            for (var done = 0; done < length;)
+            {
+                quiet.CancelAfter(Patience);
+                var n = await net.ReadAsync(data.AsMemory(done), quiet.Token);
+                if (n == 0) throw Wrong();
+                done += n;
+                progress?.Invoke(done);
+            }
+            return data;
+        }
+        catch (Exception e) when (IsNetwork(e, stop)) { throw new Offline(Tr("fault.brokeOff", file.Name)); }
+    }
+
     static IncrementalHash Hasher(Remote file)
     {
         if (file.Hash.Length == 64) return IncrementalHash.CreateHash(HashAlgorithmName.SHA256);

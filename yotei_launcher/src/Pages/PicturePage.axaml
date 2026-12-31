@@ -52,7 +52,11 @@
         <ui:Row x:Name="FrameGenMethod" Title="{ui:Tr picture.madeBy}" Help="{Binding GeneratorHelp}" Warn="{Binding GeneratorWarn}" IsVisible="{Binding OffersDlssFrames}">
           <Panel>
             <ListBox Classes="seg" IsVisible="{Binding PicksGenerator}" ItemsSource="{x:Static ui:PicturePage.Generators}" ui:Pick.Value="{Binding RealGenerator}" AutomationProperties.Name="{ui:Tr picture.madeBy.spoken}"/>
-            <Button x:Name="GetStreamline" Content="{ui:Tr picture.nvidiaPage}" IsVisible="{Binding !PicksGenerator}" VerticalAlignment="Center" Click="OnStreamline" AutomationProperties.Name="{ui:Tr picture.nvidiaPage.spoken}"/>
+            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding !PicksGenerator}">
+              <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" IsVisible="{Binding !GettingStreamline}" Click="OnStreamlineLicence" AutomationProperties.Name="{ui:Tr common.licenceNvidia}"/>
+              <Button Classes="link" Content="{ui:Tr common.cancel}" FontSize="13.5" VerticalAlignment="Center" IsVisible="{Binding GettingStreamline}" IsEnabled="{Binding !JobStopping}" Click="OnStopDownload"/>
+              <Button x:Name="GetStreamline" Classes="ink" Content="{Binding GetStreamlineText}" IsEnabled="{Binding MayFetch}" Click="OnGetStreamline"/>
+            </StackPanel>
           </Panel>
         </ui:Row>
         <ui:Row x:Name="FrameGenTimes" Title="{ui:Tr picture.frameGenMax}" Help="{ui:Tr picture.multiplier.help}" IsVisible="{Binding PicksMultiplier}" Usable="{Binding Generates}">

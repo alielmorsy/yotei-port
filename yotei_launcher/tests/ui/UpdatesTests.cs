@@ -1,5 +1,7 @@
 // updates                 everything about new versions and downloads, against a small GitHub of its own on this PC
 // updates real            asks the real GitHub, fetches DLSS, FSR and the patches into a temporary folder (about 100 MB)
+// updates streamline <folder>  fetches NVIDIA's real Streamline files into that folder (about 5 MB)
+// updates streamline-shots <folder>  pictures of the Picture and Versions pages around that download
 // updates shots <folder>  pictures of the Versions page
 // updates victim ...      used by the first one: installs until it is killed
 using System.Diagnostics;
@@ -127,14 +129,16 @@ static class UpdatesTests
     {
         if (args is not [_, "victim", ..]) temp = Directory.CreateTempSubdirectory("yotei-updates-").FullName;
         if (args is [_, "real"]) return Task.Run(Real).GetAwaiter().GetResult();
+        if (args is [_, "streamline", var into]) return Task.Run(() => RealStreamline(into)).GetAwaiter().GetResult();
         Updates.GameRuns = () => false;
         Updates.VersionOf = f => File.Exists(f) && Version.TryParse(File.ReadAllText(f).Split(' ')[^1], out var v) ? v : null;
         if (args is [_, "victim", var root, var api]) { Downloads.Api = api; Task.Run(() => Wait(Install(root, Find("0.4.0")))).Wait(); return 0; }
         using var hub = new Hub();
         Downloads.Api = hub.Url;
         if (args is [_, "shots", var folder]) return Shots(hub, folder);
+        if (args is [_, "streamline-shots", var pictures]) return StreamlineShots(hub, pictures);
         // Away from the window's thread, as in the launcher.
-        Task.Run(() => { if (args.Length < 2) foreach (var part in new[] { Lists, Update, Older, Refusals, Locked, RunningLauncher, Killed, Kits, GamePatches }) { part(hub); Console.WriteLine(part.Method.Name + " OK"); } }).GetAwaiter().GetResult();
+        Task.Run(() => { if (args.Length < 2) foreach (var part in new[] { Lists, Update, Older, Refusals, Locked, RunningLauncher, Killed, Kits, GamePatches, Streamline }) { part(hub); Console.WriteLine(part.Method.Name + " OK"); } }).GetAwaiter().GetResult();
         PageWorks(hub);
         Directory.Delete(temp, true);
         Console.WriteLine("updates OK");
@@ -414,6 +418,181 @@ static class UpdatesTests
         Yes(All().Contains("b.new.json = b changed again\nb.new2.json = b fourth"), "two copies: " + All());
     }
 
+    // ---- NVIDIA's Streamline files, out of a small zip ----
+    static byte[] Sdk(string? without = null, bool large = false)
+    {
+        var names = Updates.Streamline.Select(f => "bin/x64/" + f).Concat(["license.txt", "bin/x64/nvngx_dlss.license.txt", "bin/x64/reflex.license.txt"]).Where(f => f != without);
+        // large: 2 MB and 3 MB that do not compress, for a picture of the progress.
+        string Text(string n) => large && n.EndsWith("sl.interposer.dll") ? Noise(2) : large && n.EndsWith("nvngx_dlssg.dll") ? Noise(3) : string.Concat(Enumerable.Repeat(n + " ", 50));
+        return Zip([("_artifacts/x", "never"), .. names.Select(n => (n, Text(n))), ("bin/x64/development/sl.common.dll", "never"), ("../evil.txt", "evil")]);
+    }
+    static string Noise(int megabytes) { var data = new byte[megabytes << 20]; new Random(megabytes).NextBytes(data); return Encoding.Latin1.GetString(data.Select(b => (byte)(b & 127)).ToArray()); }
+    /// Serves a zip in ranges, as GitHub does. body may send something else than what was asked for.
+    static void Ranged(Hub hub, byte[] zip, Action<HttpListenerContext, byte[]>? body = null)
+    {
+        Updates.StreamlineSdk = new("sdk.zip", zip.Length, "", hub.Url + "sdk");
+        hub.Pages["sdk"] = c =>
+        {
+            var at = c.Request.Headers["Range"]!["bytes=".Length..].Split('-').Select(int.Parse).ToArray();
+            c.Response.StatusCode = 206;
+            c.Response.Headers["Content-Range"] = $"bytes {at[0]}-{at[1]}/{zip.Length}";
+            if (body == null) Hub.Send(c, zip[at[0]..(at[1] + 1)]); else body(c, zip[at[0]..(at[1] + 1)]);
+        };
+    }
+    static void Pieces(string root, CancellationToken stop = default, Action<long, long>? progress = null) => Wait(Updates.InstallStreamline(root, progress, stop));
+
+    static void Streamline(Hub hub)
+    {
+        hub.Pages.Clear();
+        var real = (Updates.StreamlineSdk, Updates.SignerOf);
+        Updates.SignerOf = _ => "NVIDIA Corporation";
+        var root = Root("streamline");
+        Put(root, ("streamline/sl.common.dll", "old"));
+        var before = State(root);
+        var good = Sdk();
+        var sent = new List<string>();
+        Ranged(hub, good);
+        var serve = hub.Pages["sdk"];
+        hub.Pages["sdk"] = c => { lock (sent) sent.Add(c.Request.Headers["User-Agent"] + "|" + string.Join(",", c.Request.Headers.AllKeys.Order())); serve(c); };
+        var (done, total) = (0L, 0L);
+        Pieces(root, progress: (d, t) => (done, total) = (d, t));
+        Yes(done == total && total > 0, "progress");
+        Yes(sent.All(a => a == "YoteiLauncher|Accept,Host,Range,User-Agent"), "what is sent: " + sent[0]);
+        var there = Directory.GetFiles(Path.Combine(root, "streamline")).Select(Path.GetFileName).Order(StringComparer.Ordinal);
+        Same(string.Join(" ", there), string.Join(" ", Updates.Streamline.Concat(["license.txt", "nvngx_dlss.license.txt", "reflex.license.txt"]).Order(StringComparer.Ordinal)), "the files");
+        Yes(File.ReadAllText(Path.Combine(root, "streamline/sl.common.dll")).StartsWith("bin/x64/sl.common.dll "), "content");
+        Yes(!Directory.Exists(Path.Combine(root, "_update")) && !File.Exists(Path.Combine(root, "evil.txt")), "left over");
+
+        root = Root("streamline");
+        Put(root, ("streamline/sl.common.dll", "old"));
+        void No<T>(string what, string says, byte[] zip, Action<HttpListenerContext, byte[]>? body = null, CancellationToken stop = default) where T : Exception
+        {
+            Ranged(hub, zip, body);
+            var message = Fails<T>(() => Updates.InstallStreamline(root, null, stop));
+            Yes(message.Contains(says), $"{what} says: {message}");
+            Same(State(root), before, what);
+            Yes(!Directory.Exists(Path.Combine(root, "_update")), what + ": left over");
+        }
+        // The checksum of the last file in the directory that is asked for.
+        var bad = (byte[])good.Clone();
+        var entry = Encoding.Latin1.GetString(good).LastIndexOf("bin/x64/reflex.license.txt", StringComparison.Ordinal) - 46;
+        bad[entry + 16] ^= 1;
+        No<InvalidDataException>("wrong CRC", "did not arrive", bad);
+        var asked = 0;
+        No<Offline>("cut-off data", "connection broke", good, (c, data) =>
+        {
+            if (++asked < 5) { Hub.Send(c, data); return; }
+            c.Response.ContentLength64 = data.Length; c.Response.OutputStream.Write(data, 0, data.Length / 2); c.Response.OutputStream.Flush(); c.Response.Abort();
+        });
+        No<InvalidDataException>("fewer bytes than asked for", "did not arrive", good, (c, data) => Hub.Send(c, data[..^1]));
+        No<InvalidDataException>("entry missing", "has no bin/x64/nvngx_dlssg.dll", Sdk("bin/x64/nvngx_dlssg.dll"));
+        No<InvalidDataException>("not a zip", "did not arrive", new byte[100]);
+        using (var stop = new CancellationTokenSource(200)) No<OperationCanceledException>("cancel", "", good, (c, data) => { Thread.Sleep(600); Hub.Send(c, data); }, stop.Token);
+        No<InvalidDataException>("no ranges", "does not send parts", good, (c, _) => { c.Response.StatusCode = 200; c.Response.Headers.Remove("Content-Range"); Hub.Send(c, good); });
+        Updates.StreamlineSdk = Updates.StreamlineSdk with { Url = "http://localhost:9/sdk" };
+        Yes(Fails<Offline>(() => Updates.InstallStreamline(root, null, default)).Contains("connection broke"), "no network");
+        Same(State(root), before, "no network");
+        Updates.SignerOf = Downloads.Signer;
+        No<InvalidDataException>("unsigned", "not signed by NVIDIA", good);
+        Updates.SignerOf = _ => "Microsoft Windows";
+        No<InvalidDataException>("another company", "not signed by NVIDIA", good);
+        (Updates.StreamlineSdk, Updates.SignerOf) = real;
+    }
+
+    /// An RTX 40 and an emulator that knows DLSS frames.
+    static void Rtx40(string root)
+    {
+        Emulator.PcOf = _ => new("NVIDIA GeForce RTX 4070 Ti", "AMD Ryzen 7 9800X3D 8-Core Processor", 12, 32);
+        File.Copy(Environment.ProcessPath!, Path.Combine(root, "kyty_emulator.exe"), true);
+    }
+
+    static void StreamlinePage(Hub hub, string root)
+    {
+        hub.Pages.Clear();
+        var real = (Updates.StreamlineSdk, Updates.SignerOf, Emulator.PcOf);
+        Updates.SignerOf = _ => "NVIDIA Corporation";
+        Rtx40(root);
+        var go = new ManualResetEventSlim();
+        Ranged(hub, Sdk(), (c, data) => { go.Wait(); Hub.Send(c, data); });
+        var w = Open(root, hub);
+        DismissOffer(w);
+        var m = (Model)w.DataContext!;
+        w.Show("picture", "FrameGenMethod");
+        Tests.Settle(w, 300);
+        ClickTests.Click(w, Button(w, "Download NVIDIA's files"));
+        Until(w, () => m.GettingStreamline, "it loads");
+        ClickTests.Click(w, Button(w, "Cancel"));
+        Until(w, () => !m.HasJob, "cancel from the Picture page");
+        Yes(!m.PicksGenerator && !Directory.Exists(Path.Combine(Emulator.Root, "streamline")), "cancelled, nothing there");
+        go.Set();
+        m.S.StreamlineDir = "nowhere";
+        ClickTests.Click(w, Button(w, "Download NVIDIA's files"));
+        Until(w, () => !m.HasJob && m.PicksGenerator, "DLSS can be chosen at once");
+        Yes(m.S is { StreamlineDir: "", FrameGenMethod: "fsr" } && m.StreamlineDo == "Installed" && !m.StreamlineWanted, "not chosen for the player: " + m.StreamlineHelp);
+        w.Close();
+        (Updates.StreamlineSdk, Updates.SignerOf, Emulator.PcOf) = real;
+    }
+
+    static int StreamlineShots(Hub hub, string folder)
+    {
+        Directory.CreateDirectory(folder);
+        Directory.CreateDirectory(Emulator.Root);
+        Updates.SignerOf = _ => "NVIDIA Corporation";
+        var root = Root("shots");
+        Rtx40(root);
+        var rtx40 = Emulator.PcOf;
+        Offer(hub, Updates.Dlss, "v2.0.0", ("nvngx_dlss.dll", "dlss 2.0.0"u8.ToArray()));
+        var zip = Sdk();
+        foreach (var lang in new[] { "en-US", "zh-Hans" })
+        {
+            MainWindow Show(string page, string? row)
+            {
+                var w = Open(root, hub, 1280, 1000);
+                if (OfferVisible(w)) ClickTests.Click(w, ClickTests.Find<Button>(w, b => b.Content as string == Yotei.Strings.Tr("update.later")));
+                ((Model)w.DataContext!).S.UiLanguage = lang;
+                w.Show(page, row); Tests.Settle(w, 400);
+                return w;
+            }
+            void Take(MainWindow w, string name) { Tests.Settle(w, 300); w.CaptureRenderedFrame()!.Save(Path.Combine(folder, name + "_" + lang + ".png")); w.Close(); }
+            Emulator.PcOf = rtx40;
+            Ranged(hub, zip);
+            Take(Show("picture", "FrameGenMethod"), "rtx40_without");
+            // The first megabytes arrive, then nothing for a while.
+            var go = new ManualResetEventSlim();
+            Ranged(hub, Sdk(large: true), (c, data) => { if (data.Length > 2 << 20) go.Wait(); Hub.Send(c, data); });
+            var window = Show("picture", "FrameGenMethod");
+            var m = (Model)window.DataContext!;
+            var got = m.GetStreamline();
+            Tests.Settle(window, 2000);
+            m.Refresh();
+            Take(window, "rtx40_loading");
+            m.StopJob(); Wait0(got); go.Set();
+            Put(root, [.. Updates.Streamline.Select(f => ("streamline/" + f, "x 2.14.16"))]);
+            Take(Show("picture", "FrameGenMethod"), "rtx40_with");
+            Take(Show("versions", "Streamline"), "versions_with");
+            Directory.Delete(Path.Combine(root, "streamline"), true);
+            Take(Show("versions", "Streamline"), "versions_without");
+            Emulator.PcOf = _ => new("NVIDIA GeForce RTX 3070 Ti", "AMD Ryzen 7 9800X3D 8-Core Processor", 8, 32);
+            Take(Show("picture", "FrameGen"), "rtx3070ti");
+        }
+        Directory.Delete(temp, true);
+        return 0;
+    }
+    static void Wait0(Task task) { while (!task.IsCompleted) { Dispatcher.UIThread.RunJobs(); Thread.Sleep(15); } }
+
+    static int RealStreamline(string root)
+    {
+        Updates.GameRuns = () => false;
+        Directory.CreateDirectory(root);
+        var time = Stopwatch.StartNew();
+        long loaded = 0;
+        Wait(Updates.InstallStreamline(root, (done, total) => loaded = total, default));
+        Console.WriteLine($"{time.Elapsed.TotalSeconds:0.0} s, {loaded} packed bytes");
+        foreach (var file in new DirectoryInfo(Path.Combine(root, "streamline")).GetFiles())
+            Console.WriteLine($"{file.Name}: {file.Length} bytes, " + (file.Extension == ".dll" ? $"signed by {Downloads.Signer(file.FullName) ?? "nobody"}, file version {FileVersionInfo.GetVersionInfo(file.FullName).FileVersion}" : "text"));
+        return 0;
+    }
+
     // ---- the page ----
     static string Words(MainWindow w) => string.Join(" | ", Avalonia.VisualTree.VisualExtensions.GetVisualDescendants(w).OfType<TextBlock>().Where(t => t.IsEffectivelyVisible).Select(t => t.Text));
     static MainWindow Open(string root, Hub hub, int width = 1280, int height = 800, string page = "versions")
@@ -516,6 +695,7 @@ static class UpdatesTests
         got.GetAwaiter().GetResult();
         Yes(m.HasDlss && m.S is { DlssDir: "", Upscaler: "dlss" }, "used at once");
         w.Close();
+        StreamlinePage(hub, root);
 
         hub.Pages[$"repos/{Updates.Home}/releases?per_page=100"] = c => { c.Response.StatusCode = 429; c.Response.Close(); };
         w = Open(root, hub);

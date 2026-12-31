@@ -34,7 +34,7 @@ Launcher and emulator share one folder. The launcher makes the folder `game` in 
 | `game_patches/` | Extra game patches. System switches them on. Those for resolution, frame limit or world detail are not listed: Picture sets that. Two that change the same place cannot be on together. |
 | the update folder | Optional, anywhere: chosen under System. Files of a game update, laid out like the game; they are read in place of the game's own, `eboot.bin` too. |
 | `game_patch.json` | Written by the launcher together with config.json: size, frame limit, world detail and the extra patches. |
-| `dlss/`, `fsr/`, `streamline/` | Found by themselves, also right in the folder. The last one is for frames made by DLSS; the files come from NVIDIA by hand. A folder you choose wins, "Automatic" goes back. |
+| `dlss/`, `fsr/`, `streamline/` | Found by themselves, also right in the folder. The last one is for frames made by DLSS; the Picture page downloads them from NVIDIA. A folder you choose wins, "Automatic" goes back. |
 | `versions/<version>/` | Other emulator versions. All use the same saves, shader list and pipeline cache. |
 | `_SaveData/`, `_SaveBackups/` | Your save and its copies. |
 

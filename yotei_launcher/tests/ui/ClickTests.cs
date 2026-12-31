@@ -162,7 +162,7 @@ static class ClickTests
         static bool Shows(MainWindow w, string row) => w.GetVisualDescendants().OfType<Row>().Single(r => r.Name == row).IsEffectivelyVisible;
         foreach (var card in new[] { "nvidia", "amd", "intel" })
             Page([card, "fsr", "dlss", "streamline", "dlssframes"], (w, m) => Yes(!Shows(w, "FrameGenMethod") && !Shows(w, "FrameGenTimes") && Shows(w, "FrameGenMax") && m is { DlssFrames: false, SyncWarn: null }, card + " sees nothing new"));
-        Page(["rtx40", "fsr", "dlss"], (w, m) => Yes(Shows(w, "FrameGenMethod") && Asks(w, "NVIDIA's page") && Shows(w, "FrameGenMax") && m is { DlssFrames: false, Generates: true, GeneratorWarn: null } && Updates.Streamline.All(m.GeneratorHelp.Contains), "RTX 40 without the files: which ones, and FSR runs"));
+        Page(["rtx40", "fsr", "dlss"], (w, m) => Yes(Shows(w, "FrameGenMethod") && Asks(w, "Download NVIDIA's files") && Shows(w, "FrameGenMax") && m is { DlssFrames: false, Generates: true, GeneratorWarn: null } && m.GeneratorHelp.Contains("5 MB"), "RTX 40 without the files: they are offered, and FSR runs"));
         Page(["rtx40", "fsr", "dlss", "dlssframes"], (w, m) => Yes(m is { DlssFrames: false, RealGenerator: "fsr" } && m.GeneratorWarn!.Contains("FSR is used"), "chosen, but the files are gone"));
         Page(["rtx40", "fsr", "dlss", "streamlinepart"], (w, m) => Yes(!m.PicksGenerator && m.GeneratorWarn!.Contains("sl.common.dll"), "the missing file has a name"));
         Page(["rtx40", "fsr", "dlss", "streamline"], (w, m) =>

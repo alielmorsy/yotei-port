@@ -95,6 +95,11 @@ public sealed partial class Model
     public string FsrDo => fsr.Do;
     public bool FsrWanted => fsr.Wanted && job == null && Still;
     public bool MayFetch => job == null && Still;
+    string? streamline; // the version in root/streamline, null: not all files are there
+    bool OwnStreamline => S.StreamlineDir != "" && !Emulator.Full(S.StreamlineDir).Equals(Path.Combine(Root, "streamline"), StringComparison.OrdinalIgnoreCase);
+    public string StreamlineHelp => Tr("versions.fromNvidia") + "\n" + (streamline == null ? Tr("versions.kitNone") : Tr("versions.kitHave", streamline)) + (OwnStreamline ? "\n" + Tr("versions.kitOwn", S.StreamlineDir) : "");
+    public string StreamlineDo => streamline == null ? Tr("versions.download") : Tr("versions.installed");
+    public bool StreamlineWanted => streamline == null && MayFetch;
     public string PatchHelp => Tr("versions.patchHelp");
 
     public bool HasJob => job != null;
@@ -127,7 +132,16 @@ public sealed partial class Model
     async Task ReadVersions()
     {
         fsr.Fsr4 = Logic.IsAmd(Info);
-        try { (present, kept) = await Task.Run(() => { dlss.Read(Root); fsr.Read(Root); return (Updates.Present(Root), Updates.Kept(Root)); }); }
+        try
+        {
+            (present, kept) = await Task.Run(() =>
+            {
+                dlss.Read(Root); fsr.Read(Root);
+                var folder = Path.Combine(Root, "streamline");
+                streamline = Updates.Streamline.All(f => File.Exists(Path.Combine(folder, f))) ? Updates.VersionOf(Path.Combine(folder, Updates.Streamline[0]))?.ToString() ?? Updates.StreamlineVersion : null;
+                return (Updates.Present(Root), Updates.Kept(Root));
+            });
+        }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { JobFault = e.Message; }
         Refresh();
     }
@@ -202,8 +216,22 @@ public sealed partial class Model
         return Tr(own ? "versions.kitDoneOwn" : "versions.kitDone", kit.Kit.Name, kit.Kit.Folder);
     });
 
+    public Task FetchStreamline() => Job("Streamline", 0, async stop =>
+    {
+        await Updates.InstallStreamline(Root, (done, total) => { jobSize = total; Count(done); }, stop);
+        return Tr(OwnStreamline ? "versions.kitDoneOwn" : "versions.kitDone", "Streamline", "streamline");
+    });
+
     // The same from the Picture page: asked for there, so it is used at once.
-    string Getting(KitState kit, string text) => job == null ? text : jobName == kit.Kit.Name ? jobSize == 0 ? Tr("versions.downloading") : Tr("versions.megabytes", Interlocked.Read(ref jobDone) >> 20, jobSize >> 20) : text;
+    string Getting(string name, string text) => job == null || jobName != name ? text : jobSize == 0 ? Tr("versions.downloading") : Tr("versions.megabytes", Interlocked.Read(ref jobDone) >> 20, jobSize >> 20);
+    string Getting(KitState kit, string text) => Getting(kit.Kit.Name, text);
+    public string GetStreamlineText => Getting("Streamline", Tr("versions.downloadStreamline"));
+    public bool GettingStreamline => job != null && jobName == "Streamline";
+    public async Task GetStreamline()
+    {
+        await FetchStreamline();
+        if (Info.StreamlineLacks != null && streamline != null && OwnStreamline) { S.StreamlineDir = ""; await Try(Look); } // a chosen folder without the files
+    }
     public string GetDlssText => Getting(dlss, Tr("versions.downloadDlss"));
     public string GetFsrText => Getting(fsr, Tr("versions.download"));
     public string GetFsr4Text => Getting(fsr, Tr("versions.downloadFsr4"));

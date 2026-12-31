@@ -66,6 +66,12 @@
             <Button Content="{Binding FsrDo}" IsEnabled="{Binding FsrWanted}" Click="OnFsr" AutomationProperties.Name="{Binding FsrDo, StringFormat='{}{0} FSR'}"/>
           </StackPanel>
         </ui:Row>
+        <ui:Row x:Name="Streamline" Title="{ui:Tr versions.streamline}" Help="{Binding StreamlineHelp}" IsVisible="{Binding OffersDlssFrames}">
+          <StackPanel Orientation="Horizontal" Spacing="18">
+            <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" Click="OnStreamlineLicence" AutomationProperties.Name="{ui:Tr common.licenceNvidia}"/>
+            <Button Content="{Binding StreamlineDo}" IsEnabled="{Binding StreamlineWanted}" Click="OnStreamline" AutomationProperties.Name="{Binding StreamlineDo, StringFormat='{}{0} Streamline'}"/>
+          </StackPanel>
+        </ui:Row>
         <ui:Row x:Name="GamePatches" Classes="last" Title="{ui:Tr versions.patches}" Help="{Binding PatchHelp}">
           <Button Content="{ui:Tr versions.getNewest}" IsEnabled="{Binding MayFetch}" Click="OnPatches" AutomationProperties.Name="{ui:Tr versions.getNewest.spoken}"/>
         </ui:Row>

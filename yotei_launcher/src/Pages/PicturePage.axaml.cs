@@ -28,7 +28,9 @@ public partial class PicturePage : Page
     async void OnGetDlss(object? sender, RoutedEventArgs e) => await M.GetDlss();
     async void OnGetFsr4(object? sender, RoutedEventArgs e) => await M.GetFsr4();
     async void OnGetFsr(object? sender, RoutedEventArgs e) => await M.GetFsr();
-    async void OnStreamline(object? sender, RoutedEventArgs e) => await M.Browse(Updates.StreamlinePage);
+    async void OnGetStreamline(object? sender, RoutedEventArgs e) => await M.GetStreamline();
+    void OnStopDownload(object? sender, RoutedEventArgs e) => M.StopJob();
+    async void OnStreamlineLicence(object? sender, RoutedEventArgs e) => await M.Browse(Updates.StreamlineLicence);
     async void OnLicence(object? sender, RoutedEventArgs e) { if ((sender as Avalonia.Controls.Control)?.Tag is Kit kit) await M.Browse(kit.Licence); }
 
     void OnSuggest(object? sender, RoutedEventArgs e)
@@ -86,7 +88,7 @@ public sealed partial class Model
     public string? GeneratorWarn => PicksGenerator ? null : Info.StreamlineDir != "" ? Tr("picture.streamlineLacks", Info.StreamlineLacks, Info.StreamlineDir)
         : S.FrameGenMethod == "dlss" ? Tr("picture.streamlineGone") : null;
     public string GeneratorHelp => PicksGenerator ? Tr("picture.generatorHelp")
-        : Tr("picture.generatorGet", Updates.StreamlineZip, string.Join(Tr("list.comma"), Updates.Streamline[..^1]), Updates.Streamline[^1], Path.Combine(Emulator.Root, "streamline"));
+        : Tr("picture.generatorGet");
     public string? SyncWarn => S.PresentMode == "Fifo" && Generates && DlssFrames ? Tr("picture.syncDlss") : null;
 
     // What really runs is shown. The player's own choice stays saved for the day the files are there.

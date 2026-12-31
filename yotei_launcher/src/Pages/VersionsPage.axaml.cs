@@ -14,7 +14,7 @@ public partial class VersionsPage : Page
     public static FolderLine[] Folder =>
     [
         new("YoteiLauncher.exe", Tr("versions.folder.launcher"), true), new("kyty_emulator.exe", Tr("versions.folder.emulator"), true), new("assets, fsr", Tr("versions.folder.files"), true), new("game_patches", Tr("versions.folder.patches"), true),
-        new("game", Tr("versions.folder.game"), false), new("dlss", Tr("versions.folder.dlss"), false), new("_SaveData", Tr("versions.folder.saves"), false), new("_PipelineCache", Tr("versions.folder.shaders"), false), new("config.json", Tr("versions.folder.settings"), false),
+        new("game", Tr("versions.folder.game"), false), new("dlss, streamline", Tr("versions.folder.dlss"), false), new("_SaveData", Tr("versions.folder.saves"), false), new("_PipelineCache", Tr("versions.folder.shaders"), false), new("config.json", Tr("versions.folder.settings"), false),
     ];
     readonly AvaloniaList<VersionLine> lines = [];
     bool working;
@@ -40,6 +40,8 @@ public partial class VersionsPage : Page
     void OnRestart(object? sender, RoutedEventArgs e) => M.Restart();
     async void OnDlss(object? sender, RoutedEventArgs e) => await M.FetchDlss();
     async void OnFsr(object? sender, RoutedEventArgs e) => await M.FetchFsr();
+    async void OnStreamline(object? sender, RoutedEventArgs e) => await M.FetchStreamline();
+    async void OnStreamlineLicence(object? sender, RoutedEventArgs e) => await M.Browse(Updates.StreamlineLicence);
     async void OnPatches(object? sender, RoutedEventArgs e) => await M.FetchPatches();
     async void OnLine(object? sender, RoutedEventArgs e)
     {

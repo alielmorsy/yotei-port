@@ -36,9 +36,13 @@ public static class Updates
         ],
         "amd_fidelityfx_framegeneration_vk.dll", "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/main/docs/license.md", false);
 
-    /// What frame generation with DLSS needs. NVIDIA offers these only inside the archive of a whole SDK, so the player fetches them.
+    /// What frame generation with DLSS needs. NVIDIA offers these only inside the archive of a whole SDK, so only they are read out of it.
     public static readonly string[] Streamline = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"];
-    public const string StreamlinePage = "https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16", StreamlineZip = "streamline-sdk-v2.14.16.zip";
+    public const string StreamlineVersion = "2.14.16", StreamlineLicence = "https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt";
+    static readonly string[] StreamlineTexts = ["license.txt", "bin/x64/nvngx_dlss.license.txt", "bin/x64/reflex.license.txt"];
+    /// The emulator's structs belong to this very release, so it is pinned, with its size. The tests put their own in here.
+    internal static Remote StreamlineSdk = new("streamline-sdk-v2.14.16.zip", 276_016_170, "", "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip");
+    internal static Func<string, string?> SignerOf = Downloads.Signer;
 
     // What a package may never touch, besides every name with a _ in front.
     static readonly string[] Players = ["game", "dlss", "streamline", "versions", "config.json", "game_patch.json"];
@@ -313,6 +317,27 @@ public static class Updates
             before += file.Size;
             if (to.EndsWith(".dll") && await Task.Run(() => Downloads.Signer(to)) is var by && by?.StartsWith(kit.Maker, StringComparison.OrdinalIgnoreCase) != true)
                 throw new InvalidDataException(Tr("fault.notSigned", file.Name, kit.Maker));
+        }
+    }, stop);
+
+    /// Puts NVIDIA's Streamline files into root/streamline, all of them or none. progress: bytes loaded and to load.
+    public static Task InstallStreamline(string root, Action<long, long>? progress, CancellationToken stop) => Change(root, async () =>
+    {
+        var zip = StreamlineSdk;
+        var list = await ZipParts.List(zip, stop);
+        var wanted = Streamline.Select(f => "bin/x64/" + f).Concat(StreamlineTexts)
+            .Select(name => (Name: name, Part: list.GetValueOrDefault(name) ?? throw new InvalidDataException(Tr("fault.kitNoFile", "Streamline", StreamlineVersion, name)))).ToArray();
+        Room(root, wanted.Sum(w => (long)w.Part.Size));
+        long before = 0, total = wanted.Sum(w => (long)w.Part.Packed);
+        var folder = Directory.CreateDirectory(Path.Combine(New(root), "streamline")).FullName;
+        foreach (var (name, part) in wanted)
+        {
+            var data = await ZipParts.Get(zip, part, n => progress?.Invoke(before + n, total), stop);
+            before += part.Packed;
+            var to = Path.Combine(folder, Path.GetFileName(name)); // a name from the list above, not from the zip
+            WriteThrough(to, data);
+            if (to.EndsWith(".dll") && (await Task.Run(() => SignerOf(to)))?.StartsWith("NVIDIA", StringComparison.OrdinalIgnoreCase) != true)
+                throw new InvalidDataException(Tr("fault.notSigned", Path.GetFileName(name), "NVIDIA"));
         }
     }, stop);
 
