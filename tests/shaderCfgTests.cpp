@@ -14236,8 +14236,9 @@ void TestSpirvConditionVotes() {
     Check(scalar.TryInstruction()->Definition(0) == predicate.TryInstruction()->Definition(0),
           "scalar instruction condition acquired a subgroup vote");
     if (wave != host) {
-      Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 3 &&
-                SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 3 &&
+      // One joins the halves of each vote, one the vote with the predicate, see EmitConditionRef.
+      Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 6 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 6 &&
                 std::ranges::all_of(conditions, [](const auto *inst) {
                   return inst->Definition(0) == inst->Definition(1);
                 }) && scalar.TryInstruction()->Definition(0) == scalar.TryInstruction()->Definition(1),
