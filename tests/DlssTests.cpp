@@ -327,6 +327,7 @@ TEST(DlssTest, Fsr3ConstantsBecomeARequest) {
 	constants.motion_scale[0]    = -1.0f; // the game's vectors point with the motion, in UV
 	constants.motion_scale[1]    = -1.0f;
 	constants.delta_pre_exposure = 2.0f;
+	constants.delta_time         = 0.025f; // seconds
 	constants.frame_index        = 7.0f;
 	float         pre_exposure   = 0.5f;
 	Pssr::Request request {};
@@ -339,6 +340,7 @@ TEST(DlssTest, Fsr3ConstantsBecomeARequest) {
 	EXPECT_EQ(request.motion_scale[1], -936.0f);
 	EXPECT_EQ(request.pre_exposure, 1.0f);
 	EXPECT_EQ(pre_exposure, 1.0f);
+	EXPECT_FLOAT_EQ(request.frame_ms, 25.0f);
 	EXPECT_EQ(request.flags, Pssr::kReverseDepth | Pssr::kAutoExposure);
 
 	// Frame 0 discards the history, and with it the known pre-exposure.

@@ -1,9 +1,13 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/pssr.h"
+#include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 
 #include <api/include/vk/ffx_api_vk.h>
+#include <SDL3/SDL_filesystem.h>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
 #include <gtest/gtest.h>
 #include <optional>
 #include <tuple>
@@ -121,6 +125,30 @@ TEST(FsrTest, DispatchPassesTheRequest) {
 	EXPECT_EQ(desc.exposure.resource, Image(5));
 	EXPECT_EQ(desc.preExposure, 0.5f);
 	EXPECT_FALSE(desc.reset);
+	EXPECT_GT(desc.cameraNear, 0.0f); // PSSR has no camera, and FidelityFX wants one.
+
+	request.near_plane   = 0.25f;
+	request.vertical_fov = 0.8f;
+	request.meters       = 1.0f;
+	Fsr::SetDispatch(desc, request, inputs, false, 16.0f);
+	EXPECT_EQ(std::tie(desc.cameraNear, desc.cameraFovAngleVertical), std::tuple(0.25f, 0.8f));
+	EXPECT_GT(desc.cameraNear / desc.cameraFar, 0.0f); // An infinite one is only far away.
+	EXPECT_LT(desc.cameraNear / desc.cameraFar, 1e-5f);
+	request.far_plane = 500.0f;
+	Fsr::SetDispatch(desc, request, inputs, false, 16.0f);
+	EXPECT_EQ(desc.cameraFar, 500.0f);
+}
+
+TEST(FsrTest, Fsr4IsForAmdCardsOnly) {
+	constexpr uint32_t AMD = 0x1002, NVIDIA = 0x10de, INTEL = 0x8086;
+	for (const auto* model: {"", "fp8", "int8", "int8-rdna2", "int8-lite", "unknown"}) {
+		EXPECT_TRUE(Fsr::CanReplaceFsr3(AMD, model)) << model;
+		EXPECT_FALSE(Fsr::CanReplaceFsr3(NVIDIA, model)) << model;
+		EXPECT_FALSE(Fsr::CanReplaceFsr3(INTEL, model)) << model;
+	}
+	for (const auto vendor: {AMD, NVIDIA, INTEL}) {
+		EXPECT_TRUE(Fsr::CanReplaceFsr3(vendor, "fsr3")) << vendor; // The library's own FSR 3.
+	}
 }
 
 TEST(FsrTest, LoadsOnlyWhenSelectedWithTheLoader) {
@@ -139,6 +167,40 @@ TEST(FsrTest, LoadsOnlyWhenSelectedWithTheLoader) {
 		Fsr::Shutdown();
 	}
 	Config::Shutdown();
+}
+
+// With the folder fsr beside the test: AMD's loader, not its upscaler.
+TEST(FsrTest, TheGamesFsr3RunsWhereFsr4CanNot) {
+	Config::Initialize();
+	Config::ConfigOptions options;
+	const char* base   = SDL_GetBasePath();
+	options.fsr_folder = std::filesystem::path(base != nullptr ? base : "") / "fsr";
+	Config::Load(options);
+	const auto runs = [](uint32_t vendor, const char* model) {
+		_putenv_s("KYTY_FSR4", "1");
+		_putenv_s("KYTY_FSR_MODEL", model);
+		Fsr::Load();
+		const bool loaded = Fsr::Enabled();
+		GraphicContext graphics;
+		graphics.physical_device_properties.vendorID = vendor;
+		Fsr::Init(graphics, nullptr);
+		EXPECT_FALSE(Fsr::Enabled() || Fsr::ReplacesFsr3()) << vendor << ' ' << model;
+		Fsr::Shutdown();
+		_putenv_s("KYTY_FSR4", "");
+		_putenv_s("KYTY_FSR_MODEL", "");
+		return loaded;
+	};
+	if (std::filesystem::exists(options.fsr_folder / "amd_fidelityfx_upscaler_vk.dll")) {
+		GTEST_SKIP() << "the upscaler would want a real device";
+	}
+	const bool loaded = runs(0x10de, "int8-lite"); // Not AMD.
+	runs(0x1002, "int8-lite");                     // The upscaler's DLL is missing, here and below.
+	runs(0x1002, "");
+	runs(0x10de, "fsr3");
+	Config::Shutdown();
+	if (!loaded) {
+		GTEST_SKIP() << "no FidelityFX DLLs";
+	}
 }
 
 } // namespace

@@ -3,6 +3,8 @@
 
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 
+#include <string_view>
+
 struct ffxCreateContextDescUpscale;
 struct ffxDispatchDescUpscale;
 struct FfxApiResource;
@@ -28,6 +30,10 @@ void               Shutdown();
 [[nodiscard]] bool Enabled();
 // Whether it takes the place of the game's own FSR3 (upscaling.fsr.enabled, KYTY_FSR4=1).
 [[nodiscard]] bool ReplacesFsr3();
+// FSR 4 is for AMD's cards only. The library's own FSR 3 runs on every card.
+[[nodiscard]] constexpr bool CanReplaceFsr3(uint32_t vendor_id, std::string_view model) {
+	return vendor_id == 0x1002u || model == "fsr3";
+}
 
 // A null context or false means FSR can't take the request.
 [[nodiscard]] Context* CreateContext(const Dlss::Creation& creation);

@@ -32,10 +32,16 @@ struct Request {
 	float    motion_scale[2];
 	float    pre_exposure;
 	uint32_t flags;
+	// Only known of a game's own FSR3, else 0. The distances and the angle are those of the camera.
+	float    frame_ms;
+	float    near_plane;
+	float    far_plane; // 0 is infinite if near_plane is known.
+	float    vertical_fov;
+	float    meters; // Per unit of view space.
 };
 
 constexpr uint32_t RequestDwords = sizeof(Request) / sizeof(uint32_t);
-static_assert(sizeof(Request) == 208);
+static_assert(sizeof(Request) == 232);
 
 inline bool IsColorFormat(Prospero::BufferFormat format) {
 	switch (format) {

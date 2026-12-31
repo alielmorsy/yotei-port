@@ -74,6 +74,7 @@ inline bool Translate(const Constants& constants, float& pre_exposure, Pssr::Req
 	request.width        = static_cast<uint32_t>(constants.render_size[0]);
 	request.height       = static_cast<uint32_t>(constants.render_size[1]);
 	request.pre_exposure = pre_exposure;
+	request.frame_ms     = constants.delta_time * 1000.0f;
 	request.flags = Pssr::kReverseDepth | Pssr::kAutoExposure | (reset ? Pssr::kReset : 0u);
 	return true;
 }

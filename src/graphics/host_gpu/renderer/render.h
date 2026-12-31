@@ -561,7 +561,8 @@ private:
 	                            const float (&device_to_view_depth)[4], float meters);
 	// After a draw: gives frame generation the picture before the game's UI.
 	void NoteFrameGenerationPass(const ShaderStageRuntime& pixel);
-	// With --fsr3-to-dlss, true when DLSS takes the place of this dispatch of the game's FSR3.
+	// True when DLSS (--fsr3-to-dlss) or AMD's FSR library (upscaling.fsr.enabled) takes the place of this
+	// dispatch of the game's FSR3.
 	[[nodiscard]] bool        ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer);
 	// For a pass that is left out: looks up the integer images it only reads. The game clears FSR3's before each
 	// run, and without an image that would be a fill of 14.7 MB of guest memory by the GPU thread.
@@ -670,6 +671,8 @@ private:
 	std::optional<Pssr::Request>          m_fsr3_request;
 	float                                 m_fsr3_pre_exposure = 1.0f;
 	bool                                  m_fsr3_replaced     = false; // in the last FSR3 frame
+	std::array<uint64_t, 3>               m_fsr_ticks {}; // Of the last three calls that upscaled.
+	uint64_t                              m_fsr_calls         = 0;
 	std::array<MipStatsCounter, 256>      m_mip_stats {};
 
 	friend class CommandProcessor;

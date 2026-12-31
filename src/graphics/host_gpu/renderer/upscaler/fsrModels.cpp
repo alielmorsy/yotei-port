@@ -8,11 +8,11 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <span>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
 #include <windows.h>
 #endif
 
@@ -125,7 +125,7 @@ void** FindTable(HMODULE module, std::string_view type) {
 
 bool Select(Model model) {
 	g_selected = model;
-	bool has   = false;
+	std::vector<Hook> all;
 	// The driver may bring a newer library than the one in the folder.
 	for (const auto* library: {L"amd_fidelityfx_upscaler_vk.dll", L"amdvkffx64.dll"}) {
 		const auto module = GetModuleHandleW(library);
@@ -135,9 +135,11 @@ bool Select(Model model) {
 		std::vector<Hook> hooks;
 		for (const auto& entry: ENTRIES) {
 			if (void** table = FindTable(module, entry.type); table != nullptr) {
-				hooks.push_back({table, &entry,
-				                 reinterpret_cast<IsSupported>(table[IS_SUPPORTED_INDEX]), false,
-				                 false, false});
+				auto own = reinterpret_cast<IsSupported>(table[IS_SUPPORTED_INDEX]);
+				if (own == &Answer) { // From an earlier call: the library is still loaded.
+					own = std::ranges::find(g_hooks, table, &Hook::table)->own;
+				}
+				hooks.push_back({table, &entry, own, false, false, false});
 			}
 		}
 		// Libraries with one model have other tables.
@@ -146,16 +148,18 @@ bool Select(Model model) {
 		    })) {
 			continue;
 		}
-		for (const auto& hook: hooks) {
-			g_hooks.push_back(hook);
-		}
-		has = true;
+		all.insert(all.end(), hooks.begin(), hooks.end());
 	}
+	g_hooks  = std::move(all);
+	bool has = !g_hooks.empty();
 	for (const auto& hook: g_hooks) {
 		void** entry      = hook.table + IS_SUPPORTED_INDEX;
 		DWORD  protection = 0;
-		if (*entry == reinterpret_cast<void*>(&Answer) ||
-		    VirtualProtect(entry, sizeof(*entry), PAGE_READWRITE, &protection) == 0) {
+		if (*entry == reinterpret_cast<void*>(&Answer)) {
+			continue;
+		}
+		if (VirtualProtect(entry, sizeof(*entry), PAGE_READWRITE, &protection) == 0) {
+			has = false;
 			continue;
 		}
 		*entry = reinterpret_cast<void*>(&Answer);

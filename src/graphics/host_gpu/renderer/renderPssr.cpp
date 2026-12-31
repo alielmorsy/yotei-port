@@ -521,7 +521,7 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 	const auto  image     = [&](size_t index) { return resources.images[index].dwords.data(); };
 	switch (info.shader_hash) {
 		case Fsr3::PREPARE_INPUTS: {
-			// A request still here met no accumulate pass that DLSS replaces, such as the sharpening
+			// A request still here met no accumulate pass that the upscaler replaces, such as the sharpening
 			// one, so FSR3 needs all of its passes again.
 			m_fsr3_replaced &= !m_fsr3_request.has_value();
 			m_fsr3_request.reset();
@@ -538,6 +538,13 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 					m_upscale_guard.Note(UpscaleGuard::PreExposure, m_frame, 1, 0, 0);
 				}
 				Common::LongFrames::OnScene(constants.delta_time * 1000.0);
+				if (const auto camera = FrameGeneration::ReadCamera(constants.device_to_view_depth,
+				                                                    constants.view_space_to_meters)) {
+					request.near_plane   = camera->near_plane;
+					request.far_plane    = camera->far_plane;
+					request.vertical_fov = camera->vertical_fov;
+					request.meters       = camera->meters;
+				}
 				std::copy_n(image(0), 8, request.depth);
 				std::copy_n(image(1), 8, request.motion);
 				std::copy_n(image(3), 8, request.input);
@@ -571,13 +578,21 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 			if (request && std::equal(request->input, request->input + 8, image(6))) {
 				std::copy_n(image(9), 8, request->output);
 				if (!m_fsr3_replaced) {
-					request->flags |= Pssr::kReset; // DLSS missed at least the last frame.
+					request->flags |= Pssr::kReset; // It missed at least the last frame.
+				}
+				auto& scheduler = m_context.GetCommandScheduler();
+				auto& tick      = m_fsr_ticks[m_fsr_calls++ % m_fsr_ticks.size()];
+				if (Fsr::ReplacesFsr3()) {
+					// AMD's backend then destroys the image views of the third call before.
+					const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Upscaler);
+					scheduler.Wait(tick);
 				}
 				buffer.EndRendering();
-				auto&      timer = m_context.GetCommandScheduler().GetGpuTimer();
+				auto&      timer = scheduler.GetGpuTimer();
 				const auto span  = timer.BeginSpan(info.shader_hash, true);
 				m_fsr3_replaced = RecordUpscale(buffer, *request, false);
 				timer.EndSpan(span);
+				tick = scheduler.CurrentTick();
 			} else {
 				m_fsr3_replaced = false;
 			}
@@ -590,8 +605,8 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 		}
 		default: return false;
 	}
-	// What these passes write is read by FSR3 alone. They run until DLSS has upscaled a frame.
-	// shortcut: when DLSS fails later, FSR3 blends stale history for some frames; reset it if seen.
+	// What these passes write is read by FSR3 alone. They run until DLSS or FSR has upscaled a frame.
+	// shortcut: when that fails later, FSR3 blends stale history for some frames; reset it if seen.
 	return m_fsr3_request && m_fsr3_replaced;
 }
 

@@ -9,11 +9,9 @@
 #include <SDL3/SDL_loadso.h>
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 
 // AMD's headers declare the DLL exports for Windows only.
@@ -44,22 +42,16 @@ SDL_SharedObject*      g_module = nullptr;
 Api                    g_api {};
 ffxCreateBackendVKDesc g_backend {};
 uint64_t               g_version = 0; // The provider contexts get, or 0 for the library's choice.
+bool                   g_replaces_fsr3 = false;
 
 // With DLSS chosen for the game, that one takes the FSR3 pass.
 bool WantsFsr3() {
-	static const bool on = [] {
-		const char* value = std::getenv("KYTY_FSR4");
-		return value != nullptr && value[0] == '1';
-	}();
-	return on && !Config::Fsr3ToDlssEnabled();
+	const char* value = std::getenv("KYTY_FSR4");
+	return value != nullptr && value[0] == '1' && !Config::Fsr3ToDlssEnabled();
 }
 
-float FrameTime(bool reset) {
-	static std::chrono::steady_clock::time_point last;
-	const auto  now = std::chrono::steady_clock::now();
-	const float ms  = std::chrono::duration<float, std::milli>(now - std::exchange(last, now)).count();
-	return reset ? 1000.0f / static_cast<float>(Config::GetVblankFrequency())
-	             : std::clamp(ms, 1.0f, 100.0f);
+bool WantsPssr() {
+	return Config::Ps5ProEnabled() && Config::GetPssrUpscaler() == Config::PssrUpscaler::FSR;
 }
 
 void Warn(std::string_view text) {
@@ -154,16 +146,23 @@ void SetDispatch(ffxDispatchDescUpscale& desc, const Pssr::Request& request, con
 	desc.frameTimeDelta    = frame_time;
 	desc.preExposure       = request.pre_exposure > 0.0f ? request.pre_exposure : 1.0f;
 	desc.reset             = reset;
-	// PSSR has no camera; these pass FidelityFX's checks.
-	desc.cameraNear              = 0.1f;
-	desc.cameraFar               = 1000.0f;
-	desc.cameraFovAngleVertical  = 1.0f;
-	desc.viewSpaceToMetersFactor = 1.0f;
+	if (request.near_plane > 0.0f) {
+		desc.cameraNear = request.near_plane;
+		// Far enough to be infinite, while near / far does not vanish in a float.
+		desc.cameraFar = request.far_plane > 0.0f ? request.far_plane : request.near_plane * 1e6f;
+		desc.cameraFovAngleVertical  = request.vertical_fov;
+		desc.viewSpaceToMetersFactor = request.meters;
+	} else {
+		// PSSR has no camera; these pass FidelityFX's checks.
+		desc.cameraNear              = 0.1f;
+		desc.cameraFar               = 1000.0f;
+		desc.cameraFovAngleVertical  = 1.0f;
+		desc.viewSpaceToMetersFactor = 1.0f;
+	}
 }
 
 void Load() {
-	if (!WantsFsr3() &&
-	    (!Config::Ps5ProEnabled() || Config::GetPssrUpscaler() != Config::PssrUpscaler::FSR)) {
+	if (!WantsFsr3() && !WantsPssr()) {
 		return;
 	}
 	const auto& folder = Config::GetFsrFolder();
@@ -189,6 +188,18 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 	if (g_module == nullptr) {
 		return;
 	}
+	const char*      asked  = std::getenv("KYTY_FSR_MODEL");
+	std::string_view model  = WantsFsr3() && asked != nullptr ? asked : "";
+	const auto       vendor = graphics.physical_device_properties.vendorID;
+	g_replaces_fsr3         = WantsFsr3() && CanReplaceFsr3(vendor, model);
+	if (WantsFsr3() && !g_replaces_fsr3) {
+		Warn(fmt::format("FSR 4 needs an AMD card, and this one is of vendor {:#x}", vendor));
+		if (!WantsPssr()) {
+			Shutdown();
+			return;
+		}
+		model = {};
+	}
 	g_backend = {{FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK, nullptr},
 	             {static_cast<VkDevice>(graphics.device),
 	              static_cast<VkPhysicalDevice>(graphics.physical_device), get_device_proc_addr}};
@@ -202,16 +213,18 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
                                       &count,
                                       ids.data(),
                                       names.data()};
-	const char*                 model = std::getenv("KYTY_FSR_MODEL");
-	const auto                  wanted =
-        model != nullptr ? FsrModels::Parse(model) : std::optional<FsrModels::Model> {};
+	const auto wanted = FsrModels::Parse(model);
 	if (wanted) {
 		// The first question loads the library, the next one meets the chosen answers.
-		(void)g_api.query(nullptr, &versions.header);
-		count = ids.size();
-		if (!FsrModels::Select(*wanted)) {
-			Warn(fmt::format("the library has no choice of the model {}", model));
+		const bool loaded = g_api.query(nullptr, &versions.header) == FFX_API_RETURN_OK;
+		count             = ids.size();
+		if (!FsrModels::Select(*wanted) && loaded) {
+			Log::WriteToConsoleAndLog(fmt::format(
+			    "WARNING: FSR: this library does not let the model {} be chosen; it chooses.\n", model));
 		}
+	} else if (!model.empty() && model != "fsr3") {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("WARNING: FSR: there is no model {}; the library chooses.\n", model));
 	}
 	if (g_api.query(nullptr, &versions.header) != FFX_API_RETURN_OK || count == 0 ||
 	    names[0] == nullptr) {
@@ -224,18 +237,20 @@ void Init(const GraphicContext& graphics, PFN_vkGetDeviceProcAddr get_device_pro
 		list += fmt::format("{}{}: {} ({:#x})", i == 0 ? "" : ", ", i, names[i], ids[i]);
 	}
 	size_t chosen = 0;
-	if (model != nullptr && std::string_view(model) == "fsr3") {
-		for (size_t i = 0; i < count; ++i) {
-			if (std::string_view(names[i]).starts_with("3.")) {
-				chosen    = i;
-				g_version = ids[i];
-				break;
-			}
+	if (model == "fsr3") {
+		while (chosen < count && !std::string_view(names[chosen]).starts_with("3.")) {
+			++chosen;
 		}
+		if (chosen == count) {
+			Warn(fmt::format("the library has no FSR 3, only {}", list));
+			Shutdown();
+			return;
+		}
+		g_version = ids[chosen];
 	}
 	Log::WriteToConsoleAndLog(
 	    fmt::format("FSR: upscaling {} with FSR {} from the DLLs in {} (has {})\n",
-	                WantsFsr3() ? "the game's picture" : "PSSR", names[chosen],
+	                g_replaces_fsr3 ? "the game's picture" : "PSSR", names[chosen],
 	                Common::PathToString(Config::GetFsrFolder()), list));
 }
 
@@ -244,6 +259,7 @@ void Shutdown() {
 	g_module  = nullptr;
 	g_backend = {};
 	g_version = 0;
+	g_replaces_fsr3 = false;
 }
 
 bool Enabled() {
@@ -251,7 +267,7 @@ bool Enabled() {
 }
 
 bool ReplacesFsr3() {
-	return Enabled() && WantsFsr3();
+	return g_replaces_fsr3;
 }
 
 Context* CreateContext(const Creation& creation) {
@@ -287,9 +303,11 @@ Context* CreateContext(const Creation& creation) {
 
 bool Evaluate(vk::CommandBuffer command, Context* context, const Pssr::Request& request,
               const Inputs& inputs, bool reset) {
-	// The time since the last dispatch stands in for the frame time. FidelityFX reuses a dispatch's
-	// views three dispatches later, which one dispatch a frame keeps clear of the GPU.
-	const float            frame_time = FrameTime(reset);
+	// PSSR has no frame time; the vblank period stands in. FidelityFX reuses a dispatch's views
+	// three dispatches later, which one PSSR dispatch a frame keeps clear of the GPU.
+	const float frame_time = request.frame_ms > 0.0f
+	                             ? std::clamp(request.frame_ms, 1.0f, 100.0f)
+	                             : 1000.0f / static_cast<float>(Config::GetVblankFrequency());
 	ffxDispatchDescUpscale desc {{FFX_API_DISPATCH_DESC_TYPE_UPSCALE, nullptr},
 	                             static_cast<VkCommandBuffer>(command)};
 	SetDispatch(desc, request, inputs, reset, frame_time);
