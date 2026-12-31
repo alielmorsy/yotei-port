@@ -21,6 +21,22 @@ constexpr bool IsFlipDue(std::chrono::steady_clock::duration since_last, std::ch
 	return since_last + (at_vblank ? period / 8 : std::chrono::steady_clock::duration::zero()) >= least;
 }
 
+// The even beat of display.maxFps, for real frames. step: how often a flip can go out; the nearest such moment does.
+struct FlipBeat {
+	std::chrono::steady_clock::time_point next {};
+
+	[[nodiscard]] constexpr bool IsDue(std::chrono::steady_clock::time_point now,
+	                                   std::chrono::steady_clock::duration   step) const {
+		return now + step / 2 >= next;
+	}
+	// A flip on time keeps the beat, and a late one starts a new beat.
+	constexpr void Note(std::chrono::steady_clock::time_point now,
+	                    std::chrono::steady_clock::duration   shortest,
+	                    std::chrono::steady_clock::duration   step) {
+		next = (now - next < step ? next : now) + shortest;
+	}
+};
+
 // Which real frames get a generated one before them: at most `percent` of all, evenly spread.
 class FrameGenerationLimit {
 public:

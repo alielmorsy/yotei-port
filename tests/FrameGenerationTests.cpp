@@ -68,6 +68,57 @@ TEST(FlipPacing, FastFramesKeepToTheVblanks) {
 	EXPECT_LE(shown.back() - shown.front(), 2040ms);
 }
 
+// The same with display.maxFps, whose beat goes in front. when_ready: display.flipsWhenReady.
+template <typename Ready>
+std::vector<std::chrono::microseconds> ShownOnBeat(size_t count, int fps, bool when_ready, Ready&& ready) {
+	constexpr std::chrono::microseconds    period {16'667};
+	const auto                             step = when_ready ? period / 4 : period;
+	std::vector<std::chrono::microseconds> shown;
+	std::chrono::microseconds              now {0}, vblank {0}, last {-1'000'000};
+	FlipBeat                               beat;
+	while (shown.size() < count) {
+		const bool at_vblank = now >= vblank;
+		vblank += at_vblank ? period : 0us;
+		const Time time {now + 1h};
+		if ((when_ready || at_vblank) && now >= ready(shown.size()) && beat.IsDue(time, step) &&
+		    IsFlipDue(now - last, period, period, at_vblank)) {
+			beat.Note(time, 1'000'000us / fps, step);
+			shown.push_back(last = now);
+		}
+		now = std::min(now + 1ms, std::max(vblank, now + 1us));
+	}
+	return shown;
+}
+
+TEST(FlipPacing, ALimitSpacesFramesEvenly) {
+	for (const int fps: {30, 34, 45, 60}) {
+		const auto shown = ShownOnBeat(200, fps, true, [](size_t) { return 0us; });
+		const auto gap   = 1'000'000us / fps;
+		for (size_t i = 2; i < shown.size(); ++i) {
+			EXPECT_GE(shown[i] - shown[i - 1], gap - 2100us) << fps << ' ' << i;
+			EXPECT_LE(shown[i] - shown[i - 1], gap + 2100us) << fps << ' ' << i;
+		}
+		EXPECT_NEAR(static_cast<double>((shown.back() - shown.front()).count()) / 199.0,
+		            static_cast<double>(gap.count()), 60.0) << fps;
+	}
+	// Only at vblanks: every second one for 30, and no more than asked for in between.
+	const auto half = ShownOnBeat(100, 30, false, [](size_t) { return 0us; });
+	for (size_t i = 1; i < half.size(); ++i) {
+		EXPECT_NEAR(static_cast<double>((half[i] - half[i - 1]).count()), 33'334.0, 2.0) << i;
+	}
+	const auto between = ShownOnBeat(200, 34, false, [](size_t) { return 0us; });
+	EXPECT_NEAR(199e6 / static_cast<double>((between.back() - between.front()).count()), 34.0, 0.3);
+}
+
+TEST(FlipPacing, ALateFrameStartsANewBeat) {
+	// One frame is ready 20 ms after its turn; the ones behind it do not rush to catch up.
+	const auto shown = ShownOnBeat(6, 34, true, [](size_t frame) { return frame == 3 ? 108ms : 0ms; });
+	EXPECT_GE(shown[3], 108ms);
+	EXPECT_LE(shown[3], 109ms);
+	EXPECT_GE(shown[4] - shown[3], 27ms);
+	EXPECT_GE(shown[5] - shown[4], 27ms);
+}
+
 TEST(FrameGenerationLimit, KeepsToThePercentage) {
 	for (uint32_t percent = 1; percent <= 100; ++percent) {
 		FrameGenerationLimit limit(percent);

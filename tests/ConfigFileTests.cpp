@@ -53,6 +53,9 @@ protected:
 		                        "KYTY_LOAD_IN_PLACE",
 		                        "KYTY_EMITTER_LOADS",
 		                        "KYTY_CHUNKS",
+		                        "KYTY_FSR4",
+		                        "KYTY_FSR_MODEL",
+		                        "KYTY_MAX_FPS",
 		                        "KYTY_RT_EARLY",
 		                        "KYTY_UNIFORM_DESCRIPTORS",
 		                        "KYTY_VECTOR_LOADS",
@@ -105,10 +108,10 @@ TEST_F(ConfigFile, FullExample) {
 	ASSERT_EQ(LaunchWith(R"({
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": true, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": true, "maxFps": 34, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
-    "fsr": { "folder": "" },
+    "fsr": { "enabled": true, "model": "int8-lite", "folder": "" },
     "frameGeneration": { "enabled": true, "maxPercent": 20, "overlayPercent": 50 }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
@@ -222,6 +225,9 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_LOAD_IN_PLACE"), "1");
 	EXPECT_EQ(Variable("KYTY_EMITTER_LOADS"), "3");
 	EXPECT_EQ(Variable("KYTY_CHUNKS"), "2");
+	EXPECT_EQ(Variable("KYTY_FSR4"), "1");
+	EXPECT_EQ(Variable("KYTY_FSR_MODEL"), "int8-lite");
+	EXPECT_EQ(Variable("KYTY_MAX_FPS"), "34");
 	EXPECT_EQ(Variable("KYTY_RT_EARLY"), "0");
 	EXPECT_EQ(Variable("KYTY_UNIFORM_DESCRIPTORS"), "1");
 	EXPECT_EQ(Variable("KYTY_VECTOR_LOADS"), "0");
