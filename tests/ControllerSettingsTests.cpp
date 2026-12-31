@@ -1,6 +1,7 @@
 // Exercise the production controller with deterministic host output and time.
 #include <SDL3/SDL.h>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,7 @@ std::array<Rumble, 6>               pad_rumble {};
 std::vector<int>                    closed_pads;
 std::array<std::array<Uint8, 3>, 6> pad_colors {};
 std::array<bool, 6>                 mono_led {};
+bool                                real_gyro = false;
 } // namespace
 
 namespace Fake {
@@ -58,7 +60,7 @@ bool SetGamepadLED(SDL_Gamepad* pad, Uint8 r, Uint8 g, Uint8 b) {
 	return true;
 }
 bool GamepadHasSensor(SDL_Gamepad*, SDL_SensorType) {
-	return false;
+	return real_gyro;
 }
 bool SetGamepadSensorEnabled(SDL_Gamepad*, SDL_SensorType, bool) {
 	return true;
@@ -769,6 +771,116 @@ void TestTouchWithoutClick() {
 	      "a host input touch did not press the touch pad button");
 }
 
+PadData Read() {
+	PadData data {};
+	Check(PadReadState(1, &data) == 0, "the pad could not be read");
+	return data;
+}
+
+float Speed(const PadData& data) {
+	return std::hypot(data.angular_velocity_x, data.angular_velocity_y, data.angular_velocity_z) /
+	       RADIANS;
+}
+
+float AngleBetween(const Quat& a, const Quat& b) {
+	const auto delta = QuatMultiply(QuatConjugate(a), b);
+	return 2.0f * std::atan2(Length({delta[0], delta[1], delta[2]}), std::abs(delta[3])) / RADIANS;
+}
+
+// Runs the tilt until it rests, turns q by the body rate that the game reads, and returns the
+// highest speed.
+float RunTilt(Quat* q, int max_steps = 1000) {
+	float peak = 0.0f;
+	for (int i = 0; i < max_steps; i++) {
+		now += 8;
+		const bool moving = UpdateEmulatedTilt();
+		const auto data   = Read();
+		const Vec3 rate {data.angular_velocity_x, data.angular_velocity_y, data.angular_velocity_z};
+		peak = std::max(peak, Speed(data));
+		Check(peak <= TILT_TOP_SPEED_DEG * 1.001f, "the tilt turned faster than its top speed");
+		if (const float speed = Length(rate); speed > 0.0f) {
+			const float half = speed * 0.008f * 0.5f;
+			const float sine = std::sin(half) / speed;
+			*q = QuatMultiply(*q, {rate[0] * sine, rate[1] * sine, rate[2] * sine, std::cos(half)});
+		}
+		PadData queued[64] {};
+		const int count = PadRead(1, queued, 64);
+		Check(queued[count - 1].angular_velocity_x == data.angular_velocity_x &&
+		          queued[count - 1].angular_velocity_z == data.angular_velocity_z,
+		      "the two ways of reading saw different rates");
+		if (!moving) {
+			Check(Speed(data) == 0.0f, "a resting tilt turned");
+			return peak;
+		}
+	}
+	Check(max_steps < 1000, "the tilt did not come to rest");
+	return peak;
+}
+
+void TestEmulatedTilt() {
+	const auto orientation = [] {
+		const auto data = Read();
+		return Quat {data.orientation_x, data.orientation_y, data.orientation_z, data.orientation_w};
+	};
+	constexpr Quat level {0.0f, 0.0f, 0.0f, 1.0f};
+	for (const bool with_gyro: {false, true}) {
+		real_gyro = with_gyro;
+		Controller controller;
+		Check(!UpdateEmulatedTilt(), "an unused tilt moved");
+		ToggleGyroEmulation(1);
+		Check(GetEmulatedTilt(1).enabled != with_gyro, "GyroToggle does not follow the real gyroscope");
+		SetGyroEmulation(1, true);
+		Quat q = level;
+		RunTilt(&q);
+
+		// The right stick to the right rolls clockwise by the full angle.
+		SetRightStick(1, 255, 128);
+		RunTilt(&q, 5);
+		Check(Speed(Read()) > 10.0f, "ReadState did not see the moving tilt");
+		const float motion[3] = {1.0f, 2.0f, 3.0f};
+		const auto  before    = Read();
+		SetSensor(1, Sensor::Gyro, motion, now * 1000);
+		SetSensor(1, Sensor::Accel, motion, now * 1000);
+		const auto after = Read();
+		Check(after.angular_velocity_y == before.angular_velocity_y &&
+		          after.acceleration_y == before.acceleration_y,
+		      "real motion overwrote the tilt");
+		RunTilt(&q);
+		const float half = TILT_MAX_ANGLE_DEG * RADIANS * 0.5f;
+		Check(AngleBetween(orientation(), {0.0f, 0.0f, -std::sin(half), std::cos(half)}) < 0.1f &&
+		          AngleBetween(orientation(), q) < 1.0f,
+		      "the tilt missed its angle, or its rate does not add up to it");
+		const auto tilted = Read();
+		Check(tilted.right_stick_x == 128 &&
+		          std::abs(tilted.acceleration_x + std::sin(half * 2.0f)) < 0.01f &&
+		          std::abs(tilted.acceleration_y - std::cos(half * 2.0f)) < 0.01f,
+		      "gravity did not follow the tilt, or the stick reached the game");
+
+		// Down pitches the other axis, and the middle is level.
+		SetRightStick(1, 128, 255);
+		RunTilt(&q);
+		Check(AngleBetween(orientation(), {std::sin(half), 0.0f, 0.0f, std::cos(half)}) < 0.1f &&
+		          AngleBetween(orientation(), q) < 1.0f,
+		      "the tilt changed its axes");
+		SetRightStick(1, 127, 127);
+		RunTilt(&q);
+		Check(AngleBetween(orientation(), level) < 0.1f && AngleBetween(orientation(), q) < 1.0f,
+		      "the tilt did not return level");
+
+		// From one side to the other the spring alone would be faster.
+		SetRightStick(1, 0, 128);
+		RunTilt(&q);
+		SetRightStick(1, 255, 128);
+		Check(RunTilt(&q) > TILT_TOP_SPEED_DEG * 0.98f && AngleBetween(orientation(), q) < 1.0f,
+		      "the tilt did not use its top speed");
+		SetGyroEmulation(1, false);
+		Check(Read().right_stick_x == 255 && UpdateEmulatedTilt(), "the tilt jumped when it ended");
+		RunTilt(&q);
+		Check(AngleBetween(orientation(), level) < 0.1f, "the ended tilt is not level");
+	}
+	real_gyro = false;
+}
+
 void TestVrControllerInformation() {
 	constexpr int                    left  = PAD_HANDLE_VR_LEFT;
 	constexpr int                    right = PAD_HANDLE_VR_LEFT + 1;
@@ -856,6 +968,7 @@ int main() {
 	TestTriggerEffectState();
 	TestUnreadPressSurvivesStickBurst();
 	TestTouchWithoutClick();
+	TestEmulatedTilt();
 	TestMultiplayerRouting();
 	TestDedicatedKeyboardOutputs();
 	TestVrControllerInformation();

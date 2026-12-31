@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <vector>
@@ -34,6 +35,14 @@ static_assert(PAD_HANDLE_SPECIAL + Config::MAX_PLAYERS <= PAD_HANDLE_VR_LEFT);
 
 constexpr uint32_t RUMBLE_DURATION_MS = 0xffff;
 constexpr uint32_t RELEASE_FLUSH_MS   = 50;
+
+// Emulated tilt at full stick deflection (KYTY_PAD_TILT_ANGLE overrides it), and the spring to it.
+constexpr float    RADIANS            = 0.017453293f;
+constexpr float    TILT_MAX_ANGLE_DEG = 45.0f;
+constexpr float    TILT_SOFTNESS_S    = 0.12f;
+constexpr float    TILT_TOP_SPEED_DEG = 360.0f; // Per second.
+constexpr float    TILT_DEAD_ZONE     = 0.1f;
+constexpr uint64_t TILT_MIN_STEP_US   = 4000;
 
 struct PadControllerInformation {
 	float    touch_pixel_density;
@@ -127,6 +136,9 @@ public:
 	void SetMotionSensorState(bool enable);
 	void ResetOrientation();
 	void ToggleGyroEmulation(int id);
+	void SetGyroEmulation(int id, bool enable);
+	bool UpdateEmulatedTilt();
+	[[nodiscard]] EmulatedTilt GetEmulatedTilt();
 	void ResetInputState();
 	void GetConnectionInfo(bool* flag, int* count);
 	void SetVibration(uint8_t large_motor, uint8_t small_motor);
@@ -151,7 +163,7 @@ private:
 
 	void AddState();
 	// Emulated tilt: the right stick drives pitch and roll instead of the stick axes.
-	void UpdateEmulatedTilt();
+	void StartEmulatedTilt();
 	// Apply cached output without changing its game-requested lifetime; caller holds m_mutex.
 	void ApplyVibration();
 	bool SendTriggerEffect(const PadTriggerEffectParam& param);
@@ -167,6 +179,17 @@ private:
 	bool             m_gyro_emulation  = false;
 	uint64_t         m_emulated_time   = 0;
 	std::array<int, 2> m_emulated_stick {128, 128};
+	// Radians and radians per second.
+	struct Tilt {
+		float roll        = 0.0f;
+		float pitch       = 0.0f;
+		float roll_speed  = 0.0f;
+		float pitch_speed = 0.0f;
+	};
+	Tilt m_tilt;
+	bool m_tilt_moving = false;
+	// Orientation of the level pad since the game last reset it.
+	std::array<float, 4> m_tilt_reference {0.0f, 0.0f, 0.0f, 1.0f};
 	// Accelerometer gravity direction in the reset frame.
 	std::array<float, 3> m_up_reference {0.0f, 1.0f, 0.0f};
 	bool                 m_up_reference_valid = false;
@@ -530,6 +553,9 @@ void GameController::SetDevices(int active_id) {
 	m_gyro_emulation = false;
 	m_emulated_time  = 0;
 	m_emulated_stick = {128, 128};
+	m_tilt           = {};
+	m_tilt_moving    = false;
+	m_tilt_reference = {0.0f, 0.0f, 0.0f, 1.0f};
 	m_up_reference_valid = false;
 	m_states_num    = 0;
 	m_first_state   = 0;
@@ -590,7 +616,7 @@ void GameController::Axis(int id, Controller::Axis axis, int value) {
 
 		if (m_gyro_emulation && (axis == Controller::Axis::RightX || axis == Controller::Axis::RightY)) {
 			m_emulated_stick[axis == Controller::Axis::RightY ? 1 : 0] = value;
-			UpdateEmulatedTilt();
+			StartEmulatedTilt();
 			return;
 		}
 
@@ -618,7 +644,7 @@ void GameController::RightStick(int id, int x, int y) {
 		m_state.time = LibKernel::KernelGetProcessTime();
 		if (m_gyro_emulation) {
 			m_emulated_stick = {x, y};
-			UpdateEmulatedTilt();
+			StartEmulatedTilt();
 			return;
 		}
 		m_state.axes[static_cast<int>(Axis::RightX)] = x;
@@ -641,8 +667,8 @@ void GameController::TouchPad(int id, int finger, bool down, float x, float y, b
 			m_next_touch_id = m_next_touch_id == 127 ? 1 : m_next_touch_id + 1;
 		}
 		touch.down = down;
-		touch.x    = static_cast<uint16_t>(std::clamp(x, 0.0f, 1.0f) * 1920.0f);
-		touch.y    = static_cast<uint16_t>(std::clamp(y, 0.0f, 1.0f) * 943.0f);
+		touch.x    = static_cast<uint16_t>(std::clamp(x * 1920.0f, 0.0f, 1919.0f));
+		touch.y    = static_cast<uint16_t>(std::clamp(y * 943.0f, 0.0f, 942.0f));
 		if (id == HOST_INPUT_CONTROLLER_ID && click) {
 			m_state.buttons = down ? m_state.buttons | PAD_BUTTON_TOUCH_PAD
 			                       : m_state.buttons & ~PAD_BUTTON_TOUCH_PAD;
@@ -676,7 +702,7 @@ float Length(const Vec3& v) {
 
 void GameController::Motion(int id, Sensor sensor, const float* data, uint64_t time_us) {
 	Common::LockGuard lock(m_mutex);
-	if (id != m_active_id || !m_motion_enabled) {
+	if (id != m_active_id || !m_motion_enabled || m_gyro_emulation || m_tilt_moving) {
 		return;
 	}
 
@@ -759,47 +785,120 @@ static Quat QuatMultiply(const Quat& a, const Quat& b) {
 	        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]};
 }
 
-void GameController::UpdateEmulatedTilt() {
-	constexpr float max_angle = 0.7853982f; // 45 degrees at full stick deflection
-	const auto      angle     = [](int value) {
-        return std::clamp((value - 128) / 127.0f, -1.0f, 1.0f) * max_angle;
-	};
-	const float roll  = angle(m_emulated_stick[0]);
-	const float pitch = angle(m_emulated_stick[1]);
+static float TiltMaxAngle() {
+	static const float angle = [] {
+		const char* env   = std::getenv("KYTY_PAD_TILT_ANGLE");
+		const float value = env != nullptr ? std::strtof(env, nullptr) : 0.0f;
+		return (value > 0.0f ? std::clamp(value, 20.0f, 180.0f) : TILT_MAX_ANGLE_DEG) * RADIANS;
+	}();
+	return angle;
+}
 
+static Quat TiltOrientation(float roll, float pitch) {
 	const Quat q_pitch {std::sin(pitch * 0.5f), 0.0f, 0.0f, std::cos(pitch * 0.5f)};
 	const Quat q_roll {0.0f, 0.0f, std::sin(-roll * 0.5f), std::cos(-roll * 0.5f)};
-	Quat       q = QuatMultiply(q_roll, q_pitch);
+	return QuatMultiply(q_roll, q_pitch);
+}
 
+void GameController::StartEmulatedTilt() {
+	if (!m_tilt_moving) {
+		m_tilt_moving   = true;
+		m_emulated_time = LibKernel::KernelGetProcessTime();
+	}
+}
+
+bool GameController::UpdateEmulatedTilt() {
+	Common::LockGuard lock(m_mutex);
+	if (!m_tilt_moving) [[likely]] {
+		return false;
+	}
 	const uint64_t now = LibKernel::KernelGetProcessTime();
-	Vec3           rate {};
-	if (m_emulated_time != 0 && now > m_emulated_time) {
-		const float dt = std::clamp(static_cast<float>(now - m_emulated_time) * 0.000001f,
-		                            0.001f, 0.1f);
-		auto delta = QuatMultiply(QuatConjugate(m_state.orientation), q);
+	if (now < m_emulated_time + TILT_MIN_STEP_US) {
+		return true;
+	}
+	const float dt  = static_cast<float>(now - m_emulated_time) * 0.000001f;
+	m_emulated_time = now;
+
+	// Without emulation the tilt returns to level.
+	float target_roll  = 0.0f;
+	float target_pitch = 0.0f;
+	if (m_gyro_emulation) {
+		const float x      = static_cast<float>(m_emulated_stick[0] - 128) / 127.0f;
+		const float y      = static_cast<float>(m_emulated_stick[1] - 128) / 127.0f;
+		const float length = std::hypot(x, y);
+		if (length > TILT_DEAD_ZONE) {
+			const float scale =
+			    std::min((length - TILT_DEAD_ZONE) / (1.0f - TILT_DEAD_ZONE), 1.0f) / length *
+			    TiltMaxAngle();
+			target_roll  = x * scale;
+			target_pitch = y * scale;
+		}
+	}
+
+	// A critically damped spring, solved exactly for the time step.
+	const Tilt  before = m_tilt;
+	const float w      = 2.0f / TILT_SOFTNESS_S;
+	const float decay  = std::exp(-w * dt);
+	const auto  spring = [&](float& angle, float& speed, float target) {
+		const float offset = angle - target;
+		const float c      = speed + w * offset;
+		angle              = target + (offset + c * dt) * decay;
+		speed              = (speed - w * c * dt) * decay;
+	};
+	spring(m_tilt.roll, m_tilt.roll_speed, target_roll);
+	spring(m_tilt.pitch, m_tilt.pitch_speed, target_pitch);
+	constexpr float top_speed = TILT_TOP_SPEED_DEG * RADIANS;
+	const float     distance  = std::hypot(m_tilt.roll - before.roll, m_tilt.pitch - before.pitch);
+	if (distance > top_speed * dt) {
+		const float scale = top_speed * dt / distance;
+		m_tilt.roll       = before.roll + (m_tilt.roll - before.roll) * scale;
+		m_tilt.pitch      = before.pitch + (m_tilt.pitch - before.pitch) * scale;
+	}
+	const float speed = std::hypot(m_tilt.roll_speed, m_tilt.pitch_speed);
+	if (speed > top_speed) {
+		m_tilt.roll_speed *= top_speed / speed;
+		m_tilt.pitch_speed *= top_speed / speed;
+	}
+	const bool rest =
+	    speed < 0.1f * RADIANS &&
+	    std::hypot(m_tilt.roll - target_roll, m_tilt.pitch - target_pitch) < 0.01f * RADIANS;
+	Vec3 rate {};
+	if (rest) {
+		m_tilt        = {target_roll, target_pitch, 0.0f, 0.0f};
+		m_tilt_moving = false;
+	}
+	const Quat q = TiltOrientation(m_tilt.roll, m_tilt.pitch);
+	if (!rest) {
+		// The body rate that turns the last orientation into the new one.
+		auto delta = QuatMultiply(QuatConjugate(TiltOrientation(before.roll, before.pitch)), q);
 		if (delta[3] < 0.0f) {
 			for (auto& v: delta) {
 				v = -v;
 			}
 		}
-		rate = {2.0f * delta[0] / dt, 2.0f * delta[1] / dt, 2.0f * delta[2] / dt};
+		const float sine = Length({delta[0], delta[1], delta[2]});
+		if (sine > 0.0f) {
+			const float scale = 2.0f * std::atan2(sine, delta[3]) / (sine * dt);
+			rate              = {delta[0] * scale, delta[1] * scale, delta[2] * scale};
+		}
 	}
-	m_emulated_time = now;
+	if (rest && !m_gyro_emulation) {
+		// A real gyroscope goes on from here.
+		m_tilt_reference     = {0.0f, 0.0f, 0.0f, 1.0f};
+		m_gyro_time          = 0;
+		m_up_reference_valid = false;
+	}
 
 	m_state.time        = now;
-	m_state.orientation = q;
+	m_state.orientation = QuatMultiply(m_tilt_reference, q);
 	m_state.accel       = QuatRotate(QuatConjugate(q), {0.0f, 1.0f, 0.0f});
 	m_state.gyro        = rate;
 	AddState();
-	// Angular velocity is only nonzero while the tilt changes.
-	m_state.gyro = {};
+	return !rest;
 }
 
 void GameController::ToggleGyroEmulation(int id) {
 	Common::LockGuard lock(m_mutex);
-	if (id != HOST_INPUT_CONTROLLER_ID && id != m_active_id) {
-		return;
-	}
 	// Pads with a real gyroscope report it directly.
 	if (m_active_id != HOST_INPUT_CONTROLLER_ID) {
 		auto* pad = SDL_GetGamepadFromID(static_cast<SDL_JoystickID>(m_active_id));
@@ -807,30 +906,41 @@ void GameController::ToggleGyroEmulation(int id) {
 			return;
 		}
 	}
+	SetGyroEmulation(id, !m_gyro_emulation);
+}
 
-	m_gyro_emulation = !m_gyro_emulation;
-	m_emulated_time  = 0;
-	m_state.time     = LibKernel::KernelGetProcessTime();
-	if (m_gyro_emulation) {
-		m_emulated_stick = {m_state.axes[static_cast<int>(Axis::RightX)],
-		                    m_state.axes[static_cast<int>(Axis::RightY)]};
-		m_state.axes[static_cast<int>(Axis::RightX)] = 128;
-		m_state.axes[static_cast<int>(Axis::RightY)] = 128;
-		UpdateEmulatedTilt();
-	} else {
-		m_state.orientation = {0.0f, 0.0f, 0.0f, 1.0f};
-		m_state.accel       = {0.0f, 1.0f, 0.0f};
-		m_state.gyro        = {};
-		m_state.axes[static_cast<int>(Axis::RightX)] = m_emulated_stick[0];
-		m_state.axes[static_cast<int>(Axis::RightY)] = m_emulated_stick[1];
-		AddState();
+void GameController::SetGyroEmulation(int id, bool enable) {
+	Common::LockGuard lock(m_mutex);
+	if ((id != HOST_INPUT_CONTROLLER_ID && id != m_active_id) || m_gyro_emulation == enable) {
+		return;
 	}
-	LOGF("Emulated gyro tilt: %s\n", m_gyro_emulation ? "enabled" : "disabled");
+
+	m_gyro_emulation = enable;
+	auto& stick_x    = m_state.axes[static_cast<int>(Axis::RightX)];
+	auto& stick_y    = m_state.axes[static_cast<int>(Axis::RightY)];
+	if (enable) {
+		m_emulated_stick = {stick_x, stick_y};
+		stick_x          = 128;
+		stick_y          = 128;
+	} else {
+		stick_x = m_emulated_stick[0];
+		stick_y = m_emulated_stick[1];
+	}
+	StartEmulatedTilt();
+	m_state.time = LibKernel::KernelGetProcessTime();
+	AddState();
+	LOGF("Emulated gyro tilt: %s\n", enable ? "enabled" : "disabled");
+}
+
+EmulatedTilt GameController::GetEmulatedTilt() {
+	Common::LockGuard lock(m_mutex);
+	return {m_gyro_emulation, m_tilt.roll, m_tilt.pitch};
 }
 
 void GameController::ResetOrientation() {
 	Common::LockGuard lock(m_mutex);
 	m_state.orientation  = {0.0f, 0.0f, 0.0f, 1.0f};
+	m_tilt_reference     = QuatConjugate(TiltOrientation(m_tilt.roll, m_tilt.pitch));
 	m_gyro_time          = 0;
 	m_up_reference_valid = false;
 	m_state.time        = LibKernel::KernelGetProcessTime();
@@ -842,6 +952,10 @@ void GameController::ResetInputState() {
 	m_state.buttons = 0;
 	std::fill_n(m_state.axes, 4, 128);
 	std::fill_n(m_state.axes + 4, 2, 0);
+	if (m_gyro_emulation) {
+		m_emulated_stick = {128, 128};
+		StartEmulatedTilt();
+	}
 	UpdateTriggerEffectState();
 	for (auto& touch: m_state.touch) {
 		touch = {};
@@ -1152,6 +1266,29 @@ void ToggleGyroEmulation(int id) {
 	if (auto* player = PlayerForDevice(id)) {
 		player->ToggleGyroEmulation(id);
 	}
+}
+
+void SetGyroEmulation(int id, bool enable) {
+	Common::LockGuard lock(g_router_mutex);
+	if (auto* player = PlayerForDevice(id)) {
+		player->SetGyroEmulation(id, enable);
+	}
+}
+
+bool UpdateEmulatedTilt() {
+	bool moving = false;
+	for (const auto& player: g_players) {
+		if (player != nullptr) {
+			moving |= player->UpdateEmulatedTilt();
+		}
+	}
+	return moving;
+}
+
+EmulatedTilt GetEmulatedTilt(int id) {
+	Common::LockGuard lock(g_router_mutex);
+	auto* player = PlayerForDevice(id);
+	return player != nullptr ? player->GetEmulatedTilt() : EmulatedTilt {};
 }
 
 void ResetInputState() {

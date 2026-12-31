@@ -372,12 +372,11 @@ static void GameEventController([[maybe_unused]] const EventController& f) {
 			                    ControllerAxisValueFromSdl(f.axis_id, f.axis_value));
 		} else if (const auto axis = ControllerAxisFromSdl(f.axis_id);
 		           axis != Controller::Axis::AxisMax) {
-			const int value = ControllerAxisValueFromSdl(f.axis_id, f.axis_value);
-			if ((f.axis_id == SDL_GAMEPAD_AXIS_LEFTX || f.axis_id == SDL_GAMEPAD_AXIS_LEFTY) &&
-			    HostInputGamepadAxis(f.id, f.axis_id == SDL_GAMEPAD_AXIS_LEFTX, value)) {
+			if ((f.axis_id == SDL_GAMEPAD_AXIS_RIGHTX || f.axis_id == SDL_GAMEPAD_AXIS_RIGHTY) &&
+			    HostInputPadRightStick(f.id)) {
 				return;
 			}
-			Controller::SetAxis(f.id, axis, value);
+			Controller::SetAxis(f.id, axis, ControllerAxisValueFromSdl(f.axis_id, f.axis_value));
 		}
 	}
 }

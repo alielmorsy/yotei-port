@@ -902,6 +902,9 @@ bool ProcessSystemOverlayInput(const SDL_Event& event) {
 			g_visibility_updates.pop_front();
 		}
 		ClearInputEvents();
+		if (g_input_controller || update.capture_controller) {
+			HostInputReleaseGamepads();
+		}
 		g_last_external_keycode = 0;
 		g_last_external_status  = 0;
 		g_input_session         = update.session;
@@ -1032,6 +1035,11 @@ struct SystemOverlay::Impl {
 		ImVec2            position;
 		Clock::time_point born;
 		TouchParticleIcon icon;
+	};
+
+	struct PadStrokePoint {
+		ImVec2 position; // 0 to 1 on the touchpad.
+		bool   first;
 	};
 
 	struct TouchTrailSegment {
@@ -1876,6 +1884,230 @@ struct SystemOverlay::Impl {
 		}
 	}
 
+	void RecordPadStroke(const HostInputPadVisualState& pad) {
+		if (pad.sheet != pad_sheet) {
+			pad_sheet = pad.sheet;
+			pad_strokes.clear();
+		}
+		if (!pad.touching) {
+			return;
+		}
+		const bool first = pad_strokes.empty() || pad.gesture != pad_gesture;
+		pad_gesture      = pad.gesture;
+		if (!first && std::hypot(pad.x - pad_strokes.back().position.x,
+		                         pad.y - pad_strokes.back().position.y) < 0.002f) {
+			return;
+		}
+		if (pad_strokes.size() == MAX_PAD_STROKE_POINTS) {
+			pad_strokes.erase(pad_strokes.begin());
+			pad_strokes.front().first = true;
+		}
+		pad_strokes.push_back({{pad.x, pad.y}, first});
+	}
+
+	// The small touchpad of a gamepad. Sizes are for a frame 900 pixels high.
+	void DrawPadPanel(const HostInputPadVisualState& pad, vk::Extent2D frame_extent) {
+		if (pad.panel <= 0.0f) [[likely]] {
+			return;
+		}
+		RecordPadStroke(pad);
+
+		constexpr float PI       = 3.1415927f;
+		constexpr float WIDTH    = 444.0f;
+		constexpr float HEIGHT   = WIDTH * 943.0f / 1920.0f;
+		constexpr float BORDER   = 8.0f;
+		constexpr float BOTTOM   = 10.0f;
+		constexpr float SWIPE_MS = 200.0f;
+		constexpr float TRAIL_MS = 260.0f;
+		constexpr float HINT_MS  = 450.0f;
+
+		const float alpha   = pad.panel;
+		const float hidden  = (1.0f - alpha) * (1.0f - alpha);
+		const float screen  = static_cast<float>(frame_extent.height) / 900.0f;
+		const float scale   = screen * (pad.pressed ? 0.98f : 1.0f);
+		const auto  color   = [alpha](int r, int g, int b, float opacity) {
+            return IM_COL32(r, g, b, static_cast<int>(255.0f * opacity * alpha));
+		};
+		const ImVec2 center {static_cast<float>(frame_extent.width) * 0.5f,
+		                     static_cast<float>(frame_extent.height) +
+		                         screen * (hidden * 16.0f + (pad.pressed ? 2.0f : 0.0f) - BOTTOM -
+		                                   BORDER - HEIGHT * 0.5f)};
+		const ImVec2 half {WIDTH * 0.5f * scale, HEIGHT * 0.5f * scale};
+		const ImVec2 top_left {center.x - half.x, center.y - half.y};
+		const auto   place = [&](float x, float y) {
+            return ImVec2 {top_left.x + x * 2.0f * half.x, top_left.y + y * 2.0f * half.y};
+		};
+		auto*      draw = ImGui::GetForegroundDrawList();
+		// The surface, or a frame around it, with the wider corners of a touchpad at the bottom.
+		const auto shape = [&](float grow, float top, float bottom, float drop = 0.0f) {
+			const float left  = center.x - half.x - grow * scale;
+			const float right = center.x + half.x + grow * scale;
+			const float upper = center.y - half.y + (drop - grow) * scale;
+			const float lower = center.y + half.y + (drop + grow) * scale;
+			top *= scale;
+			bottom *= scale;
+			draw->PathArcTo({left + top, upper + top}, top, PI, PI * 1.5f);
+			draw->PathArcTo({right - top, upper + top}, top, PI * 1.5f, PI * 2.0f);
+			draw->PathArcTo({right - bottom, lower - bottom}, bottom, 0.0f, PI * 0.5f);
+			draw->PathArcTo({left + bottom, lower - bottom}, bottom, PI * 0.5f, PI);
+		};
+		const auto fill = [&](ImU32 upper, ImU32 lower, float opacity) {
+			const int first = draw->VtxBuffer.Size;
+			draw->PathFillConvex(color(255, 255, 255, opacity));
+			ImGui::ShadeVertsLinearColorGradientKeepAlpha(draw, first, draw->VtxBuffer.Size,
+			                                              place(0.0f, 0.0f), place(0.0f, 1.0f), upper,
+			                                              lower);
+		};
+
+		for (int i = 0; i < 5; i++) {
+			const float grow = BORDER + 5.0f * static_cast<float>(i);
+			shape(grow, 12.0f + grow, 22.0f + grow, 8.0f);
+			draw->PathFillConvex(color(0, 0, 0, 0.09f));
+		}
+		shape(BORDER, 20.0f, 30.0f);
+		fill(IM_COL32(43, 42, 40, 255), IM_COL32(23, 22, 20, 255), 0.94f);
+		shape(BORDER, 20.0f, 30.0f);
+		draw->PathStroke(pad.pressed ? color(217, 165, 20, 1.0f) : color(255, 255, 255, 0.18f),
+		                 std::max(1.0f, scale), ImDrawFlags_Closed);
+		shape(0.0f, 14.0f, 24.0f);
+		fill(IM_COL32(58, 56, 51, 255), IM_COL32(35, 33, 30, 255), 1.0f);
+
+		// From here on the units are those of a surface 960 wide.
+		const float unit     = WIDTH * scale / 960.0f;
+		const bool  swiped   = pad.swipe_x != 0.0f || pad.swipe_y != 0.0f;
+		const float swipe_ms = static_cast<float>(pad.swipe_ms);
+		draw->PushClipRect(top_left, {center.x + half.x, center.y + half.y}, true);
+
+		const float hint = swiped ? std::max(0.0f, 1.0f - swipe_ms / HINT_MS) : 0.0f;
+		if (pad.hold || hint > 0.0f) {
+			// The closer the stick is to a swipe that way, the brighter its arrow.
+			constexpr std::array<ImVec2, 4> directions {
+			    {{1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f}}};
+			for (const auto& d: directions) {
+				const float toward = d.x * (pad.x * 2.0f - 1.0f) + d.y * (pad.y * 2.0f - 1.0f);
+				const float push   = pad.hold ? std::clamp(toward / 0.6f, 0.0f, 1.0f) : 0.0f;
+				const float glow   = d.x == pad.swipe_x && d.y == pad.swipe_y ? hint : 0.0f;
+				const float size   = unit * (1.0f + 0.4f * glow);
+				const ImVec2 middle {center.x + d.x * 430.0f * unit, center.y + d.y * 190.0f * unit};
+				const auto   point = [&](float x, float y) {
+                    return ImVec2 {middle.x + (d.x * x - d.y * y) * size,
+                                   middle.y + (d.y * x + d.x * y) * size};
+				};
+				const std::array arrow {point(-9.0f, -20.0f), point(11.0f, 0.0f), point(-9.0f, 20.0f)};
+				const float      opacity = std::max(0.18f + 0.6f * push, glow);
+				draw->AddPolyline(arrow.data(), static_cast<int>(arrow.size()),
+				                  glow > 0.05f ? color(242, 176, 30, opacity)
+				                               : color(243, 238, 224, opacity),
+				                  8.0f * size, ImDrawFlags_None);
+			}
+		}
+
+		const ImU32 paper = color(243, 238, 224, 1.0f);
+		for (std::size_t begin = 0; begin < pad_strokes.size();) {
+			std::size_t end = begin;
+			do {
+				draw->PathLineTo(place(pad_strokes[end].position.x, pad_strokes[end].position.y));
+				end++;
+			} while (end < pad_strokes.size() && !pad_strokes[end].first);
+			const auto& from = pad_strokes[begin].position;
+			const auto& to   = pad_strokes[end - 1].position;
+			draw->PathStroke(paper, 8.0f * unit, ImDrawFlags_None);
+			draw->AddCircleFilled(place(from.x, from.y), 4.0f * unit, paper);
+			draw->AddCircleFilled(place(to.x, to.y), 4.0f * unit, paper);
+			begin = end;
+		}
+
+		ImVec2 finger   = place(pad.x, pad.y);
+		bool   touching = pad.touching;
+		if (swiped) {
+			// The way of the swipe that PollTouchPadSwipe sends, 0 to 1.
+			const auto along = [&](float part) {
+				return place(0.5f + pad.swipe_x * (0.6f * part - 0.3f),
+				             0.5f + pad.swipe_y * (0.6f * part - 0.3f));
+			};
+			const float     head  = std::min(swipe_ms / SWIPE_MS, 1.0f);
+			const float     tail  = std::clamp((swipe_ms - SWIPE_MS) / TRAIL_MS, 0.0f, 1.0f);
+			constexpr int   STEPS = 16;
+			for (int i = 0; i < STEPS && tail < head; i++) {
+				const float  part = static_cast<float>(i + 1) / STEPS;
+				const ImVec2 from = along(tail + (head - tail) * (part - 1.0f / STEPS));
+				const ImVec2 to   = along(tail + (head - tail) * part);
+				const float  wide = (6.0f + 16.0f * part) * unit;
+				draw->AddLine(from, to, color(242, 176, 30, 0.2f * part), wide + 24.0f * unit);
+				draw->AddLine(from, to, color(242, 176, 30, part), wide);
+			}
+			if (swipe_ms <= SWIPE_MS) {
+				finger   = along(head);
+				touching = true;
+			}
+		}
+		// A filled dot touches, a ring only hovers.
+		for (int i = 1; i <= 6; i++) {
+			draw->AddCircleFilled(finger, 10.0f * unit * static_cast<float>(i),
+			                      touching ? color(242, 176, 30, 0.12f) : color(243, 238, 224, 0.05f));
+		}
+		if (touching) {
+			draw->AddCircleFilled(finger, 17.0f * unit, color(242, 176, 30, 1.0f));
+		} else {
+			draw->AddCircle(finger, 22.0f * unit, paper, 0, 5.0f * unit);
+		}
+		draw->PopClipRect();
+	}
+
+	// A controller outline that tilts along with the emulated one.
+	void DrawPadTilt(const HostInputPadVisualState& pad, vk::Extent2D frame_extent) {
+		if (pad.tilt <= 0.0f) [[likely]] {
+			return;
+		}
+		const float  scale = static_cast<float>(frame_extent.height) / 900.0f;
+		const float  slide = (1.0f - pad.tilt) * (1.0f - pad.tilt) * 16.0f;
+		const ImVec2 center {static_cast<float>(frame_extent.width) - 140.0f * scale,
+		                     static_cast<float>(frame_extent.height) - (100.0f - slide) * scale};
+		// The outline lies in a box of 220 x 140. Stick up moves its upper edge away.
+		const auto project = [&](ImVec2 point) {
+			constexpr float DISTANCE = 500.0f;
+			const float     x        = point.x - 110.0f;
+			const float     y        = point.y - 70.0f;
+			const float     turned_x = x * std::cos(pad.roll) - y * std::sin(pad.roll);
+			const float     turned_y = x * std::sin(pad.roll) + y * std::cos(pad.roll);
+			const float     nearer   = DISTANCE / (DISTANCE + turned_y * std::sin(pad.pitch));
+			return ImVec2 {center.x + turned_x * nearer * scale,
+			               center.y + turned_y * std::cos(pad.pitch) * nearer * scale};
+		};
+		const ImU32 fill   = IM_COL32(243, 238, 224, static_cast<int>(221.0f * pad.tilt));
+		const ImU32 stroke = IM_COL32(23, 21, 18, static_cast<int>(255.0f * pad.tilt));
+		auto*       draw   = ImGui::GetForegroundDrawList();
+
+		constexpr int SEGMENTS = 10;
+		draw->PathLineTo({55.0f, 25.0f});
+		draw->PathLineTo({165.0f, 25.0f});
+		draw->PathBezierCubicCurveTo({195.0f, 25.0f}, {215.0f, 100.0f}, {205.0f, 122.0f}, SEGMENTS);
+		draw->PathBezierCubicCurveTo({195.0f, 142.0f}, {170.0f, 120.0f}, {150.0f, 95.0f}, SEGMENTS);
+		draw->PathLineTo({70.0f, 95.0f});
+		draw->PathBezierCubicCurveTo({50.0f, 120.0f}, {25.0f, 142.0f}, {15.0f, 122.0f}, SEGMENTS);
+		draw->PathBezierCubicCurveTo({5.0f, 100.0f}, {25.0f, 25.0f}, {55.0f, 25.0f}, SEGMENTS);
+		draw->_Path.pop_back(); // It ends where it began.
+		std::array<ImVec2, 64> outline;
+		const int              count = draw->_Path.Size;
+		std::transform(draw->_Path.begin(), draw->_Path.end(), outline.begin(), project);
+		draw->PathClear();
+		if (std::cos(pad.pitch) < 0.0f) {
+			// Seen from behind; fills need clockwise points.
+			std::reverse(outline.begin(), outline.begin() + count);
+		}
+		draw->AddConcavePolyFilled(outline.data(), count, fill);
+		draw->AddPolyline(outline.data(), count, stroke, 3.0f * scale, ImDrawFlags_Closed);
+		for (const float x: {80.0f, 140.0f}) {
+			for (int i = 0; i < 20; i++) {
+				const float angle = 6.2831853f * static_cast<float>(i) / 20.0f;
+				draw->PathLineTo(
+				    project({x + 12.0f * std::cos(angle), 72.0f + 12.0f * std::sin(angle)}));
+			}
+			draw->PathStroke(stroke, 3.0f * scale, ImDrawFlags_Closed);
+		}
+		draw->AddLine(project({80.0f, 45.0f}), project({140.0f, 45.0f}), stroke, 3.0f * scale);
+	}
+
 	void DrawTrophyNotification(vk::Extent2D frame_extent, Clock::time_point now, float min_top) {
 		std::erase_if(retired_trophy_images, [](const auto& texture) {
 			if (texture->Status != ImTextureStatus_Destroyed) {
@@ -2257,7 +2489,10 @@ struct SystemOverlay::Impl {
 			}
 		}
 		DrawTrophyNotification(frame_extent, now, performance_bottom);
-		DrawTouchPadCursor(GetHostInputTouchPadVisualState());
+		const auto touchpad = GetHostInputTouchPadVisualState();
+		DrawPadPanel(touchpad.pad, frame_extent);
+		DrawPadTilt(touchpad.pad, frame_extent);
+		DrawTouchPadCursor(touchpad);
 		ImGui::Render();
 		extent = frame_extent;
 		return true;
@@ -2322,6 +2557,10 @@ struct SystemOverlay::Impl {
 	uint64_t                                    cursor_gesture = 0;
 	std::vector<TouchParticle>                  particles;
 	std::vector<TouchTrailSegment>              trail_segments;
+	std::vector<PadStrokePoint>                 pad_strokes;
+	uint64_t                                    pad_sheet   = 0;
+	uint64_t                                    pad_gesture = 0;
+	static constexpr std::size_t                MAX_PAD_STROKE_POINTS    = 1024;
 	static constexpr std::size_t                MAX_TOUCH_PARTICLES      = 64;
 	static constexpr std::size_t                MAX_TOUCH_TRAIL_SEGMENTS = 128;
 	std::optional<TrophyNotification>           trophy_notification;

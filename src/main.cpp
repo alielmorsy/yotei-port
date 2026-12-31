@@ -202,7 +202,9 @@ static void PrintUsage() {
 	::printf("  --redzone                            Protect the guest SysV red zone.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n"
-	         "                                       MouseLook=On starts with the mouse camera (F7) on.\n");
+	         "                                       MouseLook=On starts with the mouse camera (F7) on.\n"
+	         "                                       PadLayer=On or Off: touchpad and tilt on the GyroToggle button\n"
+	         "                                       of every gamepad or of none; default: those without a touchpad.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");
 }
 

@@ -88,7 +88,17 @@ void SetRightStick(int id, int x, int y);
 // A host input controller touch also presses the touch pad button unless click is false.
 void SetTouchPad(int id, int finger, bool down, float x, float y, bool click = true);
 void SetSensor(int id, Sensor sensor, const float* data, uint64_t time_us);
+// Refused by pads with a real gyroscope; SetGyroEmulation replaces their motion.
 void ToggleGyroEmulation(int id);
+void SetGyroEmulation(int id, bool enable);
+// Moves the emulated tilt of every player on; true while one has not come to rest.
+bool UpdateEmulatedTilt();
+struct EmulatedTilt {
+	bool  enabled = false;
+	float roll    = 0.0f; // Radians, positive with the stick to the right.
+	float pitch   = 0.0f; // Radians, positive with the stick down.
+};
+EmulatedTilt GetEmulatedTilt(int id);
 void ResetInputState();
 int  GetActiveControllerId();
 // True when the player has a keyboard or gamepad assigned.

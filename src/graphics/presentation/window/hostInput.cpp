@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -153,33 +154,105 @@ MouseJoystickState g_mouse;
 SDL_Window*        g_mouse_window   = nullptr;
 uint64_t           g_cursor_hide_at = 0;
 
-struct GamepadTouchPadState {
-	bool     enabled   = false;
-	bool     drawing   = false;
-	int      id        = -1;
-	int      x_axis    = 128;
-	int      y_axis    = 128;
-	float    x         = 0.5f;
-	float    y         = 0.5f;
-	uint64_t next_poll = 0;
+constexpr int      PAD_POLL_MS         = 8;
+constexpr uint64_t PAD_TAP_MS          = 300;
+constexpr float    PAD_FLICK           = 0.6f;
+constexpr float    PAD_FLICK_REARM     = 0.3f;
+constexpr float    PAD_STICK_CENTER    = 0.2f;
+constexpr float    PAD_STICK_DEAD_ZONE = 0.06f;
+constexpr float    PAD_STICK_OUTER     = 0.97f;
+// 0.15 and 0.08 of the trigger's way.
+constexpr int   PAD_TRIGGER_PRESS   = 38;
+constexpr int   PAD_TRIGGER_RELEASE = 20;
+constexpr float PAD_FADE_MS         = 120.0f;
+// The panel stays until the trail of a swipe has gone.
+constexpr uint64_t PAD_SWIPE_SHOW_MS = 460;
+
+// One Euro filter: steady while the stick is slow, quick while it is fast.
+struct OneEuro {
+	float value = 0.0f;
+	float speed = 0.0f;
+
+	void Step(float target, float dt) {
+		constexpr float MIN_CUTOFF = 1.5f;
+		constexpr float BETA       = 5.0f;
+		const auto      weight     = [dt](float cutoff) {
+            return 1.0f - 1.0f / (1.0f + 6.2831853f * cutoff * dt);
+		};
+		speed += weight(1.0f) * ((target - value) / dt - speed);
+		value += weight(MIN_CUTOFF + BETA * std::abs(speed)) * (target - value);
+	}
+};
+
+// Only the window thread uses it.
+struct PadState {
+	uint32_t            passed = 0; // Sources whose press went on to their control.
+	std::array<bool, 2> trigger_pressed {}; // The triggers as buttons.
+	std::array<bool, 2> trigger_held {};
+	int                 right_trigger = 0;
+	bool                trigger_taken = false; // The held right trigger belongs to the touchpad.
+
+	bool     view_held = false; // The layer button.
+	bool     view_used = false; // Something else was pressed, so its release is no tap.
+	uint64_t view_time = 0;
+	bool     peek      = false; // Holding the layer button shows the touchpad.
+	bool     armed     = false; // The stick was near the middle, so a flick counts.
+	// The stick stays away from the game until it was in the middle once.
+	bool need_center = false;
+
+	bool     open    = false;
+	bool     drawing = false;
+	bool     pressed = false;
+	bool     finger  = false; // The game sees a finger.
+	OneEuro  x; // -1 to 1.
+	OneEuro  y;
 	uint64_t last_poll = 0;
 };
 
-constexpr int   GAMEPAD_TOUCHPAD_POLL_MS = 8;
-constexpr int   GAMEPAD_TOUCHPAD_DEADZONE = 18;
-constexpr float GAMEPAD_TOUCHPAD_SPEED    = 0.8f;
+std::unordered_map<int, PadState> g_pads;
 
-HostInputTouchPadVisualState                 g_mouse_touchpad;
-GamepadTouchPadState                         g_gamepad_touchpad;
-std::mutex                                   g_touchpad_mutex;
-std::unordered_map<int, std::array<bool, 2>> g_pad_trigger_pressed;
+struct Fade {
+	bool     on    = false;
+	uint64_t since = 0;
+
+	[[nodiscard]] float Opacity(uint64_t now_ms) const {
+		if (since == 0) {
+			return 0.0f;
+		}
+		const float part = std::min(static_cast<float>(now_ms - since) / PAD_FADE_MS, 1.0f);
+		return on ? part : 1.0f - part;
+	}
+	void Set(bool value, uint64_t now_ms) {
+		if (on != value) {
+			const float opacity = Opacity(now_ms);
+			on                  = value;
+			since = now_ms - static_cast<uint64_t>(PAD_FADE_MS * (on ? opacity : 1.0f - opacity));
+		}
+	}
+};
+
+HostInputTouchPadVisualState g_mouse_touchpad;
+// The mutex also guards these three.
+Fade       g_panel_fade;
+Fade       g_tilt_fade;
+uint64_t   g_swipe_shown_ms = 0;
+std::mutex g_touchpad_mutex;
+// The gamepad whose touchpad or tilt is on screen, or -1; one at a time.
+int g_shown_pad = -1;
 
 constexpr float TOUCHPAD_SWIPE_MS      = 200.0f;
 constexpr int   TOUCHPAD_SWIPE_POLL_MS = 8;
 
-// The control of the touch pad swipe in progress and its start time.
-std::size_t g_swipe_control  = INVALID_CONTROL;
-uint64_t    g_swipe_start_ms = 0;
+struct Swipe {
+	bool     active   = false;
+	int      id       = -1;
+	float    x        = 0.0f;
+	float    y        = 0.0f;
+	uint64_t start_ms = 0;
+};
+
+// The last touch pad swipe of the keyboard or a gamepad.
+Swipe g_swipe;
 
 std::size_t ControlFromName(std::string_view name) {
 	const auto info = std::find_if(CONTROL_INFO.begin(), CONTROL_INFO.end(),
@@ -234,6 +307,10 @@ public:
 				m_mouse_look = true;
 				continue;
 			}
+			if (entry == "PadLayer=On" || entry == "PadLayer=Off") {
+				m_pad_layer = entry == "PadLayer=On";
+				continue;
+			}
 			if (entry.starts_with(MOUSE_SENSITIVITY)) {
 				const float sensitivity =
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
@@ -278,6 +355,8 @@ public:
 	[[nodiscard]] bool  Custom() const { return m_custom; }
 	[[nodiscard]] bool  MouseLook() const { return m_mouse_look; }
 	[[nodiscard]] float MouseSensitivity() const { return m_mouse_sensitivity; }
+	// Not set: gamepads without a touchpad have the layer.
+	[[nodiscard]] std::optional<bool> PadLayer() const { return m_pad_layer; }
 
 	[[nodiscard]] std::size_t PadControl(std::size_t source) const {
 		return source < m_pad_controls.size() ? m_pad_controls[source] : INVALID_CONTROL;
@@ -359,12 +438,13 @@ private:
 	bool                                     m_custom = false;
 	bool                                     m_custom_pad = false;
 	bool                                     m_mouse_look = false;
+	std::optional<bool>                      m_pad_layer;
 	std::size_t                              m_size              = 0;
 	float                                    m_mouse_sensitivity = 1.0f;
 };
 
 const InputMap& GetInputMap() {
-	static const InputMap map;
+	static InputMap map; // Not const: the tests replace it.
 	return map;
 }
 
@@ -388,20 +468,28 @@ void SetSwipeTouchPad(bool down, float x, float y) {
 
 // Moves the swipe finger across 60% of the pad without clicking it, then lifts it.
 int PollTouchPadSwipe(uint64_t now_ms) {
-	if (g_swipe_control == INVALID_CONTROL) {
+	if (!g_swipe.active) [[likely]] {
 		return -1;
 	}
-	const auto& info     = CONTROL_INFO[g_swipe_control];
-	const float progress = static_cast<float>(now_ms - g_swipe_start_ms) / TOUCHPAD_SWIPE_MS;
+	const float progress = static_cast<float>(now_ms - g_swipe.start_ms) / TOUCHPAD_SWIPE_MS;
 	const float offset   = 0.6f * progress - 0.3f;
-	const bool  down     = progress <= 1.0f;
-	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, down,
-	                        0.5f + info.swipe_x * offset, 0.5f + info.swipe_y * offset, false);
-	if (down) {
-		return TOUCHPAD_SWIPE_POLL_MS;
+	g_swipe.active       = progress <= 1.0f;
+	Controller::SetTouchPad(g_swipe.id, 1, g_swipe.active, 0.5f + g_swipe.x * offset,
+	                        0.5f + g_swipe.y * offset, false);
+	return g_swipe.active ? TOUCHPAD_SWIPE_POLL_MS : -1;
+}
+
+void EndTouchPadSwipe() {
+	if (g_swipe.active) {
+		g_swipe.active = false;
+		Controller::SetTouchPad(g_swipe.id, 1, false, 0.5f, 0.5f, false);
 	}
-	g_swipe_control = INVALID_CONTROL;
-	return -1;
+}
+
+void StartTouchPadSwipe(int id, float x, float y) {
+	// A new swipe starts a new touch.
+	EndTouchPadSwipe();
+	g_swipe = {true, id, x, y, SDL_GetTicks()};
 }
 
 void RecordMouseTouchPadPosition(float x, float y) {
@@ -430,7 +518,7 @@ void RecordMouseTouchPadPosition(float x, float y) {
 
 bool TouchPadModeActive() {
 	std::scoped_lock lock(g_touchpad_mutex);
-	return g_mouse_touchpad.enabled || g_gamepad_touchpad.enabled;
+	return g_mouse_touchpad.enabled;
 }
 
 struct AxisKeys {
@@ -491,13 +579,7 @@ void SetControl(std::size_t control, bool down) {
 	}
 	if (info.swipe_x != 0.0f || info.swipe_y != 0.0f) {
 		if (down) {
-			// A new swipe starts a new touch.
-			if (g_swipe_control != INVALID_CONTROL) {
-				Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, false, 0.5f, 0.5f,
-				                        false);
-			}
-			g_swipe_control  = control;
-			g_swipe_start_ms = SDL_GetTicks();
+			StartTouchPadSwipe(Controller::HOST_INPUT_CONTROLLER_ID, info.swipe_x, info.swipe_y);
 		}
 		return;
 	}
@@ -610,16 +692,165 @@ bool IsCursorActivity(const SDL_Event& event) {
 	return which != SDL_TOUCH_MOUSEID && which != SDL_PEN_MOUSEID;
 }
 
-std::array<int, 2> GamepadLeftStick(int id) {
+std::array<int, 2> GamepadRightStick(int id) {
 	auto* pad = SDL_GetGamepadFromID(id);
 	if (pad == nullptr) {
-		return {128, 128};
+		return {0, 0};
 	}
-	const auto value = [pad](SDL_GamepadAxis axis) {
-		return Controller::controller_get_axis(SDL_JOYSTICK_AXIS_MIN, SDL_JOYSTICK_AXIS_MAX,
-		                                       SDL_GetGamepadAxis(pad, axis));
+	return {SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX),
+	        SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY)};
+}
+
+float StickLength(const std::array<int, 2>& stick) {
+	return std::hypot(static_cast<float>(stick[0]), static_cast<float>(stick[1])) /
+	       SDL_JOYSTICK_AXIS_MAX;
+}
+
+// Stretches the round way of the stick to a square, so that it reaches the corners.
+std::array<float, 2> StickToSquare(const std::array<int, 2>& stick) {
+	const float length = StickLength(stick);
+	if (length <= PAD_STICK_DEAD_ZONE) {
+		return {0.0f, 0.0f};
+	}
+	const float scale = std::min((length - PAD_STICK_DEAD_ZONE) /
+	                                 (PAD_STICK_OUTER - PAD_STICK_DEAD_ZONE),
+	                             1.0f) /
+	                    (length * SDL_JOYSTICK_AXIS_MAX);
+	const float x      = static_cast<float>(stick[0]) * scale;
+	const float y      = static_cast<float>(stick[1]) * scale;
+	const auto  square = [](float value, float other) {
+		const float rest = 2.0f + value * value - other * other;
+		const float side = 2.8284271f * value;
+		return (std::sqrt(std::max(0.0f, rest + side)) - std::sqrt(std::max(0.0f, rest - side))) *
+		       0.5f;
 	};
-	return {value(SDL_GAMEPAD_AXIS_LEFTX), value(SDL_GAMEPAD_AXIS_LEFTY)};
+	return {square(x, y), square(y, x)};
+}
+
+bool PadLayerEnabled(int id) {
+	if (const auto layer = GetInputMap().PadLayer()) {
+		return *layer;
+	}
+	auto* pad = SDL_GetGamepadFromID(id);
+	return pad != nullptr && SDL_GetNumGamepadTouchpads(pad) == 0;
+}
+
+bool StickHeldBack(const PadState& pad) {
+	return pad.view_held || pad.open || pad.need_center;
+}
+
+// Drawing and pressing share finger 1 with the swipe, which goes first.
+void UpdatePadFinger(int id, PadState& pad) {
+	const bool finger =
+	    (pad.drawing || pad.pressed) && !(g_swipe.active && g_swipe.id == id);
+	if (finger || pad.finger) {
+		Controller::SetTouchPad(id, 1, finger, (pad.x.value + 1.0f) * 0.5f,
+		                        (pad.y.value + 1.0f) * 0.5f);
+	}
+	pad.finger = finger;
+}
+
+void SetPadTouchPadButton(int id, PadState& pad, bool down) {
+	if (pad.pressed == down) {
+		return;
+	}
+	pad.pressed = down;
+	// The finger is there before the press and leaves after it.
+	if (down) {
+		UpdatePadFinger(id, pad);
+	}
+	Controller::SetButton(id, Controller::PAD_BUTTON_TOUCH_PAD, down);
+	if (!down) {
+		UpdatePadFinger(id, pad);
+	}
+}
+
+// Looks for a flick, or for the middle that gives the stick back to the game.
+void UpdatePadStick(int id, PadState& pad) {
+	const auto  stick  = GamepadRightStick(id);
+	const float length = StickLength(stick);
+	if (pad.view_held) {
+		if (length < PAD_FLICK_REARM) {
+			pad.armed = true;
+		} else if (pad.armed && length > PAD_FLICK) {
+			pad.armed     = false;
+			pad.view_used = true;
+			const bool horizontal = std::abs(stick[0]) > std::abs(stick[1]);
+			const float direction = stick[horizontal ? 0 : 1] > 0 ? 1.0f : -1.0f;
+			StartTouchPadSwipe(id, horizontal ? direction : 0.0f, horizontal ? 0.0f : direction);
+			UpdatePadFinger(id, pad);
+		}
+		return;
+	}
+	if (pad.need_center && length < PAD_STICK_CENTER) {
+		pad.need_center = false;
+		if (!pad.open) {
+			const auto value = [](int axis) {
+				return Controller::controller_get_axis(SDL_JOYSTICK_AXIS_MIN, SDL_JOYSTICK_AXIS_MAX,
+				                                       axis);
+			};
+			Controller::SetRightStick(id, value(stick[0]), value(stick[1]));
+		}
+	}
+}
+
+void SetPadOpen(int id, PadState& pad, bool open) {
+	if (pad.open == open) {
+		return;
+	}
+	if (open) {
+		HostInputSetTouchPadMode(false);
+		Controller::SetRightStick(id, 128, 128);
+		Controller::SetGyroEmulation(id, false);
+		pad.x         = {};
+		pad.y         = {};
+		pad.last_poll = SDL_GetTicks();
+		std::scoped_lock lock(g_touchpad_mutex);
+		g_mouse_touchpad.pad.sheet++;
+	} else {
+		pad.drawing = false;
+		SetPadTouchPadButton(id, pad, false);
+		UpdatePadFinger(id, pad);
+	}
+	pad.open        = open;
+	pad.need_center = true;
+	UpdatePadStick(id, pad);
+	if (open && pad.right_trigger != 0) {
+		// A trigger that does not rest at zero stops reaching the game.
+		HostInputPadTrigger(id, false, pad.right_trigger);
+	}
+	LOGF("Gamepad touchpad: %s\n", open ? "opened" : "closed");
+}
+
+void TogglePadTilt(int id, PadState& pad) {
+	const bool enable = !Controller::GetEmulatedTilt(id).enabled;
+	if (enable) {
+		SetPadOpen(id, pad, false);
+	}
+	Controller::SetGyroEmulation(id, enable);
+}
+
+void BeginPadLayer(int id, PadState& pad) {
+	pad.view_held = true;
+	pad.view_used = false;
+	pad.view_time = SDL_GetTicks();
+	pad.peek      = true;
+	pad.armed     = StickLength(GamepadRightStick(id)) < PAD_FLICK_REARM;
+	Controller::SetRightStick(id, 128, 128);
+	if (!pad.open) {
+		std::scoped_lock lock(g_touchpad_mutex);
+		g_mouse_touchpad.pad.sheet++;
+	}
+}
+
+void EndPadLayer(int id, PadState& pad) {
+	pad.view_held   = false;
+	pad.peek        = false;
+	pad.need_center = true;
+	if (!pad.view_used && SDL_GetTicks() - pad.view_time <= PAD_TAP_MS) {
+		SetPadOpen(id, pad, !pad.open);
+	}
+	UpdatePadStick(id, pad);
 }
 
 void ApplyPadControl(int id, std::size_t control, std::size_t source, bool down) {
@@ -630,13 +861,15 @@ void ApplyPadControl(int id, std::size_t control, std::size_t source, bool down)
 	if (info.gyro) {
 		if (down) {
 			Controller::ToggleGyroEmulation(id);
+			if (Controller::GetEmulatedTilt(id).enabled) {
+				SetPadOpen(id, g_pads[id], false);
+			}
 		}
 	} else if (info.touchpad_mode) {
 		if (down) {
-			HostInputToggleGamepadTouchPad(id);
+			auto& pad = g_pads[id];
+			SetPadOpen(id, pad, !pad.open);
 		}
-	} else if (info.button == Controller::PAD_BUTTON_CROSS && HostInputGamepadDrawButton(id, down)) {
-		return;
 	} else if (info.button == Controller::PAD_BUTTON_TOUCH_PAD) {
 		// Real touchpads report their own finger position; other inputs emulate a click.
 		if (PAD_SOURCES[source].button != SDL_GAMEPAD_BUTTON_TOUCHPAD) {
@@ -650,67 +883,188 @@ void ApplyPadControl(int id, std::size_t control, std::size_t source, bool down)
 	}
 }
 
-int PollGamepadTouchPad(uint64_t now_ms) {
-	float x       = 0;
-	float y       = 0;
-	int   id      = -1;
-	bool  drawing = false;
-	{
-		std::scoped_lock lock(g_touchpad_mutex);
-		if (!g_gamepad_touchpad.enabled) {
-			return -1;
-		}
-		if (now_ms < g_gamepad_touchpad.next_poll) {
-			return static_cast<int>(g_gamepad_touchpad.next_poll - now_ms);
-		}
+// The buttons that open the touchpad or hold the layer keep working while it is open.
+bool PadSourceIsMode(std::size_t control) {
+	return control != INVALID_CONTROL &&
+	       (CONTROL_INFO[control].gyro || CONTROL_INFO[control].touchpad_mode);
+}
 
-		const float dt = g_gamepad_touchpad.last_poll == 0 || now_ms <= g_gamepad_touchpad.last_poll
-		                     ? 0.008f
-		                     : std::min(static_cast<float>(now_ms - g_gamepad_touchpad.last_poll) *
-		                                    0.001f,
-		                                0.05f);
-		g_gamepad_touchpad.last_poll = now_ms;
-		g_gamepad_touchpad.next_poll = now_ms + GAMEPAD_TOUCHPAD_POLL_MS;
-		const auto velocity          = [](int axis) {
-            const int offset = axis - 128;
-            if (std::abs(offset) <= GAMEPAD_TOUCHPAD_DEADZONE) {
-                return 0.0f;
-            }
-            const int adjusted =
-                offset > 0 ? offset - GAMEPAD_TOUCHPAD_DEADZONE : offset + GAMEPAD_TOUCHPAD_DEADZONE;
-            return static_cast<float>(adjusted) / static_cast<float>(127 - GAMEPAD_TOUCHPAD_DEADZONE);
-		};
-		const float old_x = g_gamepad_touchpad.x;
-		const float old_y = g_gamepad_touchpad.y;
-		g_gamepad_touchpad.x = std::clamp(
-		    old_x + velocity(g_gamepad_touchpad.x_axis) * GAMEPAD_TOUCHPAD_SPEED * dt, 0.0f, 1.0f);
-		g_gamepad_touchpad.y = std::clamp(
-		    old_y + velocity(g_gamepad_touchpad.y_axis) * GAMEPAD_TOUCHPAD_SPEED * dt, 0.0f, 1.0f);
-		if (old_x != g_gamepad_touchpad.x || old_y != g_gamepad_touchpad.y) {
-			g_mouse_touchpad.revision++;
+// A press is held back or passed on as a whole: its release follows it, whatever is open by then.
+void SetPadSource(int id, std::size_t source, bool down) {
+	if (source == INVALID_SOURCE) {
+		return;
+	}
+	static_assert(PAD_SOURCES.size() <= 32);
+	const uint32_t bit     = 1u << source;
+	const auto     control = GetInputMap().PadControl(source);
+	const bool     layer   = control != INVALID_CONTROL && CONTROL_INFO[control].gyro;
+	const int      button  = PAD_SOURCES[source].button;
+	auto&          pad     = g_pads[id];
+	if (down) {
+		if (layer && PadLayerEnabled(id)) {
+			BeginPadLayer(id, pad);
+			return;
 		}
-		id      = g_gamepad_touchpad.id;
-		x       = g_gamepad_touchpad.x;
-		y       = g_gamepad_touchpad.y;
-		drawing = g_gamepad_touchpad.drawing;
+		pad.view_used = true;
+		if (pad.view_held && button == SDL_GAMEPAD_BUTTON_WEST) {
+			pad.peek = false;
+			TogglePadTilt(id, pad);
+			return;
+		}
+		if (pad.open && button == SDL_GAMEPAD_BUTTON_SOUTH && !PadSourceIsMode(control)) {
+			SetPadTouchPadButton(id, pad, true);
+			return;
+		}
+		pad.passed |= bit;
+	} else {
+		if (layer && pad.view_held) {
+			EndPadLayer(id, pad);
+			return;
+		}
+		if ((pad.passed & bit) == 0) {
+			if (button == SDL_GAMEPAD_BUTTON_SOUTH) {
+				SetPadTouchPadButton(id, pad, false);
+			}
+			return;
+		}
+		pad.passed &= ~bit;
 	}
-	if (drawing) {
-		Controller::SetTouchPad(id, 1, true, x, y);
+	ApplyPadControl(id, control, source, down);
+}
+
+void ResetPad(int id, PadState& pad) {
+	const bool held_back = StickHeldBack(pad);
+	if (g_swipe.id == id) {
+		EndTouchPadSwipe();
+		g_swipe = {};
 	}
-	return GAMEPAD_TOUCHPAD_POLL_MS;
+	pad.view_held = false;
+	SetPadOpen(id, pad, false);
+	pad = {};
+	pad.need_center =
+	    held_back && StickLength(GamepadRightStick(id)) >= PAD_STICK_CENTER;
+}
+
+int PollPadTouchPad(int id, PadState& pad, uint64_t now_ms) {
+	const auto elapsed = static_cast<int>(now_ms - pad.last_poll);
+	if (elapsed < PAD_POLL_MS) {
+		return PAD_POLL_MS - elapsed;
+	}
+	pad.last_poll = now_ms;
+	// While the stick belongs to the layer the finger stays where it is.
+	if (!pad.view_held && !pad.need_center) {
+		const float dt     = std::min(static_cast<float>(elapsed) * 0.001f, 0.05f);
+		const auto  target = StickToSquare(GamepadRightStick(id));
+		pad.x.Step(target[0], dt);
+		pad.y.Step(target[1], dt);
+	}
+	UpdatePadFinger(id, pad);
+	return PAD_POLL_MS;
+}
+
+// Shows what the pad is doing; returns the time until the picture ends by itself, or -1.
+int ShowPad(int id, const PadState& pad, uint64_t now_ms) {
+	const uint64_t swipe_ms = now_ms - g_swipe.start_ms;
+	const bool     swiped   = g_swipe.id == id && swipe_ms < PAD_SWIPE_SHOW_MS;
+	const auto     tilt     = Controller::GetEmulatedTilt(id);
+	const bool     panel    = pad.open || pad.peek || swiped;
+	const bool     outline  = tilt.enabled && PadLayerEnabled(id);
+	if (g_shown_pad != id && (g_shown_pad != -1 || (!panel && !outline))) [[likely]] {
+		return -1;
+	}
+	g_shown_pad = panel || outline ? id : -1;
+
+	const auto position = pad.view_held ? StickToSquare(GamepadRightStick(id))
+	                                    : std::array {pad.x.value, pad.y.value};
+
+	std::scoped_lock lock(g_touchpad_mutex);
+	auto&            visual = g_mouse_touchpad.pad;
+	g_panel_fade.Set(panel, now_ms);
+	g_tilt_fade.Set(outline, now_ms);
+	// What fades out keeps its last picture.
+	if (panel) {
+		const bool touching = pad.finger && !pad.view_held;
+		visual.gesture += touching && !visual.touching ? 1 : 0;
+		visual.touching  = touching;
+		visual.hold      = pad.view_held;
+		visual.pressed   = pad.pressed;
+		visual.x         = (position[0] + 1.0f) * 0.5f;
+		visual.y         = (position[1] + 1.0f) * 0.5f;
+		visual.swipe_x   = swiped ? g_swipe.x : 0.0f;
+		visual.swipe_y   = swiped ? g_swipe.y : 0.0f;
+		g_swipe_shown_ms = g_swipe.start_ms;
+	}
+	if (outline) {
+		visual.roll  = tilt.roll;
+		visual.pitch = tilt.pitch;
+	}
+	return swiped ? static_cast<int>(PAD_SWIPE_SHOW_MS - swipe_ms) : -1;
+}
+
+void HidePad(int id) {
+	if (g_shown_pad == id) {
+		g_shown_pad = -1;
+		std::scoped_lock lock(g_touchpad_mutex);
+		g_panel_fade.Set(false, SDL_GetTicks());
+		g_tilt_fade.Set(false, SDL_GetTicks());
+	}
+}
+
+// Moves tilts, open touchpads and their picture on; returns the time until the next step, or -1.
+int PollGamepads(uint64_t now_ms) {
+	int        timeout = Controller::UpdateEmulatedTilt() ? PAD_POLL_MS : -1;
+	const auto sooner  = [&timeout](int wait_ms) {
+        if (wait_ms >= 0) {
+            timeout = timeout < 0 ? wait_ms : std::min(timeout, wait_ms);
+        }
+	};
+	for (auto& [id, pad]: g_pads) {
+		if (pad.open) [[unlikely]] {
+			sooner(PollPadTouchPad(id, pad, now_ms));
+		}
+		sooner(ShowPad(id, pad, now_ms));
+	}
+	return timeout;
 }
 
 } // namespace
 
 void HostInputPadButton(int id, int button, bool down) {
-	const auto  source = InputMap::SourceFromButton(button);
-	const auto& map    = GetInputMap();
-	ApplyPadControl(id, map.PadControl(source), source, down);
+	SetPadSource(id, InputMap::SourceFromButton(button), down);
 }
 
 void HostInputPadTrigger(int id, bool left, int value) {
-	const auto  source     = left ? LEFT_TRIGGER_SOURCE : RIGHT_TRIGGER_SOURCE;
-	const auto  control    = GetInputMap().PadControl(source);
+	const auto        source  = left ? LEFT_TRIGGER_SOURCE : RIGHT_TRIGGER_SOURCE;
+	const auto        control = GetInputMap().PadControl(source);
+	const std::size_t index   = left ? 0 : 1;
+	auto&             pad     = g_pads[id];
+
+	auto&      held    = pad.trigger_held[index];
+	const bool down    = held ? value >= PAD_TRIGGER_RELEASE : value > PAD_TRIGGER_PRESS;
+	const bool changed = down != held;
+	held               = down;
+	if (changed && down) {
+		pad.view_used = true;
+	}
+	if (!left && !PadSourceIsMode(control)) {
+		pad.right_trigger = value;
+		if (changed) {
+			if (down) {
+				pad.trigger_taken = pad.open;
+			}
+			pad.drawing = down && pad.trigger_taken;
+			UpdatePadFinger(id, pad);
+		}
+		if (pad.trigger_taken) [[unlikely]] {
+			// All the way to zero, or the game would see the rest of it as a short press.
+			pad.trigger_taken = value != 0;
+			return;
+		}
+		if (pad.open && !down) {
+			value = 0;
+		}
+	}
+
 	if (control == INVALID_CONTROL) {
 		return;
 	}
@@ -720,24 +1074,45 @@ void HostInputPadTrigger(int id, bool left, int value) {
 	} else if (info.button == Controller::PAD_BUTTON_R2) {
 		Controller::SetAxis(id, Controller::Axis::TriggerRight, value);
 	} else {
-		auto& state = g_pad_trigger_pressed[id][left ? 0 : 1];
-		const bool down = state ? value > 32 : value > 96;
-		if (down != state) {
-			state = down;
-			ApplyPadControl(id, control, source, down);
+		auto&      pressed = pad.trigger_pressed[index];
+		const bool press   = pressed ? value > 32 : value > 96;
+		if (press != pressed) {
+			pressed = press;
+			SetPadSource(id, source, press);
 		}
 	}
 }
 
+bool HostInputPadRightStick(int id) {
+	const auto item = g_pads.find(id);
+	if (item == g_pads.end() || !StickHeldBack(item->second)) [[likely]] {
+		return false;
+	}
+	UpdatePadStick(id, item->second);
+	return true;
+}
+
 void HostInputDisconnectGamepad(int id) {
-	g_pad_trigger_pressed.erase(id);
-	HostInputDisconnectGamepadTouchPad(id);
+	if (const auto item = g_pads.find(id); item != g_pads.end()) {
+		ResetPad(id, item->second);
+		g_pads.erase(item);
+		HidePad(id);
+	}
 }
 
 // A new mapping sends no releases for what the old one held; this clears every pad's input.
 void HostInputRemapGamepad(int id) {
+	if (const auto item = g_pads.find(id); item != g_pads.end()) {
+		ResetPad(id, item->second);
+	}
 	Controller::ResetInputState();
-	HostInputDisconnectGamepad(id);
+}
+
+void HostInputReleaseGamepads() {
+	for (auto& [id, pad]: g_pads) {
+		ResetPad(id, pad);
+	}
+	Controller::ResetInputState();
 }
 
 void HostInputInit(SDL_Window* window) {
@@ -751,15 +1126,9 @@ void HostInputInit(SDL_Window* window) {
 }
 
 void HostInputShutdown() {
-	g_pad_trigger_pressed.clear();
 	HostInputSetTouchPadMode(false);
-	int gamepad_touch_id = -1;
-	{
-		std::scoped_lock lock(g_touchpad_mutex);
-		gamepad_touch_id = g_gamepad_touchpad.enabled ? g_gamepad_touchpad.id : -1;
-	}
-	if (gamepad_touch_id >= 0) {
-		HostInputDisconnectGamepadTouchPad(gamepad_touch_id);
+	while (!g_pads.empty()) {
+		HostInputDisconnectGamepad(g_pads.begin()->first);
 	}
 	if (g_mouse.enabled) {
 		SetRelativeMouseMode(false);
@@ -817,15 +1186,8 @@ void HostInputMouseMotion(float x, float y) {
 
 void HostInputSetTouchPadMode(bool enabled) {
 	if (enabled) {
-		int gamepad_id = -1;
-		{
-			std::scoped_lock lock(g_touchpad_mutex);
-			if (g_gamepad_touchpad.enabled) {
-				gamepad_id = g_gamepad_touchpad.id;
-			}
-		}
-		if (gamepad_id >= 0) {
-			HostInputDisconnectGamepadTouchPad(gamepad_id);
+		for (auto& [id, pad]: g_pads) {
+			SetPadOpen(id, pad, false);
 		}
 	}
 	{
@@ -840,7 +1202,6 @@ void HostInputSetTouchPadMode(bool enabled) {
 		(void) SDL_GetMouseState(&x, &y);
 		HostInputMouseTouchPad(false, x, y);
 	}
-	bool show_system_cursor = false;
 	{
 		std::scoped_lock lock(g_touchpad_mutex);
 		g_mouse_touchpad.enabled        = enabled;
@@ -848,13 +1209,12 @@ void HostInputSetTouchPadMode(bool enabled) {
 		g_mouse_touchpad.position_valid = false;
 		g_mouse_touchpad.gesture++;
 		g_mouse_touchpad.revision++;
-		show_system_cursor = !enabled && !g_gamepad_touchpad.enabled;
 	}
 	if (enabled) {
 		if (!SDL_HideCursor()) {
 			LOGF("Failed to hide mouse cursor for touchpad mode: %s\n", SDL_GetError());
 		}
-	} else if (show_system_cursor && !Config::HideCursorEnabled() && !SDL_ShowCursor()) {
+	} else if (!Config::HideCursorEnabled() && !SDL_ShowCursor()) {
 		LOGF("Failed to restore mouse cursor after touchpad mode: %s\n", SDL_GetError());
 	}
 	LOGF("Mouse touchpad mode: %s\n", enabled ? "enabled" : "disabled");
@@ -869,122 +1229,17 @@ void HostInputToggleTouchPadMode() {
 	HostInputSetTouchPadMode(enabled);
 }
 
-void HostInputToggleGamepadTouchPad(int id) {
-	bool mouse_mode = false;
-	{
-		std::scoped_lock lock(g_touchpad_mutex);
-		mouse_mode = g_mouse_touchpad.enabled;
-	}
-	if (mouse_mode) {
-		HostInputSetTouchPadMode(false);
-	}
-
-	const auto stick = GamepadLeftStick(id);
-	bool  enabled = false;
-	float x       = 0.5f;
-	float y       = 0.5f;
-	{
-		std::scoped_lock lock(g_touchpad_mutex);
-		if (g_gamepad_touchpad.enabled && g_gamepad_touchpad.id != id) {
-			return;
-		}
-		enabled = !g_gamepad_touchpad.enabled;
-		if (enabled) {
-			g_gamepad_touchpad           = {};
-			g_gamepad_touchpad.enabled   = true;
-			g_gamepad_touchpad.id        = id;
-			g_gamepad_touchpad.x_axis    = stick[0];
-			g_gamepad_touchpad.y_axis    = stick[1];
-			g_gamepad_touchpad.last_poll = SDL_GetTicks();
-			g_gamepad_touchpad.next_poll = g_gamepad_touchpad.last_poll + GAMEPAD_TOUCHPAD_POLL_MS;
-			g_mouse_touchpad.gesture++;
-		} else {
-			x                          = g_gamepad_touchpad.x;
-			y                          = g_gamepad_touchpad.y;
-			g_gamepad_touchpad         = {};
-		}
-		g_mouse_touchpad.revision++;
-	}
-	Controller::SetAxis(id, Controller::Axis::LeftX, enabled ? 128 : stick[0]);
-	Controller::SetAxis(id, Controller::Axis::LeftY, enabled ? 128 : stick[1]);
-	if (enabled) {
-		if (!SDL_HideCursor()) {
-			LOGF("Failed to hide mouse cursor for gamepad touchpad mode: %s\n", SDL_GetError());
-		}
-	} else {
-		Controller::SetTouchPad(id, 1, false, x, y);
-		if (!Config::HideCursorEnabled() && !SDL_ShowCursor()) {
-			LOGF("Failed to restore mouse cursor after gamepad touchpad mode: %s\n",
-			     SDL_GetError());
-		}
-	}
-	LOGF("Gamepad touchpad mode: %s\n", enabled ? "enabled" : "disabled");
-}
-
-bool HostInputGamepadDrawButton(int id, bool down) {
-	float x = 0;
-	float y = 0;
-	{
-		std::scoped_lock lock(g_touchpad_mutex);
-		if (!g_gamepad_touchpad.enabled || g_gamepad_touchpad.id != id) {
-			return false;
-		}
-		if (!down && !g_gamepad_touchpad.drawing) {
-			return false;
-		}
-		if (down && !g_gamepad_touchpad.drawing) {
-			g_mouse_touchpad.gesture++;
-		}
-		g_gamepad_touchpad.drawing = down;
-		x                          = g_gamepad_touchpad.x;
-		y                          = g_gamepad_touchpad.y;
-		g_mouse_touchpad.revision++;
-	}
-	Controller::SetTouchPad(id, 1, down, x, y);
-	return true;
-}
-
-bool HostInputGamepadAxis(int id, bool horizontal, int value) {
-	std::scoped_lock lock(g_touchpad_mutex);
-	if (!g_gamepad_touchpad.enabled || g_gamepad_touchpad.id != id) {
-		return false;
-	}
-	(horizontal ? g_gamepad_touchpad.x_axis : g_gamepad_touchpad.y_axis) = std::clamp(value, 0, 255);
-	g_gamepad_touchpad.next_poll = SDL_GetTicks();
-	return true;
-}
-
-void HostInputDisconnectGamepadTouchPad(int id) {
-	float x = 0;
-	float y = 0;
-	{
-		std::scoped_lock lock(g_touchpad_mutex);
-		if (!g_gamepad_touchpad.enabled || g_gamepad_touchpad.id != id) {
-			return;
-		}
-		x                  = g_gamepad_touchpad.x;
-		y                  = g_gamepad_touchpad.y;
-		g_gamepad_touchpad = {};
-		g_mouse_touchpad.revision++;
-	}
-	Controller::SetTouchPad(id, 1, false, x, y);
-	const auto stick = GamepadLeftStick(id);
-	Controller::SetAxis(id, Controller::Axis::LeftX, stick[0]);
-	Controller::SetAxis(id, Controller::Axis::LeftY, stick[1]);
-	if (!TouchPadModeActive() && !Config::HideCursorEnabled() && !SDL_ShowCursor()) {
-		LOGF("Failed to restore mouse cursor after gamepad disconnect: %s\n", SDL_GetError());
-	}
-}
-
 HostInputTouchPadVisualState GetHostInputTouchPadVisualState() {
 	std::scoped_lock lock(g_touchpad_mutex);
-	auto             state = g_mouse_touchpad;
-	if (g_gamepad_touchpad.enabled) {
-		state.enabled        = true;
-		state.drawing        = g_gamepad_touchpad.drawing;
-		state.x              = g_gamepad_touchpad.x;
-		state.y              = g_gamepad_touchpad.y;
-		state.position_valid = true;
+	const auto       now_ms = SDL_GetTicks();
+	auto             state  = g_mouse_touchpad;
+	state.pad.panel         = g_panel_fade.Opacity(now_ms);
+	state.pad.tilt          = g_tilt_fade.Opacity(now_ms);
+	state.pad.swipe_ms      = now_ms - g_swipe_shown_ms;
+	if (g_panel_fade.on || g_tilt_fade.on || state.pad.panel > 0.0f || state.pad.tilt > 0.0f) {
+		state.enabled = true;
+		// The end of the fade is a change of its own, so that the last picture gets removed.
+		state.revision += uint64_t {1} << 32;
 	}
 	return state;
 }
@@ -1024,11 +1279,11 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		    now_ms < g_cursor_hide_at ? static_cast<int>(g_cursor_hide_at - now_ms) : 0;
 		timeout = timeout < 0 ? cursor_timeout : std::min(timeout, cursor_timeout);
 	}
-	if (const int touch_timeout = PollGamepadTouchPad(SDL_GetTicks()); touch_timeout >= 0) {
-		timeout = timeout < 0 ? touch_timeout : std::min(timeout, touch_timeout);
-	}
 	if (const int swipe_timeout = PollTouchPadSwipe(SDL_GetTicks()); swipe_timeout >= 0) {
 		timeout = timeout < 0 ? swipe_timeout : std::min(timeout, swipe_timeout);
+	}
+	if (const int pad_timeout = PollGamepads(SDL_GetTicks()); pad_timeout >= 0) {
+		timeout = timeout < 0 ? pad_timeout : std::min(timeout, pad_timeout);
 	}
 	timeout              = timeout < 0 ? max_wait_ms : std::min(timeout, max_wait_ms);
 	const bool has_event = SDL_WaitEventTimeout(event, timeout);

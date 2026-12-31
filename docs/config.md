@@ -90,7 +90,7 @@ These are the launcher's settings, not the built-in defaults.
 | `shaders.pauseOnCompile.auto` | Sizes in SPIR-V words above which `auto` holds the game: for a shader the game waits for (`waitWords`), for a draw (`drawWords`), and for everything being built (`sumWords`). `leaveOutDraws` leaves small draws out until their shader is there. `skipNonPausing` does so for more of the draws, those whose shader is too small to pause for (up to `waitWords`). |
 | `audio.output` | `TV`, `AVReceiver`, `SoundBar` or `Headphones`. |
 | `controller.lightColor` | `#RRGGBB`. Not set: the game chooses. |
-| `controller.keymap` | Same names as `--keymap`. |
+| `controller.keymap` | Same names as `--keymap`. `PadLayer`: `On` or `Off` puts the small touchpad and the tilt on the `GyroToggle` button of every gamepad or of none; not set: those without a touchpad. |
 | `log.output` | `Silent`, `Console` or `File`. |
 | `log.performance` | Prints performance statistics. |
 | `arguments` | Any other command line option, one list entry per word: `["--gpu-assisted-validation"]`. |

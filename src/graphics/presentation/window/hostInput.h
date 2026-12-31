@@ -8,6 +8,24 @@ union SDL_Event;
 
 namespace Libs::Graphics {
 
+// The small touchpad and the tilt of a gamepad.
+struct HostInputPadVisualState {
+	float    panel    = 0.0f; // Opacity of the touchpad.
+	float    tilt     = 0.0f; // Opacity of the tilting outline.
+	bool     hold     = false; // The layer button is held; the position only shows the stick.
+	bool     touching = false;
+	bool     pressed  = false;
+	float    x        = 0.5f;
+	float    y        = 0.5f;
+	uint64_t gesture  = 0; // Changes with each new stroke.
+	uint64_t sheet    = 0; // Changes when the old strokes have to go.
+	float    swipe_x  = 0.0f;
+	float    swipe_y  = 0.0f;
+	uint64_t swipe_ms = 0; // Since the last swipe began.
+	float    roll     = 0.0f;
+	float    pitch    = 0.0f;
+};
+
 struct HostInputTouchPadVisualState {
 	bool     enabled        = false;
 	bool     drawing        = false;
@@ -16,6 +34,8 @@ struct HostInputTouchPadVisualState {
 	float    y              = 0.5f;
 	uint64_t revision       = 0;
 	uint64_t gesture        = 0;
+
+	HostInputPadVisualState pad;
 };
 
 void               HostInputInit(SDL_Window* window);
@@ -26,14 +46,14 @@ void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
+// Returns true when the right stick does not go to the game as it is.
+[[nodiscard]] bool HostInputPadRightStick(int id);
 void               HostInputDisconnectGamepad(int id);
 void               HostInputRemapGamepad(int id);
+// Ends everything gamepads hold, because something else takes their events or returns them.
+void               HostInputReleaseGamepads();
 void               HostInputSetTouchPadMode(bool enabled);
 void               HostInputToggleTouchPadMode();
-void               HostInputToggleGamepadTouchPad(int id);
-[[nodiscard]] bool HostInputGamepadDrawButton(int id, bool down);
-[[nodiscard]] bool HostInputGamepadAxis(int id, bool horizontal, int value);
-void               HostInputDisconnectGamepadTouchPad(int id);
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
 void               HostInputToggleMouseToJoystick();
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
