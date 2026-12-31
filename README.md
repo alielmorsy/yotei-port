@@ -133,6 +133,7 @@ Most speed-ups are on by default. The launcher has the most useful switches unde
 | `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
 | `KYTY_SPARSE_BDA` | `1`, on AMD cards `0` | Gives memory only to the used parts of a table of addresses on the card. AMD's driver loses the device with it. `0` gives the whole table memory, 768 MB; `--skip-texture-levels` then does nothing. |
 | `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
+| `KYTY_SCENE_PACING=0` | on | With `--frame-generation`: shows each frame a fixed time after it is ready, and not as far apart as the game moved its scene |
 | `KYTY_FAST_FORMATTED=0` | on | Disables the fast grouped path for indirect formatted buffer loads. Try it if a formatted buffer shader hangs or renders wrong. |
 | `KYTY_NARROW_BARRIERS=0` | on | Restores full shader-barrier memory masks instead of narrowing `S_BARRIER` to accessed memory domains. |
 | `KYTY_VECTOR_STORES=0` | on | Disables coalescing multi-component raw buffer stores under robust buffer access. |

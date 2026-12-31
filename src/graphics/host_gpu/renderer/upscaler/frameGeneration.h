@@ -40,6 +40,7 @@ struct Inputs {
 	float    motion_scale[2]; // To pixels.
 	Camera   camera;
 	bool     cut; // The history is discarded.
+	float    scene_ms = 0; // How far the scene moved on since the last frame; 0 if unknown.
 };
 
 // From FSR3's constants; none if they are no camera.

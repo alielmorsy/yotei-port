@@ -75,7 +75,8 @@ private:
 // When to show the frames. A generated picture shows the middle of a gap, but exists only once the
 // gap is over. So every real frame waits half of the longer gaps, also those without a generated one
 // before them: then each picture is shown a constant time after the moment it depicts, motion keeps
-// its speed, and only the rate of pictures changes.
+// its speed, and only the rate of pictures changes. Frames arrive less evenly than their scene moves on,
+// so where the game tells by how much it did, that is the gap to the frame before.
 class FrameSchedule {
 public:
 	using Clock = std::chrono::steady_clock;
@@ -85,7 +86,8 @@ public:
 	};
 
 	// A real frame arrived. paced: its scene has motion vectors; without, it is shown at once.
-	Times Arrive(Clock::time_point now, bool paced, bool generated) {
+	// scene: how far its scene moved on, or zero.
+	Times Arrive(Clock::time_point now, bool paced, bool generated, Clock::duration scene = {}) {
 		const auto gap = now - m_arrival;
 		const bool steady =
 		    m_arrival != Clock::time_point {} && gap > Clock::duration::zero() &&
@@ -93,7 +95,8 @@ public:
 		m_arrival = now;
 		if (!paced) {
 			m_longer = {};
-			m_shown   = now;
+			m_drift  = {};
+			m_shown  = now;
 			return {std::nullopt, now};
 		}
 		if (steady) {
@@ -102,6 +105,16 @@ public:
 			m_longer = std::max(gap, m_longer - (m_longer - gap) / 8);
 		}
 		Times times {std::nullopt, std::max(now + m_longer / 2, m_shown)};
+		if (steady && scene > Clock::duration::zero()) {
+			// Below its slowest step a game runs in slow motion, and its steps do not add up to the time.
+			m_drift += (gap - scene - m_drift) / 16;
+			// An eighth of the way back to the usual delay, which keeps it from running off.
+			const auto even = m_shown + scene + (times.real - m_shown - scene) / 8;
+			if (std::chrono::abs(m_drift) < m_longer / 8 && even >= now + m_longer / 8 &&
+			    even <= now + m_longer * 7 / 8) {
+				times.real = std::max(even, m_shown);
+			}
+		}
 		if (generated && steady) {
 			const auto middle = std::max(now, m_shown + (times.real - m_shown) / 2);
 			if (middle < times.real) {
@@ -116,6 +129,7 @@ private:
 	Clock::time_point m_arrival {};
 	Clock::time_point m_shown {}; // Of the last real frame, as planned.
 	Clock::duration   m_longer {}; // Of the last gaps, falling slowly.
+	Clock::duration   m_drift {}; // How much longer than its scene's steps the gaps are, on average.
 };
 
 } // namespace Libs::Graphics

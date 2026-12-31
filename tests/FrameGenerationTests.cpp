@@ -227,6 +227,43 @@ TEST(FrameSchedule, SplitsLongAndShortGapsInHalves) {
 	}
 }
 
+TEST(FrameSchedule, FollowsTheSceneWhereFramesArriveUnevenly) {
+	FrameSchedule schedule;
+	const Time    start = Time {} + 1h;
+	Time          shown {};
+	constexpr std::array late {0ms, 7ms, 2ms, 9ms, 4ms, 0ms, 8ms, 1ms};
+	auto          moment = 0ms;
+	for (int i = 0; i < 200; ++i) {
+		const auto scene = i % 3 == 0 ? 36ms : 32ms;
+		moment += scene;
+		const auto now   = start + moment + late[i % late.size()];
+		const auto times = schedule.Arrive(now, true, true, scene);
+		EXPECT_GE(times.real, now) << i;
+		EXPECT_LE(times.real, now + 45ms) << i;
+		if (i > 40) {
+			// The steps on the screen are those of the scene, though the frames come up to 9 ms apart from them.
+			EXPECT_LE(std::chrono::abs(times.real - shown - scene), 2ms) << i;
+			ASSERT_TRUE(times.generated.has_value()) << i;
+			EXPECT_GE(*times.generated, now) << i;
+		}
+		shown = times.real;
+	}
+}
+
+TEST(FrameSchedule, IgnoresStepsThatAreNotTheTime) {
+	// 80 ms per frame, while the scene moves on by its longest step.
+	FrameSchedule with, without;
+	Time          now = Time {} + 1h;
+	for (int i = 0; i < 100; ++i) {
+		now += 80ms;
+		const auto a = with.Arrive(now, true, true, 45ms), b = without.Arrive(now, true, true);
+		if (i > 40) {
+			EXPECT_EQ(a.real, b.real) << i;
+			EXPECT_EQ(a.generated, b.generated) << i;
+		}
+	}
+}
+
 TEST(FrameSchedule, ShowsFramesWithoutMotionVectorsAtOnce) {
 	FrameSchedule schedule;
 	Time          now = Time {} + 1h;

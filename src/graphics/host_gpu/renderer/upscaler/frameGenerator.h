@@ -31,6 +31,7 @@ public:
 	struct Frame {
 		FrameGenerationLimit::Step step;
 		bool                       inputs; // The frame has motion vectors.
+		float                      scene_ms; // See FrameGeneration::Inputs.
 	};
 
 	explicit FrameGenerator(uint32_t percent): m_limit(percent) {}

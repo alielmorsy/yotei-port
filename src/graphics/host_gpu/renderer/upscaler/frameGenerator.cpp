@@ -68,9 +68,10 @@ FrameGenerator::Frame FrameGenerator::Flip(const Output& output) {
 	                          std::chrono::nanoseconds(gap) <= MAX_GENERATION_GAP);
 	m_reset    = cut;
 	m_frame_ms = std::clamp(static_cast<float>(gap) / 1e6f, 1.0f, 100.0f);
+	const float scene_ms = inputs && !cut && !paused ? m_inputs->scene_ms : 0.0f;
 	m_inputs.reset();
 	m_prepared = false;
-	return {m_step, inputs && !m_failed};
+	return {m_step, inputs && !m_failed, scene_ms};
 }
 
 bool FrameGenerator::Generate(CommandScheduler& scheduler, const Dlss::Resource& color,

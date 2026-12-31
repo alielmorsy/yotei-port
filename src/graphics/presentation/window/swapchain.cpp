@@ -29,6 +29,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <limits>
@@ -52,6 +53,7 @@ struct Presenter::Frame {
 	bool          blank        = false;
 	// Frame generation.
 	bool     paced         = false;   // Has motion vectors.
+	float    scene_ms      = 0;       // How far its scene moved on, or 0.
 	Frame*   generated     = nullptr; // The picture between the frame before and this one.
 	bool     storage       = false;   // Is such a picture, written by a shader.
 	uint64_t recorded_tick = 0;       // Of the render scheduler, when it was last written.
@@ -122,6 +124,7 @@ public:
 		frame->busy       = true;
 		frame->presented  = false;
 		frame->paced      = false;
+		frame->scene_ms   = 0;
 		frame->streamline = {};
 		frame->latency_frame = 0;
 		m_mutex.Unlock();
@@ -1141,6 +1144,17 @@ void Presenter::Present(Frame& frame) {
 	Present(std::span(&layer, 1));
 }
 
+// For FrameSchedule. KYTY_SCENE_PACING=0 shows each frame a fixed time after it arrived, as before.
+static std::chrono::steady_clock::duration SceneStep(float ms) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_SCENE_PACING");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
+	// Also false for a NaN.
+	return enabled && ms > 0.0f && ms <= 100.0f ? std::chrono::microseconds(static_cast<int64_t>(ms * 1000.0f))
+	                                            : std::chrono::steady_clock::duration::zero();
+}
+
 void Presenter::Present(std::span<const Layer> layers) {
 	Common::LockGuard lock(m_impl->present_mutex);
 	if (GetFrameGenerator() != nullptr) {
@@ -1149,7 +1163,7 @@ void Presenter::Present(std::span<const Layer> layers) {
 			auto&      real      = *layers[0].frame;
 			auto*      generated = std::exchange(real.generated, nullptr);
 			const auto now       = std::chrono::steady_clock::now();
-			const auto times     = m_impl->schedule.Arrive(now, real.paced, generated != nullptr);
+			const auto times     = m_impl->schedule.Arrive(now, real.paced, generated != nullptr, SceneStep(real.scene_ms));
 			if (times.generated) {
 				m_impl->waiting.push_back(
 				    {{generated, 0, layers[0].premultiplied_alpha}, *times.generated});
@@ -1238,11 +1252,12 @@ void Presenter::Impl::Generate(FrameGenerator& generator, Frame& frame) {
 	      vk::FormatFeatureFlagBits::eStorageImage)) {
 		return;
 	}
-	const auto [step, paced] = generator.Flip({.width  = extent.width,
+	const auto [step, paced, scene_ms] = generator.Flip({.width  = extent.width,
 	                                           .height = extent.height,
 	                                           .format = static_cast<VkFormat>(format),
 	                                           .pq     = (frame.source_flags & 4u) != 0});
-	frame.paced              = paced;
+	frame.paced    = paced;
+	frame.scene_ms = scene_ms;
 	if (step == FrameGenerationLimit::Step::None) {
 		return;
 	}

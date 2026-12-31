@@ -395,7 +395,8 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 	    .jitter       = {request.jitter[0], request.jitter[1]},
 	    .motion_scale = {request.motion_scale[0], request.motion_scale[1]},
 	    .camera       = *camera,
-	    .cut          = (request.flags & Pssr::kReset) != 0};
+	    .cut          = (request.flags & Pssr::kReset) != 0,
+	    .scene_ms     = request.frame_ms};
 	if (streamline != nullptr) {
 		// DLSS missed at least the last frame.
 		inputs.cut |= Streamline::Upscales() && !m_fsr3_replaced &&
