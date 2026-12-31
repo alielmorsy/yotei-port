@@ -297,7 +297,15 @@ void EarlyResults::Run(CommandBuffer& buffer, const ShaderStageRuntime& stage, c
 	auto& textures = m_context.GetTextureCache();
 	for (uint32_t i = 0; i < info.images.size(); ++i) {
 		if (info.images[i].heap || !usual.images[i].image_id) continue;
-		if (!textures.GetImage(usual.images[i].image_id).IsSettled()) {
+		if (const auto& image = textures.GetImage(usual.images[i].image_id); !image.IsSettled()) {
+			// The first few, and now and then one: the reason can change once the game goes on.
+			if (static uint32_t refused = 0; m_checks && (refused++ < 16 || refused % 211 == 0)) [[unlikely]] {
+				std::fprintf(stderr, "EARLY_RESULTS unsettled: shader %016llx image %u at 0x%llx %ux%u format %s size %llu:%s\n",
+				             static_cast<unsigned long long>(program.shader_hash), i,
+				             static_cast<unsigned long long>(image.info.data.address), image.info.extent.width,
+				             image.info.extent.height, vk::to_string(image.info.pixel_format).c_str(),
+				             static_cast<unsigned long long>(image.info.data.size), image.WhyUnsettled().c_str());
+			}
 			Refuse(Refusal::Image);
 			return;
 		}

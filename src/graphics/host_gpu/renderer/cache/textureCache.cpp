@@ -2746,8 +2746,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			desc.info.all_levels |= desc.view_info.base_level + desc.view_info.level_count <=
 			                        m_graphics.skipped_texture_levels;
 			// Small ones that a shader writes first too: the heights of the water that Ghost of Yotei waits for in
-			// each frame sample one of 128 KB, which is hardly ever written again. See Image::IsSettled.
-			constexpr uint64_t SmallStorage = 256u << 10u;
+			// each frame sample two, of 128 KB and 2 MB. See Image::IsSettled.
+			constexpr uint64_t SmallStorage = 2u << 20u;
 			const auto& info  = whole ? *whole : desc.info;
 			const bool sampled = desc.type == BindingType::Texture ||
 			                     (desc.type == BindingType::Storage && info.data.size <= SmallStorage);

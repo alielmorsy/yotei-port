@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <utility>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -208,6 +209,8 @@ public:
 	// Whether another queue may sample the image: it is shared and in its read layout, and all that wrote to it or
 	// brought it there is done on the card. So nothing changes it until a barrier is recorded that takes it out of that layout.
 	[[nodiscard]] bool IsSettled() const;
+	// For logs: what keeps it from that.
+	[[nodiscard]] std::string WhyUnsettled() const;
 	// gpuBackend.generalLayouts: storage that shaders sample in between keeps the layout it is stored in, once
 	// it came back from the read layout twice. Then no layout change parts the dispatches that use it, only
 	// the barriers they need. Never render targets, whose compression could suffer, nor what a resident heap

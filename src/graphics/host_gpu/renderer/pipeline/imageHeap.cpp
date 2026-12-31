@@ -1001,6 +1001,14 @@ bool ImageHeap::IsSettled() {
 			if (index == std::exchange(last, index) || index == 0u || !m_elements[index].image) continue;
 			const auto* image = textures.m_slot_images.try_get(m_elements[index].image);
 			if (image == nullptr || image->serial != m_elements[index].serial || !image->IsSettled()) {
+				if (static uint32_t refused = 0; g_early_results == 2 && (refused++ < 16 || refused % 211 == 0)) [[unlikely]] {
+					std::fprintf(stderr, "EARLY_RESULTS unsettled: heap entry %u at 0x%llx %ux%u format %s size %llu:%s\n", index,
+					             image == nullptr ? 0ull : static_cast<unsigned long long>(image->info.data.address),
+					             image == nullptr ? 0u : image->info.extent.width, image == nullptr ? 0u : image->info.extent.height,
+					             image == nullptr ? "-" : vk::to_string(image->info.pixel_format).c_str(),
+					             image == nullptr ? 0ull : static_cast<unsigned long long>(image->info.data.size),
+					             image == nullptr ? " gone" : image->WhyUnsettled().c_str());
+				}
 				return false;
 			}
 		}

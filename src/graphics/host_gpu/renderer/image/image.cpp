@@ -151,6 +151,13 @@ bool Image::IsSettled() const {
 	       backing.state.layout == ReadLayout() && m_scheduler.IsGraphicsDone(m_moved_tick);
 }
 
+std::string Image::WhyUnsettled() const {
+	return fmt::format("{}{}{}{}", backing.shared ? "" : " not shared,",
+	                   backing.subresource_states.empty() ? "" : " parts in several states,",
+	                   backing.state.layout == ReadLayout() ? "" : " in layout " + vk::to_string(backing.state.layout) + ",",
+	                   m_scheduler.IsGraphicsDone(m_moved_tick) ? "" : " its last barrier is not done,");
+}
+
 void Image::NoteUse() noexcept {
 	m_used_before = std::exchange(m_used_section, m_scheduler.SectionCount());
 }
