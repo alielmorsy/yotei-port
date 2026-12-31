@@ -1,4 +1,5 @@
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/renderer/upscaler/streamline.h"
 
@@ -7,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -35,6 +37,8 @@ struct Library {
 	std::vector<uint32_t>                       evaluated;
 	std::vector<std::pair<Marker, uint32_t>>    markers;
 	std::vector<DlssgOptions>                   generation;
+	std::vector<uint32_t>                       slept;
+	uint32_t                                    reflex_mode = 0;
 	DlssOptions                                 upscaling;
 	uint32_t                                    most       = 1;
 	uint32_t                                    presented  = 1;
@@ -43,7 +47,7 @@ struct Library {
 	int                                         tagging    = OK;
 };
 Library                 g_library;
-std::array<uint32_t, 64> g_tokens;
+std::map<uint32_t, uint32_t> g_tokens;
 
 uint32_t Index(const FrameToken& token) {
 	return reinterpret_cast<const uint32_t&>(token);
@@ -90,6 +94,14 @@ Functions Fake() {
 	};
 	api.pcl_set_marker = [](Marker marker, const FrameToken& token) {
 		g_library.markers.emplace_back(marker, Index(token));
+		return OK;
+	};
+	api.reflex_set_options = [](const ReflexOptions& options) {
+		g_library.reflex_mode = options.mode;
+		return OK;
+	};
+	api.reflex_sleep = [](const FrameToken& token) {
+		g_library.slept.push_back(Index(token));
 		return OK;
 	};
 	api.dlss_get_optimal_settings = [](const DlssOptions& options, DlssOptimalSettings& settings) {
@@ -258,6 +270,40 @@ TEST_F(StreamlineTest, OneTokenGoesThroughTheWholeFrame) {
 	EXPECT_EQ(g_library.generation[1].mode, 0u);
 	EXPECT_EQ(g_library.generation[1].flags, DlssgOptions::RETAIN_RESOURCES_WHEN_OFF);
 	EXPECT_EQ(g_library.generation[2].mode, 1u);
+}
+
+TEST_F(StreamlineTest, ReflexGivesAFrameItsTokenAtItsStart) {
+	const auto early = Begin(SceneOf(0.0f)); // Before the first controller read.
+	EXPECT_EQ(Index(*early.token), 1u);
+	SetReflex(true);
+	EXPECT_EQ(g_library.reflex_mode, 2u);
+
+	BeginFrame(1, true);
+	Note(Marker::SimulationStart, 1);
+	BeginFrame(2, false); // The game is ahead of the lists.
+	Note(Marker::SimulationStart, 2);
+	Common::FrameLatency::BeginList(1);
+	auto first = Begin(SceneOf(0.0f));
+	Note(Marker::RenderSubmitEnd, 1);
+	BeforePresent(first);
+	(void)AfterPresent(first);
+	Common::FrameLatency::BeginList(0);
+
+	const auto one = Index(*TokenOf(1));
+	const auto two = Index(*TokenOf(2));
+	EXPECT_GT(one, 1u);
+	EXPECT_EQ(two, one + 1);
+	EXPECT_EQ(Index(*first.token), one);
+	EXPECT_EQ(g_library.constants.back().first, one);
+	EXPECT_EQ(g_library.slept, std::vector<uint32_t> {one}) << "only where the game may wait";
+	const std::vector<std::pair<Marker, uint32_t>> markers {
+	    {Marker::SimulationStart, one}, {Marker::SimulationStart, two}, {Marker::RenderSubmitEnd, one},
+	    {Marker::PresentStart, one},    {Marker::PresentEnd, one}};
+	EXPECT_EQ(g_library.markers, markers);
+
+	for (uint64_t frame = 3; frame <= 5; ++frame) BeginFrame(frame, true);
+	EXPECT_EQ(TokenOf(1), nullptr) << "long over";
+	EXPECT_EQ(TokenOf(0), nullptr);
 }
 
 TEST_F(StreamlineTest, AFailedEvaluationIsToldToTheCaller) {

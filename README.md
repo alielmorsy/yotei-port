@@ -31,6 +31,7 @@ FSR 4 needs an AMD card and was tested by one player only, iko14. With an AMD ca
 - DLSS in place of the game's FSR 3 (`--fsr3-to-dlss`)
 - FSR 4 in place of the game's FSR 3 (`upscaling.fsr.enabled`), only with an AMD card. The launcher chooses it there by itself, with the lite model. Without it, or when it fails, the game's own FSR 3 runs, as on every other card
 - Even frame times (`display.flipsWhenReady` with `display.maxFps`), a switch in the launcher and on by itself with an AMD card
+- NVIDIA Reflex (`display.reflex`), off by default and not measured yet
 - Ray tracing on the GPU's own hardware (`--native-rt`)
 - Frame generation with AMD FidelityFX (`--frame-generation`)
 - Frame generation with NVIDIA DLSS on a GeForce RTX 40 or 50 (`--frame-generation-method dlss`), with files that you get from NVIDIA, see `upscaling.streamline.folder` in [docs/config.md](docs/config.md). Not tested yet

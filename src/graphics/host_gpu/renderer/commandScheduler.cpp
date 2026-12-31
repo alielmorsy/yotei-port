@@ -6,6 +6,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/frameLatency.h"
 #include "common/guestPause.h"
 #include "common/longFrames.h"
 #include "graphics/guest_gpu/burnProbe.h"
@@ -64,6 +65,7 @@ struct QueuedSubmit {
 	// Its transfer that the commands read from, or null.
 	UploadQueue*                     queue    = nullptr;
 	uint64_t                         transfer = 0;
+	Common::FrameLatency::Tag        latency {};
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
@@ -118,6 +120,9 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 		scratch.signal_infos.push_back(signal_info);
 	}
 
+	if (work.latency.first) [[unlikely]] {
+		Common::FrameLatency::BeforeSubmit(work.latency);
+	}
 	vk::SubmitInfo2 submit_info {};
 	submit_info.waitSemaphoreInfoCount = static_cast<uint32_t>(scratch.wait_infos.size());
 	submit_info.pWaitSemaphoreInfos =
@@ -139,6 +144,9 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 	if (result != vk::Result::eSuccess) {
 		EXIT("vkQueueSubmit2 failed: %s, tick=%" PRIu64 ", buffers=%u\n",
 		     vk::to_string(result).c_str(), work.tick, count);
+	}
+	if (work.latency.last) [[unlikely]] {
+		Common::FrameLatency::AfterSubmit(work.latency);
 	}
 }
 
@@ -1150,6 +1158,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	const auto transfer      = m_upload_queue != nullptr ? m_upload_queue->Started() : 0;
 	const bool reads         = std::exchange(m_upload_waited, transfer) != transfer;
 	auto&              pages = m_context.GetPageManager();
+	Common::FrameLatency::Tag latency;
+	if (Common::FrameLatency::Active() && this == &m_context.GetCommandScheduler()) [[unlikely]] {
+		latency = Common::FrameLatency::NextSubmission();
+	}
 	const QueuedSubmit work {&m_graphics,
 	                         &m_submit_scratch,
 	                         submit,
@@ -1161,7 +1173,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	                         m_upload_jobs != nullptr ? m_upload_jobs->Requested() : 0u,
 	                         m_recorded,
 	                         reads ? m_upload_queue : nullptr,
-	                         transfer};
+	                         transfer,
+	                         {latency.frame, latency.first, latency.last && !async}};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit2, &work, sizeof(work), m_pending_buffers);
 	} else {
@@ -1177,8 +1190,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		SubmitInfo after;
 		after.AddWait(m_master.Handle(), tick);
 		after.AddSignal(m_master.ComputeHandle(), tick);
-		const QueuedSubmit beside {
+		QueuedSubmit beside {
 		    &m_graphics, &m_submit_scratch, after, tick, &pages, pages.Closes(), true};
+		beside.latency = {latency.frame, false, latency.last};
 		if (m_recorded) {
 			CommandRecorder::EnqueueSubmit(&QueueSubmit2, &beside, sizeof(beside),
 			                               {&m_async_command.m_buffer, 1});

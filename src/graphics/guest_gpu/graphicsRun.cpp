@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/frameLatency.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
 #include "common/profiler.h"
@@ -435,6 +436,7 @@ void GuestGpu::SuspendPoint() {
 	// process the preceding graphics frame. The first point returns immediately.
 	Common::LongFrames::Watch(Common::LongFrames::Who::Game);
 	Common::LongFrames::OnGameFrame();
+	Common::FrameLatency::OnFrameEnd();
 	if (WaitLog::g_enabled) [[unlikely]] {
 		WaitLog::NoteSuspendPoint();
 	}
@@ -881,6 +883,9 @@ void GuestGpu::Enqueue(Submission submission) {
 	if (PerfDiag::g_enabled && submission.type == SubmissionType::Commands && submission.queue_id == 0) {
 		submission.chain = FrameChain::Take();
 	}
+	if (Common::FrameLatency::Active()) [[unlikely]] {
+		submission.frame = Common::FrameLatency::Started();
+	}
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
 	if (PerfDiag::g_enabled && submission.type == SubmissionType::Commands && m_queues[submission.queue_id].empty()) {
@@ -1180,6 +1185,9 @@ bool GuestGpu::Process(Submission& submission) {
 	const CommandTimes::Scope timed(CommandTimes::Part::List);
 	auto& cp = GetProcessor(submission.queue_id);
 	m_renderer.GetCommandScheduler().BeginList(submission.queue_id);
+	if (Common::FrameLatency::Active()) [[unlikely]] {
+		Common::FrameLatency::BeginList(submission.frame);
+	}
 	m_renderer.GetBufferCache().PublishHotCopies();
 
 	cp.BufferInit();

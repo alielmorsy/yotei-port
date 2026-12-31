@@ -1,4 +1,6 @@
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
+#include "common/longFrames.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "graphics/host_gpu/renderer/upscaler/hudlessPass.h"
 #include "graphics/presentation/framePacing.h"
@@ -13,6 +15,8 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 // The shader-compile HUD, which creating a feature reports to, is not part of these tests.
@@ -232,6 +236,141 @@ TEST(FrameSchedule, ShowsFramesWithoutMotionVectorsAtOnce) {
 	const auto times = schedule.Arrive(now += 33ms, false, true);
 	EXPECT_EQ(times.real, now);
 	EXPECT_FALSE(times.generated.has_value());
+}
+
+namespace Latency = Common::FrameLatency;
+
+struct FakeDriver final: Latency::Driver {
+	std::vector<std::pair<uint64_t, bool>>              begun;
+	std::vector<std::pair<Latency::Mark, uint64_t>>     marks;
+	bool                                                limit = false;
+
+	bool Begin(uint64_t frame, bool may_wait) override {
+		begun.emplace_back(frame, may_wait);
+		return limit;
+	}
+	void Note(Latency::Mark mark, uint64_t frame) override { marks.emplace_back(mark, frame); }
+};
+
+// The thread that runs it is the game's frame thread from the first frame end on.
+class FrameLatency: public testing::Test {
+protected:
+	void TearDown() override { Latency::Stop(); }
+	static void EndFrame() {
+		Common::LongFrames::Watch(Common::LongFrames::Who::Game);
+		Latency::OnFrameEnd();
+	}
+	static void RunFlip(uint64_t frame) {
+		(void)Latency::Flip(frame);
+		const auto tag = Latency::NextSubmission();
+		Latency::BeforeSubmit(tag);
+		Latency::AfterSubmit(tag);
+	}
+	FakeDriver m_driver;
+};
+
+TEST_F(FrameLatency, TheGameWaitsOncePerFrameAndOnlyOnItsFrameThread) {
+	Latency::Start(&m_driver, "test");
+	Latency::OnInput(); // Of a thread that has ended no frame yet.
+	EXPECT_TRUE(m_driver.begun.empty());
+	for (uint64_t frame = 1; frame <= 3; ++frame) {
+		EndFrame();
+		std::thread([] { Latency::OnInput(); }).join();
+		for (int read = 0; read < 4; ++read) Latency::OnInput(); // Ghost of Yotei reads four ports.
+		EXPECT_EQ(m_driver.begun.size(), frame);
+		EXPECT_EQ(m_driver.begun.back(), std::pair(frame, true));
+		EXPECT_EQ(Latency::Started(), frame);
+		RunFlip(frame);
+	}
+	using enum Latency::Mark;
+	const std::vector<std::pair<Latency::Mark, uint64_t>> expected {
+	    {SimulationStart, 1}, {InputSample, 1}, {RenderSubmitStart, 1}, {RenderSubmitEnd, 1}, {SimulationEnd, 1},
+	    {SimulationStart, 2}, {InputSample, 2}, {RenderSubmitStart, 2}, {RenderSubmitEnd, 2}, {SimulationEnd, 2},
+	    {SimulationStart, 3}, {InputSample, 3}, {RenderSubmitStart, 3}, {RenderSubmitEnd, 3}};
+	EXPECT_EQ(m_driver.marks, expected);
+}
+
+TEST_F(FrameLatency, NothingWaitsWhereNoNewPictureComes) {
+	Latency::Start(&m_driver, "test");
+	for (int frame = 0; frame < 10; ++frame) {
+		EndFrame();
+		Latency::OnInput();
+	}
+	EXPECT_EQ(m_driver.begun.size(), 10u);
+	EXPECT_TRUE(m_driver.begun[3].second);
+	EXPECT_FALSE(m_driver.begun[4].second);
+	EXPECT_FALSE(m_driver.begun[9].second);
+	RunFlip(10);
+	EndFrame();
+	Latency::OnInput();
+	EXPECT_TRUE(m_driver.begun.back().second);
+}
+
+TEST_F(FrameLatency, OffDoesNothing) {
+	EndFrame();
+	Latency::OnInput();
+	Latency::OnPresented(1);
+	EXPECT_FALSE(Latency::Active());
+	EXPECT_EQ(Latency::RecentMs(), 0.0);
+	EXPECT_TRUE(m_driver.begun.empty() && m_driver.marks.empty());
+}
+
+TEST_F(FrameLatency, MeasuresEachFrameOnceAlsoWithoutADriver) {
+	Latency::Start(nullptr, "off");
+	EndFrame();
+	Latency::OnInput();
+	EXPECT_EQ(Latency::TakePage(), "");
+	std::this_thread::sleep_for(20ms);
+	Latency::OnPresented(0); // A picture that belongs to no frame, or one shown again.
+	Latency::OnPresented(1);
+	Latency::OnPresented(65); // Never begun, at the same place of the ring.
+	EXPECT_GE(Latency::RecentMs(), 19.0);
+	EXPECT_NE(Latency::TakePage().find(" 1 frames"), std::string::npos);
+	EXPECT_EQ(Latency::TakePage(), "");
+	EXPECT_NE(Latency::SummaryText().find("off: "), std::string::npos);
+	EXPECT_EQ(Latency::SummaryText().find("held back"), std::string::npos);
+}
+
+TEST_F(FrameLatency, TheTimeLimitIsCounted) {
+	m_driver.limit = true;
+	Latency::Start(&m_driver, "on");
+	EndFrame();
+	Latency::OnInput();
+	Latency::OnPresented(1);
+	EXPECT_NE(Latency::SummaryText().find("1 times up to the limit"), std::string::npos);
+}
+
+TEST(SubmissionOrder, SubmissionsBelongToTheNextFlip) {
+	using Latency::Tag;
+	const auto is = [](const Tag& tag, uint64_t frame, bool first, bool last) {
+		return tag.frame == frame && tag.first == first && tag.last == last;
+	};
+	Latency::SubmissionOrder order;
+	EXPECT_TRUE(is(order.Next(0), 0, false, false)) << "before the first controller read";
+	EXPECT_TRUE(is(order.Next(1), 1, true, false));
+	EXPECT_TRUE(is(order.Next(2), 1, false, false)) << "early lists of frame 2 go before the flip of frame 1";
+	EXPECT_EQ(order.Flip(1), 1u);
+	EXPECT_TRUE(is(order.Next(2), 1, false, true));
+	EXPECT_TRUE(is(order.Next(2), 2, true, false));
+	EXPECT_EQ(order.Flip(2), 2u);
+	EXPECT_TRUE(is(order.Next(2), 2, false, true));
+	EXPECT_TRUE(is(order.Next(2), 2, false, false)) << "the game has not begun frame 3";
+	EXPECT_EQ(order.Flip(2), 0u) << "the same frame flipped again";
+	EXPECT_TRUE(is(order.Next(3), 3, true, false));
+	EXPECT_EQ(order.Flip(5), 5u) << "frames 3 and 4 never got a flip";
+	EXPECT_TRUE(is(order.Next(6), 5, true, true));
+	EXPECT_EQ(order.Flip(4), 0u) << "never back";
+	EXPECT_TRUE(is(order.Next(6), 6, true, false));
+}
+
+TEST(LatencyStats, Percentiles) {
+	Latency::Stats stats;
+	EXPECT_EQ(stats.Percentile(50), 0.0);
+	for (int ms = 1; ms <= 100; ++ms) stats.AddPresent(ms);
+	stats.AddPresent(1e6);
+	EXPECT_EQ(stats.Percentile(50), 51.0);
+	EXPECT_EQ(stats.Percentile(95), 96.0);
+	EXPECT_EQ(stats.Percentile(100), 499.0);
 }
 
 TEST(FrameGeneration, ReadsTheCamera) {

@@ -2,6 +2,7 @@
 
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "imgui.h"
@@ -405,6 +406,13 @@ void CompilationRows(const Snapshot& shown) {
 	    shown.pipeline_create_peak_ns);
 }
 
+// Until Windows has the picture; the screen comes on top.
+void LatencyRow() {
+	if (const double ms = Common::FrameLatency::RecentMs(); ms > 0.0) {
+		Row("Controller to present", Fmt("%.0f ms", ms));
+	}
+}
+
 void FrameTimingRows(const Snapshot& shown) {
 	const auto ms = [&](Counter counter) {
 		return static_cast<double>(shown.deltas[static_cast<size_t>(counter)]) / 1e6;
@@ -514,6 +522,7 @@ void DrawCompact(const Snapshot& shown) {
 	if (shown.max_frame_ms > 0.0) {
 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
 	}
+	LatencyRow();
 	Row("CPU", host.process_cpu_percent
 	               ? Fmt("%.0f%%  of %u threads", *host.process_cpu_percent, host.logical_cores)
 	               : std::string("n/a"));
@@ -543,6 +552,7 @@ void DrawFramesAndCpu(const Snapshot& shown, vk::Extent2D extent) {
 			Row("1% low", Fmt("%.1f FPS", shown.low_fps), FrameTimeColor(1000.0 / shown.low_fps));
 		}
 		Row("Worst frame", Fmt("%.1f ms", shown.max_frame_ms), FrameTimeColor(shown.max_frame_ms));
+		LatencyRow();
 		Row("Hitches (10 s)", Fmt("%zu", shown.recent_hitches),
 		    shown.recent_hitches > 0 ? MEDIUM : GOOD);
 		if (shown.last_hitch.ms > 0.0f) {

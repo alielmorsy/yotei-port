@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -1538,6 +1539,7 @@ int KYTY_SYSV_ABI PadIsRemoteController(int handle, bool* is_remote) {
 
 int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 	PRINT_NAME();
+	Common::FrameLatency::OnInput();
 
 	if (const auto error = PadCheckHandle(handle); error != OK) {
 		return error;
@@ -1559,6 +1561,7 @@ int KYTY_SYSV_ABI PadReadState(int handle, PadData* data) {
 
 int KYTY_SYSV_ABI PadRead(int handle, PadData* data, int num) {
 	PRINT_NAME();
+	Common::FrameLatency::OnInput();
 
 	EXIT_NOT_IMPLEMENTED(num < 1 || num > 64);
 	if (const auto error = PadCheckHandle(handle); error != OK) {

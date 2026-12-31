@@ -155,6 +155,9 @@ static void PrintUsage() {
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
 	::printf("  --flips-when-ready                   Show a late frame at once, not at the next vblank.\n");
+	::printf("  --reflex <Off|On|Boost>              NVIDIA Reflex: the game reads the controller later when\n"
+	         "                                       its frames would only wait for the card. Boost also\n"
+	         "                                       keeps the card's clocks up. Default: Off.\n");
 	::printf("  --console-language <0-%u>            Console language. Default: 1 (English US).\n",
 	         Config::MAX_CONSOLE_LANGUAGE);
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
@@ -613,6 +616,11 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		} else if (arg == "--present-mode") {
 			if (!ParseEnum(value, options.config.present_mode)) {
 				::printf("invalid present mode: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--reflex") {
+			if (!ParseEnum(value, options.config.reflex)) {
+				::printf("invalid NVIDIA Reflex mode: %s\n", value.c_str());
 				return false;
 			}
 		} else if (arg == "--pssr-upscaler") {

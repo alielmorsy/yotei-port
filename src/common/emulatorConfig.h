@@ -33,6 +33,8 @@ enum class PssrUpscaler { Linear, DLSS, FSR };
 
 enum class FrameGenerationMethod { FSR, DLSS };
 
+enum class ReflexMode { Off, On, Boost };
+
 // Values are the speaker types games read.
 enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 
@@ -107,6 +109,7 @@ struct ConfigOptions {
 	bool                   psn_emulation_enabled       = false;
 	uint32_t               vblank_frequency            = 60;
 	bool                   flips_when_ready            = false; // Late ones do not wait for a vblank.
+	ReflexMode             reflex                      = ReflexMode::Off; // NVIDIA's; see frameLatency.h.
 	uint32_t               console_language            = DEFAULT_CONSOLE_LANGUAGE;
 	bool                   vulkan_validation_enabled   = false;
 	bool                   shader_validation_enabled   = false;
@@ -202,6 +205,7 @@ bool     IsNetworkConnected();
 bool     PsnEmulationEnabled();
 uint32_t GetVblankFrequency();
 bool     FlipsWhenReadyEnabled();
+ReflexMode GetReflexMode();
 uint32_t GetConsoleLanguage();
 bool     VulkanValidationEnabled();
 

@@ -26,6 +26,7 @@
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
+#include "graphics/presentation/window/reflex.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
@@ -551,6 +552,15 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	if (!add(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>();
 	}
+	// Revision 1 hands out the times differently. Streamline has its own way to the driver.
+	graphics.low_latency_enabled =
+	    Config::GetReflexMode() != Config::ReflexMode::Off && !Streamline::Loaded() &&
+	    std::ranges::any_of(available_extensions, [](const auto& extension) {
+		    return extension.specVersion >= 2 &&
+		           std::strcmp(extension.extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) == 0;
+	    }) &&
+	    add(VK_KHR_PRESENT_ID_EXTENSION_NAME) && // Only because the other depends on it.
+	    add(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 #ifdef KYTY_DEBUG_VALID_BUILD
 	DeviceLostDebug::AddExtensions(physical_device, available_extensions, device_extensions);
@@ -1056,7 +1066,8 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 	    message_severity == vk::DebugUtilsMessageSeverityFlagBitsEXT::eError) {
 		DeviceLostDebug::OnValidation(
 		    message_severity, *callback_data,
-		    FrameGeneration::IsKnownError(callback_data->pMessageIdName, callback_data->pMessage));
+		    FrameGeneration::IsKnownError(callback_data->pMessageIdName, callback_data->pMessage) ||
+		        Reflex::IsKnownError(callback_data->pMessage));
 		return VK_FALSE;
 	}
 #endif
@@ -1099,7 +1110,8 @@ static VKAPI_ATTR vk::Bool32 VKAPI_CALL VulkanDebugMessengerCallback(
 			error = static_cast<bool>(message_types &
 			                          vk::DebugUtilsMessageTypeFlagBitsEXT::eValidation) &&
 			        !FrameGeneration::IsKnownError(callback_data->pMessageIdName,
-			                                       callback_data->pMessage);
+			                                       callback_data->pMessage) &&
+			        !Reflex::IsKnownError(callback_data->pMessage);
 			break;
 		default: severity_str = "?";
 	}
@@ -1356,6 +1368,7 @@ void WindowContext::CreateVulkan() {
 			                            &graphic_ctx.ready_transfer_queue);
 		}
 	}
+	Reflex::Start(graphic_ctx);
 	if (streamline) {
 		// They were loaded in case it could not run, and before the instance and the device, which they need.
 		Dlss::Shutdown();
@@ -1441,6 +1454,7 @@ WindowContext::~WindowContext() {
 	Vr::OpenXrShutdown();
 	ShutdownSystemOverlayInput();
 	presenter.reset();
+	Reflex::Stop();
 	LibKernel::Memory::InstallGpuResources(nullptr);
 	render_context.reset();
 	CommandRecorder::Shutdown();

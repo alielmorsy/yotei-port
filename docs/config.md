@@ -27,7 +27,7 @@ These are the launcher's settings, not the built-in defaults.
 {
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": false, "maxFps": 0, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": false, "maxFps": 0, "reflex": "off", "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "enabled": false, "model": "", "folder": "" },
@@ -66,6 +66,7 @@ These are the launcher's settings, not the built-in defaults.
 | `display.gpu` | Number of the graphics card, `-1` for automatic. |
 | `display.flipsWhenReady` | A frame that came too late for one 60th of a second is shown as soon as it is ready, not at the next one. The game keeps its own 60 Hz. Also `--flips-when-ready`. |
 | `display.maxFps` | Shows no more real frames per second than this, evenly spaced; generated ones come on top. Most even with `display.flipsWhenReady`: without it a frame can only be shown every 60th of a second, so only 60, 30, 20 and 15 are even. `0`: no limit. Also `KYTY_MAX_FPS`. |
+| `display.reflex` | NVIDIA Reflex, for less delay between the controller and the picture: the game begins a frame, and reads the controller, only when the frame would not just wait for the card. NVIDIA's driver decides, and it only holds the game back while frames queue up in front of the card. Ghost of Yotei waits for its last frame by itself before it hands over the next one, so expect little there; a small imitation of its frame loop got neither less delay nor fewer frames. `on`, or `boost`, which also keeps the card's clocks up and takes more power. Only on NVIDIA cards whose driver has `VK_NV_low_latency2`; on others nothing changes but a warning. Works beside `upscaling.frameGeneration` of both kinds. `display.maxFps` still holds back finished pictures, so its delay stays. Not measured in the game yet. `off` by default; also `--reflex`. The F2 panel then has the time from the controller read to the present of the frame, and the log ends with it (`FRAME_LATENCY`). `log.performance` measures the same with `off`. |
 | `upscaling.dlss` | Runs DLSS in place of the game's FSR3. `preset`: a letter from `A` to `O`. |
 | `upscaling.dlss.folder` | Folder with `nvngx_dlss.dll`. Not set: `dlss`, then the folder of `config.json`, then `dlss` next to the program. |
 | `upscaling.fsr.enabled` | Runs FSR 4 from AMD's library in place of the game's FSR3. Only with an AMD card; with any other the emulator prints a warning and the game's FSR3 runs, as it does when the library's `amd_fidelityfx_upscaler_vk.dll` is missing or fails. With `upscaling.dlss.enabled` on as well, this one does nothing. Frame generation works beside it. Tested only by iko14 on an RX 7900 XT. Off by default; also `KYTY_FSR4=1`. |

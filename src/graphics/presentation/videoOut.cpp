@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
 #include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
@@ -243,6 +244,7 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		uint64_t                    latency_frame; // See Common::FrameLatency.
 	};
 
 	Graphics::Presenter& m_presenter;
@@ -954,6 +956,10 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	r.submit_tsc = LibKernel::KernelReadTsc();
 	r.source     = source;
 	r.state      = RequestState::Reserved;
+	if (Common::FrameLatency::Active() && cfg.bus == VIDEO_OUT_BUS_TYPE_MAIN) [[unlikely]] {
+		r.latency_frame = source == FlipRequestSource::GpuEop ? Common::FrameLatency::ListFrame()
+		                                                      : Common::FrameLatency::Started();
+	}
 	if (cfg.slave_count != 0) {
 		for (auto* queue: {&m_requests, &m_cpu_requests}) {
 			for (auto& slave: *queue) {
@@ -1028,6 +1034,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	VideoOutConfig* cfg        = nullptr;
 	uint64_t        generation = 0;
 	int             index      = 0;
+	uint64_t        latency_frame = 0;
 	{
 		Common::LockGuard lock(m_mutex);
 		auto request = std::find_if(m_requests.begin(), m_requests.end(),
@@ -1044,6 +1051,9 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		cfg        = request->cfg;
 		generation = request->generation;
 		index      = request->index;
+		if (request->latency_frame != 0) [[unlikely]] {
+			latency_frame = Common::FrameLatency::Flip(request->latency_frame);
+		}
 	}
 
 	bool                special = IsSpecialBufferIndex(index);
@@ -1086,7 +1096,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset);
+		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset, latency_frame);
 		if (headset) {
 			g_headset_mirror = true;
 		}

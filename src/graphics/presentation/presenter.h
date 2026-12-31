@@ -28,8 +28,10 @@ public:
 	~Presenter();
 	KYTY_CLASS_NO_COPY(Presenter);
 
+	// latency_frame: the game's frame that this shows first, see Common::FrameLatency, or 0.
 	[[nodiscard]] Frame&         PrepareFrame(CommandBuffer& command, const ImageInfo& info,
-	                                          uint64_t video_out_format, bool headset);
+	                                          uint64_t video_out_format, bool headset,
+	                                          uint64_t latency_frame = 0);
 	[[nodiscard]] Frame&         PrepareBlankFrame(uint32_t width, uint32_t height, bool opaque,
 	                                               CommandBuffer* producer = nullptr);
 	[[nodiscard]] bool           PresentLastFrame();

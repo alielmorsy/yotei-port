@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/frameLatency.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
 #include "common/parallelFor.h"
@@ -72773,6 +72774,201 @@ void CheckFlipRate() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// The game's frame loop in small, on the card's real driver: it reads the
+// controller, works, waits for the last frame on the card as Ghost of Yotei does,
+// and hands over a frame that the GPU thread sends to the card piece by piece
+// while the game goes on. Run with Reflex and without, with each of the three as
+// the limit. The numbers are to be read; only that the driver answers is checked.
+void CheckReflex() {
+  namespace Latency = Common::FrameLatency;
+  constexpr const char *name = "Reflex";
+  PerfDiag::g_enabled = false; // Its log takes the times page by page.
+  struct Result {
+    double latency_ms = 0;
+    double frame_ms = 0;
+  };
+  struct Load {
+    const char *limit;
+    std::chrono::milliseconds game;    // The frame thread's work.
+    std::chrono::milliseconds command; // The GPU thread's.
+    uint32_t fills;                    // The card's, half a millisecond each.
+    uint32_t ahead; // Frames handed over beyond the one the card is at.
+  };
+  const auto work = [](auto time) {
+    const auto until = std::chrono::steady_clock::now() + time;
+    while (std::chrono::steady_clock::now() < until) {
+    }
+  };
+  const auto run = [&](Config::ReflexMode mode, const Load &load) {
+    Config::Load({.vulkan_validation_enabled = true,
+                  .vblank_frequency = 360,
+                  .flips_when_ready = true,
+                  .reflex = mode,
+                  .present_mode = Config::PresentMode::Immediate,
+                  .printf_direction = Config::LogDirection::Silent});
+    Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
+            "SDL video init failed");
+    WindowContext window;
+    window.graphic_ctx.screen_width = 128;
+    window.graphic_ctx.screen_height = 128;
+    window.window =
+        SDL_CreateWindow(name, 128, 128, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+    Require(name, "window", window.window != nullptr,
+            "hidden Vulkan window failed");
+    window.CreateVulkan();
+    const bool on = mode != Config::ReflexMode::Off;
+    Require(name, "active", Latency::Active() == on,
+            "Reflex is not what was chosen");
+    if (!on) {
+      Latency::Start(nullptr, "NVIDIA Reflex off");
+    }
+    auto &video_out = VideoOut::VideoOutInit(128, 128, *window.presenter);
+    auto &renderer = *window.render_context;
+    renderer.InitializeGpu(&video_out);
+    auto &gpu = renderer.GetGpu();
+    auto &scheduler = renderer.GetCommandScheduler();
+
+    constexpr uint64_t image_size = 0x20000;
+    int64_t image_offset = -1;
+    void *image_memory = nullptr;
+    Require(name, "image memory",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), image_size,
+                0x10000, 0, &image_offset) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(
+                    &image_memory, image_size, 0x3, 0, image_offset,
+                    0x10000) == 0,
+            "the picture's mapping failed");
+    renderer.MapMemory(reinterpret_cast<uint64_t>(image_memory), image_size);
+    const int handle = VideoOut::VideoOutOpen(255, 0, 0, nullptr);
+    alignas(8) std::array<std::byte, 80> attribute_bytes{};
+    auto *attribute = reinterpret_cast<VideoOut::VideoOutBufferAttribute2 *>(
+        attribute_bytes.data());
+    VideoOut::VideoOutSetBufferAttribute2(attribute, 0x8000000022000000ull, 0,
+                                          128, 128, 0, 0, 0);
+    const std::array<const void *, 4> buffer{image_memory};
+    Require(name, "buffer",
+            VideoOut::VideoOutRegisterBuffers2(
+                handle, 0, 0,
+                reinterpret_cast<const VideoOut::VideoOutBuffers *>(
+                    buffer.data()),
+                1, attribute, 0, nullptr) == 0,
+            "the picture was not registered");
+
+    const auto device = window.graphic_ctx.device;
+    const auto buffer_of_load =
+        device.createBuffer({.size = 256ull << 20u,
+                             .usage = vk::BufferUsageFlagBits::eTransferDst})
+            .value;
+    const auto needs = device.getBufferMemoryRequirements(buffer_of_load);
+    const auto memory_types = window.graphic_ctx.physical_device.getMemoryProperties();
+    uint32_t type = 0;
+    while ((needs.memoryTypeBits & 1u << type) == 0 ||
+           !(memory_types.memoryTypes[type].propertyFlags &
+             vk::MemoryPropertyFlagBits::eDeviceLocal)) {
+      ++type;
+    }
+    const auto load_memory =
+        device.allocateMemory({.allocationSize = needs.size, .memoryTypeIndex = type}).value;
+    Require(name, "load", device.bindBufferMemory(buffer_of_load, load_memory, 0) == vk::Result::eSuccess,
+            "the buffer that keeps the card busy was not made");
+
+    constexpr uint32_t frames = 150;
+    std::deque<uint64_t> ticks; // Of the frames' last pieces.
+    uint64_t ticks_of_frame = 0;
+    gpu.SuspendPoint();
+    std::chrono::steady_clock::time_point start;
+    for (uint32_t frame = 0; frame < frames + 30; ++frame) {
+      if (frame == 30) {
+        (void)Latency::TakePage();
+        start = std::chrono::steady_clock::now();
+      }
+      Latency::OnInput();
+      Latency::OnInput();
+      Require(name, "one frame per loop", Latency::Started() == frame + 1,
+              "a frame was begun twice or not at all");
+      work(load.game);
+      gpu.SuspendPoint();
+      gpu.WaitForIdle();
+      if (ticks.size() > load.ahead) {
+        scheduler.GetMasterSemaphore().WaitFinished(ticks.front());
+        ticks.pop_front();
+      }
+      while (VideoOut::VideoOutIsFlipPending(handle) >
+             static_cast<int>(load.ahead) + 1) {
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
+      gpu.SendCommand([&] {
+        constexpr uint32_t pieces = 8;
+        for (uint32_t piece = 0; piece < pieces; ++piece) {
+          work(load.command / static_cast<double>(pieces));
+          const auto command = scheduler.Current().Handle();
+          for (uint32_t i = 0; i < load.fills / pieces; ++i) {
+            command.fillBuffer(buffer_of_load, 0, VK_WHOLE_SIZE, i);
+            const vk::MemoryBarrier barrier{
+                .srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                .dstAccessMask = vk::AccessFlagBits::eTransferWrite};
+            command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                    vk::PipelineStageFlagBits::eTransfer, {},
+                                    barrier, {}, {});
+          }
+          ticks_of_frame = scheduler.CurrentTick();
+          if (piece + 1 < pieces) {
+            scheduler.Flush();
+          }
+        }
+        ticks.push_back(ticks_of_frame);
+      });
+      Require(name, "flip", VideoOut::VideoOutSubmitFlip(handle, 0, 1, 0) == 0,
+              "the flip was refused");
+    }
+    gpu.WaitForIdle();
+    const std::chrono::duration<double, std::milli> took =
+        std::chrono::steady_clock::now() - start;
+    for (int i = 0; i < 1000 && VideoOut::VideoOutIsFlipPending(handle) != 0;
+         ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto text = Latency::TakePage();
+    const Result result{Latency::RecentMs(), took.count() / frames};
+    std::printf("%s", text.c_str());
+    Require(name, "measured", result.latency_ms > 0,
+            "no frame was followed to its present");
+    Require(name, "limit",
+            !on || text.find(", 0 times up to the limit") != std::string::npos,
+            "the driver did not signal in time");
+    Require(name, "driver", !on || text.find("NVIDIA's driver") != std::string::npos,
+            "the driver gave no times for the frames");
+
+    gpu.WaitForIdle();
+    scheduler.GetMasterSemaphore().WaitFinished(ticks.back());
+    device.destroyBuffer(buffer_of_load);
+    device.freeMemory(load_memory);
+    Require(name, "close", VideoOut::VideoOutClose(handle) == 0,
+            "video-out close failed");
+    renderer.ShutdownGpu();
+    VideoOut::VideoOutShutdown();
+    Latency::Stop();
+    return result;
+  };
+  using namespace std::chrono_literals;
+  for (const Load &load :
+       {Load{"the card, with a queue", 2ms, 0ms, 24, 1},
+        Load{"the card", 2ms, 0ms, 24, 0},
+        Load{"the card, and a busy GPU thread", 8ms, 8ms, 32, 0},
+        Load{"the GPU thread", 5ms, 20ms, 16, 0},
+        Load{"the game and the GPU thread", 20ms, 20ms, 16, 0},
+        Load{"the game", 20ms, 5ms, 16, 0}}) {
+    const auto off = run(Config::ReflexMode::Off, load);
+    const auto on = run(Config::ReflexMode::On, load);
+    std::printf("[host]    %s, limited by %s: latency %.1f -> %.1f ms, frame "
+                "%.1f -> %.1f ms\n",
+                name, load.limit, off.latency_ms, on.latency_ms, off.frame_ms,
+                on.frame_ms);
+  }
+  std::printf("[host]    %-32s ok\n", name);
+}
+
 void CheckPm4WaitResume(RenderContext &renderer) {
   CommandProcessor processor(renderer, 0);
 
@@ -74308,6 +74504,10 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--flip-rate-only") == 0) {
     CheckFlipRate();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--reflex-only") == 0) {
+    CheckReflex();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--hmd2-only") == 0) {

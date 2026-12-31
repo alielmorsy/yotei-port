@@ -35,7 +35,14 @@ inline constexpr int ADAPTER_NOT_SUPPORTED = 7;
 enum class Boolean : uint8_t { False, True, Invalid };
 // OnlyValidNow: Streamline copies the image in the command buffer it is given.
 enum class Lifecycle : uint32_t { OnlyValidNow, ValidUntilPresent, ValidUntilEvaluate };
-enum class Marker : uint32_t { PresentStart = 4, PresentEnd = 5 };
+enum class Marker : uint32_t {
+	SimulationStart,
+	SimulationEnd,
+	RenderSubmitStart,
+	RenderSubmitEnd,
+	PresentStart,
+	PresentEnd
+};
 
 struct FrameToken;
 
@@ -300,7 +307,7 @@ struct ReflexOptions {
 	Base     base {nullptr,
 	               {0xf03af81a, 0x6d0b, 0x4902, {0xa6, 0x51, 0xc4, 0x96, 0x5e, 0x21, 0x54, 0x34}},
 	               1};
-	uint32_t mode           = 1; // Low latency, without boost.
+	uint32_t mode           = 1; // Low latency; 2 with boost.
 	uint32_t frame_limit_us = 0;
 	bool     use_markers    = false;
 	uint16_t virtual_key    = 0;
@@ -326,6 +333,7 @@ struct Functions {
 	int (*dlssg_set_options)(const Viewport&, const DlssgOptions&);
 	int (*dlssg_get_state)(const Viewport&, DlssgState&, const DlssgOptions*);
 	int (*reflex_set_options)(const ReflexOptions&);
+	int (*reflex_sleep)(const FrameToken&);
 	int (*pcl_set_marker)(Marker, const FrameToken&);
 	int (*dlss_get_optimal_settings)(const DlssOptions&, DlssOptimalSettings&);
 	int (*dlss_set_options)(const Viewport&, const DlssOptions&);

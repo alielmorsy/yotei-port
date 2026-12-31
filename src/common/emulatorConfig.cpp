@@ -225,6 +225,10 @@ bool FlipsWhenReadyEnabled() {
 	return g_config->flips_when_ready;
 }
 
+ReflexMode GetReflexMode() {
+	return g_config->reflex;
+}
+
 uint32_t GetVblankFrequency() {
 	return std::clamp(g_config->vblank_frequency, 30u, 360u);
 }

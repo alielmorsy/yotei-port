@@ -46,6 +46,15 @@ void Shutdown();
 [[nodiscard]] bool Enabled();  // And it generates frames.
 [[nodiscard]] bool Upscales(); // And runs DLSS.
 
+// NVIDIA Reflex, if the player chose it: each frame of Common::FrameLatency then has one token from the start on,
+// and Begin takes that of the list being run. Without it a frame has its token from Begin on and only the marks
+// around its present.
+void SetReflex(bool boost); // Once there is a swapchain.
+void BeginFrame(uint64_t frame, bool may_wait); // The game's frame thread. Streamline has a time limit.
+void Note(Marker marker, uint64_t frame);
+// Null if it is long over, or without Reflex.
+[[nodiscard]] const FrameToken* TokenOf(uint64_t frame);
+
 // The rendering thread. `inputs.cut` discards the histories of both, frame generation and DLSS.
 [[nodiscard]] Frame Begin(const FrameGeneration::Inputs& inputs);
 // Copies the part of the image, which is in GENERAL.

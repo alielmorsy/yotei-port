@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/frameLatency.h"
 #include "common/guestPause.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
@@ -934,6 +935,9 @@ void WindowRun() {
 	g_window->render_context->PrintTrims();
 	g_window->render_context->GetTextureCache().PrintCreatedTextures();
 	Common::LongFrames::PrintSummary();
+	if (const auto latency = Common::FrameLatency::SummaryText(); !latency.empty()) {
+		Log::WriteToConsoleAndLog(latency);
+	}
 	GuestMarkers::Print();
 	GuestQueryStats::Print();
 	g_window->render_context->GetPipelineCache().Save();

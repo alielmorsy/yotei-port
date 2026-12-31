@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #endif
 #include "common/emitterCount.h"
+#include "common/frameLatency.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
@@ -1074,6 +1075,7 @@ void RenderContext::FinishFrame() {
 #endif
 		std::fputs(Common::LongFrames::TakeGameSample(sample_rip).c_str(), out);
 		std::fputs(Common::LongFrames::TakeFrameTimes().c_str(), out);
+		std::fputs(Common::FrameLatency::TakePage().c_str(), out);
 		DispatchRepeats::PrintCosts(out, static_cast<double>(diag_frames));
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		if (m_v2_adapter != nullptr) {

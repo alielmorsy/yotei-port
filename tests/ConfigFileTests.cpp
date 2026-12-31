@@ -108,7 +108,7 @@ TEST_F(ConfigFile, FullExample) {
 	ASSERT_EQ(LaunchWith(R"({
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": true, "maxFps": 34, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": true, "maxFps": 34, "reflex": "boost", "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "enabled": true, "model": "int8-lite", "folder": "" },
@@ -155,6 +155,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_TRUE(config.skip_notice_screen && !config.splash_enabled && config.trophy_enabled);
 	EXPECT_EQ(config.frame_generation_method, Config::FrameGenerationMethod::DLSS);
 	EXPECT_EQ(config.frame_generation_multiplier, 3u);
+	EXPECT_EQ(config.reflex, Config::ReflexMode::Boost);
 	EXPECT_EQ(config.streamline_folder, std::filesystem::current_path() / "nvidia");
 	EXPECT_TRUE(config.auto_pause_on_compile && !config.hdr_enabled);
 	EXPECT_EQ(config.keymap, (Config::Keymap {"Square=Mouse:Left", "Pad:Square=West", "MouseLook=On"}));
@@ -443,6 +444,15 @@ TEST_F(ConfigFile, UpdateFolder) {
 	EXPECT_TRUE(Printed("only be specified once"));
 }
 
+TEST_F(ConfigFile, ReflexIsOffUnlessChosen) {
+	ASSERT_EQ(LaunchWith("{}"), 0);
+	EXPECT_EQ(g_run->config.reflex, Config::ReflexMode::Off);
+	ASSERT_EQ(LaunchWith(R"({ "display": { "reflex": "on" } })"), 0);
+	EXPECT_EQ(g_run->config.reflex, Config::ReflexMode::On);
+	ASSERT_EQ(LaunchWith(R"({ "display": { "reflex": "on" } })", {"--reflex", "Off"}), 0);
+	EXPECT_EQ(g_run->config.reflex, Config::ReflexMode::Off);
+}
+
 TEST_F(ConfigFile, UnknownKeysWarn) {
 	EXPECT_EQ(LaunchWith(R"({ "future": { "a": 1 }, "display": { "Width": 5, "height": 900 } })"), 0);
 	ASSERT_TRUE(g_run.has_value());
@@ -458,6 +468,7 @@ TEST_F(ConfigFile, WrongValuesNameTheKey) {
 	    {R"({ "display": { "width": 1.5 } })", "display.width"},
 	    {R"({ "display": { "fullscreen": 1 } })", "display.fullscreen"},
 	    {R"({ "display": { "presentMode": "Fast" } })", "display.presentMode"},
+	    {R"({ "display": { "reflex": "fast" } })", "display.reflex"},
 	    {R"({ "display": 5 })", "display must"},
 	    {R"({ "game": { "patch": "gone.json" } })", "game.patch"},
 	    {R"({ "upscaling": { "dlss": { "preset": "Z" } } })", "upscaling.dlss.preset"},

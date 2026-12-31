@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/upscaler/streamline.h"
 
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/presentation/framePacing.h"
@@ -47,6 +48,15 @@ uint32_t          g_most   = 0;   // Generated frames per real one that the card
 uint32_t          g_faults = 0;   // Presents in a row that went wrong.
 bool              g_failed = false;
 Clock::time_point g_generated {}; // The last present with generated frames.
+
+// Streamline keeps few tokens and gives the same one again only for its newest number, so the game's frames keep
+// theirs here. Their numbers are above those that frames before the first controller read got.
+constexpr uint32_t REFLEX_FRAMES = 1u << 24u;
+struct ReflexToken {
+	std::atomic<uint64_t>    frame {0};
+	std::atomic<FrameToken*> token {nullptr};
+};
+std::array<ReflexToken, 4> g_reflex_tokens;
 
 void Warn(std::string_view text) {
 	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS frame generation: {}.\n", text));
@@ -336,12 +346,13 @@ bool Attach(vk::Instance instance, vk::Device device) {
 	bool all = bind(g_api.dlssg_set_options, DLSS_G, "slDLSSGSetOptions") &&
 	           bind(g_api.dlssg_get_state, DLSS_G, "slDLSSGGetState") &&
 	           bind(g_api.reflex_set_options, REFLEX, "slReflexSetOptions") &&
+	           bind(g_api.reflex_sleep, REFLEX, "slReflexSleep") &&
 	           bind(g_api.pcl_set_marker, PCL, "slPCLSetMarker") &&
 	           (!g_upscales || (bind(g_api.dlss_get_optimal_settings, DLSS, "slDLSSGetOptimalSettings") &&
 	                            bind(g_api.dlss_set_options, DLSS, "slDLSSSetOptions")));
 	if (all) {
 		// DLSS frame generation refuses to run without this mode. Its other half, holding back the start of the
-		// game's frames, is left out.
+		// game's frames, comes only with display.reflex, see BeginFrame.
 		result = g_api.reflex_set_options({});
 		all    = result == OK;
 	}
@@ -397,11 +408,54 @@ bool Upscales() {
 	return g_enabled && g_upscales;
 }
 
-Frame Begin(const FrameGeneration::Inputs& inputs) {
+void SetReflex(bool boost) {
+	const std::scoped_lock lock(g_mutex);
+	ReflexOptions          options;
+	options.mode = boost ? 2 : 1;
+	if (const int result = g_api.reflex_set_options(options); result != OK) {
+		Warn(fmt::format("NVIDIA Reflex was refused, {}", Describe(result)));
+	}
+}
+
+void BeginFrame(uint64_t frame, bool may_wait) {
+	if (!g_enabled) {
+		return;
+	}
+	const auto  index = REFLEX_FRAMES + static_cast<uint32_t>(frame);
 	FrameToken* token = nullptr;
-	++g_index;
-	if (g_api.get_new_frame_token(token, &g_index) != OK || token == nullptr ||
-	    g_api.set_constants(MakeConstants(inputs), *token, VIEWPORT) != OK) {
+	if (g_api.get_new_frame_token(token, &index) != OK || token == nullptr) {
+		return;
+	}
+	auto& kept = g_reflex_tokens[frame % g_reflex_tokens.size()];
+	kept.frame = 0;
+	kept.token = token;
+	kept.frame = frame;
+	if (may_wait) {
+		(void)g_api.reflex_sleep(*token); // Without g_mutex, which the present needs meanwhile.
+	}
+}
+
+void Note(Marker marker, uint64_t frame) {
+	if (const auto* token = TokenOf(frame); token != nullptr) {
+		(void)g_api.pcl_set_marker(marker, *token);
+	}
+}
+
+const FrameToken* TokenOf(uint64_t frame) {
+	const auto& kept  = g_reflex_tokens[frame % g_reflex_tokens.size()];
+	const auto* token = kept.token.load();
+	return g_enabled && frame != 0 && kept.frame == frame ? token : nullptr;
+}
+
+Frame Begin(const FrameGeneration::Inputs& inputs) {
+	auto* token = const_cast<FrameToken*>(TokenOf(Common::FrameLatency::ListFrame()));
+	if (token == nullptr) {
+		++g_index;
+		if (g_api.get_new_frame_token(token, &g_index) != OK) {
+			return {};
+		}
+	}
+	if (token == nullptr || g_api.set_constants(MakeConstants(inputs), *token, VIEWPORT) != OK) {
 		return {};
 	}
 	return {token, false};
@@ -541,6 +595,7 @@ void Use(const Functions& functions, bool upscales) {
 	g_enabled  = true;
 	g_upscales = upscales;
 	g_index    = 0;
+	for (auto& kept: g_reflex_tokens) kept.frame = 0;
 	g_options  = {};
 	g_most     = 0;
 	g_faults   = 0;

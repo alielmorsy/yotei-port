@@ -61,6 +61,7 @@ struct GraphicContext {
 	bool                               draw_indirect_count_enabled           = false;
 	bool                               occlusion_queries_enabled             = false;
 	bool                               occlusion_query_precise_enabled       = false;
+	bool                               low_latency_enabled                   = false; // VK_NV_low_latency2.
 	bool                               supports_block_texel_view              = false;
 	bool                                      mesh_shader_enabled                   = false;
 	vk::PhysicalDeviceMeshShaderPropertiesEXT mesh_shader_properties                = {};

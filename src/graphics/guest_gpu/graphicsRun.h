@@ -87,6 +87,7 @@ private:
 		GuestRange                stopped_store;
 		bool                      store_released  = false;
 		uint64_t                  flip_request_id = 0;
+		uint64_t                  frame           = 0; // See Common::FrameLatency.
 		std::shared_ptr<TableReadAhead::List> read_ahead; // Null when nothing reads it ahead.
 	};
 

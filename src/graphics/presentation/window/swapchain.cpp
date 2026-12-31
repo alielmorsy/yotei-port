@@ -2,6 +2,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameLatency.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
 #include "common/profiler.h"
@@ -21,6 +22,7 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/reflex.h"
 #include "graphics/presentation/window/windowInternal.h"
 
 #include <algorithm>
@@ -54,6 +56,7 @@ struct Presenter::Frame {
 	bool     storage       = false;   // Is such a picture, written by a shader.
 	uint64_t recorded_tick = 0;       // Of the render scheduler, when it was last written.
 	Streamline::Frame streamline;     // Of NVIDIA's frame generation.
+	uint64_t latency_frame = 0;       // See Common::FrameLatency. A generated one has that of the real one after it.
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -120,6 +123,7 @@ public:
 		frame->presented  = false;
 		frame->paced      = false;
 		frame->streamline = {};
+		frame->latency_frame = 0;
 		m_mutex.Unlock();
 
 		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Present);
@@ -519,9 +523,11 @@ void Swapchain::Create() {
 		create_info.presentMode = vk::PresentModeKHR::eFifo;
 	}
 	create_info.clipped = VK_TRUE;
+	create_info.pNext   = Reflex::SwapchainInfo();
 	RequireVulkanSuccess(graphics.device.createSwapchainKHR(&create_info, nullptr, &m_handle),
 	                     "vkCreateSwapchainKHR");
 	EXIT_IF(m_handle == nullptr);
+	Reflex::OnSwapchain(m_handle);
 	LOGF("Vulkan presentation: %s\n", m_hdr_active ? "HDR10 (PQ)" : "SDR");
 
 	m_images = EnumerateVulkan<vk::Image>(
@@ -607,7 +613,9 @@ void Swapchain::Destroy() {
 		}
 	}
 	if (m_handle != nullptr) {
+		Reflex::BeforeSwapchainDestroyed();
 		graphics.device.destroySwapchainKHR(m_handle, nullptr);
+		Reflex::AfterSwapchainDestroyed();
 	}
 
 	m_handle        = nullptr;
@@ -664,8 +672,11 @@ Swapchain::Status Swapchain::AcquireNextImage(CommandScheduler& scheduler) {
 	}
 	const bool     bounded = PresentAcquireTimeoutEnabled();
 	const uint64_t timeout = bounded ? uint64_t {250'000'000} : std::numeric_limits<uint64_t>::max();
-	const auto     result  = m_window.graphic_ctx.device.acquireNextImageKHR(
-        m_handle, timeout, m_image_acquired[m_frame_index], nullptr, &m_image_index);
+	const auto     result  = [&] {
+		const auto use = Reflex::UseSwapchain();
+		return m_window.graphic_ctx.device.acquireNextImageKHR(
+		    m_handle, timeout, m_image_acquired[m_frame_index], nullptr, &m_image_index);
+	}();
 	if (bounded && (result == vk::Result::eTimeout || result == vk::Result::eNotReady)) {
 		// No image was acquired and the acquire semaphore was not signaled. Keep it and the
 		// swapchain intact and retry on the next flip instead of recreating.
@@ -1011,6 +1022,7 @@ Swapchain::Status Swapchain::Present() {
 
 	vk::Result result;
 	{
+		const auto        use = Reflex::UseSwapchain();
 		Common::LockGuard lock(m_window.graphic_ctx.queue_mutex);
 		result = m_window.graphic_ctx.queue.presentKHR(&present);
 	}
@@ -1036,7 +1048,8 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
 Presenter::~Presenter() = default;
 
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset) {
+                                          uint64_t video_out_format, bool headset,
+                                          uint64_t latency_frame) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
 	auto frame_format = info.pixel_format;
@@ -1048,6 +1061,7 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	auto* frame = m_impl->frames.Acquire({info.extent.width, info.extent.height}, frame_format);
 	frame->source_flags = VideoOutSourceFlags(video_out_format);
 	frame->blank        = false;
+	frame->latency_frame = latency_frame;
 	Common::LockGuard render_lock(m_impl->renderer.GetMutex());
 	auto&             image = m_impl->ResolveSurface(info);
 	if (image.backing.format == vk::Format::eUndefined) {
@@ -1243,6 +1257,7 @@ void Presenter::Impl::Generate(FrameGenerator& generator, Frame& frame) {
 	target->storage      = true;
 	target->source_flags = frame.source_flags;
 	target->blank        = false;
+	target->latency_frame = frame.latency_frame;
 	target->Configure(window.graphic_ctx, extent, format);
 	const auto command = scheduler.Current().Handle();
 	for (auto* image: {&frame, target}) {
@@ -1276,6 +1291,9 @@ void Presenter::Impl::Generate(StreamlineFrames& frames, Frame& frame) {
 	                                .width  = frame.image.extent.width,
 	                                .height = frame.image.extent.height},
 	                               frame.source_flags == 0);
+	if (frame.streamline.token == nullptr && frame.latency_frame != 0) [[unlikely]] {
+		frame.streamline.token = Streamline::TokenOf(frame.latency_frame); // A menu: its present has marks too.
+	}
 }
 
 void Presenter::ClearLayer(int bus) {
@@ -1309,6 +1327,9 @@ void Presenter::Impl::Present() {
 	if (hdr_changed || swapchain.NeedsResize()) {
 		RecoverSwapchain(Swapchain::Status::Recreate);
 	}
+	// Of the game's own picture, the first time.
+	const uint64_t latency_frame =
+	    main_frame != nullptr && !main_frame->presented && !main_frame->storage ? main_frame->latency_frame : 0;
 	for (uint32_t attempt = 0; attempt < 2; attempt++) {
 		if (swapchain.ImageCount() == 0) {
 			return;
@@ -1355,7 +1376,9 @@ void Presenter::Impl::Present() {
 		if (Streamline::Enabled()) {
 			Streamline::BeforePresent(generated_from);
 		}
+		Reflex::BeforePresent(main_frame != nullptr ? main_frame->latency_frame : 0);
 		status = swapchain.Present();
+		Reflex::AfterPresent();
 		if (Streamline::Enabled()) {
 			const auto generated = Streamline::AfterPresent(generated_from);
 			window.loop.generated_frames.fetch_add(generated, std::memory_order_relaxed);
@@ -1367,6 +1390,7 @@ void Presenter::Impl::Present() {
 			continue;
 		}
 
+		Common::FrameLatency::OnPresented(latency_frame);
 		if (new_picture) {
 			Common::LongFrames::OnPicture();
 		}
