@@ -281,6 +281,7 @@ void                   InstallGpuResources(Graphics::RenderContext* renderer) no
 [[nodiscard]] bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 // See RenderContext.
 [[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
+[[nodiscard]] bool OpenForStore(uint64_t pc, uint64_t vaddr) noexcept;
 [[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 [[nodiscard]] bool CanLoadInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
 [[nodiscard]] bool LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexcept;

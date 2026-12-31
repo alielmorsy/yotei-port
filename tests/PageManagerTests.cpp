@@ -1,6 +1,7 @@
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/cache/transferStats.h"
 #include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 #include "graphics/host_gpu/renderer/cache/uploadRing.h"
 
@@ -1132,6 +1133,58 @@ void TestUploadCheck() {
         "the pages of uploads were counted wrong");
 }
 
+void TestTransferStats() {
+  constexpr uint64_t page = TRACKER_PAGE_SIZE;
+  using Stats = Libs::Graphics::TransferStats;
+  // Find two distinct pages selected by the 1-in-16 sampler.
+  uint64_t p0 = 0, p1 = 0;
+  for (uint64_t p = 1; p1 == 0; ++p) {
+    if (Stats::IsSampledPage(p)) {
+      if (p0 == 0) {
+        p0 = p;
+      } else {
+        p1 = p;
+      }
+    }
+  }
+  const uint64_t max_page = std::max(p0, p1) + 2;
+  std::vector<uint8_t> memory(max_page * page, 0);
+  Stats stats;
+  const auto read = [&](uint64_t from, void *data, uint64_t bytes) {
+    std::memcpy(data, memory.data() + from, bytes);
+    return true;
+  };
+  // First upload of p0 and p1: counted as first-time.
+  stats.NoteUpload(p0 * page, page, 1, read);
+  stats.NoteUpload(p1 * page, page, 1, read);
+  // Second upload of p0 unchanged; p1 modified in two 64-byte lines.
+  stats.NoteUpload(p0 * page, page, 2, read);
+  memory[p1 * page + 10] = 7;
+  memory[p1 * page + 200] = 9;
+  stats.NoteUpload(p1 * page, page, 2, read);
+  // GPU write invalidates p0's shadow before the third upload.
+  stats.NoteGpuWrite(p0 * page + 4, 8);
+  stats.NoteUpload(p0 * page, page, 3, read);
+  const auto up = stats.Up();
+  Check(up.total_bytes == 5 * page && up.sampled_pages == 5 && up.first_pages == 2 &&
+            up.same_pages == 1 && up.changed_pages == 1 && up.changed_lines == 2 && up.gpu_pages == 1,
+        "TransferStats upload counters were wrong");
+
+  stats.NoteHotCopy(0x10000, 3 * page, page);
+  stats.NoteHotJoinedRead(page);
+  stats.NoteHotProbedRead();
+  stats.NoteHotProbedUnread();
+  const auto hot = stats.Hot();
+  Check(hot.copied_bytes == 3 * page && hot.gap_bytes == page && hot.joined_read_bytes == page &&
+            hot.probed_read_pages == 1 && hot.probed_unread_pages == 1,
+        "TransferStats hot-copy counters were wrong");
+
+  Libs::Graphics::HotPages table_check;
+  table_check.NoteTable(page * 4, page * 6, 1);
+  Check(table_check.IsTable(page * 4) && table_check.IsTable(page * 5) && !table_check.IsTable(page * 6),
+        "HotPages::IsTable disagreed with NoteTable");
+}
+
 void TestUploadRing() {
   Libs::Graphics::UploadRing ring(1024);
   uint64_t done = 0;
@@ -1170,6 +1223,7 @@ int main(int argc, char **argv) {
   TestCrossRegionRange();
   TestHotPages();
   TestUploadCheck();
+  TestTransferStats();
   TestUploadRing();
   TestBatchedWatcherRanges();
   TestRegionMaskWatcherRanges();

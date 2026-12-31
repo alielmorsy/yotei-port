@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -65,8 +67,8 @@ public:
 	// Whether the buffers of the running submission are timed.
 	[[nodiscard]] bool        Timing() const noexcept { return Graphics().open; }
 	void                      BeginBuffer();
-	// waits: the submission waits for the compute queue.
-	void                      EndBuffer(bool waits = false);
+	// waits: the submission waits for the compute queue. pass_change: submitted at a change of render pass.
+	void                      EndBuffer(bool waits = false, bool pass_change = false);
 	// The same around a buffer of the compute queue, which belongs to the tick. 0: it is not submitted.
 	void                      BeginAsync(vk::CommandBuffer command);
 	void                      EndAsync(vk::CommandBuffer command, uint64_t tick);
@@ -136,6 +138,8 @@ private:
 	static constexpr uint64_t ToGraphics = UINT64_MAX, ToCompute = UINT64_MAX - 1u; // Instead of a stamp's number.
 
 	using Spent = std::array<uint64_t, static_cast<size_t>(PerfDiag::GpuThreadTime::Count)>;
+	static_assert(std::tuple_size_v<Spent> == std::tuple_size_v<decltype(GapBooking {}.spent)>);
+	static constexpr size_t MaxPendingGaps = 16384;
 	// Nanoseconds of PerfDiag::Stats::gpu_thread_ns.
 	static Spent         SpentNs();
 	[[nodiscard]] double BusyMs() const;
@@ -157,12 +161,12 @@ private:
 		std::vector<GpuProfile::TargetLoad> loads; // Not empty: counted for these, not as patches.
 	};
 	struct Block {
-		uint64_t          tick  = 0; // 0 while its queries are unused.
-		bool              waits = false;
-		// Of its recording by the GPU thread: nanoseconds in all, and of them those not spent recording.
-		uint64_t          recorded = 0;
-		Spent             spent {};
-		std::vector<Span> spans; // The first is the submission's own.
+		uint64_t                   tick        = 0; // 0 while its queries are unused.
+		bool                       waits       = false;
+		bool                       pass_change = false;
+		// Non-recording GPU-thread spans ended between the previous EndBuffer and this EndBuffer.
+		std::vector<GpuThreadSpan> thread_spans;
+		std::vector<Span>          spans; // The first is the submission's own.
 		std::vector<PatchDraw> patch_draws; // By query in m_patch_pool and m_written_pool.
 		std::vector<uint64_t>  marks;       // Numbers of CardClock's stamps or a change, by query in m_mark_pool.
 		bool                   compute = false; // Begins within a list of a guest compute queue.
@@ -240,13 +244,21 @@ private:
 	uint64_t            m_busy     = 0; // Device ticks.
 	uint32_t            m_prints = 0, m_listed = 0; // Statistics so far; buffers listed since.
 	double              m_busy_printed_ms = 0; // Of both queues, already printed.
+	struct PendingGap {
+		GapInput input;
+		size_t   span_first = 0;
+		size_t   span_count = 0;
+	};
 	// The time the graphics queue had no work, in milliseconds.
 	double                                       m_gap_compute = 0, m_gap_recorded = 0, m_gap_handover = 0;
 	std::array<double, std::tuple_size_v<Spent>> m_gap_spent {};
 	uint64_t                                     m_gaps = 0;
 	Spent                                        m_spent_printed {};
-	std::chrono::steady_clock::time_point        m_recording_since;
-	Spent                                        m_spent_before {};
+	double                                       m_host_offset = std::numeric_limits<double>::lowest();
+	double                                       m_pass_change_lead_sum = 0.0;
+	uint64_t                                     m_pass_change_measured = 0;
+	std::vector<PendingGap>                      m_pending_gaps;
+	std::vector<GpuThreadSpan>                   m_pending_spans;
 	// Of the compute queue, in device ticks: its busy time, that beside graphics work, the time from the end of
 	// what a buffer waits for to its begin, and the time the graphics queue stood still for it.
 	bool                                       m_async_untimed = false;

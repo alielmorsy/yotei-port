@@ -113,6 +113,10 @@ public:
 
 	[[nodiscard]] bool   AnyWritten() const noexcept { return !m_written.empty(); }
 	[[nodiscard]] size_t Size() const noexcept { return m_pages.size(); }
+	[[nodiscard]] bool   IsTable(uint64_t page) const noexcept {
+		const auto at = LowerBound(m_addresses, page);
+		return at < m_addresses.size() && m_addresses[at] == page && m_pages[at].table;
+	}
 
 	// Calls copy(page, tick) for the pages whose latest writes were submitted, in address order,
 	// until it returns false. That page and the rest stay for the next call.

@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "common/longFrames.h"
 #include "graphics/host_gpu/renderer/frameChain.h"
+#include "graphics/host_gpu/renderer/gapBooking.h"
 
 #include <algorithm>
 #include <array>
@@ -264,6 +265,11 @@ struct Stats {
 	// All write faults and those of the thread that ends the game's frames: count and time in our handler.
 	Counter fault_count {0}, fault_ns {0}, game_fault_count {0}, game_fault_ns {0};
 	Counter game_opened {0}; // Of fast_writes_opened, by that thread.
+	// gpuBackend.storeSites: stores that stubs made and left the page closed, pages they opened first, faults of other
+	// stores right behind on a page left closed, and pages closed again before the store. Then the first two and the
+	// last two on the game's frame thread.
+	Counter store_site_closed {0}, store_site_opened {0}, store_site_moved {0}, store_site_vain {0};
+	Counter store_site_game {0}, store_site_game_lost {0};
 	Counter                           stores_past {0};       // See RepeatedFaults.
 	Counter                           loops_opened {0};      // See PrepareLoopStore.
 	Counter                           loops_in_place {0};
@@ -316,6 +322,7 @@ struct Stats {
 	Counter                           idle_submits {0};
 	Counter                           pass_submits {0}; // Of these: inside a pass.
 	Counter                           submits_before_pass {0}; // And before a long one,
+	Counter                           submits_between_passes {0}; // at a change of pass,
 	Counter                           submits_ahead {0}; // or while the card worked on the last submission.
 	Counter                           list_yields {0}; // Graphics lists left for a compute list,
 	Counter                           run_yields {0}; // of these right behind a noted run.
@@ -721,6 +728,30 @@ struct ScopedWaitReasonIfUnknown {
 
 // Set on the GPU thread with statistics on, except where the time already counts for something else.
 inline thread_local bool t_counts_gpu_thread = false;
+inline constexpr size_t  MaxGpuThreadSpans   = 4096;
+inline thread_local std::vector<GpuThreadSpan> t_gpu_thread_spans;
+inline thread_local bool                       t_open_span_active   = false;
+inline thread_local uint8_t                    t_open_span_kind     = 0;
+inline thread_local double                     t_open_span_begin_ms = 0.0;
+
+inline void PushGpuThreadSpan(GpuThreadTime what, double begin_ms, double end_ms) noexcept {
+	if (end_ms > begin_ms && t_gpu_thread_spans.size() < MaxGpuThreadSpans) {
+		t_gpu_thread_spans.push_back({static_cast<uint8_t>(what), begin_ms, end_ms});
+	}
+}
+
+// Drains all GPU-thread idle/wait spans ended since the last call, plus the prefix of any scope
+// still open (such as a guest Request calling Submit), advancing that open scope's start to now_ms.
+inline void TakeGpuThreadSpans(std::vector<GpuThreadSpan>& out, double now_ms) {
+	out.clear();
+	if (!t_gpu_thread_spans.empty()) {
+		out.swap(t_gpu_thread_spans);
+	}
+	if (t_open_span_active && now_ms > t_open_span_begin_ms) {
+		out.push_back({t_open_span_kind, t_open_span_begin_ms, now_ms});
+		t_open_span_begin_ms = now_ms;
+	}
+}
 
 inline void AddGpuThreadTime(GpuThreadTime what, uint64_t ns) noexcept {
 	if (t_counts_gpu_thread) {
@@ -733,14 +764,24 @@ class GpuThreadScope {
 public:
 	explicit GpuThreadScope(GpuThreadTime what) noexcept
 	    : m_what(what), m_counts(std::exchange(t_counts_gpu_thread, false)),
-	      m_start(m_counts ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}) {}
+	      m_start(m_counts ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {}) {
+		if (m_counts) {
+			t_open_span_active   = true;
+			t_open_span_kind     = static_cast<uint8_t>(what);
+			t_open_span_begin_ms = FrameChain::Now();
+		}
+	}
 	~GpuThreadScope() noexcept {
 		t_counts_gpu_thread = m_counts;
 		if (m_counts) {
+			const auto now    = std::chrono::steady_clock::now();
+			const auto now_ms = FrameChain::Now();
 			AddGpuThreadTime(m_what, static_cast<uint64_t>(
 			                             std::chrono::duration_cast<std::chrono::nanoseconds>(
-			                                 std::chrono::steady_clock::now() - m_start)
+			                                 now - m_start)
 			                                 .count()));
+			PushGpuThreadSpan(m_what, t_open_span_begin_ms, now_ms);
+			t_open_span_active = false;
 		}
 	}
 	GpuThreadScope(const GpuThreadScope&)            = delete;
@@ -753,6 +794,10 @@ private:
 };
 
 inline void RecordWait(WaitReason r, uint64_t ns) noexcept {
+	if (t_counts_gpu_thread && ns != 0) {
+		const double end_ms = FrameChain::Now();
+		PushGpuThreadSpan(GpuThreadTime::Wait, end_ms - static_cast<double>(ns) / 1e6, end_ms);
+	}
 	AddGpuThreadTime(GpuThreadTime::Wait, ns);
 	const auto idx = static_cast<size_t>(r);
 	if (idx < kReasonCount) {
@@ -1289,6 +1334,16 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             s.store_run_stores.exchange(0, std::memory_order_relaxed) / seconds,
 		             static_cast<unsigned long long>(s.store_run_checked.load(std::memory_order_relaxed)),
 		             static_cast<unsigned long long>(s.store_run_wrong.load(std::memory_order_relaxed)));
+		const auto take_rate = [&](Counter& counter) { return counter.exchange(0, std::memory_order_relaxed) / seconds; };
+		const auto left_closed = take_rate(s.store_site_closed), opened_first = take_rate(s.store_site_opened);
+		const auto moved = take_rate(s.store_site_moved), in_vain = take_rate(s.store_site_vain);
+		const auto on_game = take_rate(s.store_site_game), game_lost = take_rate(s.store_site_game_lost);
+		std::fprintf(out,
+		             "  STORE_SITES: faults avoided %.1f/s, on the game's frame thread %.1f/s = stores of stubs that left "
+		             "the page closed %.1f + pages opened by stubs %.1f - faults moved to a store behind them %.1f - pages "
+		             "closed again before the store %.1f\n",
+		             left_closed + opened_first - moved - in_vain, on_game - game_lost, left_closed, opened_first, moved,
+		             in_vain);
 		std::fprintf(out,
 		             "    over the limit: GPU finished %.1f/s, waited for it %.1f/s, kept in place "
 		             "%.1f/s | loads of CPU-written bytes without a wait %.1f/s\n",
@@ -1720,11 +1775,12 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.processor_yields.exchange(0, std::memory_order_relaxed) / frames,
 	             s.processor_submits.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
-	             "  CARD_FEED per frame: submitted before a long pass %.2f, while the last submission ran %.2f | "
+	             "  CARD_FEED per frame: submitted before a long pass %.2f, at a change of pass %.2f, while the last submission ran %.2f | "
 	             "graphics list left for a compute list %.2f, right behind a noted run %.2f, after 2 ms for one that "
 	             "stays on the graphics queue %.2f | full runs recorded in part %.2f | evictions %.3f ms, late %.2f, at "
 	             "once for a full card %.2f | prepared ones kept past a change of the memory map %.1f\n",
 	             s.submits_before_pass.exchange(0, std::memory_order_relaxed) / frames,
+	             s.submits_between_passes.exchange(0, std::memory_order_relaxed) / frames,
 	             s.submits_ahead.exchange(0, std::memory_order_relaxed) / frames,
 	             s.list_yields.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_yields.exchange(0, std::memory_order_relaxed) / frames,

@@ -259,6 +259,103 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
       g_submit_in_pass = saved;
     }
 
+    // Two render passes in a row (pass 1 long): submitBetweenPasses submits at the pass change,
+    // never inside the open pass, respects the per-frame cap, and keeps order, labels and pixels.
+    {
+      constexpr uint64_t color2_at = base + 0x180000;
+      const auto saved_in_pass = std::exchange(g_submit_in_pass, 0);
+      const bool saved_between = g_submit_between_passes;
+      const auto saved_cap = CommandScheduler::s_max_pass_change_submits;
+      const auto saved_diag = std::exchange(PerfDiag::g_enabled, true);
+      auto &perf = PerfDiag::GetStats();
+      registers.SetColorBase(0, {.addr = color2_at});
+      draw(other_address, green, 3);
+      RenderColorInfo color2{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), color2, 0);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      registers.SetColorBase(0, {.addr = color_at});
+      scheduler.Finish();
+      const auto run_two_passes = [&](bool enabled) {
+        g_submit_between_passes = enabled;
+        CommandScheduler::s_max_pass_change_submits = 12;
+        scheduler.EndTrialFrame();
+        registers.SetColorBase(0, {.addr = color_at});
+        draw(other_address, green, 3);
+        registers.SetColorBase(0, {.addr = color2_at});
+        draw(other_address, green, 3);
+        registers.SetColorBase(0, {.addr = color_at});
+        clear_depth();
+        scheduler.Finish();
+        const auto tick = scheduler.CurrentTick();
+        const auto count_before = perf.submits_between_passes.load();
+        std::vector<u32> label_order;
+        // Long pass 1 (20 draws on color_at), including mid-pass DepthControl change: never cuts.
+        for (u32 i = 0; i < 20; ++i) {
+          if (i == 10) {
+            registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                                       .zfunc = static_cast<uint8_t>(vk::CompareOp::eEqual)});
+          }
+          const bool changed = executor.ChangesPass(scheduler.Current());
+          Require(name, "open pass unchanged", i == 0 || !changed,
+                  "ChangesPass fired inside an open pass");
+          scheduler.CountWork(0, changed);
+          draw(other_address, i < 10 ? red : blue, 3);
+        }
+        registers.SetDepthControl(usual_depth);
+        Require(name, "no cut inside pass", scheduler.CurrentTick() == tick && scheduler.Current().OpenPass() != 0,
+                "pass 1 was cut while still open");
+        scheduler.DeferPriorityOperation([&] { label_order.push_back(1); });
+        // Pass 2 on color2_at: pass changes, so CountWork submits only when enabled.
+        registers.SetColorBase(0, {.addr = color2_at});
+        const bool changed = executor.ChangesPass(scheduler.Current());
+        Require(name, "pass change detected", changed, "ChangesPass missed the switch to color2");
+        scheduler.CountWork(0, changed);
+        Require(name, "submit at pass change",
+                scheduler.CurrentTick() == tick + (enabled ? 1u : 0u) &&
+                    perf.submits_between_passes.load() == count_before + (enabled ? 1u : 0u) &&
+                    (!enabled || scheduler.Current().OpenPass() == 0),
+                "pass-change submission count or tick did not match setting");
+        draw(other_address, blue, 3);
+        scheduler.DeferPriorityOperation([&] { label_order.push_back(2); });
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "pass-change label order",
+                label_order.size() == 2 && label_order[0] == 1 && label_order[1] == 2,
+                "deferred labels ran out of order across pass-change submission");
+        return std::pair{vulkan.ReadCachedTexel(name, context, color.image_id, {}, {width, height, 1}),
+                         vulkan.ReadCachedTexel(name, context, color2.image_id, {}, {width, height, 1})};
+      };
+      const auto ref = run_two_passes(false);
+      const auto cut = run_two_passes(true);
+      Require(name, "two passes contents", cut == ref,
+              "submitting between passes changed the rendered pixels");
+      // Per-frame cap limits extra pass-change submissions until EndTrialFrame resets it.
+      g_submit_between_passes = true;
+      CommandScheduler::s_max_pass_change_submits = 2;
+      scheduler.EndTrialFrame();
+      scheduler.Finish();
+      const auto cap_before = perf.submits_between_passes.load();
+      for (u32 pass_idx = 0; pass_idx < 4; ++pass_idx) {
+        registers.SetColorBase(0, {.addr = (pass_idx & 1u) == 0 ? color_at : color2_at});
+        const bool changed = executor.ChangesPass(scheduler.Current());
+        scheduler.CountWork(0, changed);
+        draw(other_address, (pass_idx & 1u) == 0 ? red : blue, 3);
+        for (u32 d = 1; d < 18; ++d) {
+          scheduler.CountWork(0, false);
+          draw(other_address, (pass_idx & 1u) == 0 ? red : blue, 3);
+        }
+      }
+      Require(name, "pass-change frame cap", perf.submits_between_passes.load() == cap_before + 2u,
+              "pass-change submissions exceeded the per-frame cap");
+      registers.SetColorBase(0, {.addr = color_at});
+      CommandScheduler::s_max_pass_change_submits = saved_cap;
+      g_submit_between_passes = saved_between;
+      g_submit_in_pass = saved_in_pass;
+      PerfDiag::g_enabled = saved_diag;
+      scheduler.EndTrialFrame();
+      scheduler.Finish();
+    }
+
     // Draws that wait. The build ends on another thread, as only that lets the draw go on.
     const auto waits = [&](const char *what, LeaveOut::Wait reason, u32 vertices, uint64_t words,
                            bool visible, auto &&change) {

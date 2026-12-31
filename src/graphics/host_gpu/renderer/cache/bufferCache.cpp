@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/earlyResults.h"
+#include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -455,6 +456,10 @@ bool BufferCache::LogGpuWrites() {
 	m_unstamped_writes.ForEach([&](uint64_t begin, uint64_t end) {
 		m_hot_pages.NoteWrite(begin, end - begin, tick);
 		m_write_ticks.Note(begin, end - begin, tick);
+		if (PerfDiag::g_enabled) [[unlikely]] {
+			m_transfer_stats.NoteGpuWrite(begin, end - begin);
+			DisarmHotReadProbes(begin, end - begin, true);
+		}
 		if (m_upload_check != nullptr) [[unlikely]] {
 			m_upload_check->NoteWrite(begin, end - begin);
 		}
@@ -491,11 +496,13 @@ void BufferCache::StartHotCopies(uint64_t limit) {
 	constexpr size_t   MaxTransfers = 16; // The others stay free for threads that wait.
 	constexpr uint64_t MaxGap       = 32 * 1024;
 	m_hot_tick           = limit;
-	uint64_t       begin = 0;
-	uint64_t       end   = 0;
-	GuestTransfer* batch = nullptr;
-	const auto record = [&] {
+	uint64_t              begin = 0;
+	uint64_t              end   = 0;
+	GuestTransfer*        batch = nullptr;
+	std::vector<uint64_t> window_hot_pages;
+	const auto            record = [&] {
 		if (begin == end) {
+			window_hot_pages.clear();
 			return;
 		}
 		auto& buffer = m_slot_buffers[*m_page_table.Find(begin >> PageTable::kPageBits)];
@@ -503,7 +510,26 @@ void BufferCache::StartHotCopies(uint64_t limit) {
 			batch = batch != nullptr ? batch : transfer;
 			m_hot_transfers.push_back(transfer);
 			PerfDiag::GetStats().hot_copies.fetch_add(1, std::memory_order_relaxed);
+			if (PerfDiag::g_enabled) [[unlikely]] {
+				const uint64_t span_begin = transfer->first;
+				const uint64_t span_end   = transfer->ranges.back().second;
+				const uint64_t span_bytes = span_end - span_begin;
+				uint64_t       hot_bytes  = 0;
+				for (const uint64_t page: window_hot_pages) {
+					const uint64_t lo = std::max(page, span_begin);
+					const uint64_t hi = std::min(page + TRACKER_PAGE_SIZE, span_end);
+					if (lo < hi) {
+						hot_bytes += hi - lo;
+					}
+				}
+				const uint64_t gap_bytes = span_bytes - std::min(span_bytes, hot_bytes);
+				m_transfer_stats.NoteHotCopy(span_begin, span_bytes, gap_bytes);
+				transfer->from_hot_pages = true;
+				transfer->joined         = false;
+				transfer->hot_pages      = window_hot_pages;
+			}
 		}
+		window_hot_pages.clear();
 	};
 	m_hot_pages.ForEachSubmitted(m_hot_tick, m_gc_tick, [&](uint64_t page, uint64_t) {
 		if (!m_gpu_modified_ranges.Intersects(page, TRACKER_PAGE_SIZE)) {
@@ -523,6 +549,9 @@ void BufferCache::StartHotCopies(uint64_t limit) {
 				return false;
 			}
 			begin = page;
+		}
+		if (PerfDiag::g_enabled) [[unlikely]] {
+			window_hot_pages.push_back(page);
 		}
 		end = page + TRACKER_PAGE_SIZE;
 		return true;
@@ -780,6 +809,9 @@ BufferCache::GuestTransfer* BufferCache::RecordGuestTransfer(const Buffer& buffe
 	// A waiting thread may have finished the slot's last transfer before its list noticed.
 	std::erase(m_hot_transfers, &*slot);
 	std::erase(m_polled_readbacks, &*slot);
+	slot->from_hot_pages = false;
+	slot->joined         = false;
+	slot->hot_pages.clear();
 	slot->ranges.clear();
 	m_memory_tracker.ForEachDownloadRange<false>(
 	    start, size, [&](uint64_t address, uint64_t bytes) noexcept {
@@ -906,10 +938,85 @@ void BufferCache::FinishGuestTransfer(GuestTransfer& transfer) {
 		m_gpu_modified_ranges.Subtract(first, last - first);
 		ForgetKnownWrites();
 		ForgetColorMetadataChecks(first, last - first);
+		if (PerfDiag::g_enabled && transfer.from_hot_pages) [[unlikely]] {
+			for (const uint64_t page: transfer.hot_pages) {
+				if (page >= first && page < last) {
+					if (transfer.joined) {
+						m_transfer_stats.NoteHotJoinedRead(TRACKER_PAGE_SIZE);
+					} else if (!m_hot_pages.IsTable(page) &&
+					           TransferStats::IsSampledPage(page / TRACKER_PAGE_SIZE)) {
+						ArmHotReadProbe(page);
+					}
+				}
+			}
+		}
 		std::atomic_thread_fence(std::memory_order_release);
 		UnmarkGpuModified(first, last - first);
 	});
+	transfer.from_hot_pages = false;
+	transfer.joined         = false;
+	transfer.hot_pages.clear();
 	PerfDiag::RecordDownload(PerfDiag::CurrentWaitReason(), bytes);
+}
+
+void BufferCache::ArmHotReadProbe(uint64_t page) noexcept {
+	std::scoped_lock lock(m_hot_probe_mutex);
+	if (m_hot_probed.insert(page).second) {
+		m_page_manager.UpdatePageWatchers<true, true>(page, TRACKER_PAGE_SIZE);
+		m_hot_probe_count.fetch_add(1, std::memory_order_release);
+	}
+}
+
+bool BufferCache::ResolveHotReadProbe(uint64_t vaddr, bool is_read) noexcept {
+	if (m_hot_probe_count.load(std::memory_order_acquire) == 0) [[likely]] {
+		return false;
+	}
+	const uint64_t   page = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	std::scoped_lock lock(m_hot_probe_mutex);
+	const auto       it = m_hot_probed.find(page);
+	if (it == m_hot_probed.end()) {
+		return false;
+	}
+	m_hot_probed.erase(it);
+	m_hot_probe_count.fetch_sub(1, std::memory_order_release);
+	const bool gpu_dirty = m_memory_tracker.IsRegionGpuModified(page, TRACKER_PAGE_SIZE);
+	m_page_manager.UpdatePageWatchers<false, true>(page, TRACKER_PAGE_SIZE);
+	if (is_read && !gpu_dirty) {
+		m_transfer_stats.NoteHotProbedRead();
+		return true;
+	}
+	m_transfer_stats.NoteHotProbedUnread();
+	return !gpu_dirty;
+}
+
+void BufferCache::DisarmHotReadProbes(uint64_t vaddr, uint64_t size, bool count_unread) noexcept {
+	if (size == 0 || m_hot_probe_count.load(std::memory_order_acquire) == 0) [[likely]] {
+		return;
+	}
+	const uint64_t   begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const uint64_t   end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	std::scoped_lock lock(m_hot_probe_mutex);
+	for (auto it = m_hot_probed.lower_bound(begin); it != m_hot_probed.end() && *it < end;) {
+		const uint64_t page = *it;
+		it                  = m_hot_probed.erase(it);
+		m_hot_probe_count.fetch_sub(1, std::memory_order_release);
+		m_page_manager.UpdatePageWatchers<false, true>(page, TRACKER_PAGE_SIZE);
+		if (count_unread) {
+			m_transfer_stats.NoteHotProbedUnread();
+		}
+	}
+}
+
+void BufferCache::DisarmAllHotReadProbes() noexcept {
+	if (m_hot_probe_count.load(std::memory_order_acquire) == 0) {
+		return;
+	}
+	std::scoped_lock lock(m_hot_probe_mutex);
+	for (const uint64_t page: m_hot_probed) {
+		m_page_manager.UpdatePageWatchers<false, true>(page, TRACKER_PAGE_SIZE);
+	}
+	m_hot_probed.clear();
+	m_hot_probe_count.store(0, std::memory_order_release);
 }
 
 bool BufferCache::HasImageDownloadOrWriteBack(uint64_t vaddr, uint64_t size) const {
@@ -1220,6 +1327,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
               ? Buffer(graphics, scheduler, AllFlags, BDA_PAGETABLE_SIZE)
               : Buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
                        BDA_PAGETABLE_SIZE)),
+      m_page_manager(page_manager),
       m_memory_tracker(page_manager),
       m_staging_buffer(graphics, scheduler, MemoryUsage::Upload, 256 * MiB),
       m_stream_buffer(graphics, scheduler, MemoryUsage::Stream, 64 * MiB),
@@ -1304,6 +1412,7 @@ BufferCache::~BufferCache() {
 	m_scheduler.SetUploadJobs(nullptr);
 	m_upload_jobs.reset();
 	WaitGuestTransfers();
+	DisarmAllHotReadProbes();
 	m_ready_submits.reset();
 	m_transfer_submits.reset();
 	if (!m_gpu_modified_ranges.Empty()) {
@@ -1328,6 +1437,7 @@ BufferCache::~BufferCache() {
 }
 
 void BufferCache::InvalidateMemory(uint64_t vaddr, uint64_t size) {
+	DisarmHotReadProbes(vaddr, size, false);
 	InvalidateRange(vaddr, size, [this, vaddr, size](bool) { QueueBdaSync(vaddr, size); });
 }
 
@@ -1456,6 +1566,7 @@ bool BufferCache::TryOpenPageForWrites(uint64_t page) {
 }
 
 void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
+	DisarmHotReadProbes(vaddr, size, false);
 	if (size != 0) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		m_faulted_pages.Subtract(vaddr, size);
@@ -1661,6 +1772,7 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 			// The copy waits on the GPU for the writes, so the thread comes back only once.
 			wait->transfer = FindGuestTransfer(Common::AlignDown(vaddr, TRACKER_PAGE_SIZE));
 			if (wait->transfer != nullptr) {
+				wait->transfer->joined = true;
 				PerfDiag::GetStats().readbacks_joined.fetch_add(1, std::memory_order_relaxed);
 			} else {
 				wait->transfer =
@@ -2713,6 +2825,16 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	auto& counts = PerfDiag::GetStats().uploads_for[static_cast<size_t>(use)];
 	counts.uploads.fetch_add(1, std::memory_order_relaxed);
 	counts.bytes.fetch_add(total_size, std::memory_order_relaxed);
+	if (PerfDiag::g_enabled && use != PerfDiag::UploadFor::Stores) [[unlikely]] {
+		size_t first = 0;
+		for (const auto& upload: uploads) {
+			for (const auto& copy: copies.subspan(first, upload.end - first)) {
+				m_transfer_stats.NoteUpload(upload.buffer->CpuAddress() + copy.dstOffset, copy.size, m_gc_tick,
+				                            LibKernel::Memory::TryReadBacking);
+			}
+			first = upload.end;
+		}
+	}
 	if (m_upload_check != nullptr && use != PerfDiag::UploadFor::Stores) [[unlikely]] {
 		size_t first = 0;
 		for (const auto& upload: uploads) {
@@ -3569,6 +3691,8 @@ void BufferCache::DumpDiagStats(FILE* out) {
 	if (m_upload_check != nullptr) [[unlikely]] {
 		m_upload_check->Print(out, m_gc_tick - std::exchange(m_upload_check_printed, m_gc_tick));
 	}
+	m_transfer_stats.Print(out, m_gc_tick - std::exchange(m_transfer_stats_printed, m_gc_tick),
+	                       [](uint64_t block) noexcept { return g_fault_sites.BlockPc(block); });
 }
 
 void BufferCache::RunGarbageCollector() {

@@ -15,6 +15,7 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/transferSubmits.h"
+#include "graphics/host_gpu/renderer/cache/transferStats.h"
 #include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
 #include "graphics/host_gpu/renderer/cache/uploadQueue.h"
@@ -25,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -95,6 +97,9 @@ public:
 	// The range is no longer mapped. Leaves none of its pages closed.
 	void                   ForgetClosedPages(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// Performance log only: resolves a 1-in-16 read probe on a page published by HotPageCopy.
+	// Returns true if the page was probed and is not GPU-dirty (so a read fault can retry at once).
+	[[nodiscard]] bool     ResolveHotReadProbe(uint64_t vaddr, bool is_read) noexcept;
 	// Fetches where FindBuffer looks first.
 	void                   FetchLookup(uint64_t vaddr) const noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -465,6 +470,9 @@ private:
 		uint64_t                    compute_tick = 0; // Also those of PendingComputeTick, or 0.
 		uint64_t                    submit  = 0; // Its number at SubmitsFor(finished), or 0: made.
 		bool                        finished = false; // They were finished when it was submitted.
+		bool                        from_hot_pages = false; // Started by StartHotCopies.
+		bool                        joined         = false; // A waiting thread joined before publish.
+		std::vector<uint64_t>       hot_pages;              // Requested hot pages, for PerfDiag.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
 	struct WriteBacks { // Of one collection.
@@ -603,6 +611,11 @@ private:
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	RangeSet                                          m_any_checked_color_metadata; // Of them all.
+	void ArmHotReadProbe(uint64_t page) noexcept;
+	void DisarmHotReadProbes(uint64_t vaddr, uint64_t size, bool count_unread) noexcept;
+	void DisarmAllHotReadProbes() noexcept;
+
+	PageManager&                                      m_page_manager;
 	MemoryTracker                                     m_memory_tracker;
 	std::atomic<uint64_t>                             m_upload_seq {0};
 	std::mutex                                        m_bda_sync_mutex;
@@ -619,6 +632,11 @@ private:
 	std::unique_ptr<UploadQueue>                      m_upload_queue; // After the jobs. Null with uploadQueue 0.
 	std::unique_ptr<UploadCheck>                      m_upload_check; // KYTY_UPLOAD_JOBS=2.
 	uint64_t                                          m_upload_check_printed = 0; // At this m_gc_tick.
+	TransferStats                                     m_transfer_stats;
+	uint64_t                                          m_transfer_stats_printed = 0;
+	std::mutex                                        m_hot_probe_mutex;
+	std::set<uint64_t>                                m_hot_probed;
+	std::atomic<uint32_t>                             m_hot_probe_count {0};
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);

@@ -166,6 +166,11 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	if (PerfDiag::g_enabled &&
+	    m_buffer_cache.ResolveHotReadProbe(fault_vaddr, access == PageFaultAccess::Read) &&
+	    access == PageFaultAccess::Read) {
+		return true;
+	}
 	if (m_texture_cache.ServeLazyReadbacks(fault_vaddr, fault_size) && access != PageFaultAccess::Write &&
 	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
 		return true;
@@ -251,6 +256,15 @@ bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept 
 			return false;
 	}
 	return false;
+}
+
+bool RenderContext::OpenForStore(uint64_t pc, uint64_t vaddr) noexcept {
+	if (m_gpu == nullptr || CommandScheduler::InDeferredOperation() || GuestGpu::IsGpuThread() || WaitLog::g_touch ||
+	    !IsMapped(vaddr, 1) || m_buffer_cache.IsRegionGpuModified(vaddr, 1)) {
+		return false;
+	}
+	// With pc, so that one that finds its page closed again and again is seen here and in its faults alike.
+	return !CanStoreInPlace(pc, vaddr) && HandleFault(PageFaultAccess::Write, vaddr);
 }
 
 LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,

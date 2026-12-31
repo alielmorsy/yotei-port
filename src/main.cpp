@@ -103,6 +103,8 @@ static void PrintUsage() {
 	::printf("  --gpu-draw-worth-waking <1-16>       Draws in a row that wake those threads. Default: 4.\n");
 	::printf("  --gpu-draw-priority <0-2>            Their priority: normal, above, highest. Default: 1.\n");
 	::printf("  --gpu-draw-pipe                      Record draws on a thread of their own. Experimental.\n");
+	::printf("  --gpu-submit-between-passes          Submit recorded work at a change of render pass when\n"
+	         "                                       the card is about to run dry. Default: off.\n");
 	::printf("  --gpu-fault-window-kb <0-256>        Read back around a page fault. Default: 0, off.\n");
 	::printf("  --no-gpu-profile-groups              Do not time the passes on the card.\n");
 	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
@@ -359,6 +361,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-vmem-open-unlocked", nullptr, true, &GpuV2Config::vmem_open_unlocked},
     {"--gpu-vmem-fast-writes", nullptr, true, &GpuV2Config::vmem_fast_writes},
     {"--gpu-draw-pipe", nullptr, true, &GpuV2Config::draw_pipe},
+    {"--gpu-submit-between-passes", nullptr, true, &GpuV2Config::submit_between_passes},
     {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
     {"--gpu-debug-labels", nullptr, true, &GpuV2Config::gpu_debug_labels},
     {"--gpu-sample-game-thread", nullptr, true, &GpuV2Config::sample_game_thread},

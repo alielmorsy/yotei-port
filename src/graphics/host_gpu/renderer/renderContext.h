@@ -146,6 +146,9 @@ public:
 	// Whether the store at pc that faulted here can go ahead without the GPU-written bytes on its
 	// page.
 	[[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
+	// For a store at pc that has not faulted yet but will: does what its fault would do, without the exception. False
+	// if the fault would leave the page closed. Any thread of the game, outside the emulator's own code.
+	[[nodiscard]] bool OpenForStore(uint64_t pc, uint64_t vaddr) noexcept;
 	// Performs such a store. False, with nothing stored, if the fault must be handled instead.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 	// Direct host-mediated writes (LibC memcpy/memmove/memset and Agc packet builders) through

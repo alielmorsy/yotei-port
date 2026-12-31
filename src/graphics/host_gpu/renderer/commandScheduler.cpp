@@ -414,6 +414,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushFrame() {
+	m_pass_change_submits = 0;
 	const auto tick = Submit();
 	m_command_pool.AdvanceFrameSlot(tick);
 	if (m_async_pool != nullptr) {
@@ -448,7 +449,7 @@ bool CommandScheduler::HoldsWork() {
 	return waits(m_pending_operations) || waits(m_priority_operations);
 }
 
-void CommandScheduler::CountWork(uint32_t following) {
+void CommandScheduler::CountWork(uint32_t following, bool pass_change) {
 	constexpr uint32_t WorkPerCheck = 16;
 	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
 	// costs only time, for which more has to be recorded first.
@@ -474,16 +475,26 @@ void CommandScheduler::CountWork(uint32_t following) {
 		m_work       = 0;
 		m_work_check = WorkPerCheck;
 	}
-	const bool in_pass = m_command.OpenPass() != 0;
-	const bool before_pass = !in_pass && following >= DrawsOfLongPass && m_work >= WorkBeforePass;
-	if (before_pass || (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass)))) {
-		const auto before = m_work_tick > 2 && (before_pass || (ahead && m_work >= WorkInPass)) ? 2u : 1u;
+	const bool in_pass        = m_command.OpenPass() != 0;
+	const bool between_passes = in_pass && pass_change && g_submit_between_passes &&
+	                            m_pass_change_submits < s_max_pass_change_submits &&
+	                            (m_work >= WorkPerCheck ||
+	                             (following >= DrawsOfLongPass && m_work >= WorkBeforePass));
+	const bool before_pass    = !in_pass && following >= DrawsOfLongPass && m_work >= WorkBeforePass;
+	if (between_passes || before_pass ||
+	    (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass)))) {
+		const auto before =
+		    m_work_tick > 2 && (between_passes || before_pass || (ahead && m_work >= WorkInPass)) ? 2u : 1u;
 		// While dispatches are recorded for the compute queue, that one counts too.
 		if (m_async_open ? IsFree(m_work_tick - before) : IsGraphicsDone(m_work_tick - before)) {
 			auto& stats = PerfDiag::GetStats();
 			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
-			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
-			if (before_pass) {
+			stats.pass_submits.fetch_add(in_pass && !between_passes ? 1 : 0, std::memory_order_relaxed);
+			if (between_passes) {
+				m_pass_change_submits++;
+				m_next_pass_change = true;
+				stats.submits_between_passes.fetch_add(1, std::memory_order_relaxed);
+			} else if (before_pass) {
 				stats.submits_before_pass.fetch_add(1, std::memory_order_relaxed);
 			} else if (before == 2u && !IsGraphicsDone(m_work_tick - 1u)) {
 				stats.submits_ahead.fetch_add(1, std::memory_order_relaxed);
@@ -496,7 +507,7 @@ void CommandScheduler::CountWork(uint32_t following) {
 			m_work_tick = CurrentTick();
 			m_idle_from = bda_tick;
 			m_idle_tick = m_work_tick;
-			if (in_pass) {
+			if (in_pass && !between_passes) {
 				m_cut_from = draw_tick;
 				m_cut_tick = m_work_tick;
 			}
@@ -505,9 +516,11 @@ void CommandScheduler::CountWork(uint32_t following) {
 			if (bda_known && g_keep_bda_window != 2) [[likely]] {
 				m_command.m_bda_followed = followed;
 			}
-			m_work      = 0;
+			m_work = 0;
 		}
-		m_work_check = m_work + WorkPerCheck;
+		if (!between_passes) {
+			m_work_check = m_work + WorkPerCheck;
+		}
 	}
 	// After the submission above: this draw or dispatch goes into the next one.
 	if (WaitLog::g_enabled) [[unlikely]] {
@@ -517,6 +530,7 @@ void CommandScheduler::CountWork(uint32_t following) {
 }
 
 void CommandScheduler::EndTrialFrame() {
+	m_pass_change_submits = 0;
 	m_gpu_timer.EndGuestFrame();
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
@@ -1094,6 +1108,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_early_waited = m_early_results->Started();
 		submit.AddWait(m_early_results->Timeline(), m_early_waited);
 	}
+	const bool pass_change = std::exchange(m_next_pass_change, false);
 	if (!m_command.IsInvalid()) {
 		if (m_command.OpenPass() != 0) {
 			// The next submission can take up the pass with its targets in the same state, which gives no
@@ -1104,7 +1119,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		if (BurnProbe::CardEnabled()) [[unlikely]] {
 			BurnCard();
 		}
-		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait));
+		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait), pass_change);
 		m_command.End();
 		m_pending_buffers.push_back(m_command.m_buffer);
 		m_command.m_buffer = nullptr;

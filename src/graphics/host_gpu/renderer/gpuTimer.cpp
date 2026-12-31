@@ -102,6 +102,8 @@ void GpuTimer::StartBlock(Lane& lane, vk::CommandBuffer command) {
 	lane.Next().spans.assign(1, {});
 	lane.Next().patch_draws.clear();
 	lane.Next().marks.clear();
+	lane.Next().thread_spans.clear();
+	lane.Next().pass_change = false;
 	if (&lane == &Graphics()) lane.Next().chain = std::exchange(m_next_chain, {});
 	lane.Next().compute = &lane == &Graphics() && m_scheduler.GuestQueue() != 0;
 	lane.open = true;
@@ -149,13 +151,11 @@ void GpuTimer::BeginBuffer() {
 		return;
 	}
 	StartBlock(lane, m_scheduler.Buffer().Native());
-	s_between         = 0;
-	s_groups          = m_mode == Mode::Groups ? this : nullptr;
-	m_recording_since = std::chrono::steady_clock::now();
-	m_spent_before    = SpentNs();
+	s_between = 0;
+	s_groups  = m_mode == Mode::Groups ? this : nullptr;
 }
 
-void GpuTimer::EndBuffer(bool waits) {
+void GpuTimer::EndBuffer(bool waits, bool pass_change) {
 	auto& lane = Graphics();
 	if (!lane.open) {
 		return;
@@ -170,13 +170,12 @@ void GpuTimer::EndBuffer(bool waits) {
 	block.spans[0].between = std::exchange(s_between, 0u);
 	block.tick             = m_scheduler.CurrentTick();
 	block.waits            = waits;
+	block.pass_change      = pass_change;
 	block.submitted        = FrameChain::Now();
-	block.recorded         = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                                   std::chrono::steady_clock::now() - m_recording_since)
-	                                                   .count());
-	block.spent            = SpentNs();
-	for (size_t i = 0; i < block.spent.size(); ++i) {
-		block.spent[i] -= m_spent_before[i];
+	if (PerfDiag::g_enabled) {
+		PerfDiag::TakeGpuThreadSpans(block.thread_spans, block.submitted);
+	} else {
+		block.thread_spans.clear();
 	}
 	lane.Advance();
 }
@@ -582,23 +581,28 @@ void GpuTimer::Collect() {
 		const auto worked = times[1] > begin ? times[1] - begin : 0;
 		m_busy += worked;
 		CollectMarks(begin, times[1]);
-		if (idle_since != 0 && times[0] > idle_since) {
-			// The gap ends with the submission's way to the card, before which lies its recording.
-			const auto gap = static_cast<double>(times[0] - idle_since) * MsPerTick();
-			m_gaps++;
-			if (block.waits) {
-				m_gap_compute += gap;
-			} else {
-				const auto all    = std::max(static_cast<double>(block.recorded) / 1e6, 1e-6);
-				const auto during = std::min(gap, all);
-				auto       rest   = during;
-				for (size_t i = 0; i < block.spent.size(); ++i) {
-					const auto part = std::min(rest, during * static_cast<double>(block.spent[i]) / 1e6 / all);
-					m_gap_spent[i] += part;
-					rest -= part;
+		const auto begin_ms = static_cast<double>(times[0]) * MsPerTick();
+		m_host_offset       = std::max(m_host_offset, block.submitted - begin_ms);
+		if (idle_since != 0) {
+			const auto idle_ms = static_cast<double>(idle_since) * MsPerTick();
+			if (block.pass_change) {
+				m_pass_change_lead_sum += idle_ms - block.submitted;
+				m_pass_change_measured++;
+			}
+			if (times[0] > idle_since) {
+				m_gaps++;
+				if (PerfDiag::g_enabled && m_pending_gaps.size() < MaxPendingGaps) {
+					const auto first = m_pending_spans.size();
+					m_pending_spans.insert(m_pending_spans.end(), block.thread_spans.begin(),
+					                       block.thread_spans.end());
+					m_pending_gaps.push_back({.input = {.idle_card_ms  = idle_ms,
+					                                    .begin_card_ms = begin_ms,
+					                                    .host_offset   = 0.0,
+					                                    .submitted_ms  = block.submitted,
+					                                    .waits         = block.waits},
+					                          .span_first = first,
+					                          .span_count = block.thread_spans.size()});
 				}
-				m_gap_recorded += rest;
-				m_gap_handover += gap - during;
 			}
 		}
 		m_last_end = std::max(m_last_end, times[1]);
@@ -716,6 +720,22 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 	             m_buffers != 0 ? busy / static_cast<double>(m_buffers) : 0.0,
 	             static_cast<unsigned long long>(m_skipped));
 	const auto  per     = static_cast<double>(std::max<uint64_t>(frames, 1));
+	if (m_host_offset > std::numeric_limits<double>::lowest() / 2.0) {
+		for (auto& pending: m_pending_gaps) {
+			pending.input.host_offset = m_host_offset;
+			const auto booked = BookGap(
+			    pending.input,
+			    std::span {m_pending_spans}.subspan(pending.span_first, pending.span_count));
+			m_gap_compute += booked.compute;
+			m_gap_recorded += booked.recorded;
+			m_gap_handover += booked.handover;
+			for (size_t i = 0; i < m_gap_spent.size(); ++i) {
+				m_gap_spent[i] += booked.spent[i];
+			}
+		}
+	}
+	m_pending_gaps.clear();
+	m_pending_spans.clear();
 	const auto  spent   = SpentNs();
 	const auto  before  = std::exchange(m_spent_printed, spent);
 	const auto  all     = [&] {
@@ -740,12 +760,20 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 		std::fprintf(out, "%s %s %.2f ms", i == 0 ? "" : ",", names[i],
 		             static_cast<double>(spent[i] - before[i]) / 1e6 / per);
 	}
+	if (m_pass_change_measured != 0 && m_host_offset > std::numeric_limits<double>::lowest() / 2.0) {
+		std::fprintf(out, " | at a change of pass %.2f, %.2f ms before the card ran dry",
+		             static_cast<double>(m_pass_change_measured) / per,
+		             m_pass_change_lead_sum / static_cast<double>(m_pass_change_measured) + m_host_offset);
+	}
 	std::fprintf(out, "\n");
 	std::fputs(m_chain_sums.Text().c_str(), out);
 	std::fputs(m_clock.Text(frames, m_true_times, GuestTicks(m_work.TakeLists())).c_str(), out);
-	m_gap_spent   = {};
-	m_gap_compute = m_gap_recorded = m_gap_handover = 0;
-	m_gaps                                          = 0;
+	m_gap_spent            = {};
+	m_gap_compute          = m_gap_recorded = m_gap_handover = 0;
+	m_gaps                 = 0;
+	m_host_offset          = std::numeric_limits<double>::lowest();
+	m_pass_change_lead_sum = 0.0;
+	m_pass_change_measured = 0;
 	m_busy_printed_ms += BusyMs();
 	if (m_mode != Mode::Submissions) [[unlikely]] {
 		m_profile.AddBusy(m_busy, m_async_busy, std::min(m_async_beside, m_async_busy));

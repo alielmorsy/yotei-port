@@ -213,6 +213,23 @@ inline int g_submit_in_pass = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
+// See submit_between_passes in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct SubmitBetweenPassesSetting {
+	int forced = -1;
+	operator bool() const {
+		return forced >= 0 ? forced != 0 : Config::GetGpuBackendConfig().submit_between_passes;
+	}
+	SubmitBetweenPassesSetting& operator=(bool value) {
+		forced = value ? 1 : 0;
+		return *this;
+	}
+};
+inline SubmitBetweenPassesSetting g_submit_between_passes;
+#else
+inline bool g_submit_between_passes = false;
+#endif
+
 // The draw threads also finish the buffers that a draw or dispatch only reads (BufferCache::PeekReadable), so that
 // the GPU thread just takes them. 2 lets it find them itself as well and counts the ones that differ.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2

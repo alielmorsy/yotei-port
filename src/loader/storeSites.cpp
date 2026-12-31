@@ -50,6 +50,9 @@ struct Live {
 	StoreForm             form;
 	std::atomic<bool>     failed {false};
 	std::atomic<uint32_t> stored {0}, compared {0};
+	uint64_t              slow_copy = 0; // Where it faults if its page is closed after all.
+	// Its stores so far; those that left the page closed, and how many of these another fault followed.
+	std::atomic<uint32_t> turns {0}, left_closed {0}, followed {0};
 };
 
 // The two copies of the instruction in a stub, by address. Those behind the slow way come right after it.
@@ -86,6 +89,7 @@ struct Session {
 std::atomic<Session*>    g_session {nullptr};
 std::atomic<const void*> g_watchers {nullptr};
 std::atomic<Writer>      g_writer {nullptr};
+std::atomic<Opener>      g_opener {nullptr};
 
 // What the stub at hand would do. Its copy of the instruction runs next and faults, unless the page got open.
 struct Expected {
@@ -96,6 +100,21 @@ struct Expected {
 	bool                    same_store = false;
 };
 thread_local Expected t_expected;
+
+// Pages that stubs of this thread left closed or opened just now.
+struct Recent {
+	uint64_t                              page = UINT64_MAX;
+	Live*                                 live = nullptr;
+	bool                                  opened = false;
+	std::chrono::steady_clock::time_point at;
+};
+// Within this time a fault counts as one that an open page would have saved. Uploads close pages again sooner or later.
+constexpr auto                       Behind = std::chrono::milliseconds(1);
+thread_local std::array<Recent, 16>  t_recent;
+Recent& RecentOf(uint64_t page) noexcept { return t_recent[page % t_recent.size()]; }
+constexpr uint64_t PageOf(uint64_t address) noexcept { return address / Libs::Graphics::TRACKER_PAGE_SIZE; }
+
+bool OnFrameThread() noexcept { return Common::LongFrames::IsWatched(Common::LongFrames::Who::Game); }
 
 bool InCode(const Session& session, uint64_t address, uint64_t size) {
 	return std::ranges::any_of(session.code, [&](const auto& segment) {
@@ -190,6 +209,72 @@ void BytesOf(const StoreForm& form, const GuestStoreFrame& frame, const uint8_t 
 	}
 }
 
+// Whether the next store of the place should leave its page closed. One in eight does so in any case, to see whether a
+// fault follows. A fault costs about half as much again as the opening it ends with, so leaving pages closed pays
+// if less than half of them are stored to again. The counts are hints: threads that change them at the same
+// time do no harm.
+bool StaysClosed(Live& live) noexcept {
+	constexpr uint32_t TryEvery = 8, Enough = 8, Most = 256;
+	if (live.turns.fetch_add(1, std::memory_order_relaxed) % TryEvery == 0) {
+		return true;
+	}
+	const auto closed   = live.left_closed.load(std::memory_order_relaxed);
+	const auto followed = live.followed.load(std::memory_order_relaxed);
+	if (closed > Most) [[unlikely]] { // The newest count more.
+		live.left_closed.store(closed / 2, std::memory_order_relaxed);
+		live.followed.store(followed / 2, std::memory_order_relaxed);
+	}
+	return closed >= Enough && uint64_t {followed} * 2 < closed;
+}
+
+bool OpenPage(Live& live, uint64_t address) noexcept {
+	const auto opener = g_opener.load(std::memory_order_relaxed);
+	if (opener == nullptr || !opener(live.slow_copy, address)) {
+		return false;
+	}
+	RecentOf(PageOf(address)) = {PageOf(address), &live, true, std::chrono::steady_clock::now()};
+	auto& stats               = Libs::Graphics::PerfDiag::GetStats();
+	stats.store_site_opened.fetch_add(1, std::memory_order_relaxed);
+	stats.store_site_game.fetch_add(OnFrameThread() ? 1u : 0u, std::memory_order_relaxed);
+	return true;
+}
+
+// by_choice: the page could have been opened. Where the card has written, the next store faults whatever a stub does.
+void NoteLeftClosed(Live& live, uint64_t address, bool by_choice) noexcept {
+	auto& recent = RecentOf(PageOf(address));
+	if (by_choice) {
+		recent = {PageOf(address), &live, false, std::chrono::steady_clock::now()};
+		live.left_closed.fetch_add(1, std::memory_order_relaxed);
+	} else if (recent.page == PageOf(address)) {
+		recent.live = nullptr;
+	}
+	auto& stats = Libs::Graphics::PerfDiag::GetStats();
+	stats.store_site_closed.fetch_add(1, std::memory_order_relaxed);
+	stats.store_site_game.fetch_add(OnFrameThread() ? 1u : 0u, std::memory_order_relaxed);
+}
+
+// A write fault: one that a stub has saved in vain, or that took the place of the one it saved?
+void NoteFaultBehind(uint64_t vaddr, const Live* own) noexcept {
+	auto& recent = RecentOf(PageOf(vaddr));
+	if (recent.live == nullptr || recent.page != PageOf(vaddr)) [[likely]] {
+		return;
+	}
+	auto* const live = std::exchange(recent.live, nullptr);
+	if (std::chrono::steady_clock::now() - recent.at > Behind) {
+		return;
+	}
+	auto& stats = Libs::Graphics::PerfDiag::GetStats();
+	if (!recent.opened) {
+		live->followed.fetch_add(1, std::memory_order_relaxed);
+		stats.store_site_moved.fetch_add(1, std::memory_order_relaxed);
+	} else if (own == live) {
+		stats.store_site_vain.fetch_add(1, std::memory_order_relaxed);
+	} else {
+		return; // The page was closed again after the store.
+	}
+	stats.store_site_game_lost.fetch_add(OnFrameThread() ? 1u : 0u, std::memory_order_relaxed);
+}
+
 // Called by the stubs if the page is watched. 0: the stub makes the plain store.
 uint64_t StoreFromStub(const GuestStoreFrame* frame, const uint8_t (*ymm)[32]) noexcept {
 	auto* session = g_session.load(std::memory_order_acquire);
@@ -200,7 +285,22 @@ uint64_t StoreFromStub(const GuestStoreFrame* frame, const uint8_t (*ymm)[32]) n
 	if (live.failed.load(std::memory_order_relaxed)) [[unlikely]] {
 		return 0;
 	}
-	const auto              address = AddressOf(live.form, *frame);
+	const auto address   = AddressOf(live.form, *frame);
+	bool       by_choice = true;
+	if (session->mode == Mode::Check) [[unlikely]] {
+		// One in four takes the way that opens the page, all others fault and are compared. Registers cannot be
+		// compared then, but the stub keeps and restores them alike on both ways.
+		if (live.turns.fetch_add(1, std::memory_order_relaxed) % 4 == 3 && OpenPage(live, address)) {
+			t_expected.live = nullptr;
+			return 0;
+		}
+	} else if (g_opener.load(std::memory_order_relaxed) != nullptr && !StaysClosed(live)) {
+		if (OpenPage(live, address)) {
+			live.stored.fetch_add(1, std::memory_order_relaxed);
+			return 0;
+		}
+		by_choice = false;
+	}
 	std::array<uint8_t, 32> bytes {};
 	BytesOf(live.form, *frame, ymm, bytes);
 	if (session->mode == Mode::Check) [[unlikely]] {
@@ -224,6 +324,7 @@ uint64_t StoreFromStub(const GuestStoreFrame* frame, const uint8_t (*ymm)[32]) n
 		std::memcpy(reinterpret_cast<void*>(address + done), bytes.data() + done, live.form.bytes - done);
 	}
 	live.stored.fetch_add(1, std::memory_order_relaxed);
+	NoteLeftClosed(live, address, by_choice);
 	return 1;
 }
 
@@ -688,6 +789,7 @@ void Patch(Segments reserved, Segments written) {
 				patched++;
 				session->copies.push_back({site.open_copy, site.id, false});
 				session->copies.push_back({site.slow_copy, site.id, true});
+				session->live[site.id]->slow_copy = site.slow_copy;
 				continue;
 			}
 			const std::string reason = Name(site.outcome);
@@ -763,13 +865,21 @@ void SetWatchers(const void* table) noexcept {
 
 void SetWriter(Writer writer) noexcept { g_writer.store(writer, std::memory_order_relaxed); }
 
+void SetOpener(Opener opener) noexcept { g_opener.store(opener, std::memory_order_relaxed); }
+
 FaultScope::FaultScope(void* native_context, uint64_t pc, uint64_t vaddr) noexcept {
 	auto* session = g_session.load(std::memory_order_acquire);
 	if (session == nullptr) [[likely]] {
 		return;
 	}
-	m_pc = pc;
-	if (const auto* copy = FindCopy(*session, pc); copy != nullptr) {
+	m_pc             = pc;
+	const Live* own  = nullptr;
+	const auto* copy = FindCopy(*session, pc);
+	if (copy != nullptr) {
+		own = session->live[copy->live].get();
+	}
+	NoteFaultBehind(vaddr, own);
+	if (copy != nullptr) {
 		auto& live = *session->live[copy->live];
 		m_pc       = live.address;
 		if (copy->slow && session->mode == Mode::Check) {

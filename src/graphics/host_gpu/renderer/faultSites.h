@@ -20,9 +20,10 @@ namespace Libs::Graphics {
 // Which instructions of the guest make the write faults, for the performance log. Any thread notes them.
 class FaultSites final {
 public:
-	static constexpr size_t MaxSites  = 4096; // A power of two.
-	static constexpr size_t MaxProbes = 32;
-	static constexpr size_t CodeBytes = 12;
+	static constexpr size_t MaxSites       = 4096; // A power of two.
+	static constexpr size_t MaxProbes      = 32;
+	static constexpr size_t CodeBytes      = 12;
+	static constexpr size_t BlockSiteSlots = 2048; // A power of two.
 
 	struct Site {
 		uint64_t pc     = 0;
@@ -58,6 +59,21 @@ public:
 
 	// Where the main program lies, to find the addresses in its file.
 	void SetProgram(uint64_t base) noexcept { m_program.store(base, std::memory_order_relaxed); }
+
+	// Notes the faulting store PC for the 64 KiB guest block containing `vaddr`.
+	void NoteBlock(uint64_t vaddr, uint64_t pc) noexcept {
+		if (vaddr == 0 || pc == 0) {
+			return;
+		}
+		const uint64_t block = vaddr >> 16u;
+		auto&          slot  = m_block_sites[((block * 0x9e3779b97f4a7c15ull) >> 53u) % BlockSiteSlots];
+		slot.block.store(block, std::memory_order_relaxed);
+		slot.pc.store(pc, std::memory_order_relaxed);
+	}
+	[[nodiscard]] uint64_t BlockPc(uint64_t block) const noexcept {
+		const auto& slot = m_block_sites[((block * 0x9e3779b97f4a7c15ull) >> 53u) % BlockSiteSlots];
+		return slot.block.load(std::memory_order_relaxed) == block ? slot.pc.load(std::memory_order_relaxed) : 0;
+	}
 
 	// Those with a fault since the last call, the most frequent first.
 	[[nodiscard]] std::vector<Site> Take() {
@@ -139,19 +155,26 @@ private:
 		std::atomic<bool>              has_code {false};
 		std::array<uint8_t, CodeBytes> code {};
 	};
-	std::array<Slot, MaxSites> m_slots;
-	std::atomic<uint64_t>      m_lost {0}, m_program {0};
-	double                     m_seconds = 0;
+	struct BlockSite {
+		std::atomic<uint64_t> block {0};
+		std::atomic<uint64_t> pc {0};
+	};
+	std::array<Slot, MaxSites>            m_slots;
+	std::array<BlockSite, BlockSiteSlots> m_block_sites;
+	std::atomic<uint64_t>                 m_lost {0}, m_program {0};
+	double                                m_seconds = 0;
 };
 inline FaultSites g_fault_sites;
 
 // Around the handling of a write fault.
 class FaultSiteScope final {
 public:
-	explicit FaultSiteScope(uint64_t pc) noexcept: m_pc(PerfDiag::g_enabled ? pc : 0) {}
+	explicit FaultSiteScope(uint64_t pc, uint64_t vaddr = 0) noexcept
+	    : m_pc(PerfDiag::g_enabled ? pc : 0), m_vaddr(PerfDiag::g_enabled ? vaddr : 0) {}
 	~FaultSiteScope() {
 		if (m_pc != 0) {
 			g_fault_sites.Note(m_pc, Common::LongFrames::IsWatched(Common::LongFrames::Who::Game), m_opened);
+			g_fault_sites.NoteBlock(m_vaddr, m_pc);
 		}
 	}
 	KYTY_CLASS_NO_COPY(FaultSiteScope);
@@ -159,6 +182,7 @@ public:
 
 private:
 	uint64_t m_pc     = 0;
+	uint64_t m_vaddr  = 0;
 	bool     m_opened = false;
 };
 

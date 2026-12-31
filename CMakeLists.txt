@@ -593,6 +593,12 @@ add_executable(draw_pipe_tests EXCLUDE_FROM_ALL
 target_link_libraries(draw_pipe_tests common)
 target_include_directories(draw_pipe_tests PRIVATE ${inc_headers})
 
+add_executable(gap_booking_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GapBookingTests.cpp"
+)
+target_link_libraries(gap_booking_tests common kyty_test_gtest)
+target_include_directories(gap_booking_tests PRIVATE ${inc_headers})
+
 add_executable(archive_file_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ArchiveFileTests.cpp"
 )
@@ -1059,6 +1065,7 @@ if(BUILD_TESTING)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME chunk_stitcher COMMAND $<TARGET_FILE:chunk_stitcher_tests>)
 	add_test(NAME draw_pipe COMMAND $<TARGET_FILE:draw_pipe_tests>)
+	add_test(NAME gap_booking COMMAND $<TARGET_FILE:gap_booking_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -1198,6 +1205,7 @@ if(BUILD_TESTING)
 		page_manager_tests
 		chunk_stitcher_tests
 		draw_pipe_tests
+		gap_booking_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests

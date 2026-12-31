@@ -62,6 +62,9 @@ Registers* Out() { return In() + 1; }
 std::atomic<uint32_t> g_faults {0};
 std::atomic<uint32_t> g_writes {0};
 std::atomic<bool>     g_refuse {false};
+std::atomic<uint32_t> g_opened {0};
+std::atomic<bool>     g_stays_closed {false}; // As a page with bytes of the card.
+std::atomic<bool>     g_past {false};         // Write() goes past the protection and leaves it as it was.
 
 // As the emulator's own: notes the store, opens the page and lets the instruction run again.
 bool HandleFault(const Common::HostException::ExceptionInfo& info) {
@@ -81,8 +84,23 @@ size_t Write(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 		return 0;
 	}
 	g_writes++;
+	using ProtectMode = Common::VirtualMemory::Mode;
+	const bool past   = g_past;
+	if (past && !Common::VirtualMemory::Protect(Data, DataSize, ProtectMode::ExecuteReadWrite)) {
+		return 0;
+	}
 	std::memcpy(reinterpret_cast<void*>(vaddr), data, size);
-	return size;
+	return !past || Common::VirtualMemory::Protect(Data, DataSize, ProtectMode::Read) ? size : 0;
+}
+
+// The same without the fault.
+bool OpenPage(uint64_t, uint64_t vaddr) noexcept {
+	if (g_stays_closed) {
+		return false;
+	}
+	EXPECT_TRUE(vaddr >= Data && vaddr < Data + DataSize);
+	g_opened++;
+	return Common::VirtualMemory::Protect(Data, DataSize, Common::VirtualMemory::Mode::ExecuteReadWrite);
 }
 
 class StoreSiteTest: public testing::Test {
@@ -100,13 +118,14 @@ protected:
 		m_regions[Data / Libs::Graphics::TRACKER_REGION_SIZE] = m_pages.data();
 		Sites::SetWatchers(m_regions.data());
 		Sites::SetWriter(Write);
-		g_faults = g_writes = 0;
-		g_refuse            = false;
+		g_faults = g_writes = g_opened = 0;
+		g_refuse = g_stays_closed = g_past = false;
 	}
 
 	void TearDown() override {
 		Sites::Close();
 		Sites::SetWatchers(nullptr);
+		Sites::SetOpener(nullptr);
 		Loader::UnregisterGuestInstructionPatchModule(reinterpret_cast<void*>(Mapping));
 		EXPECT_TRUE(Common::VirtualMemory::Free(Mapping, Data + DataSize - Mapping));
 		std::error_code error;
@@ -553,6 +572,108 @@ TEST_F(StoreSiteTest, OtherCodeAndTheLimitLeavePlacesOut) {
 	Open(Mode::Check, 0);
 	EXPECT_FALSE(IsPatched());
 	Close();
+}
+
+// A store with a stub, and maybe one behind it to the same page that has none.
+class StoreSiteOpening: public StoreSiteTest {
+protected:
+	static constexpr uint32_t Rounds = 800;
+
+	void Prepare(bool second) {
+		Load([&](Code& c) {
+			c.mov(c.qword[c.rdi + 0x100], c.rsi);
+			if (second) {
+				c.mov(c.ptr[c.rdi], c.esi); // Two bytes: too short for a jump, and the next one is needed.
+			}
+			c.ret();
+		});
+		Record([&] { Run(1); });
+		Restore();
+		Open(Mode::Check);
+		for (uint64_t i = 0; i < Sites::MinCompared; ++i) {
+			Watch(true);
+			Run(1);
+		}
+		Close();
+		Restore();
+		Sites::SetOpener(OpenPage);
+		Open(Mode::On);
+		ASSERT_TRUE(IsPatched());
+		g_faults = g_writes = g_opened = 0;
+	}
+	// Uploads close the page between two rounds.
+	void Rounded(bool second) {
+		for (uint64_t i = 1; i <= Rounds; ++i) {
+			Watch(true);
+			Run(i);
+			ASSERT_EQ(*reinterpret_cast<const volatile uint64_t*>(Data + 0x100), i);
+			ASSERT_EQ(*reinterpret_cast<const volatile uint32_t*>(Data), second ? i : 0u);
+		}
+	}
+	static void Run(uint64_t value) { reinterpret_cast<void(KYTY_SYSV_ABI*)(uint64_t, uint64_t)>(Mapping)(Data, value); }
+};
+
+TEST_F(StoreSiteOpening, APageStoredToAgainIsOpened) {
+	ASSERT_NO_FATAL_FAILURE(Prepare(true));
+	std::memset(reinterpret_cast<void*>(Data), 0, DataSize);
+	g_past = true;
+	ASSERT_NO_FATAL_FAILURE(Rounded(true));
+	// One in eight stays closed to find out, and only then the second store faults.
+	EXPECT_EQ(g_opened, Rounds / 8 * 7);
+	EXPECT_EQ(g_faults, Rounds / 8);
+	EXPECT_EQ(g_writes, Rounds / 8);
+}
+
+TEST_F(StoreSiteOpening, APageStoredToOnceStaysClosed) {
+	ASSERT_NO_FATAL_FAILURE(Prepare(false));
+	std::memset(reinterpret_cast<void*>(Data), 0, DataSize);
+	g_past = true;
+	ASSERT_NO_FATAL_FAILURE(Rounded(false));
+	EXPECT_EQ(g_faults, 0u);
+	EXPECT_LT(g_opened, 64u); // Until it is known.
+	EXPECT_EQ(g_opened + g_writes, Rounds);
+}
+
+TEST_F(StoreSiteOpening, APageThatHasToStayClosedIsStoredPast) {
+	ASSERT_NO_FATAL_FAILURE(Prepare(false));
+	std::memset(reinterpret_cast<void*>(Data), 0, DataSize);
+	g_stays_closed = g_past = true;
+	ASSERT_NO_FATAL_FAILURE(Rounded(false));
+	EXPECT_EQ(g_opened, 0u);
+	EXPECT_EQ(g_faults, 0u);
+	EXPECT_EQ(g_writes, Rounds);
+}
+
+// All registers and flags are as after the plain store, also if the page is opened.
+TEST_F(StoreSiteTest, OpeningThePageKeepsAllRegisters) {
+	Load([](Code& c) { Surround(c, [](Code& store) { store.vmovups(store.ptr[store.rdi + 5], store.ymm7); }); });
+	FillInput();
+	std::memset(reinterpret_cast<void*>(Data), 0xcd, DataSize);
+	m_pages.fill(0);
+	const auto plain = RunSurrounded();
+	Record([] { (void)RunSurrounded(); });
+	Restore();
+	Sites::SetOpener(OpenPage);
+	Open(Mode::Check);
+	const auto faults = g_faults.load();
+	// Of four rounds three fault and are compared, and one opens the page.
+	for (uint64_t i = 0; i < Sites::MinCompared / 3 * 4 + 4; ++i) {
+		Watch(true);
+		EXPECT_EQ(WithoutRedZone(RunSurrounded()), WithoutRedZone(plain));
+	}
+	EXPECT_EQ(g_opened, Sites::MinCompared / 3 + 1);
+	EXPECT_EQ(g_faults - faults, Sites::MinCompared / 3 * 3 + 3);
+	Close();
+	EXPECT_EQ(ReadBook().places.begin()->second.state, State::Sure);
+	Restore();
+	Open(Mode::On);
+	g_opened = 0;
+	g_past   = true; // The first round leaves the page closed.
+	for (int i = 0; i < 4; ++i) {
+		Watch(true);
+		EXPECT_EQ(WithoutRedZone(RunSurrounded()), WithoutRedZone(plain));
+	}
+	EXPECT_EQ(g_opened, 3u);
 }
 
 TEST_F(StoreSiteTest, ThreadsShareAStub) {

@@ -116,6 +116,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.runsPastWaits", Kind::Number, "--gpu-runs-past-waits"},
     {"gpuBackend.processorListsFirst", Kind::Number, "--gpu-processor-lists-first"},
     {"gpuBackend.drawPipe", Kind::Flag, "--gpu-draw-pipe"},
+    {"gpuBackend.submitBetweenPasses", Kind::Flag, "--gpu-submit-between-passes"},
     {"gpuBackend.faultWindowKb", Kind::Number, "--gpu-fault-window-kb"},
     {"gpuBackend.gpuProfileGroups", Kind::Flag, "--gpu-profile-groups"},
     {"gpuBackend.gpuDebugLabels", Kind::Flag, "--gpu-debug-labels"},

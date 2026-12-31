@@ -938,7 +938,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
 			write_fault.emplace(Common::LongFrames::Part::WriteFault);
 			timed.emplace();
-			site.emplace(info->exception_address);
+			site.emplace(info->exception_address, info->access_violation_vaddr);
 			if (StoreSites::Current() != StoreSites::Mode::Off) [[unlikely]] {
 				StoreSites::SetWatchers(Libs::LibKernel::Memory::PageWatchers());
 				store_site.emplace(info->native_context, info->exception_address, info->access_violation_vaddr);
@@ -1767,6 +1767,9 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		StoreSites::SetWriter([](uint64_t vaddr, const void* data, uint64_t size) noexcept {
 			return Libs::LibKernel::Memory::TryStoreGuest(vaddr, data, size,
 			                                              Libs::LibKernel::Memory::GuestWriteSource::Libc);
+		});
+		StoreSites::SetOpener([](uint64_t pc, uint64_t vaddr) noexcept {
+			return Libs::LibKernel::Memory::OpenForStore(pc, vaddr);
 		});
 		StoreSites::Patch(reserved, GamePatch::Written());
 	}

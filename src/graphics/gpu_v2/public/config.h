@@ -44,6 +44,9 @@ struct GpuV2Config {
 	// also does by itself what was prepared behind one and compares.
 	uint32_t runs_past_waits   = 0;
 	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
+	// Submits recorded work at a change between two consecutive render passes once enough work has
+	// gathered and the card is about to run dry, never inside an open pass. Off by default.
+	bool     submit_between_passes = false;
 
 	// Memory coherence and readbacks.
 	uint32_t fault_window_kb      = 0; // Read back around a page fault, 4..256 KiB; 0 is only the page.

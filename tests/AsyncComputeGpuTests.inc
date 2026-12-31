@@ -710,6 +710,73 @@
     }
     Require(name, "noted run", !async || cut, "nothing was submitted right behind a run in 20 rounds");
     {
+      // A pass-change submission on the graphics queue keeps held async-compute labels held until
+      // the compute queue finishes, and delivers them in order once it does.
+      const auto saved_in_pass = std::exchange(g_submit_in_pass, 0);
+      const bool saved_between = g_submit_between_passes;
+      const auto saved_diag = std::exchange(PerfDiag::g_enabled, true);
+      g_submit_between_passes = true;
+      volatile u32 held_done = 0;
+      store(1, 200);
+      finish();
+      List list;
+      dispatch(list, cloth, 1, 7);
+      release(list, &held_done, 1);
+      close();
+      gpu.SubmitCompute(queue, list);
+      if (async) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (!scheduler.HoldsSignals() && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::yield();
+        }
+        Require(name, "held label queued", scheduler.HoldsSignals(), "compute label was not held");
+      }
+      bool pass_cut_ok = false;
+      bool still_held = false;
+      std::string cut_state;
+      gpu.SendCommandSync([&] {
+        scheduler.EndTrialFrame();
+        scheduler.BeginList(0);
+        const auto before_submits = stats.submits_between_passes.load();
+        const auto tick = scheduler.CurrentTick();
+        // It only submits early once the card is through with the graphics work before.
+        const bool ready = scheduler.IsGraphicsDone(tick - 1u);
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (!scheduler.IsGraphicsDone(tick - 1u) && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+        const bool done = scheduler.IsGraphicsDone(tick - 1u);
+        RenderState empty_pass{};
+        empty_pass.width = 16;
+        empty_pass.height = 16;
+        empty_pass.num_layers = 1;
+        scheduler.Current().BeginRendering(empty_pass);
+        for (u32 w = 0; w < 16; ++w) scheduler.CountWork(0, false);
+        const bool stayed_open = scheduler.CurrentTick() == tick && scheduler.Current().OpenPass() != 0;
+        scheduler.CountWork(0, true);
+        pass_cut_ok = stayed_open && scheduler.CurrentTick() == tick + 1u &&
+                      scheduler.Current().OpenPass() == 0 &&
+                      stats.submits_between_passes.load() == before_submits + 1u;
+        still_held = scheduler.HoldsSignals();
+        cut_state = fmt::format("stayed open {}, ticks {}, open pass {}, counted {}, card ready {} then {}, compute open {}",
+                                stayed_open, scheduler.CurrentTick() - tick, scheduler.Current().OpenPass(),
+                                stats.submits_between_passes.load() - before_submits, ready, done,
+                                scheduler.RecordsCompute());
+      });
+      Require(name, "pass-change submit with held label", pass_cut_ok,
+              "pass-change submit did not flush as expected: " + cut_state);
+      if (async) {
+        Require(name, "held label stays held", still_held && !reaches(held_done, 1, Short),
+                "pass-change submission released a held async-compute label early");
+      }
+      open();
+      Require(name, "held label fires after gate", reaches(held_done, 1, Long),
+              "held async-compute label was lost after pass-change submission");
+      check(7, 210, "compute result after pass-change submit");
+      g_submit_between_passes = saved_between;
+      g_submit_in_pass = saved_in_pass;
+      PerfDiag::g_enabled = saved_diag;
+      finish();
+    }
+    {
       // Both queues in turn, handed over at once, with the CPU's bytes changing in between.
       constexpr u32 Rounds = 200;
       std::vector<u32> to_compute(Rounds + 1), to_graphics(Rounds + 1);

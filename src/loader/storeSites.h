@@ -95,6 +95,14 @@ void SetWatchers(const void* table) noexcept;
 // Returns how many bytes it stored past the protection.
 using Writer = size_t (*)(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 void SetWriter(Writer writer) noexcept;
+// Opens the page as a fault of the store at pc would, or returns false if such a fault would leave it closed.
+//
+// A stub that stores past the protection saves its own fault, but the next store of the same code to that page then
+// faults in its place, and is often one that has no stub. So a stub opens the page first and then makes the plain
+// store. A place whose pages nobody stores to right after it goes on past the protection: that saves the opening and
+// the closing after it. Each place finds out for itself, see StaysClosed.
+using Opener = bool (*)(uint64_t pc, uint64_t vaddr) noexcept;
+void SetOpener(Opener opener) noexcept;
 
 // Around the handling of a write fault.
 class FaultScope final {
