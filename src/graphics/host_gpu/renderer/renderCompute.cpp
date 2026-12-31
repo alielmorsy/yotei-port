@@ -28,6 +28,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/streamline.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -847,7 +848,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		                               mode, fill, fill_value, fill_size);
 	}
 
-	if ((Config::Fsr3ToDlssEnabled() || Fsr::ReplacesFsr3() || FrameGeneration::Enabled()) &&
+	if ((Config::Fsr3ToDlssEnabled() || Fsr::ReplacesFsr3() || FrameGeneration::Enabled() ||
+	     Streamline::Enabled()) &&
 	    ReplaceFsr3(input_info, buffer)) {
 		if (PassProbe::s_active) [[unlikely]] {
 			m_pass_probe.Note("not run: the upscaler takes the place of the game's");

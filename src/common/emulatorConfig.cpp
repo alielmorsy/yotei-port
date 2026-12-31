@@ -194,6 +194,19 @@ uint32_t GetFrameGenerationMax() {
 	return g_config->frame_generation_max;
 }
 
+bool DlssFrameGenerationEnabled() {
+	return g_config != nullptr && g_config->frame_generation &&
+	       g_config->frame_generation_method == FrameGenerationMethod::DLSS;
+}
+
+uint32_t GetFrameGenerationMultiplier() {
+	return g_config->frame_generation_multiplier;
+}
+
+const std::filesystem::path& GetStreamlineFolder() {
+	return g_config->streamline_folder;
+}
+
 bool DlssEnabled() {
 	return g_config != nullptr &&
 	       (g_config->fsr3_to_dlss ||

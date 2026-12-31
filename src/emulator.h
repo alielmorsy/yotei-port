@@ -18,9 +18,12 @@ struct RunOptions {
 	std::vector<std::filesystem::path>   game_patches;
 	std::filesystem::path                addcont_dir;
 	std::vector<Common::AddContentEntry> addcont;
+	bool                                 check_frame_generation = false;
 };
 
 void Run(const RunOptions& options);
+// Whether DLSS frame generation can run on this PC, for the exit code. Starts nothing else.
+int  CheckFrameGeneration(const Config::ConfigOptions& config);
 int LoadExec(const char* path, const char* const argv[]);
 
 } // namespace Emulator

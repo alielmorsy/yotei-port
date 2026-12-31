@@ -5,6 +5,8 @@
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <cstdint>
+#include <filesystem>
+#include <functional>
 #include <optional>
 #include <vector>
 
@@ -78,15 +80,34 @@ struct Creation {
 	bool operator==(const Creation&) const = default;
 };
 
+// What a quality mode renders at. Without a range it takes its optimal size only.
+struct ModeSizes {
+	uint32_t optimal_width  = 0;
+	uint32_t optimal_height = 0;
+	uint32_t min_width      = 0;
+	uint32_t min_height     = 0;
+	uint32_t max_width      = 0;
+	uint32_t max_height     = 0;
+};
+
+inline constexpr const char* PROJECT_ID = "a10e2777-9818-4681-b625-25d71ae45d72";
+
 inline constexpr uint32_t FIXED_FLAGS = Pssr::kReverseDepth | Pssr::kAutoExposure;
 
 [[nodiscard]] bool                    Accepts(const Pssr::Request& request);
 [[nodiscard]] bool                    Takes(const Creation& creation, const Pssr::Request& request,
                                             const Inputs& inputs);
+// Of the modes that take the request, the one whose optimal size is nearest. `sizes`: of a mode, if the model has it.
+[[nodiscard]] std::optional<Creation>
+ChooseMode(const Pssr::Request& request, const Inputs& inputs,
+           const std::function<std::optional<ModeSizes>(int mode)>& sizes);
 [[nodiscard]] std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& request,
                                              const Inputs& inputs);
 void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset);
 void SetEvaluation(Parameter& parameters, const Pssr::Request& request, Inputs& inputs, bool reset);
+
+// Of the model.
+[[nodiscard]] std::filesystem::path Folder();
 
 // Call before the instance.
 void Load();

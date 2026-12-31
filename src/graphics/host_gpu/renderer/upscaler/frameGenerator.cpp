@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
+#include "graphics/host_gpu/renderer/upscaler/upscaler.h"
 
 #include <algorithm>
 #include <chrono>
@@ -18,18 +19,6 @@ namespace {
 
 // The name of the interpolation in the GPU profile.
 constexpr uint64_t PROFILE_ID = 0xf5f3000000000001ull;
-
-// Around AMD's library, which does not tell the stages and accesses of its first and last commands. What it
-// reads may come from draws, dispatches or copies, so neither side can be narrower.
-void MemoryBarrier(vk::CommandBuffer command) {
-	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
-	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
-	                                  .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
-	                                                   vk::AccessFlagBits2::eMemoryWrite};
-	command.pipelineBarrier2(
-	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-}
 
 } // namespace
 
@@ -157,10 +146,10 @@ bool FrameGenerator::Record(CommandScheduler& scheduler, Call&& call) {
 	const auto command = buffer.Handle();
 	auto&      timer   = scheduler.GetGpuTimer();
 	const auto span    = timer.BeginSpan(PROFILE_ID, true);
-	MemoryBarrier(command);
+	Upscaler::MemoryBarrier(command);
 	CommandRecorder::DrainForDirect(command);
 	const bool done = call(command);
-	MemoryBarrier(command);
+	Upscaler::MemoryBarrier(command);
 	timer.EndSpan(span);
 	m_failed |= !done;
 	return done;

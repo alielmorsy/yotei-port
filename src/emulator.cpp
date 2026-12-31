@@ -14,6 +14,7 @@
 #include "common/subsystems.h"
 #include "common/systemInfo.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/renderer/upscaler/streamline.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/window.h"
 #include "kernel/fileSystem.h"
@@ -131,6 +132,14 @@ static void Init(const Config::ConfigOptions& cfg, const std::filesystem::path& 
 	subsystems.Initialize<Libs::Graphics::Lifecycle>();
 	// Last, so shader warm-up never pauses and a shutdown releases the guest first.
 	subsystems.Initialize<Common::GuestPause::Lifecycle>();
+}
+
+int CheckFrameGeneration(const Config::ConfigOptions& config) {
+	Common::Subsystems subsystems;
+	subsystems.Initialize<Config::Lifecycle>();
+	Config::Load(config);
+	subsystems.Initialize<Log::Lifecycle>();
+	return Libs::Graphics::Streamline::Check();
 }
 
 static void LoadElf(const std::filesystem::path& elf, bool dbg_print_reloc = false,

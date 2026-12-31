@@ -5,7 +5,6 @@
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "emulator.h"
-#include "graphics/presentation/streamlineDlss.h"
 #include "kytyGitVersion.h"
 
 #include <algorithm>
@@ -135,7 +134,17 @@ static void PrintUsage() {
 	         "                                       AMD's FidelityFX DLLs and delays the image\n"
 	         "                                       by half a frame. Default: off.\n");
 	::printf("  --frame-generation-max <1-100>       At most this many generated frames per 100\n"
-	         "                                       real ones. Default: 20.\n");
+	         "                                       real ones, with FSR. Default: 20.\n");
+	::printf("  --frame-generation-method <value>    FSR, or DLSS on a GeForce RTX 40 or 50 with the\n"
+	         "                                       files of NVIDIA Streamline. Where DLSS cannot\n"
+	         "                                       run, FSR does. Default: FSR.\n");
+	::printf("  --frame-generation-multiplier <2-4>  With DLSS, frames shown for each real one. More\n"
+	         "                                       than 2 needs an RTX 50. Default: 2.\n");
+	::printf("  --streamline-folder <folder>         Folder with sl.interposer.dll and the files beside\n"
+	         "                                       it. Default: streamline, else the folder of\n"
+	         "                                       config.json, else streamline next to the program.\n");
+	::printf("  --frame-generation-check             Tell whether DLSS frame generation can run on this\n"
+	         "                                       PC, and end.\n");
 	::printf("  --fsr-folder <folder>                FidelityFX DLL folder (Windows). Default: fsr, else\n"
 	         "                                       the folder of config.json, else fsr next to the\n"
 	         "                                       program.\n");
@@ -423,6 +432,10 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 			show_help = true;
 			continue;
 		}
+		if (arg == "--frame-generation-check") {
+			options.check_frame_generation = true;
+			continue;
+		}
 
 		if (const auto* flag = FindFlag(arg); flag != nullptr) {
 			flag->In(options.config) = flag->value;
@@ -628,6 +641,20 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 				::printf("invalid frame generation limit: %s\n", value.c_str());
 				return false;
 			}
+		} else if (arg == "--frame-generation-method") {
+			if (!ParseEnum(value, options.config.frame_generation_method)) {
+				::printf("invalid frame generation method: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--frame-generation-multiplier") {
+			if (!ParseUint32(value, options.config.frame_generation_multiplier) ||
+			    options.config.frame_generation_multiplier < 2 ||
+			    options.config.frame_generation_multiplier > 4) {
+				::printf("invalid frame generation multiplier: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--streamline-folder") {
+			options.config.streamline_folder = base / Common::PathFromUtf8(value);
 		} else if (arg == "--fsr-folder") {
 			options.config.fsr_folder = base / Common::PathFromUtf8(value);
 		} else if (arg == "--gpu") {
@@ -812,10 +839,14 @@ static int Main(const std::vector<std::string>& args) {
 	}
 	FindUpscaler(options.config.dlss_folder, root, "dlss", "nvngx_dlss.dll");
 	FindUpscaler(options.config.fsr_folder, root, "fsr", "amd_fidelityfx_loader_vk.dll");
+	FindUpscaler(options.config.streamline_folder, root, "streamline", "sl.interposer.dll");
 
 	if (show_help) {
 		PrintUsage();
 		return 0;
+	}
+	if (options.check_frame_generation) {
+		return Emulator::CheckFrameGeneration(options.config);
 	}
 	if (options.app0_dir.empty()) {
 		PrintUsage();
@@ -861,13 +892,7 @@ __attribute__((constructor(101))) static void LoadConfigEarly() {
 #endif
 
 int wmain(int argc, wchar_t* argv[]) {
-	auto args = Utf8Args(argc, argv);
-	for (const auto& a: args) {
-		if (a == "--dlss-check") {
-			return Libs::Graphics::StreamlineDlss::RunSelfCheck();
-		}
-	}
-	return Main(args);
+	return Main(Utf8Args(argc, argv));
 }
 
 #else
