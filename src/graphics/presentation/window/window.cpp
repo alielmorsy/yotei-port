@@ -29,11 +29,14 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fmt/format.h>
+#include <future>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include <vulkan/vk_platform.h>
 
@@ -888,6 +891,29 @@ Presenter& WindowInit(uint32_t width, uint32_t height) {
 	return presenter;
 }
 
+// The process ends without destroying the device. NVIDIA's driver resets the card if it is killed with work on
+// it, first at once and again when Windows gives up on it. So nothing is submitted from here on, and what is there
+// gets some time to finish. On a thread of its own, as neither the locks nor waitIdle have a time limit.
+static void StopCard(GraphicContext& graphics) {
+	auto done = std::make_shared<std::promise<vk::Result>>();
+	auto idle = done->get_future();
+	std::thread([&graphics, done] {
+		for (auto* mutex: {&graphics.compute_queue_mutex, &graphics.early_queue_mutex, &graphics.transfer_queue_mutex,
+		                   &graphics.ready_transfer_queue_mutex, &graphics.queue_mutex}) {
+			mutex->Lock(); // For good.
+		}
+		done->set_value(graphics.device.waitIdle());
+	}).detach();
+	const auto start = std::chrono::steady_clock::now();
+	const bool ended = idle.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+	const auto ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+	Log::WriteToConsoleAndLog(fmt::format("Exit: the card {} after {:.0f} ms\n",
+	                                      !ended                               ? "still had work"
+	                                      : idle.get() == vk::Result::eSuccess ? "was idle"
+	                                                                           : "was lost",
+	                                      ms));
+}
+
 void WindowRun() {
 	KYTY_PROFILER_THREAD("Thread_Window");
 	EXIT_IF(g_window == nullptr);
@@ -906,6 +932,7 @@ void WindowRun() {
 	GuestMarkers::Print();
 	GuestQueryStats::Print();
 	g_window->render_context->GetPipelineCache().Save();
+	StopCard(g_window->graphic_ctx);
 }
 
 void WindowShutdown() {
