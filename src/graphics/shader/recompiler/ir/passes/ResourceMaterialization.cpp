@@ -751,7 +751,8 @@ bool ResolveSelectorKeys(const ResourcePlan& program, const DescriptorSource::In
 		    ? material.GetSize() - selector->offset : 0u;
 		const auto count = std::min(domain_count,
 		    available < 4u ? 0u : (available - 4u) / selector->stride + 1u);
-		if (count > MaxIndirectDescriptorProbes ||
+		// The map of Ghost of Yotei reads about 66,000 records here.
+		if (count > MaxIndirectDescriptorProbes * 4u ||
 		    !read_keys(material.Base48(), material.GetSize(), selector->offset, selector->stride, count)) return false;
 		if (count < domain_count) keys.push_back(0u); // An out-of-bounds scalar read returns zero.
 	}
