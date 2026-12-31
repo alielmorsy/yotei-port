@@ -232,7 +232,7 @@ void GpuV2Adapter::OnCommandBufferBegin(VkCommandBuffer cmd) {
 }
 
 void GpuV2Adapter::InvalidatePushState(VkCommandBuffer cmd, bool is_compute) {
-	if (!IsReady()) {
+	if (!IsReady() || m_impl->cfg.push_descriptor_mode == PushDescriptorMode::Off) {
 		return;
 	}
 	std::scoped_lock lock(m_impl->push_mutex);
@@ -245,12 +245,14 @@ bool GpuV2Adapter::FilterPushWrites(VkCommandBuffer cmd, bool is_compute, VkPipe
                                     const VkWriteDescriptorSet* full_writes, uint32_t full_count,
                                     std::vector<VkWriteDescriptorSet>& out_writes) {
 	const std::span<const VkWriteDescriptorSet> full(full_writes, full_count);
-	if (IsReady()) {
-		std::scoped_lock lock(m_impl->push_mutex);
-		if (const auto it = m_impl->push.find(cmd); it != m_impl->push.end()) {
-			it->second.PrepareWrites(is_compute ? BindPoint::Compute : BindPoint::Graphics, layout, full, out_writes);
-			return !out_writes.empty();
-		}
+	if (!IsReady() || m_impl->cfg.push_descriptor_mode == PushDescriptorMode::Off) {
+		out_writes.assign(full.begin(), full.end());
+		return !out_writes.empty();
+	}
+	std::scoped_lock lock(m_impl->push_mutex);
+	if (const auto it = m_impl->push.find(cmd); it != m_impl->push.end()) {
+		it->second.PrepareWrites(is_compute ? BindPoint::Compute : BindPoint::Graphics, layout, full, out_writes);
+		return !out_writes.empty();
 	}
 	out_writes.assign(full.begin(), full.end());
 	return !out_writes.empty();
