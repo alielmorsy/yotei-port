@@ -189,6 +189,7 @@ private:
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	uint32_t                                          m_capacity = ShaderRecompiler::IR::ImageHeapCapacity;
+	std::unique_ptr<Buffer>                           m_null_slot; // See g_null_heap_slot.
 	std::vector<Element>                              m_elements;
 	std::unordered_map<Key, uint32_t, KeyHash>        m_index;
 	std::unordered_multimap<uint64_t, uint32_t>       m_by_serial; // Selected elements with images.

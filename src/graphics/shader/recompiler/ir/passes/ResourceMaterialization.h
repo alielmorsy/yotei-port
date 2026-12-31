@@ -87,6 +87,11 @@ inline std::array<uint64_t, 8> g_full_row_shaders {
     0x7a253cf2c56b49b3ull, 0xf89b19b5122db728ull, 0xe7edf7dd7a129b2bull, 0x7625f1d7ac25d65eull};
 extern int                     g_full_row_mode;
 
+// The device address of a slot word that selects the null image. A module with an image heap then also serves
+// a table without any image, which materializes as a null descriptor: each mix of empty and filled material
+// tables was a variant that a fight waited for. 0 keeps them apart (KYTY_HEAP_SERVES_NULL=0).
+inline std::atomic<uint64_t>   g_null_heap_slot {0};
+
 // What offering all rows gains and costs, for each of those shaders. Counts since the last print.
 struct FullRowStats {
 	enum Refusal { Table, Group, Unmapped, Texture, Other, RefusalCount };
