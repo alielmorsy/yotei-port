@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/cardClock.h"
+#include "graphics/host_gpu/renderer/frameChain.h"
 #include "graphics/host_gpu/renderer/gpuProfile.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -104,6 +105,11 @@ public:
 		}
 	}
 	void                   EndGuestFrame() { m_clock.EndFrame(); }
+	// The list that begins now follows the heights: with what is recorded from here on.
+	void NoteChain(const FrameChain& chain) {
+		auto& block = Graphics().Next();
+		(Graphics().open && block.spans.size() == 1 ? block.chain : m_next_chain) = chain;
+	}
 	// What is recorded on the graphics queue from now on is of a list of the guest's compute queues, or not.
 	void                   BeginGuestList(bool compute);
 	[[nodiscard]] CardClock& GuestClock() noexcept { return m_clock; }
@@ -160,6 +166,8 @@ private:
 		std::vector<PatchDraw> patch_draws; // By query in m_patch_pool and m_written_pool.
 		std::vector<uint64_t>  marks;       // Numbers of CardClock's stamps or a change, by query in m_mark_pool.
 		bool                   compute = false; // Begins within a list of a guest compute queue.
+		double                 submitted = 0;   // FrameChain::Now.
+		FrameChain             chain;
 	};
 	// Of one queue. A block's queries are the begin and end of its spans; with groups the begin and end of the
 	// submission, then the begins of the groups.
@@ -203,6 +211,7 @@ private:
 	void ReadTimes(Lane& lane, std::vector<uint64_t>& times) const;
 	void Collect();
 	void CollectPatches();
+	void CollectChain(const std::vector<uint64_t>& times, uint64_t idle_since);
 	// begin: since when the card works on the oldest block alone.
 	void CollectMarks(uint64_t begin, uint64_t end);
 	void WriteMark(uint64_t mark);
@@ -243,6 +252,10 @@ private:
 	bool                                       m_async_untimed = false;
 	std::vector<std::pair<uint64_t, uint64_t>> m_async_spans; // That later graphics work may overlap.
 	uint64_t m_async_busy = 0, m_async_beside = 0, m_async_change = 0, m_async_waited = 0;
+	FrameChain          m_next_chain;
+	FrameChainSums      m_chain_sums;
+	double              m_heights_done = 0;    // On the card's clock, in milliseconds.
+	std::array<bool, 2> m_pass_due {};         // FrameChain::Passes not seen since the last such list.
 	uint64_t m_buffers = 0;
 	uint64_t m_skipped = 0;
 	uint64_t m_untimed = 0; // Draws and dispatches past SpansPerRun.

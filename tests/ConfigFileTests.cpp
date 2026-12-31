@@ -105,7 +105,7 @@ TEST_F(ConfigFile, FullExample) {
 	ASSERT_EQ(LaunchWith(R"({
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": true, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "folder": "" },
@@ -121,11 +121,11 @@ TEST_F(ConfigFile, FullExample) {
     "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "promptImageReadback": false, "queriesOnCard": false, "imageFills": true, "generalLayouts": true, "trueCardTimes": true, "signalSections": true, "skipUnreadPasses": false,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "texturePriority": 25, "forceDescriptorPool": true, "imageHeapSlots": 2048,
-    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "uploadQueue": 1,
-    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "processorListsFirst": 0, "drawPipe": true, "faultWindowKb": 64
+    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "storeSites": 1, "storeSiteLimit": 50, "bufferReservePercent": 10, "keptTexturesMb": 700, "uploadQueue": 1, "earlyResults": 1,
+    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "processorListsFirst": 0, "drawPipe": true, "faultWindowKb": 64
   },
   "shaders": {
-    "cache": true, "list": true, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "otherLists": { "seconds": 90, "minKb": 4 }, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -147,7 +147,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(g_run->elf, "/app0/eboot.bin");
 	EXPECT_EQ(config.screen_width, 2560u);
 	EXPECT_EQ(config.gpu_index, -1);
-	EXPECT_TRUE(config.fullscreen_enabled && config.fsr3_to_dlss && config.native_rt);
+	EXPECT_TRUE(config.fullscreen_enabled && config.fsr3_to_dlss && config.native_rt && config.flips_when_ready);
 	EXPECT_TRUE(config.skip_notice_screen && !config.splash_enabled && config.trophy_enabled);
 	EXPECT_TRUE(config.auto_pause_on_compile && !config.hdr_enabled);
 	EXPECT_EQ(config.keymap, (Config::Keymap {"Square=Mouse:Left", "Pad:Square=West", "MouseLook=On"}));
@@ -182,17 +182,24 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.vmem_open_unlocked);
 	EXPECT_EQ(gpu.vmem_open_after_writes, 64u);
 	EXPECT_EQ(gpu.store_runs, 2u);
+	EXPECT_EQ(gpu.store_sites, 1u);
+	EXPECT_EQ(gpu.store_site_limit, 50u);
+	EXPECT_EQ(gpu.buffer_reserve_percent, 10u);
+	EXPECT_EQ(gpu.kept_textures_mb, 700u);
 	EXPECT_EQ(gpu.upload_queue, 1u);
+	EXPECT_EQ(gpu.early_results, 1u);
 	EXPECT_EQ(gpu.draw_batch, 3u);
 	EXPECT_EQ(gpu.draw_worth_waking, 6u);
 	EXPECT_EQ(gpu.draw_priority, 0u);
 	EXPECT_EQ(gpu.finish_buffers, 1u);
+	EXPECT_EQ(gpu.runs_past_waits, 2u);
 	EXPECT_EQ(gpu.processor_lists_first, 0u);
 	EXPECT_TRUE(gpu.draw_pipe);
 	EXPECT_EQ(gpu.fault_window_kb, 64u);
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
+	EXPECT_TRUE(config.other_shader_lists_seconds == 90u && config.other_shader_lists_min_kb == 4u);
 	EXPECT_EQ(Variable("KYTY_ASYNC_COMPUTE"), "0");
 	EXPECT_EQ(Variable("KYTY_LAST_PARTICLE_COUNT"), "1");
 	EXPECT_EQ(Variable("KYTY_SHADER_THREADS"), "8");
@@ -280,7 +287,7 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	ASSERT_EQ(LaunchWith(R"({ "gpuBackend": { "deviceBlockMb": 1000, "pipeSpinUs": 7 } })",
 	                     {"--gpu-pipe-spin-us", "99999", "--gpu-pipe-capacity-mb", "9",
 	                      "--gpu-image-heap-slots", "99999", "--gpu-texture-priority", "101", "--gpu-vmem-protect-max-gap-pages", "5000",
-	                      "--no-gpu-vmem-fast-writes", "--gpu-vmem-open-after-writes", "0", "--gpu-store-runs", "9", "--gpu-upload-queue", "9", "--gpu-push-descriptor-mode", "Incremental"}),
+	                      "--no-gpu-vmem-fast-writes", "--gpu-vmem-open-after-writes", "0", "--gpu-store-runs", "9", "--gpu-store-sites", "9", "--gpu-store-site-limit", "0", "--gpu-buffer-reserve-percent", "900", "--gpu-kept-textures-mb", "9000", "--gpu-upload-queue", "9", "--gpu-early-results", "9", "--gpu-push-descriptor-mode", "Incremental"}),
 	          0);
 	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Incremental);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
@@ -307,11 +314,17 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_EQ(gpu.vmem_open_after_writes, 2u);
 	EXPECT_EQ(gpu.store_runs, 2u);
 	EXPECT_TRUE(gpu.upload_queue == 2u && Kyty::GpuV2::GpuV2Config {}.upload_queue == 0u);
+	EXPECT_TRUE(gpu.early_results == 2u && Kyty::GpuV2::GpuV2Config {}.early_results == 0u);
 	EXPECT_TRUE(gpu.vmem_open_unlocked && gpu.vmem_late_closes && gpu.vmem_load_in_place && gpu.vmem_store_in_place &&
 	            !gpu.vmem_fast_writes);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_protect_max_gap_pages, 64u);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_open_after_writes, 16u);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.store_runs, 0u);
+	EXPECT_EQ(gpu.store_sites, 3u);
+	EXPECT_EQ(gpu.store_site_limit, 1u);
+	EXPECT_EQ(gpu.buffer_reserve_percent, 100u);
+	EXPECT_EQ(gpu.kept_textures_mb, 4096u);
+	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.store_sites, 0u);
 }
 
 // Files of versions 0.5 still have them.

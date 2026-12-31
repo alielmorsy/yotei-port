@@ -14,6 +14,7 @@ namespace Kyty::GpuV2 {
 struct SlabUsage {
 	uint64_t used   = 0;
 	uint64_t blocks = 0;
+	uint64_t little  = 0; // Of the used bytes, in GetSharedUsage: meant for slabs of gpuBackend.deviceBlockMb.
 };
 
 // Of all blocks, in device-local memory or in other memory.
@@ -24,7 +25,9 @@ struct SlabUsage {
 void PrintHoles(VmaAllocator allocator, std::FILE* out);
 // Gives back at most one unused block of memory, see SlabAllocator::TrimOne.
 void TrimSlabs(VmaAllocator allocator, bool over_budget);
-// Makes slabs of 64 MiB ahead.
-void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count);
+// Makes slabs of 64 MiB ahead, or as many bytes in slabs of gpuBackend.deviceBlockMb.
+void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count, bool little = false);
+// The game has ended a frame, see SlabAllocator::NoteFrame.
+void NoteFrame(VmaAllocator allocator);
 
 } // namespace Kyty::GpuV2

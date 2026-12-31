@@ -277,7 +277,7 @@ public:
 		}
 	}
 	// Forgets stores to memory that is going away.
-	void               DropHostStores(uint64_t vaddr, uint64_t size) { m_host_stores.Drop(vaddr, size); }
+	void               DropHostStores(uint64_t vaddr, uint64_t size);
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -456,6 +456,12 @@ private:
 		bool                        finished = false; // They were finished when it was submitted.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
+	struct WriteBacks { // Of one collection.
+		GuestTransfer* batch = nullptr;
+		uint32_t       count = 0;
+		uint64_t       bytes = 0;
+	};
+	void StartWriteBacks(const Buffer& buffer, WriteBacks& started);
 	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
 	struct GuestWait {
 		uint64_t       tick     = 0;
@@ -466,6 +472,8 @@ private:
 	};
 	// Whether ReadMemoryOnGpuThread can run for a waiting thread in the middle of a packet.
 	[[nodiscard]] bool CanReadInsidePacket(uint64_t vaddr, uint64_t size);
+	// Any thread: bytes that EarlyResults may have are not those of its dispatch any more.
+	void               ForgetEarlyResults(uint64_t vaddr, uint64_t size);
 	// A transfer in progress that will publish the page, or null.
 	[[nodiscard]] GuestTransfer* FindGuestTransfer(uint64_t page);
 	// GPU thread part of ReadMemory; returns true once done. With `wait`, sets it and returns
@@ -625,6 +633,9 @@ private:
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_max_address_read_bytes = 256ull * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	uint64_t m_next_write_back    = 0; // The first m_gc_tick that may copy out of GPU-written buffers again.
+	uint64_t m_write_backs        = 0; // Diagnostics.
+	uint32_t m_large_join_lines   = 0;
 	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
 	struct ParticleCount {
 		ParticleCounts::Slot*    slot = nullptr;

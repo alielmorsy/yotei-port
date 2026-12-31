@@ -190,9 +190,20 @@ bool NeedsMaximalReconvergence(std::span<const uint32_t> spirv) {
 	return false;
 }
 
+bool HasHalfTurns(std::span<const uint32_t> spirv) {
+	for (size_t at = 5; at < spirv.size(); at += std::max(spirv[at] >> spv::WordCountShift, 1u)) {
+		if (spirv[at] == (4u << spv::WordCountShift | spv::OpLoopMerge) && at + 3u < spirv.size() &&
+		    spirv[at + 3u] == spv::LoopControlDontUnrollMask) {
+			return true;
+		}
+	}
+	return false;
+}
+
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data, const Profile& profile,
-                                  bool emit_debug_info) {
+                                  bool emit_debug_info,
+                                  uint32_t half_turns) {
 	using namespace Emitter;
 
 	if (!program.srt_plan_complete || !program.resource_tracking_complete ||
@@ -232,6 +243,9 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	        : 1u;
 	state.linear_halves = halves_alone && (program.info.subgroup_ballot || program.info.subgroup_shuffle ||
 	                                       program.info.subgroup_local_invocation_id);
+	if (state.lane_count == 2u && program.stage == ShaderType::Compute && !program.dispatcher_fallback) {
+		state.half_turns_least = half_turns;
+	}
 	state.workgroup_visibility = SeesOnlyOwnWorkgroup(program, profile, input_info);
 	if (program.stage == ShaderType::Compute && program.info.uses_lds &&
 	    uint64_t {std::max(workgroup->threads_num[0], 1u)} * std::max(workgroup->threads_num[1], 1u) *

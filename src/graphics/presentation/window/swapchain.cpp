@@ -1310,10 +1310,10 @@ void Presenter::Impl::Present() {
 		swapchain.RecordPresentCommands(command, layers[0].frame, layers[1],
 		                                draw_system_overlay);
 		const Common::LongFrames::Scope presenting(Common::LongFrames::Part::Present);
-		const auto tick = swapchain.Submit(
-		    present_scheduler, std::ranges::any_of(layers, [](const Layer& layer) {
-			    return layer.frame != nullptr && !layer.frame->presented;
-		    }));
+		const bool new_picture = std::ranges::any_of(layers, [](const Layer& layer) {
+			return layer.frame != nullptr && !layer.frame->presented;
+		});
+		const auto tick = swapchain.Submit(present_scheduler, new_picture);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
 				layer.frame->present_tick = tick;
@@ -1326,6 +1326,9 @@ void Presenter::Impl::Present() {
 			continue;
 		}
 
+		if (new_picture) {
+			Common::LongFrames::OnPicture();
+		}
 		presented_overlay_revision.store(overlay_visual.revision, std::memory_order_release);
 		window.loop.presented_frames.fetch_add(1, std::memory_order_relaxed);
 		return;

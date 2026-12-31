@@ -144,6 +144,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 		m_stores_done = 0;
 		m_first       = m_added;
 		m_dispatches  = dispatch;
+		m_past_wait   = false;
 	}
 	EXIT_IF(m_dispatches != dispatch); // A draw may take its context from the one before it.
 	draw.ready       = false;
@@ -164,6 +165,8 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.opcode      = opcode;
 	draw.window      = Window();
 	draw.stores      = m_stores_noted;
+	draw.tables.checked = m_past_wait && g_runs_past_waits == 2;
+	m_point_is_last  = m_point_is_last && m_flushes.count == 0;
 	draw.flushes     = TakeFlushes();
 	if (dispatch) {
 		draw.shaders.SetCs(registers.shaders.GetCs());
@@ -204,28 +207,35 @@ void DrawRuns::NoteFlush(bool compute) {
 }
 
 uint64_t DrawRuns::Window() const {
-	return m_context.GetBufferCache().DrawWindow() + m_open_flushes + (m_stores.size() - m_stores_done);
+	return m_context.GetBufferCache().DrawWindow() + m_open_flushes + (m_stores.size() - m_stores_done) - m_open_lists;
 }
 
 static bool Touch(const GuestRange& a, const GuestRange& b) noexcept {
 	return a.size != 0 && b.size != 0 && a.address < b.End() && b.address < a.End();
 }
 
-bool DrawRuns::NoteStore(const uint32_t* packet, const GuestRange& range) {
+bool DrawRuns::NoteStore(const uint32_t* packet, const GuestRange& range, bool point) {
 	EXIT_IF(Empty());
-	if (m_stores.size() == MaxStores) [[unlikely]] {
+	const size_t most = g_runs_past_waits != 0 ? MaxStores : MaxStoresBeforeWaits;
+	if (m_stores.size() >= most) [[unlikely]] {
 		// Those that no waiting draw can have missed.
 		const auto old = std::find_if(m_stores.begin(), m_stores.begin() + static_cast<std::ptrdiff_t>(m_stores_done),
 		                              [this](const auto& store) { return store.until > m_recorded; });
 		m_stores_done -= static_cast<size_t>(old - m_stores.begin());
 		m_stores.erase(m_stores.begin(), old);
-		if (m_stores.size() == MaxStores) {
+		if (m_stores.size() >= most) {
 			return false;
 		}
 	}
-	m_stores.push_back({.packet = packet, .range = range, .flushes = TakeFlushes(), .before = m_added});
+	m_stores.push_back({.packet = packet, .range = range, .flushes = TakeFlushes(), .before = m_added, .point = point});
 	m_stores_noted++;
-	PerfDiag::GetStats().run_stores.fetch_add(1, std::memory_order_relaxed);
+	m_open_points += point ? 1u : 0u;
+	m_open_lists += point && packet == nullptr ? 1u : 0u;
+	m_point_is_last = point;
+	m_past_wait |= point;
+	if (!point) {
+		PerfDiag::GetStats().run_stores.fetch_add(1, std::memory_order_relaxed);
+	}
 	return true;
 }
 
@@ -246,6 +256,21 @@ EarlyList& DrawRuns::AddEarlyList() {
 void DrawRuns::DropFromEarlyList() {
 	const auto* list = NextEarlyList();
 	EXIT_IF(list == nullptr || list->before != m_recorded || list->stores != m_stores_made.load(std::memory_order_relaxed));
+	const auto flushes = list->flushes;
+	Drop(flushes);
+	PerfDiag::GetStats().run_drops.fetch_add(1, std::memory_order_relaxed);
+}
+
+void DrawRuns::DropFromPoint() {
+	const auto* store = NextStore();
+	EXIT_IF(store == nullptr || !store->point || store->before != m_recorded);
+	auto& stats = PerfDiag::GetStats();
+	stats.run_goes_back.fetch_add(1, std::memory_order_relaxed);
+	stats.run_dropped.fetch_add(m_added - m_recorded, std::memory_order_relaxed);
+	Drop({});
+}
+
+void DrawRuns::Drop(const NotedFlushes& flushes) {
 	// No thread may begin another one, and those at work have to finish before the slots are used again.
 	auto claimed = m_claimed.load(std::memory_order_relaxed);
 	while (claimed < m_added &&
@@ -258,16 +283,26 @@ void DrawRuns::DropFromEarlyList() {
 	m_waking   = false;
 	m_stores.resize(m_stores_done);
 	m_stores_noted  = m_stores_made.load(std::memory_order_relaxed);
-	m_flushes       = list->flushes;
+	m_flushes       = flushes;
 	m_open_flushes  = m_flushes.count;
+	m_open_points   = 0;
+	m_open_lists    = 0;
+	m_point_is_last = false;
 	m_early.clear();
 	m_early_checked = 0;
-	PerfDiag::GetStats().run_drops.fetch_add(1, std::memory_order_relaxed);
 }
 
 bool DrawRuns::StoresTo(const GuestRange& range) const noexcept {
-	return std::any_of(m_stores.begin() + static_cast<std::ptrdiff_t>(m_stores_done), m_stores.end(),
-	                   [&](const auto& store) { return Touch(store.range, range); });
+	return LastStoreTo(range) != nullptr;
+}
+
+const NotedStore* DrawRuns::LastStoreTo(const GuestRange& range) const noexcept {
+	for (auto i = m_stores.size(); i != m_stores_done; --i) {
+		if (Touch(m_stores[i - 1u].range, range)) {
+			return &m_stores[i - 1u];
+		}
+	}
+	return nullptr;
 }
 
 bool DrawRuns::HasOldVertexTables(const NotedDraw& draw) const noexcept {
@@ -297,6 +332,7 @@ NotedDraw& DrawRuns::Next() {
 	if (m_claimed.load(std::memory_order_relaxed) == first &&
 	    m_claimed.compare_exchange_strong(first, first + 1u, std::memory_order_acquire)) {
 		PerfDiag::RecordRunMiss(m_dispatches, IsShort() ? PerfDiag::RunMiss::OwnShort : PerfDiag::RunMiss::Own);
+		slot.draw.miss = PerfDiag::t_run_miss;
 		return slot.draw;
 	}
 	if (slot.progress.load(std::memory_order_acquire) == Progress::Waiting) [[unlikely]] {
@@ -426,6 +462,7 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 		draw.ready = false; // The GPU thread comes to the same check.
 		PerfDiag::RecordRunMiss(std::holds_alternative<DispatchArgs>(draw.args), PerfDiag::RunMiss::FailedCheck);
 	}
+	draw.miss = PerfDiag::t_run_miss;
 	// From here on the GPU thread may give the slot to another draw.
 	slot.progress.store(Progress::Done, std::memory_order_release);
 	return by_address;

@@ -183,6 +183,10 @@ void Builder::SetFunctionControl(uint32_t function, uint32_t control) {
 	}
 }
 
+void Builder::InsertFunctionWords(size_t at, std::span<const uint32_t> words) {
+	m_functions.insert(m_functions.begin() + static_cast<ptrdiff_t>(at), words.begin(), words.end());
+}
+
 DeferredPhi Builder::AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count) {
 	const DeferredPhi phi {m_functions.size()};
 	const auto word_count = static_cast<uint32_t>(3u + incoming_count * 2u);

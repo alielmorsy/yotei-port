@@ -884,7 +884,9 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		m_slot_copies.push_back({view->buffer->Handle(), offset,
 		                         view->dirty_begin * sizeof(uint32_t), slots.size_bytes()});
 		view->dirty_begin = view->dirty_end = 0;
+		view->upload_tick = m_context.GetCommandScheduler().CurrentTick();
 	}
+	m_committed.swap(m_active);
 	m_active.clear();
 	if (!m_slot_copies.empty()) {
 		buffer.EndRendering();
@@ -979,6 +981,30 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	}
 	buffer.Native().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
+}
+
+bool ImageHeap::IsSettled() {
+	auto& textures  = m_context.GetTextureCache();
+	auto& scheduler = m_context.GetCommandScheduler();
+	return std::ranges::all_of(m_committed, [&](const View* view) {
+		if (!scheduler.IsGraphicsDone(view->upload_tick)) {
+			return false;
+		}
+		uint32_t last = 0; // Tables have many entries of one texture in a row.
+		for (uint64_t probe = 0; probe < view->count; ++probe) {
+			const auto index = view->slots[(view->first + probe * view->step) / 4u];
+			if (index == std::exchange(last, index) || index == 0u || !m_elements[index].image) continue;
+			const auto* image = textures.m_slot_images.try_get(m_elements[index].image);
+			if (image == nullptr || image->serial != m_elements[index].serial || !image->IsSettled()) {
+				return false;
+			}
+		}
+		return true;
+	});
+}
+
+void ImageHeap::Bind(vk::CommandBuffer buffer, vk::PipelineLayout layout) const {
+	buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, IR::ImageHeapSet, 1, &m_set, 0, nullptr);
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {

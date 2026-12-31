@@ -96,7 +96,7 @@ struct DrawAutoArgs {
 };
 
 struct SubmitInfo {
-	static constexpr uint32_t MaxSemaphores = 4;
+	static constexpr uint32_t MaxSemaphores = 5;
 
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
@@ -470,8 +470,9 @@ public:
 	                    std::span<PreparedBindings* const> bindings);
 	// Without CommandRecorder::BuildAndBindSet: the writes of all stages into `set`, in m_descriptor_writes.
 	// They point into the bindings, m_descriptor_images and address_buffers.
-	void DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
-	                    std::array<vk::DescriptorBufferInfo, 2>& address_buffers);
+	std::span<const vk::WriteDescriptorSet>
+	DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
+	               std::array<vk::DescriptorBufferInfo, 2>& address_buffers);
 	// Why a descriptor was bound as null.
 	struct Refusal {
 		Common::CheckFailed check;
@@ -559,6 +560,9 @@ private:
 	void NoteFrameGenerationPass(const ShaderStageRuntime& pixel);
 	// With --fsr3-to-dlss, true when DLSS takes the place of this dispatch of the game's FSR3.
 	[[nodiscard]] bool        ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer);
+	// For a pass that is left out: looks up the integer images it only reads. The game clears FSR3's before each
+	// run, and without an image that would be a fill of 14.7 MB of guest memory by the GPU thread.
+	void KeepClearedInputs(const ShaderStageRuntime& stage);
 
 	// A null feature is one the upscaler refused or failed.
 	struct UpscalerContext {

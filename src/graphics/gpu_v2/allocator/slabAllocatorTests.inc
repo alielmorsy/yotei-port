@@ -400,8 +400,8 @@ TEST_F(GpuV2SlabAllocator, SmallHostAllocationsShareLargeSlabs) {
 TEST_F(GpuV2SlabAllocator, SlabsBySize) {
 	std::array<SlabHeapStats, VK_MAX_MEMORY_HEAPS> heaps;
 	const uint32_t heap = vk.MemoryProperties().memoryTypes[vk.DeviceLocalMemType()].heapIndex;
-	SlabAllocation small;
-	ASSERT_TRUE(slabs.AllocateDevice(1 * MIB, 1, small));
+	SlabAllocation little;
+	ASSERT_TRUE(slabs.AllocateDevice(1 * MIB, 1, little));
 	slabs.QueryHeapStats(heaps);
 	EXPECT_EQ(heaps[heap].block_bytes, slabs.SlabSize());
 	// Targets of 14 to 28 MiB share large slabs.
@@ -410,7 +410,7 @@ TEST_F(GpuV2SlabAllocator, SlabsBySize) {
 	ASSERT_TRUE(slabs.AllocateDevice(28 * MIB, 1, first));
 	ASSERT_TRUE(slabs.AllocateDevice(14 * MIB, 1, second));
 	EXPECT_EQ(first.memory, second.memory);
-	EXPECT_NE(first.memory, small.memory);
+	EXPECT_NE(first.memory, little.memory);
 	EXPECT_FALSE(first.dedicated);
 	SlabAllocation large;
 	ASSERT_TRUE(slabs.AllocateDevice(40 * MIB, 1, large));
@@ -423,7 +423,7 @@ TEST_F(GpuV2SlabAllocator, SlabsBySize) {
 	slabs.FreeDevice(large);
 	ASSERT_TRUE(slabs.AllocateDevice(40 * MIB, 1, large)); // Used again.
 	EXPECT_EQ(slabs.GetStats().recycled_large_hits, 1u);
-	for (const auto& alloc: {small, first, second, large}) {
+	for (const auto& alloc: {little, first, second, large}) {
 		slabs.FreeDevice(alloc);
 	}
 	slabs.QueryHeapStats(heaps);
@@ -531,9 +531,9 @@ TEST_F(GpuV2SlabAllocator, HolesAddUp) {
 	ASSERT_TRUE(slabs.AllocateDevice(slab / 2, 256, allocs[1]));
 	auto holes = slabs.QueryHoles(false);
 	EXPECT_EQ(holes.kept + holes.oversize + holes.empty + holes.large.holes, 0u);
-	EXPECT_EQ(holes.small.blocks, 1u);
-	EXPECT_EQ(holes.small.holes, slab / 2);
-	EXPECT_EQ(holes.small.loose, slab / 2);
+	EXPECT_EQ(holes.little.blocks, 1u);
+	EXPECT_EQ(holes.little.holes, slab / 2);
+	EXPECT_EQ(holes.little.loose, slab / 2);
 	expect_sum();
 	ASSERT_TRUE(slabs.AllocateDevice(slab / 2, 256, allocs[2]));
 	EXPECT_EQ(slabs.QueryHoles(false).Bytes(), 0u);
@@ -555,21 +555,79 @@ TEST_F(GpuV2SlabAllocator, HolesAddUp) {
 	slabs.FreeDevice(allocs[3]);
 }
 
+TEST_F(GpuV2SlabAllocator, SmallOnesKeepNoLooseLargeSlab) {
+	const auto     type = vk.DeviceLocalMemType();
+	SlabAllocation target;
+	ASSERT_TRUE(slabs.AllocateDevice(12 * MIB, 1, target)); // Alone in a large slab.
+	std::vector<SlabAllocation> little;
+	const auto                  take = [&](uint32_t count) {
+		for (uint32_t i = 0; i < count; i++) {
+			ASSERT_TRUE(slabs.AllocateDevice(MIB, 1, little.emplace_back()));
+		}
+	};
+	const auto per_slab = static_cast<uint32_t>(slabs.SlabSize() / MIB);
+	ASSERT_NO_FATAL_FAILURE(take(per_slab));
+	EXPECT_EQ(slabs.BlockCount(), 2u); // All in one of their own.
+	for (const auto& alloc: little) {
+		EXPECT_NE(alloc.memory, target.memory);
+	}
+	EXPECT_EQ(slabs.QuerySharedStats(type).small_bytes, uint64_t {per_slab} * MIB);
+	EXPECT_EQ(slabs.QuerySharedStats(type).active_bytes, uint64_t {per_slab + 12} * MIB);
+	auto loose = slabs.QueryLoose();
+	EXPECT_EQ(loose.blocks, 1u);
+	EXPECT_EQ(loose.bytes, 64u * MIB);
+	EXPECT_EQ(loose.linear.count, 1u);
+	EXPECT_EQ(loose.linear.by_size[2], 12u * MIB);
+	EXPECT_EQ(loose.linear.by_age[0], 12u * MIB);
+	EXPECT_EQ(loose.optimal.bytes, 0u);
+	// No more blocks beyond the limit, and none while frames come: they would wait for it.
+	slabs.LimitBlocks(2);
+	ASSERT_NO_FATAL_FAILURE(take(1));
+	EXPECT_EQ(little.back().memory, target.memory);
+	slabs.LimitBlocks(1024);
+	slabs.NoteFrame();
+	ASSERT_NO_FATAL_FAILURE(take(1));
+	EXPECT_EQ(little.back().memory, target.memory);
+	EXPECT_EQ(slabs.BlockCount(), 2u);
+	std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+	ASSERT_NO_FATAL_FAILURE(take(1));
+	EXPECT_NE(little.back().memory, target.memory);
+	EXPECT_EQ(slabs.BlockCount(), 3u);
+	for (const auto& alloc: little) {
+		slabs.FreeDevice(alloc);
+	}
+	slabs.FreeDevice(target);
+	EXPECT_EQ(slabs.QuerySharedStats(type).small_bytes, 0u);
+}
+
+TEST_F(GpuV2SlabAllocator, SmallOnesTakeSlabsMadeAhead) {
+	ASSERT_TRUE(slabs.Warmup(vk.DeviceLocalMemType(), 2, 64 * MIB)); // None of the configured size.
+	std::array<SlabAllocation, 3> little;
+	for (auto& alloc: little) {
+		ASSERT_TRUE(slabs.AllocateDevice(MIB, 1, alloc));
+		EXPECT_EQ(alloc.memory, little[0].memory); // Not one in each.
+	}
+	EXPECT_EQ(slabs.BlockCount(), 2u);
+	for (const auto& alloc: little) {
+		slabs.FreeDevice(alloc);
+	}
+}
+
 TEST_F(GpuV2SlabAllocator, SharedUsageLeavesOutTheRings) {
 	SlabAllocation ring;
-	SlabAllocation small;
+	SlabAllocation little;
 	const auto     take = [&](VkDeviceSize size, SlabAllocation& out) {
 		ASSERT_TRUE(slabs.AllocateRequirements({.size = size, .alignment = 256, .memoryTypeBits = ~0u},
 		                                       SlabMemoryClass::HostUpload, SlabContent::Linear, nullptr, out));
 	};
 	ASSERT_NO_FATAL_FAILURE(take(64 * MIB, ring));
-	ASSERT_NO_FATAL_FAILURE(take(MIB, small));
-	const auto stats = slabs.QuerySharedStats(small.memory_type);
+	ASSERT_NO_FATAL_FAILURE(take(MIB, little));
+	const auto stats = slabs.QuerySharedStats(little.memory_type);
 	EXPECT_EQ(stats.active_bytes, MIB);
 	EXPECT_EQ(stats.block_bytes, 64u * MIB);
 	EXPECT_EQ(slabs.GetStats().host_active_bytes, 65u * MIB);
 	slabs.FreeDevice(ring);
-	slabs.FreeDevice(small);
+	slabs.FreeDevice(little);
 }
 
 TEST_F(GpuV2SlabAllocator, HostMemoryByUse) {

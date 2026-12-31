@@ -72,6 +72,37 @@ static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice             
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &prioritized, callbacks, memory);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL AllocateForUpscaler(VkDevice device, const VkMemoryAllocateInfo* info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkDeviceMemory*              memory) {
+	bool has_priority = g_device_local_types == 0; // Without the extension.
+	for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
+		has_priority |= next->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+	}
+	if (info->allocationSize >= 1u << 20u) {
+		Log::WriteToConsoleAndLog(fmt::format("Upscaler: {:.1f} MB of memory type {}{}\n",
+		                                      static_cast<double>(info->allocationSize) / 1048576.0,
+		                                      info->memoryTypeIndex, has_priority ? ", priority left as it is" : ""));
+	}
+	return has_priority ? VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, info, callbacks, memory)
+	                    : AllocateWithPriority(device, info, callbacks, memory);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GraphicContext::UpscalerDeviceProcAddr(VkDevice device, const char* name) {
+	return std::strcmp(name, "vkAllocateMemory") == 0
+	           ? reinterpret_cast<PFN_vkVoidFunction>(AllocateForUpscaler)
+	           : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device, name);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GraphicContext::UpscalerInstanceProcAddr(VkInstance instance, const char* name) {
+	if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
+		return reinterpret_cast<PFN_vkVoidFunction>(UpscalerDeviceProcAddr);
+	}
+	return std::strcmp(name, "vkAllocateMemory") == 0
+	           ? reinterpret_cast<PFN_vkVoidFunction>(AllocateForUpscaler)
+	           : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(instance, name);
+}
+
 static bool DisabledByEnvironment(const char* name);
 
 #if KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2
@@ -644,6 +675,13 @@ bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuf
 	return true;
 }
 
+void GraphicContext::NoteFrame() noexcept {
+	m_last_frame.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	Kyty::GpuV2::NoteFrame(allocator);
+#endif
+}
+
 void GraphicContext::TrimBlocks() {
 	// One at a time: many of those made ahead can be empty when the card gets full, and it stands still while
 	// Windows takes them back.
@@ -1009,7 +1047,7 @@ bool GraphicContext::ReadLevels(Levels& levels, LastBlocks& blocks) const {
 	    !std::equal(expected.begin() + 2, expected.begin() + 10, words.begin() + 2)) {
 		return false;
 	}
-	blocks = {words[10], words[11], words[12], words[13]};
+	blocks = {words[10], words[11], words[12], words[13] & 0xffffu, words[13] >> 16u};
 	if (blocks.texture_type >= physical_device_memory_properties.memoryTypeCount ||
 	    blocks.other_type >= physical_device_memory_properties.memoryTypeCount) {
 		return false;
@@ -1046,7 +1084,8 @@ void GraphicContext::WriteLevels(const Levels& levels, const LastBlocks& blocks)
 	words[10] = blocks.texture_type;
 	words[11] = blocks.textures;
 	words[12] = blocks.other_type;
-	words[13] = blocks.others;
+	// Together, so that files of before hold: they have no small ones.
+	words[13] = std::min(blocks.others, 0xffffu) | std::min(blocks.little, 0xffffu) << 16u;
 	for (const auto& [kind, begin]: levels) {
 		words.insert(words.end(), kind.begin(), kind.end());
 		words.push_back(static_cast<uint32_t>(begin));
@@ -1095,19 +1134,20 @@ void GraphicContext::PrepareTextures(const std::filesystem::path& path, std::spa
 	const auto ms = [](auto time) { return std::chrono::duration<double, std::milli>(time).count(); };
 	Log::WriteToConsoleAndLog(
 	    fmt::format("Large textures: the places of levels of {} kinds were known, {} were found in {:.1f} ms; "
-	                "{} blocks of memory for textures and {} for others at the last end, reading that and "
+	                "{} blocks of memory for textures, {} for others and {} for small ones at the last end, reading that and "
 	                "allocating them ahead took {:.1f} ms\n",
 	                read, m_levels.size() - read, ms(std::chrono::steady_clock::now() - reserved),
-	                m_last_blocks.textures, m_last_blocks.others, ms(reserved - start)));
+	                m_last_blocks.textures, m_last_blocks.others, m_last_blocks.little, ms(reserved - start)));
 }
 
 // Of the free bytes of the card, a third is for other programs, the driver, and what needs memory of its own.
 constexpr GraphicContext::LastBlocks GraphicContext::CapBlocks(LastBlocks last, uint64_t card, uint64_t host) {
 	const uint64_t most = card / 3 * 2 / MemoryBlockSize;
-	const uint64_t all  = uint64_t {last.textures} + last.others;
+	const uint64_t all  = uint64_t {last.textures} + last.others + last.little;
 	if (all > most) {
 		last.textures = static_cast<uint32_t>(last.textures * most / all);
 		last.others   = static_cast<uint32_t>(last.others * most / all);
+		last.little    = static_cast<uint32_t>(last.little * most / all);
 	}
 	last.textures = static_cast<uint32_t>(std::min<uint64_t>(last.textures, host / MemoryBlockSize));
 	return last;
@@ -1120,10 +1160,12 @@ static_assert(GraphicContext::CapBlocks({0, 33, 1, 45}, 12ull << 30u, 1ull << 30
               GraphicContext::LastBlocks {0, 16, 1, 45});
 static_assert(GraphicContext::CapBlocks({0, UINT32_MAX, 1, UINT32_MAX}, 192ull << 20u, 0) ==
               GraphicContext::LastBlocks {0, 0, 1, 1});
+static_assert(GraphicContext::CapBlocks({0, 0, 1, 40, 20}, 3840ull << 20u, UINT64_MAX) ==
+              GraphicContext::LastBlocks {0, 0, 1, 26, 13});
 static_assert(GraphicContext::CapBlocks({}, 0, 0) == GraphicContext::LastBlocks {});
 
 void GraphicContext::ReserveBlocks(LastBlocks last) {
-	if (!MakesBlocksAhead() || !CanReportMemoryUsage() || (last.textures == 0 && last.others == 0)) {
+	if (!MakesBlocksAhead() || !CanReportMemoryUsage() || (last.textures == 0 && last.others == 0 && last.little == 0)) {
 		return;
 	}
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
@@ -1149,6 +1191,7 @@ void GraphicContext::ReserveBlocks(LastBlocks last) {
 	Kyty::GpuV2::WarmupSlabs(allocator, last.texture_type, last.textures);
 	if (IsDeviceLocal(last.other_type)) {
 		Kyty::GpuV2::WarmupSlabs(allocator, last.other_type, last.others);
+		Kyty::GpuV2::WarmupSlabs(allocator, last.other_type, last.little, true);
 	}
 #else
 	VmaPoolCreateInfo info {};
@@ -1193,7 +1236,6 @@ void GraphicContext::SaveTextures() {
 	const auto blocks_for = [](uint64_t used) {
 		return static_cast<uint32_t>((used + MemoryBlockSize - 1) / MemoryBlockSize);
 	};
-	last.others = blocks_for(Kyty::GpuV2::GetSlabUsage(allocator, true).used);
 	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
 		if (!IsDeviceLocal(type) && m_texture_pools[type] != nullptr) {
 			// Only what is there: the rings lie in other types. An eighth is lost between textures.
@@ -1203,7 +1245,12 @@ void GraphicContext::SaveTextures() {
 	}
 	VmaAllocationCreateInfo local {};
 	local.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-	(void)vmaFindMemoryTypeIndex(allocator, ~0u, &local, &last.other_type);
+	if (vmaFindMemoryTypeIndex(allocator, ~0u, &local, &last.other_type) == VK_SUCCESS) {
+		// Without what has a block of its own: that never lies in these. A third of them was holes in play.
+		const auto shared = Kyty::GpuV2::GetSharedUsage(allocator, last.other_type);
+		last.others       = blocks_for((shared.used - shared.little) / 2 * 3);
+		last.little       = blocks_for(shared.little / 2 * 3);
+	}
 #else
 	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
 		if (const auto pool = m_texture_pools[type].load(); pool != nullptr) {
@@ -1419,6 +1466,7 @@ void GraphicContext::DescribeImage(const vk::ImageCreateInfo& image_info,
 	image.samples    = static_cast<uint32_t>(image_info.samples);
 	image.usage      = image_info.usage;
 	image.flags      = image_info.flags;
+	image.shared     = image_info.sharingMode == vk::SharingMode::eConcurrent;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
 }

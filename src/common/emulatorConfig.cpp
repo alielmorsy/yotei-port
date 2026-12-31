@@ -30,12 +30,18 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.vmem_protect_max_gap_pages = std::min(gpu.vmem_protect_max_gap_pages, 1024u);
 	gpu.vmem_open_after_writes     = std::clamp(gpu.vmem_open_after_writes, 2u, 65536u);
 	gpu.store_runs        = std::min(gpu.store_runs, 2u);
+	gpu.store_sites       = std::min(gpu.store_sites, 3u);
+	gpu.store_site_limit  = std::clamp(gpu.store_site_limit, 1u, 4096u);
+	gpu.buffer_reserve_percent = std::min(gpu.buffer_reserve_percent, 100u);
+	gpu.kept_textures_mb  = std::min(gpu.kept_textures_mb, 4096u);
 	gpu.draw_batch        = std::clamp(gpu.draw_batch, 1u, 8u);
 	gpu.draw_worth_waking = std::clamp(gpu.draw_worth_waking, 1u, 16u);
 	gpu.draw_priority     = std::min(gpu.draw_priority, 2u);
 	gpu.texture_priority  = std::min(gpu.texture_priority, 100u);
 	gpu.finish_buffers    = std::min(gpu.finish_buffers, 2u);
+	gpu.runs_past_waits   = std::min(gpu.runs_past_waits, 2u);
 	gpu.upload_queue      = std::min(gpu.upload_queue, 2u);
+	gpu.early_results     = std::min(gpu.early_results, 2u);
 	gpu.processor_lists_first = std::min(gpu.processor_lists_first, 3u);
 	gpu.fault_window_kb   = std::min(gpu.fault_window_kb, 256u);
 }
@@ -199,6 +205,10 @@ bool GuestTscEnabled() {
 	return g_config->guest_tsc_enabled;
 }
 
+bool FlipsWhenReadyEnabled() {
+	return g_config->flips_when_ready;
+}
+
 uint32_t GetVblankFrequency() {
 	return std::clamp(g_config->vblank_frequency, 30u, 360u);
 }
@@ -229,6 +239,14 @@ bool ShaderCacheEnabled() {
 
 bool ShaderListEnabled() {
 	return g_config->shader_list_enabled;
+}
+
+uint32_t OtherShaderListsSeconds() {
+	return g_config->other_shader_lists_seconds;
+}
+
+uint32_t OtherShaderListsMinKb() {
+	return g_config->other_shader_lists_min_kb;
 }
 
 bool BackgroundShadersEnabled() {
@@ -321,6 +339,10 @@ bool OcclusionQueriesEnabled() {
 
 bool RelaxedShaderFloatEnabled() {
 	return g_config->relaxed_shader_float;
+}
+
+bool HalvesInTurnEnabled() {
+	return g_config->halves_in_turn;
 }
 
 bool NativeRtEnabled() {

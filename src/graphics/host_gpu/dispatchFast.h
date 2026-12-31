@@ -232,6 +232,23 @@ inline FinishBuffersSetting g_finish_buffers;
 inline int g_finish_buffers = 0;
 #endif
 
+// See runs_past_waits in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct RunsPastWaitsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().runs_past_waits);
+	}
+	RunsPastWaitsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline RunsPastWaitsSetting g_runs_past_waits;
+#else
+inline int g_runs_past_waits = 0;
+#endif
+
 // See processor_lists_first in gpu_v2/public/config.h. Tests may assign it.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 struct ProcessorListsSetting {
@@ -264,6 +281,23 @@ struct UploadQueueSetting {
 inline UploadQueueSetting g_upload_queue;
 #else
 inline int g_upload_queue = 0;
+#endif
+
+// See early_results in gpu_v2/public/config.h. Read when the device and a renderer are created. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct EarlyResultsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().early_results);
+	}
+	EarlyResultsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline EarlyResultsSetting g_early_results;
+#else
+inline int g_early_results = 0;
 #endif
 
 // See signal_sections in gpu_v2/public/config.h. Tests may assign it.

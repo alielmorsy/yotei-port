@@ -45,6 +45,8 @@ using Json = nlohmann::json;
 std::vector<Plan>     g_pending_plans;
 std::vector<uint64_t> g_applied_cave_pages;
 
+std::vector<std::pair<uint64_t, uint64_t>> g_written;
+
 bool Fail(std::string* error, std::string message) {
 	*error = std::move(message);
 	return false;
@@ -300,12 +302,28 @@ bool ApplyPending(Program* program) {
 		}
 		g_applied_cave_pages.insert(g_applied_cave_pages.end(), plan->cave_pages.begin(),
 		                            plan->cave_pages.end());
+		for (const auto page: plan->cave_pages) {
+			g_written.emplace_back(page, kPageSize);
+		}
+		for (const auto& write: plan->writes) {
+			if (IsInsideProgram(*program, write.target_address, write.on.size())) {
+				// A patch may change only a part of an instruction.
+				constexpr uint64_t Around = 8;
+				const auto first = std::max(write.target_address, program->base_vaddr + Around) - Around;
+				const auto last  = std::min(write.target_address + write.on.size() + Around,
+				                            program->base_vaddr + program->mapped_size);
+				g_written.emplace_back(first, last - first);
+			}
+		}
 		plan = g_pending_plans.erase(plan);
 	}
 	return true;
 }
 
+const std::vector<std::pair<uint64_t, uint64_t>>& Written() { return g_written; }
+
 void Clear() {
+	g_written.clear();
 	for (auto& plan: g_pending_plans) {
 		ReleaseCaves(&plan.cave_pages);
 	}

@@ -7,6 +7,8 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/guest_gpu/pssr.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
@@ -198,6 +200,24 @@ private:
 	// EarlyList. Notes what there is before it.
 	bool ReadsEarly(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);
 	void GoBackTo(const EarlyList& list);
+	struct RunPoint;
+	// Notes a WAIT_REG_MEM that holds already, or returns false: then it ends the run.
+	bool NotesWait(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);
+	// Whether a run of draws can go on though the packet reads registers from a list that draws before it could
+	// still write. Then its handler may meet anything in there.
+	bool ReadsBehind(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);
+	bool AddPoint(const Pm4Execution& execution, const uint32_t* wait);
+	// At the turn of the oldest point: whether its wait and lists still hold.
+	[[nodiscard]] bool PointHolds(const uint32_t* wait) const;
+	void               GoBackTo(const RunPoint& point);
+	// For the statistics: a packet ends the run of noted draws or dispatches. Whether it is a wait that holds.
+	bool NoteRunEnd(const uint32_t* packet, uint32_t opcode);
+	// While nothing is noted: whether the packet would keep a run that went on past the last wait.
+	void FollowWait(const uint32_t* packet, uint32_t opcode);
+	void CountBehindWait(bool dispatch);
+	// noted: with the stores that are noted but not made.
+	[[nodiscard]] PerfDiag::WriteHistory::WaitState JudgeWait(const uint32_t* packet, uint32_t opcode,
+	                                                          bool noted = true) const;
 	// Whether a list of another queue waits for a store to these bytes, or has its turn.
 	[[nodiscard]] bool OthersWait(const GuestRange& range);
 	// Notes the draw for other threads to prepare, or returns false: then it has to be done now, with
@@ -248,6 +268,28 @@ private:
 	};
 	std::vector<CountedDraws> m_counted_draws;
 
+	// A place in a run from which all that is noted can be dropped and its packets read again. The run went on there
+	// though something could still change before it is recorded that far: what a WAIT_REG_MEM waits for, or lists
+	// read behind a wait or flush, which a draw ahead of that may write. At its turn all is looked at again.
+	struct RunPoint {
+		struct List {
+			GuestRange range;
+			size_t     first = 0; // Of its words.
+		};
+		std::vector<List>     lists;
+		std::vector<uint32_t> words; // As they were read.
+		// What there was before its packet.
+		HW::Context                             context;
+		HW::UserConfig                          user_config;
+		HW::Shader                              shaders;
+		uint32_t                                index_type_and_size = 0, index_buffer_size = 0, num_instances = 0;
+		uint64_t                                index_base = 0, draw_args_base = 0, dispatch_args_base = 0;
+		uint64_t                                num_instances_addr = 0;
+		std::vector<CountedDraws>               counted_draws;
+		TableReadAhead::Place                   place;
+		std::vector<Pm4Execution::BufferCursor> buffers;
+	};
+
 	const int      m_interrupt_event_id;
 	const uint32_t m_flush_draws                 = Config::GetFlushDraws();
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
@@ -260,7 +302,13 @@ private:
 	bool            m_context_changed             = true; // Since the last noted draw.
 	// RecordNotedDraws went back to an earlier packet: the one at hand is not done, and will be read again.
 	bool            m_rewound                     = false;
+	std::vector<RunPoint> m_points; // Those from m_points_done to m_points_added take turns in it.
+	uint64_t        m_points_added = 0, m_points_done = 0;
 	std::chrono::steady_clock::time_point m_ready_since {}; // See HasTurn.
+	// See NoteRunEnd: a run could have gone on to here from before a wait, and of what it was.
+	struct {
+		bool holds = false, dispatches = false, begun = false;
+	} m_behind_wait;
 	uint8_t         m_pipe_dirty                  = PipeDirtyAll;
 	bool            m_pipe_active                 = false;
 	const uint32_t* m_current_packet              = nullptr;

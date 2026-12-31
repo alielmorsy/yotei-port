@@ -1036,3 +1036,330 @@
             "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
+
+  // gpuBackend.earlyResults: a small result of a compute queue that a thread waits for is there while the graphics
+  // queue still stands, also one of a texture. With checks the thread gets the usual bytes, and all are compared.
+  void CheckEarlyResults(bool checks) {
+    const char *const name = checks ? "EarlyResultsChecked" : "EarlyResults";
+    constexpr uint64_t base = 0x0000000208100000ull, size = 0x100000, block = 0x8000;
+    constexpr uint64_t code_base = base + 0xf0000, texture = base + 0xc0000;
+    constexpr u32 queue = 0x25, Long = 20000, Rounds = 40; // More than there are slots.
+    EnsureRuntimeContext();
+    if (m_early_queue == nullptr) {
+      std::printf("[gpu]     %-32s skipped, no second compute queue\n", name);
+      return;
+    }
+    auto &graphics = m_runtime_context;
+    graphics.async_compute = graphics.shares_images = true;
+    graphics.early_queue = m_early_queue;
+    graphics.image_families = {m_queue_family, m_compute_queue_family};
+    const int old_early = g_early_results;
+    g_early_results = checks ? 2 : 1;
+    // The usual dispatches stay on the graphics queue.
+    const auto old_lists = std::exchange(ComputeRuns::s_lists_before, 1000u);
+    auto &stats = PerfDiag::GetStats();
+    for (auto &count : stats.early_refused) count = 0;
+    stats.early_missed = stats.early_words = stats.early_untouched = 0;
+    stats.early_made = 0;
+    stats.early_checked_loads = 0;
+    stats.early_later_ns = 0;
+    stats.early_compared = 0;
+    stats.early_wrong = 0;
+    stats.early_wrong_loads = 0;
+    vk::Semaphore gate = nullptr;
+    {
+      RenderContext context(graphics);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      void *mapped = reinterpret_cast<void *>(base);
+      int64_t direct = -1;
+      Require(name, "allocation",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                  LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+              "guest allocation failed");
+      std::memset(mapped, 0, size);
+      // v1 = the thread's word of s[0:3] plus 1, or the thread's texel of s[8:15]; stored to s[4:7].
+      const auto place = [&](uint64_t at, bool samples, u32 stores = 0x1c) { // buffer_store_dword or _byte
+        std::vector<u32> code{EncodeVop2(0x1a, 20, InlineU32(2), 0)};
+        if (samples) {
+          code.insert(code.end(), {EncodeVop1(0x01, 1, InlineU32(0)), EncodeMimg0(0x00, 1), EncodeMimg1(1, 0, 2)});
+        } else {
+          code.insert(code.end(), {EncodeMubuf0(0x0c), EncodeMubuf1(1, 0, 20), EncodeVop2(0x25, 1, InlineU32(1), 1)});
+        }
+        code.insert(code.end(), {EncodeMubuf0(stores), EncodeMubuf1(1, 1, 20)});
+        AppendEnd(&code);
+        const auto bytes = code.size() * sizeof(u32);
+        std::memcpy(reinterpret_cast<void *>(at), code.data(), bytes);
+        ShaderMapUserData(at, {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = static_cast<u32>(bytes)});
+        return at;
+      };
+      const auto adds = place(code_base, false), samples = place(code_base + 0x100, true),
+                 bytes = place(code_base + 0x200, false, 0x18);
+      LibKernel::Memory::InstallGpuResources(&context);
+      gpu.SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        context.MapMemory(base, size);
+      });
+
+      using List = std::vector<u32>;
+      const auto slot = [](u32 index) { return base + index * block; };
+      const auto dispatch = [&](List &list, uint64_t shader, u32 from, u32 to) {
+        list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO,
+                                 static_cast<u32>(shader >> 8u), static_cast<u32>(shader >> 40u),
+                                 KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_NUM_THREAD_X, 32, 1, 1,
+                                 KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 16u << 1u,
+                                 KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0});
+        for (const u32 index : {from, to}) {
+          ShaderBufferResource buffer{};
+          buffer.UpdateAddress48(slot(index));
+          buffer.fields[2] = 0x200; // Of which the shader takes 0x80 bytes.
+          buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+          list.insert(list.end(), std::begin(buffer.fields), std::end(buffer.fields));
+        }
+        // 64x4 texels in rows of 256 bytes.
+        list.insert(list.end(), {static_cast<u32>(texture >> 8u),
+                                 static_cast<u32>(texture >> 40u) |
+                                     (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u) | 3u << 30u,
+                                 63u >> 2u | 3u << 14u,
+                                 DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+                                 0, 0, 0, 0});
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT});
+      };
+      u32 submitted = 0;
+      const auto submit = [&](List list) {
+        ++submitted;
+        volatile u32 label = 0;
+        const auto at = reinterpret_cast<uint64_t>(&label);
+        list.insert(list.end(), {KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | 5u << 8u, 1u << 29u,
+                                 static_cast<u32>(at), static_cast<u32>(at >> 32u), 1, 0, 0});
+        gpu.SubmitCompute(queue, list);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (label != 1 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+        Require(name, "label", label == 1, "the label of list " + std::to_string(submitted) + " was lost");
+        gpu.WaitForIdle(); // The list is read no more.
+      };
+      const auto store = [](uint64_t at, u32 value) { *reinterpret_cast<volatile u32 *>(at) = value; };
+      const auto finish = [&] {
+        gpu.WaitForIdle();
+        gpu.SendCommandSync([&] { scheduler.Finish(); });
+      };
+      const auto usual = [&](u32 index) {
+        u32 value = 0;
+        cache.ReadMemory(slot(index), sizeof(value));
+        (void)LibKernel::Memory::TryReadBacking(slot(index), &value, sizeof(value));
+        return value;
+      };
+      vk::SemaphoreTypeCreateInfo timeline{};
+      timeline.semaphoreType = vk::SemaphoreType::eTimeline;
+      vk::SemaphoreCreateInfo semaphore_info{};
+      semaphore_info.pNext = &timeline;
+      RequireVk(name, "gate", m_device.createSemaphore(&semaphore_info, nullptr, &gate), "vkCreateSemaphore");
+      uint64_t gates = 0;
+      const auto close = [&] { // Holds the graphics queue still.
+        ++gates;
+        const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+        vk::TimelineSemaphoreSubmitInfo values{};
+        values.waitSemaphoreValueCount = 1;
+        values.pWaitSemaphoreValues = &gates;
+        vk::SubmitInfo info{};
+        info.pNext = &values;
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &gate;
+        info.pWaitDstStageMask = &stage;
+        Common::LockGuard lock(graphics.queue_mutex);
+        RequireVk(name, "gate", m_queue.submit(1, &info, nullptr), "vkQueueSubmit");
+      };
+      const auto open = [&] {
+        vk::SemaphoreSignalInfo info{};
+        info.semaphore = gate;
+        info.value = gates;
+        RequireVk(name, "gate", m_device.signalSemaphore(&info), "vkSignalSemaphore");
+      };
+      const auto refused = [&](EarlyResults::Refusal why) {
+        return stats.early_refused[static_cast<size_t>(why)].load();
+      };
+      const auto load = [&](uint64_t at, u32 &value) { return context.LoadInPlace(at, &value, sizeof(value)); };
+      // Nobody has waited for them so far, so the first ones do not run early. Then a thread waits.
+      for (const auto &[shader, to] : {std::pair{adds, 2u}, std::pair{samples, 3u}, std::pair{bytes, 7u}}) {
+        List list;
+        dispatch(list, shader, 1, to);
+        submit(list); // Makes the buffers, for whose part of the page table the GPU thread waits for the queue.
+        finish();
+        close();
+        submit(list);
+        std::jthread waiter([&, at = slot(to)] { cache.ReadMemory(at, 1); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        open();
+        waiter.join();
+        finish();
+      }
+      Require(name, "before a wait", stats.early_made.load() == 0, "a dispatch ran early that nobody waits for");
+
+      for (u32 round = 0; round < Rounds; ++round) {
+        const auto made = stats.early_made.load();
+        store(slot(1), 100 + round);
+        List list;
+        dispatch(list, adds, 1, 2);
+        dispatch(list, samples, 1, 3);
+        close();
+        submit(list);
+        Require(name, "made", stats.early_made.load() == made + 2, "a dispatch with finished inputs did not run early");
+        store(slot(1), 5000); // The guest may reuse it now.
+        std::jthread opens;
+        if (checks) {
+          opens = std::jthread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            open();
+          });
+        }
+        // With checks the load waits for the graphics queue as well, which opens the page.
+        u32 value = 0, other = 0, texel = 1;
+        const bool early = load(slot(2), value);
+        Require(name, "early", early && value == 101 + round,
+                "an early result was not there or is wrong: " + std::to_string(value));
+        if (!checks) {
+          Require(name, "early texel", load(slot(2) + 4, other) && other == 1 && load(slot(3), texel) && texel == 0,
+                  "an early result was not there or is wrong");
+          Require(name, "bytes that it left alone", !load(slot(2) + 0x100, other),
+                  "bytes that the shader did not write came from the early dispatch");
+          if (round + 1 == Rounds) {
+            const u32 stored = 7000;
+            const bool done = context.StoreInPlace(slot(2), &stored, sizeof(stored));
+            Require(name, "store over it", (!load(slot(2), value) || (done && value == stored)) && !load(slot(2) + 4, other),
+                    "an early result was given after a store over it");
+          }
+          open();
+        }
+        if (opens.joinable()) opens.join();
+        finish();
+        if (checks || round + 1 != Rounds) {
+          Require(name, "the usual one", usual(2) == 101 + round && usual(3) == 0, "the usual result is wrong");
+        }
+      }
+      if (checks) {
+        Require(name, "comparison",
+                stats.early_compared.load() >= 2u * Rounds && stats.early_wrong.load() == 0 &&
+                    stats.early_checked_loads.load() >= Rounds && stats.early_wrong_loads.load() == 0 &&
+                    stats.early_later_ns.load() > 0 && stats.early_missed.load() == 0 &&
+                    stats.early_untouched.load() == stats.early_words.load() / 4u * 3u, // They write 0x80 of 0x200 bytes.
+                "early results were not compared, or differ");
+      }
+      {
+        // One that stores bytes leaves the rest of each word alone, which a load could not tell.
+        List list;
+        dispatch(list, bytes, 1, 7);
+        const auto before = refused(EarlyResults::Refusal::Output), made = stats.early_made.load();
+        submit(list);
+        Require(name, "stored bytes", refused(EarlyResults::Refusal::Output) == before + 1 && stats.early_made.load() == made,
+                "a dispatch that stores bytes ran early");
+        finish();
+      }
+      if (!checks) {
+        // The thread has the early result and stores new inputs while the usual dispatch is only recorded. That one
+        // must not see them, though the next upload could go ahead of it, and the dispatch after that upload has to.
+        const u32 mode = 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT;
+        const auto record = [&](CommandProcessor &processor, u32 to) {
+          auto &shaders = processor.GetShCtx();
+          for (const u32 index : {8u, to}) {
+            ShaderBufferResource buffer{};
+            buffer.UpdateAddress48(slot(index));
+            buffer.fields[2] = index == 8u ? static_cast<u32>(block) : 0x200u; // Too large for a copy in the stream.
+            buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                               (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+            for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr((index == 8u ? 0u : 4u) + i, buffer.fields[i]);
+          }
+          shaders.SetCsShader({.data_addr = adds, .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 32, .user_sgpr = 16});
+          processor.DispatchDirect(1, 1, 1, mode);
+        };
+        static_assert(block > BufferCache::CACHING_PAGESIZE);
+        const auto on_queue = [&](const auto &func) {
+          gpu.SendCommandSync([&] {
+            CommandProcessor processor(context, queue);
+            processor.BufferInit();
+            scheduler.BeginList(queue - 0x20u + 1u);
+            func(processor);
+            scheduler.Flush();
+            scheduler.BeginList(0);
+          });
+        };
+        store(slot(8), 300);
+        on_queue([&](CommandProcessor &processor) { record(processor, 2); }); // Uploads the input, and closes its pages.
+        finish();
+        (void)usual(2);
+        u32 value = 0;
+        bool early = false, parted = false;
+        on_queue([&](CommandProcessor &processor) {
+          record(processor, 2);
+          std::thread([&] {
+            early = load(slot(2), value);
+            store(slot(8), 400);
+          }).join();
+          record(processor, 5);
+          parted = scheduler.InLaterSection();
+        });
+        finish();
+        Require(name, "early result before its dispatch", early && value == 301, "found " + std::to_string(value));
+        Require(name, "input stored behind it", parted && usual(2) == 301 && usual(5) == 401,
+                "found " + std::to_string(usual(2)) + " and " + std::to_string(usual(5)));
+      }
+      {
+        // One whose input the card has still to write does not run early, and the thread gets the new bytes.
+        store(slot(4), 10);
+        List list;
+        dispatch(list, adds, 4, 1);
+        list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u}); // Else the two may overlap.
+        dispatch(list, adds, 1, 5);
+        const auto before = refused(EarlyResults::Refusal::Buffer);
+        close();
+        submit(list);
+        u32 value = 0;
+        const bool given = !checks && load(slot(5), value);
+        open();
+        finish();
+        Require(name, "unfinished buffer", refused(EarlyResults::Refusal::Buffer) == before + 1 && !given,
+                "a dispatch ran before what it reads was written");
+        value = usual(5);
+        Require(name, "after an unfinished buffer", value == 12, "found " + std::to_string(value));
+      }
+      {
+        // The same of a texture that is uploaded again in the same submission.
+        store(texture, 900);
+        List list;
+        dispatch(list, samples, 1, 6);
+        const auto before = refused(EarlyResults::Refusal::Image);
+        close();
+        submit(list);
+        u32 value = 0;
+        const bool given = !checks && load(slot(6), value);
+        open();
+        finish();
+        Require(name, "unfinished texture", refused(EarlyResults::Refusal::Image) == before + 1 && !given,
+                "a dispatch sampled a texture before its upload");
+        value = usual(6);
+        Require(name, "after an unfinished texture", value == 900, "found " + std::to_string(value));
+      }
+      gpu.SendCommandSync([&] {
+        context.UnmapMemory(base, size);
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      Require(name, "release",
+              LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                  LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+              "guest allocation release failed");
+    }
+    m_device.destroySemaphore(gate, nullptr);
+    ComputeRuns::s_lists_before = old_lists;
+    g_early_results = old_early;
+    graphics.async_compute = graphics.shares_images = false;
+    graphics.early_queue = nullptr;
+    std::printf("[gpu]     %-32s ok\n", name);
+  }

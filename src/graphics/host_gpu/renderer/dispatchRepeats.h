@@ -56,6 +56,9 @@ enum class NotNoted : uint8_t {
 	Count
 };
 void CountNotNoted(NotNoted why);
+[[nodiscard]] const char* Name(NotNoted why) noexcept;
+// GPU thread: of the direct dispatch at hand, if it was not noted. Only while slow ones are logged.
+inline NotNoted g_not_noted = NotNoted::Off;
 
 // A dispatch whose inputs are resolved. read: what another thread read for it, if that was used.
 void Note(TableReadAhead* ahead, const HW::ComputeShaderInfo& regs, const ShaderStageRuntime& stage,
@@ -89,6 +92,7 @@ struct Timer {
 	bool                                                    counts = false; // For the means of DISPATCH_TIMES.
 	bool                                                    noted = false; // It came as far as Note.
 	bool                                                    prepared = false; // Another thread's result was used.
+	const char*                                             why = nullptr;    // Or why it was not. A literal.
 	Part                                                    part  = Part::Run;
 	uint32_t                                                marks = 0;
 	uint64_t                                                begun = 0;
@@ -132,6 +136,8 @@ private:
 void                   PrintCosts(std::FILE* out, double frames);
 // How many of the shader are in the sums, and how many of them another thread prepared. For the tests.
 [[nodiscard]] std::pair<uint32_t, uint32_t> CostsOf(uint64_t shader);
+// And how many were not prepared for that reason.
+[[nodiscard]] uint32_t                      MissesOf(const char* why, uint64_t shader);
 // The lines so far, for the tests.
 [[nodiscard]] uint32_t SlowLines() noexcept;
 

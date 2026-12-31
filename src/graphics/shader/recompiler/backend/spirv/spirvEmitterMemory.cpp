@@ -251,12 +251,15 @@ uint32_t LookUpNearBase(ValueEmitContext& ctx, const IR::Inst& load, uint32_t ad
 	auto&      state = ctx.state;
 	const auto found = state.page_base_of_load.find(&load);
 	if (found == state.page_base_of_load.end()) return GetBdaPointer(state, address);
-	const auto& base  = state.page_bases[found->second];
-	const auto  entry = base.entry[ctx.half];
-	if (entry == 0u) return GetBdaPointer(state, address);
-	const auto u32     = TypeU32(state);
-	const auto u64     = TypeU64(state);
-	const auto in_page = EmitAddU32(state, base.offset[ctx.half], ConstantU32(state, offset));
+	const auto& base = state.page_bases[found->second];
+	if (base.entry[ctx.half] == 0u) return GetBdaPointer(state, address);
+	const auto u32    = TypeU32(state);
+	const auto u64    = TypeU64(state);
+	const auto of_half = [&](uint32_t type, const std::array<uint32_t, 2>& ids) {
+		return state.half_turns != nullptr ? TakeInTurns(state, type, ids[0], ids[1]) : ids[ctx.half];
+	};
+	const auto entry   = of_half(u64, base.entry);
+	const auto in_page = EmitAddU32(state, of_half(u32, base.offset), ConstantU32(state, offset));
 	const auto known   = AndCondition(
 	    state,
 	    Binary(state, spv::OpULessThan, TypeBool(state), in_page,

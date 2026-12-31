@@ -13,6 +13,14 @@ namespace Libs::Graphics {
 inline constexpr std::chrono::steady_clock::duration MAX_GENERATION_GAP =
     std::chrono::milliseconds(100);
 
+// Whether a flip can be shown that has waited since the last one for so long, if at least `least` has to lie
+// between two. At a vblank a little less does, so that a game in step with the vblanks stays so. Between them a
+// frame that came too late for one need not wait for the next: that would make 33 or 50 ms out of 40.
+constexpr bool IsFlipDue(std::chrono::steady_clock::duration since_last, std::chrono::steady_clock::duration least,
+                         std::chrono::steady_clock::duration period, bool at_vblank) {
+	return since_last + (at_vblank ? period / 8 : std::chrono::steady_clock::duration::zero()) >= least;
+}
+
 // Which real frames get a generated one before them: at most `percent` of all, evenly spread.
 class FrameGenerationLimit {
 public:

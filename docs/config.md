@@ -27,7 +27,7 @@ These are the launcher's settings, not the built-in defaults.
 {
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": false, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "folder": "" },
@@ -39,7 +39,7 @@ These are the launcher's settings, not the built-in defaults.
     "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32
   },
   "shaders": {
-    "cache": true, "list": true, "background": true, "onDemand": true, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "otherLists": { "seconds": 60, "minKb": 8 }, "background": true, "onDemand": true, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -81,8 +81,10 @@ These are the launcher's settings, not the built-in defaults.
 | `advanced.drawSpin` | Microseconds a helper thread stays awake for the next draw, up to 100000. |
 | `advanced.protectGapPages`, `advanced.uploadGapPages` | Memory pages between two changed places up to which both are handled in one step: when pages are protected again (`0`: no limit), and when data goes to the card. |
 | `shaders.threads` | Threads that build shaders. `0`: one less than the processor has. |
+| `shaders.otherLists` | Shader lists of other players: put them into `_PipelineCache` with the title and version in the name, such as `friend-PPSA26344.v1.shaderlist`. A start builds the large shaders that only they have, so that the game does not stop for them later: for up to `seconds` (`0`: off), the last ones of each list first, and those with at least `minKb` KB of code. The next starts go on. Your own list and those files stay as they are; your own gets a shader once the game uses it. Needs `shaders.cache` and `shaders.list`. |
 | `shaders.background` | An update of the emulator can change how shaders are built. The game then starts with the stored ones, and new ones are built at low priority while you play; the next start uses them. Needs `shaders.cache` and `shaders.list`. `false`: the stored ones stay as they are. On by default; also `KYTY_BACKGROUND_SHADERS=0` or `--no-background-shaders`. To build everything anew before the game starts, delete the `.shaders` files in `_PipelineCache`, but keep the `.shaderlist`. The work stops when the `.bin` file there comes near its size limit (3.5 GiB, or `KYTY_DRIVER_CACHE_COMPACT_MB`); the log says so. Keep the folder `GLCache` beside it: with it a start makes a `.bin` that has grown to twice its size (and over 1 GiB) anew in seconds, without it only at the limit, which takes many minutes. Do not run older versions of the emulator on the same folder: they throw most of the stored shaders away. |
 | `shaders.onDemand` | A start loads the shader pipelines that the last four sessions used, and the game loads any other from `_PipelineCache` when it needs it, which takes a few milliseconds at most. `false` loads all at the start, which takes several GB of memory. Needs `shaders.cache`. On by default; also `KYTY_PIPELINES_ON_DEMAND=0` or `--no-pipelines-on-demand`. The file `.shaders.used` there names what was used; it can be deleted, and the next start then checks every pipeline. |
+| `shaders.halvesInTurn` | Compute shaders for 64 lanes run on cards with 32 lanes as two halves in one thread. With `true`, long stretches of their code are in the shader once, in a loop over the halves, instead of twice. The driver compiles large ones about a third faster and with less memory; the results are the same. Only shaders that are not stored yet are made this way; stored ones stay as they are. Default `true`. |
 | `shaders.pauseOnCompile.mode` | `auto` holds the game only for large shaders, `always` for all, `never` for none. |
 | `shaders.pauseOnCompile.auto` | Sizes in SPIR-V words above which `auto` holds the game: for a shader the game waits for (`waitWords`), for a draw (`drawWords`), and for everything being built (`sumWords`). `leaveOutDraws` leaves small draws out until their shader is there. `skipNonPausing` does so for more of the draws, those whose shader is too small to pause for (up to `waitWords`). |
 | `audio.output` | `TV`, `AVReceiver`, `SoundBar` or `Headphones`. |

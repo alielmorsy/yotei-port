@@ -102,6 +102,7 @@ void GpuTimer::StartBlock(Lane& lane, vk::CommandBuffer command) {
 	lane.Next().spans.assign(1, {});
 	lane.Next().patch_draws.clear();
 	lane.Next().marks.clear();
+	if (&lane == &Graphics()) lane.Next().chain = std::exchange(m_next_chain, {});
 	lane.Next().compute = &lane == &Graphics() && m_scheduler.GuestQueue() != 0;
 	lane.open = true;
 }
@@ -169,6 +170,7 @@ void GpuTimer::EndBuffer(bool waits) {
 	block.spans[0].between = std::exchange(s_between, 0u);
 	block.tick             = m_scheduler.CurrentTick();
 	block.waits            = waits;
+	block.submitted        = FrameChain::Now();
 	block.recorded         = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                                   std::chrono::steady_clock::now() - m_recording_since)
 	                                                   .count());
@@ -442,6 +444,30 @@ void GpuTimer::CollectPatches() {
 	}
 }
 
+void GpuTimer::CollectChain(const std::vector<uint64_t>& times, uint64_t idle_since) {
+	const auto& block = Graphics().Oldest();
+	const auto  ms    = [&](uint64_t ticks) { return static_cast<double>(ticks) * MsPerTick(); };
+	m_chain_sums.AddSubmission(block.submitted, ms(times[0]));
+	if (block.chain.awake != 0.0) {
+		if (m_heights_done != 0.0) m_chain_sums.AddChain(block.chain, m_heights_done, ms(times[0]));
+		m_heights_done = 0.0;
+		m_pass_due.fill(true);
+	}
+	const auto& spans = block.spans;
+	for (size_t i = 1; i < spans.size(); ++i) {
+		for (const auto& use: spans[i].uses) {
+			if (use.shader == FrameChain::Heights) {
+				m_heights_done = ms(i + 1 < spans.size() ? times[i + 2] : times[1]);
+			}
+			for (size_t pass = 0; pass < m_pass_due.size(); ++pass) {
+				if (use.shader == FrameChain::Passes[pass] && std::exchange(m_pass_due[pass], false)) {
+					m_chain_sums.AddPass(pass, block.submitted, ms(idle_since));
+				}
+			}
+		}
+	}
+}
+
 void GpuTimer::CollectMarks(uint64_t begin, uint64_t end) {
 	const auto& lane  = Graphics();
 	const auto& block = lane.blocks[lane.oldest];
@@ -577,6 +603,9 @@ void GpuTimer::Collect() {
 		}
 		m_last_end = std::max(m_last_end, times[1]);
 		m_buffers++;
+		if (m_mode == Mode::Groups) [[unlikely]] {
+			CollectChain(times, idle_since);
+		}
 		if (m_mode != Mode::Submissions) [[unlikely]] {
 			CollectSpans(Queue::Graphics, block, times, begin);
 		}
@@ -712,6 +741,7 @@ void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
 		             static_cast<double>(spent[i] - before[i]) / 1e6 / per);
 	}
 	std::fprintf(out, "\n");
+	std::fputs(m_chain_sums.Text().c_str(), out);
 	std::fputs(m_clock.Text(frames, m_true_times, GuestTicks(m_work.TakeLists())).c_str(), out);
 	m_gap_spent   = {};
 	m_gap_compute = m_gap_recorded = m_gap_handover = 0;

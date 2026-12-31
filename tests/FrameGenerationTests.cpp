@@ -28,6 +28,46 @@ using namespace std::chrono_literals;
 using Step = FrameGenerationLimit::Step;
 using Time = FrameSchedule::Clock::time_point;
 
+// Shows each frame at the first moment of the presenting thread, which looks every millisecond and at each vblank,
+// that is due. ready: when a frame is, given when the one before was shown.
+template <typename Ready>
+std::vector<std::chrono::microseconds> Shown(size_t count, Ready&& ready) {
+	constexpr std::chrono::microseconds        period {16'667};
+	std::vector<std::chrono::microseconds>     shown;
+	std::chrono::microseconds                  now {0}, vblank {0}, last {-1'000'000};
+	while (shown.size() < count) {
+		const bool at_vblank = now >= vblank;
+		vblank += at_vblank ? period : 0us;
+		if (now >= ready(shown.size(), last) && IsFlipDue(now - last, period, period, at_vblank)) {
+			shown.push_back(last = now);
+		}
+		now = std::min(now + 1ms, std::max(vblank, now + 1us));
+	}
+	return shown;
+}
+
+TEST(FlipPacing, ALateFlipDoesNotWaitForAVblank) {
+	constexpr std::array gaps {35ms, 42ms, 38ms, 45ms, 36ms, 44ms, 40ms};
+	std::vector<std::chrono::microseconds> made {0us};
+	for (size_t i = 0; i < 70; ++i) made.push_back(made.back() + gaps[i % gaps.size()]);
+	const auto shown = Shown(made.size(), [&](size_t frame, auto) { return made[frame]; });
+	for (size_t i = 0; i < shown.size(); ++i) {
+		EXPECT_GE(shown[i], made[i]) << i;
+		EXPECT_LE(shown[i], made[i] + 1ms) << i;
+	}
+}
+
+TEST(FlipPacing, FastFramesKeepToTheVblanks) {
+	// Ready at once, after one that was late by half a period.
+	const auto shown = Shown(121, [](size_t frame, auto) { return frame == 0 ? 8000us : 0us; });
+	for (size_t i = 1; i < shown.size(); ++i) {
+		EXPECT_GE(shown[i] - shown[i - 1], 14ms) << i;
+		EXPECT_LE(shown[i] - shown[i - 1], 18ms) << i;
+	}
+	EXPECT_GE(shown.back() - shown.front(), 1980ms); // Never more than 60 in a second for long.
+	EXPECT_LE(shown.back() - shown.front(), 2040ms);
+}
+
 TEST(FrameGenerationLimit, KeepsToThePercentage) {
 	for (uint32_t percent = 1; percent <= 100; ++percent) {
 		FrameGenerationLimit limit(percent);

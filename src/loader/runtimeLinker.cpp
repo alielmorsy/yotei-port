@@ -30,6 +30,7 @@
 #include "loader/guestInstructionPatcher.h"
 #include "loader/particleCountHook.h"
 #include "loader/skinMatrixWrites.h"
+#include "loader/storeSites.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
@@ -802,6 +803,41 @@ static bool EmulateFaultedStore(const Common::HostException::ExceptionInfo& info
 	return true;
 }
 
+static StoreSites::Mode StoreSiteMode() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const auto& config = Config::GetGpuBackendConfig();
+	const auto  mode   = static_cast<StoreSites::Mode>(config.store_sites);
+	if (mode > StoreSites::Mode::Record && !config.vmem_fast_writes) {
+		Log::WriteToConsoleAndLog("Store sites: off, as gpuBackend.vmemFastWrites is off\n");
+		return StoreSites::Mode::Off;
+	}
+	return mode;
+#else
+	return StoreSites::Mode::Off;
+#endif
+}
+
+// With a handle of the file of its own: the linker reads relocations through the program's at any time.
+static StoreSites::CodeReader UnpatchedCode(const std::filesystem::path& file, uint64_t base) {
+	return [file, base, elf = std::shared_ptr<Elf64>()](uint64_t address, void* data, uint64_t size) mutable {
+		if (elf == nullptr) {
+			elf = std::make_shared<Elf64>();
+			elf->Open(file);
+		}
+		const auto* ehdr = elf->GetEhdr();
+		const auto* phdr = elf->GetPhdr();
+		for (Elf64_Half i = 0; ehdr != nullptr && phdr != nullptr && i < ehdr->e_phnum; ++i) {
+			const auto start = phdr[i].p_vaddr + base;
+			if (phdr[i].p_type == PT_LOAD && address >= start && address - start < phdr[i].p_filesz &&
+			    size <= phdr[i].p_filesz - (address - start)) {
+				elf->LoadSegment(reinterpret_cast<uint64_t>(data), phdr[i].p_offset + (address - start), size);
+				return true;
+			}
+		}
+		return false;
+	};
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -848,6 +884,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		const Libs::Graphics::WaitLog::PcScope pc_scope(info->exception_address);
 		std::optional<Libs::Graphics::PerfDiag::WriteFaultTimer> timed;
 		std::optional<Libs::Graphics::FaultSiteScope>            site;
+		std::optional<StoreSites::FaultScope>                    store_site;
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// Walkers ask before they load, so this is unmapped memory, a page that closed in
@@ -899,6 +936,10 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
 			timed.emplace();
 			site.emplace(info->exception_address);
+			if (StoreSites::Current() != StoreSites::Mode::Off) [[unlikely]] {
+				StoreSites::SetWatchers(Libs::LibKernel::Memory::PageWatchers());
+				store_site.emplace(info->native_context, info->exception_address, info->access_violation_vaddr);
+			}
 			if (auto end = Loader::X64InstructionEmulator::LoopStoreEnd(
 			        info->native_context, info->access_violation_vaddr, IsReadableRange);
 			    end != 0) {
@@ -924,6 +965,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		if (site) {
 			site->Opens();
+		}
+		if (store_site) {
+			store_site->Opens();
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
@@ -1706,6 +1750,23 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		        ? "on, but for the fused MADs of one forward shader and the buffers of one cloth solver"
 		        : "off for changed shaders (unknown version)"));
 	}
+	// Last, as those above and the user's patches look for code, or change it.
+	if (StoreSites::Current() != StoreSites::Mode::Off) {
+		std::vector<std::pair<uint64_t, uint64_t>> reserved;
+		if (g_emitter_copy != 0) {
+			reserved.emplace_back(g_emitter_copy, X64InstructionEmulator::EmitterCopy::Code.size());
+		}
+		for (size_t place = 0; loads_found && place < CpuOnlyLoads::Count; ++place) {
+			reserved.emplace_back(m_programs.front()->base_vaddr + g_cpu_only_loads.Offset(place),
+			                      CpuOnlyLoads::LoadLength);
+		}
+		StoreSites::SetWatchers(Libs::LibKernel::Memory::PageWatchers());
+		StoreSites::SetWriter([](uint64_t vaddr, const void* data, uint64_t size) noexcept {
+			return Libs::LibKernel::Memory::TryStoreGuest(vaddr, data, size,
+			                                              Libs::LibKernel::Memory::GuestWriteSource::Libc);
+		});
+		StoreSites::Patch(reserved, GamePatch::Written());
+	}
 	CreateThreadTls();
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
@@ -2025,8 +2086,11 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	const uint64_t tsc_multiplier =
 	    Config::GuestTscEnabled() ? Libs::LibKernel::KernelGuestTscMultiplier() : 0;
 	const auto* tsc_clock = Common::GuestPause::TscClock();
+	// Of the game's own program. Recording needs no room for stubs.
+	const auto  store_sites = is_shared ? StoreSites::Mode::Off : StoreSiteMode();
 	const bool  patch_guest_instructions =
-	    protect_memory_faults || emulate_amd || tsc_multiplier != 0 || tsc_clock != nullptr;
+	    protect_memory_faults || emulate_amd || tsc_multiplier != 0 || tsc_clock != nullptr ||
+	    store_sites > StoreSites::Mode::Record;
 
 	constexpr uint64_t INSTRUCTION_TRAMPOLINE_SIZE = 8u * 1024u * 1024u;
 	if (patch_guest_instructions) {
@@ -2121,10 +2185,31 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			program->proc_param_vaddr = phdr[i].p_vaddr + program->base_vaddr;
 		}
 
-		if (patch_guest_instructions && phdr[i].p_type == PT_GNU_EH_FRAME) {
+		if ((patch_guest_instructions || store_sites != StoreSites::Mode::Off) &&
+		    phdr[i].p_type == PT_GNU_EH_FRAME) {
 			eh_frame_header_addr = phdr[i].p_vaddr + program->base_vaddr;
 			eh_frame_header_size = phdr[i].p_memsz;
 		}
+	}
+
+	// Before the patches below, as it looks for jumps in the code.
+	if (std::string title_id, version; store_sites != StoreSites::Mode::Off &&
+	                                   SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	                                   SystemContentParamSfoGetString("APP_VER", &version)) {
+		std::vector<uintptr_t> function_starts;
+		(void)DecodeEhFrameFunctionStarts(eh_frame_header_addr, eh_frame_header_size, &function_starts);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		const auto limit = Config::GetGpuBackendConfig().store_site_limit;
+#else
+		const uint32_t limit = 0;
+#endif
+		StoreSites::Open(store_sites, limit, "_PipelineCache",
+		                 {.title           = title_id,
+		                  .version         = version,
+		                  .base            = program->base_vaddr,
+		                  .code            = executable_segments,
+		                  .function_starts = function_starts,
+		                  .read            = UnpatchedCode(program->file_name, program->base_vaddr)});
 	}
 
 	if (patch_guest_instructions) {

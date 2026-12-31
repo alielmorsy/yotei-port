@@ -21,8 +21,10 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fmt/format.h>
 #include <functional>
 #include <future>
@@ -928,6 +930,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			listed_pipelines.insert(listed_pipelines.end(), manifest_pipelines.begin(),
 			                        manifest_pipelines.end());
 		}
+		LoadOtherLists(stop);
 		DropServedModules();
 		MergeListedModules(stop);
 	}
@@ -1496,6 +1499,197 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	return pipelines;
 }
 
+std::vector<std::filesystem::path> PipelineCache::OtherShaderLists() const {
+	const auto own  = Common::PathToString(m_shader_list_path.filename());
+	const auto stem = Common::PathToString(m_shader_list_path.stem()); // Title and version of the format.
+	std::vector<std::filesystem::path> lists;
+	std::error_code                    error;
+	for (std::filesystem::directory_iterator entry(m_shader_list_path.parent_path(), error), end;
+	     !error && entry != end; entry.increment(error)) {
+		const auto name = Common::PathToString(entry->path().filename());
+		const auto at   = name.find(stem);
+		if (name == own || !name.ends_with(".shaderlist") || at == std::string::npos ||
+		    (name[at + stem.size()] >= '0' && name[at + stem.size()] <= '9')) {
+			continue;
+		}
+		lists.push_back(entry->path());
+	}
+	std::ranges::sort(lists);
+	return lists;
+}
+
+void PipelineCache::LoadOtherLists(std::stop_token stop) {
+	const auto start  = std::chrono::steady_clock::now();
+	const auto budget = std::chrono::seconds(Config::OtherShaderListsSeconds());
+	// Without a driver cache and a store every start would build them again.
+	if (budget.count() == 0 || m_shader_list_path.empty() || m_driver_cache == nullptr || !m_store ||
+	    stop.stop_requested()) {
+		return;
+	}
+	const auto paths = OtherShaderLists();
+	if (paths.empty() || IsDriverCacheFull()) {
+		return;
+	}
+	// Their contents are not trusted: a list that is not whole is left out, and each shader has to have the
+	// hash it is listed under. What it lists is then built as from the own list.
+	constexpr uint32_t LargestRecord = 4u << 20u; // Unpacked. The game's take up to 270 KB.
+	const auto         read          = [](std::span<const uint8_t> raw, ModuleInputs& inputs) {
+		Reader reader {raw};
+		auto   type = Record::Module;
+		IoAll(reader, type);
+		if (type != Record::ModuleInputs) {
+			return reader.ok; // The stage stays unknown.
+		}
+		IoInputs(reader, inputs);
+		UpdateSpecialization(inputs.specialization);
+		return reader.ok && reader.bytes.empty();
+	};
+	struct OtherListed {
+		std::span<const uint8_t> record;
+		size_t                   code   = 0; // Bytes of the guest's code.
+		size_t                   behind = 0; // Records after it in its list.
+	};
+	std::deque<Common::MappedInput> lists;
+	std::vector<OtherListed>        wanted;
+	std::unordered_set<uint64_t>    seen;
+	std::vector<uint8_t>            raw;
+	const size_t                    least = size_t {Config::OtherShaderListsMinKb()} << 10u;
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::ReadingCache);
+	for (const auto& path: paths) {
+		auto&                 list  = lists.emplace_back();
+		const auto            first = wanted.size();
+		size_t                found = 0;
+		std::vector<uint64_t> met; // Of `seen`, by this list.
+		const bool whole = list.Open(path) && [&] {
+			for (auto records = list.Bytes(); !records.empty() && !stop.stop_requested(); ++found) {
+				ModuleInputs inputs;
+				const auto   size = records.size() >= sizeof(Frame) && FrameOf(records).raw_size <= LargestRecord
+				                        ? ReadFrame(records, raw)
+				                        : 0;
+				if (size == 0 || !read(raw, inputs)) {
+					return false;
+				}
+				const auto record = records.first(size);
+				const auto code   = inputs.code.size() * sizeof(uint32_t);
+				records           = records.subspan(size);
+				if (inputs.stage != ShaderType::Compute || code < std::max<size_t>(least, 1) ||
+				    !inputs.back_code.empty() || XXH3_64bits(inputs.code.data(), code) != inputs.hash) {
+					continue;
+				}
+				ProgramKey key {.stage           = inputs.stage,
+				                .hash            = inputs.hash,
+				                .user_data_count = inputs.user_data_count};
+				const auto identity = InputsIdentity(inputs, key.static_state);
+				if (!identity || !seen.insert(*identity).second) {
+					continue;
+				}
+				met.push_back(*identity);
+				const auto          known   = m_program_cache.find(key);
+				const auto          variant = ShaderRecompiler::IR::HashSpecialization(inputs.specialization);
+				const ProgramEntry* program = known != m_program_cache.end() ? &*known : nullptr;
+				while (program != nullptr && std::ranges::find(program->second.modules, variant,
+				                                               &ShaderModule::specialization_hash) ==
+				                                 program->second.modules.end()) {
+					program = program->second.newer;
+				}
+				if (program == nullptr) {
+					wanted.push_back({record, code, found});
+				}
+			}
+			return true;
+		}();
+		if (!whole) {
+			Log::WriteToConsoleAndLog(fmt::format("Shader list: {} cannot be read or is damaged, left out\n",
+			                                      Common::PathToString(path)));
+			wanted.resize(first);
+			for (const auto identity: met) seen.erase(identity);
+			continue;
+		}
+		for (auto& listed: std::span(wanted).subspan(first)) {
+			listed.behind = found - 1u - listed.behind;
+		}
+	}
+	// A list has its shaders in the order in which its player met them, so the last ones are the likeliest to
+	// come. As many as fit in the time; the next starts go on. Then the largest first: they take the longest,
+	// and so run side by side.
+	constexpr size_t BytesPerSecond = 40u << 10u; // Of code, on eight cores.
+	std::ranges::stable_sort(wanted, {}, &OtherListed::behind);
+	const auto all   = wanted.size();
+	size_t     bytes = 0;
+	const auto rest  = std::ranges::find_if(wanted, [&](const OtherListed& listed) {
+		bytes += listed.code;
+		return bytes > static_cast<size_t>(budget.count()) * BytesPerSecond;
+	});
+	wanted.erase(rest != wanted.begin() || wanted.empty() ? rest : rest + 1, wanted.end());
+	std::ranges::stable_sort(wanted, std::greater {}, &OtherListed::code);
+
+	const auto                                loaded = MapModules();
+	std::vector<std::optional<RebuiltModule>> results(wanted.size());
+	std::atomic_size_t                        tried = 0;
+	std::mutex                                mutex;
+	std::condition_variable                   finished;
+	Common::CompileLimit                      limit {true}; // The largest take the driver over 1 GB each.
+	SetShaderWarmUpPhase(ShaderWarmUpPhase::CompilingPipelines);
+	SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(wanted.size()));
+	Common::ParallelFor(wanted.size(), [&](size_t i) {
+		if (stop.stop_requested() || std::chrono::steady_clock::now() - start > budget) {
+			return;
+		}
+		tried++;
+		std::vector<uint8_t> record;
+		ModuleInputs         inputs;
+		if (ReadFrame(wanted[i].record, record) != 0 && read(record, inputs)) {
+			inputs.id = 0; // Another build may give it another one.
+			if (auto rebuilt = RebuildModule(std::move(inputs))) {
+				const auto& module = rebuilt->compiled.module;
+				bool        built  = false;
+				if (!loaded.contains(module.id)) {
+					{
+						std::unique_lock lock(mutex);
+						finished.wait(lock, [&] { return limit.TryStart(module.spirv_words); });
+					}
+					Pipeline                                 pipeline;
+					const std::array<const ShaderModule*, 4> stages {&module};
+					built = !Common::FailedCheck([&] {
+						CreatePipelineLayouts(m_graphics, pipeline, stages);
+						(void)CreatePipeline(pipeline, nullptr, stages, false);
+						if (g_shader_build.pretend_refused) [[unlikely]] EXIT("refused by a test\n");
+					});
+					DestroyPipeline(pipeline);
+					{
+						const std::scoped_lock lock(mutex);
+						limit.Finish(module.spirv_words);
+					}
+					finished.notify_all();
+				}
+				if (built) {
+					results[i] = std::move(rebuilt);
+				} else {
+					m_graphics.device.destroyShaderModule(module.module, nullptr);
+				}
+			}
+		}
+		IncrementShaderWarmUpPipelinesDone();
+	});
+	std::unordered_set<uint64_t> added;
+	for (auto& result: results) {
+		if (!result) {
+			continue;
+		}
+		if (stop.stop_requested() || !added.insert(result->compiled.module.id).second) {
+			m_graphics.device.destroyShaderModule(result->compiled.module.module, nullptr);
+			continue;
+		}
+		AddRebuilt(std::move(*result));
+	}
+	m_other_modules = static_cast<uint32_t>(stop.stop_requested() ? 0 : added.size());
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "Shader list: {} lists of others, {} large shaders built from them in {} ms, {} left for the next starts\n",
+	    paths.size(), m_other_modules,
+	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count(),
+	    all - tried));
+}
+
 PipelineCache::ProgramEntry* PipelineCache::ProgramWithPlan(ProgramKey               key,
                                                             std::span<const uint8_t> plan) {
 	const auto    hash = XXH3_64bits(plan.data(), plan.size());
@@ -2008,6 +2202,24 @@ PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader
 		program.modules.push_back(std::move(module));
 		return id;
 	};
+	// With loops over the halves of waves and without them a module does the same, so it stays as the store
+	// has it. Only new ones follow the setting.
+	const auto rebuild = [&](const ModuleInputs& inputs) {
+		namespace Spirv = ShaderRecompiler::Spirv;
+		if (shader.key.stage == ShaderType::Compute) {
+			const auto other = Spirv::g_half_turns == 0 ? Spirv::HalfTurnsLeast : 0u;
+			auto       built = RebuildModule(inputs, other);
+			if (!built) return built;
+			const auto& plan   = program.modules.empty() ? built->resource_plan : program.resource_plan;
+			const auto  record = Pack(ModuleRecord(built->key, plan, built->compiled.module, built->compiled.spirv));
+			if (std::ranges::find(shader.stored.modules, FrameOf(record).checksum,
+			                      &StoredProgram::Module::record) != shader.stored.modules.end()) {
+				return built;
+			}
+			m_graphics.device.destroyShaderModule(built->compiled.module.module, nullptr);
+		}
+		return RebuildModule(inputs);
+	};
 	const auto release = [&] {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
@@ -2030,7 +2242,7 @@ PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader
 		const auto [id, missing] = made.try_emplace(*identity, 0);
 		if (missing) {
 			if (!WaitForRoom(0, stop)) break; // The check below ends it.
-			if (auto rebuilt = RebuildModule(inputs)) id->second = add(std::move(*rebuilt));
+			if (auto rebuilt = rebuild(inputs)) id->second = add(std::move(*rebuilt));
 			if (!source) source = std::move(inputs);
 		}
 		if (id->second != 0) {
@@ -2050,7 +2262,7 @@ PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader
 			const auto count = ids.size();
 			for (const auto& merge: MergeVariants(program, *source)) {
 				if (!WaitForRoom(0, stop)) break;
-				if (auto rebuilt = RebuildModule(merge)) (void)add(std::move(*rebuilt));
+				if (auto rebuilt = rebuild(merge)) (void)add(std::move(*rebuilt));
 			}
 			if (ids.size() == count) break;
 			DropServedModules(program);

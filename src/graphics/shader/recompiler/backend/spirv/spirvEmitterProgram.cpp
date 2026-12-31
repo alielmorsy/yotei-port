@@ -321,12 +321,174 @@ void EmitDispatcherInstruction(ValueEmitContext& ctx, const DispatcherFunctionSt
 	}
 }
 
+// Whether the halves of a wave may run the instruction one after the other, together with others like it:
+// it takes nothing from other lanes and leaves nothing that they see. Loads see no difference either, as no
+// store runs in between.
+bool RunsInTurns(const EmitterState& state, const IR::Inst& inst) {
+	using Op      = IR::ValueOpcode;
+	const auto op = inst.GetOpcode();
+	if (inst.Definition(0) != 0 || inst.Definition(1) != 0 || state.wave_barriers.before.contains(&inst) ||
+	    state.page_bases_at[0].contains(&inst) || state.page_bases_at[1].contains(&inst)) {
+		return false;
+	}
+	if (op >= Op::BitCastU16F16 && op <= Op::FPFract64) {
+		return op != Op::DppMoveU32 && op != Op::DppUpdateU32 && op != Op::WqmU64;
+	}
+	switch (op) {
+		case Op::SelectU32:
+		case Op::LaneId:
+		case Op::GetBuiltin:
+		case Op::GetUserData:
+		case Op::GetDispatchThreadExtent:
+		case Op::GetSrtResource:
+		case Op::GetBufferResource:
+		case Op::GetBufferResourceIndex:
+		case Op::GetAddressResource:
+		case Op::GetImageResource:
+		case Op::GetSamplerResource:
+		case Op::MakeImageAddress:
+		case Op::ReadConst:
+		case Op::ReadConstBuffer:
+		case Op::ImageQueryDimensions:
+		case Op::ImageQueryLod:
+		case Op::ImageRead:
+		case Op::ImageSampleRaw:
+		case Op::ImageGatherRaw: return true;
+		default: break;
+	}
+	if (IR::BufferAccessOf(op) != IR::BufferAccess::Read &&
+	    IR::AddressOpcodeInfoOf(op).access != IR::AddressAccess::Read) {
+		return false;
+	}
+	// Each half has scratch memory of its own.
+	const auto kind = state.program.memory_info[inst.Flags<IR::MemoryFlags>().index].kind;
+	return kind == IR::ResourceKind::Buffer || kind == IR::ResourceKind::IndirectBuffer ||
+	       kind == IR::ResourceKind::ScalarAddress || kind == IR::ResourceKind::Global ||
+	       kind == IR::ResourceKind::Flat;
+}
+
+// Emits the instructions once, in a loop of two rounds, instead of once for each half of the wave. The driver's
+// compile time grows about with the square of the code, and only one half's values take registers at a time.
+template <typename EmitInstruction>
+void EmitHalfTurns(ValueEmitContext& ctx, std::span<const IR::Inst* const> all,
+                   EmitInstruction&& emit_instruction) {
+	auto& state = ctx.state;
+	// What the halves share comes first, once, if it takes nothing from the loop.
+	std::vector<const IR::Inst*>        insts;
+	std::unordered_set<const IR::Inst*> members;
+	for (const auto* inst: all) {
+		bool before = TypeId(state, inst->GetType()) == 0 || ShouldShareUniformHalf(*ctx.other_half, *inst);
+		for (size_t arg = 0; before && arg < inst->NumArgs(); arg++) {
+			before = !members.contains(inst->Arg(arg).Resolve().TryInstruction());
+		}
+		if (!before) {
+			insts.push_back(inst);
+			members.insert(inst);
+			continue;
+		}
+		emit_instruction(ctx, *inst);
+		state.lane_half = 1;
+		emit_instruction(*ctx.other_half, *inst);
+		state.lane_half = 0;
+	}
+	if (insts.empty()) return;
+	const auto start = state.builder.FunctionWords();
+	const auto head = state.builder.AllocateId(), body = state.builder.AllocateId(),
+	           merge = state.builder.AllocateId();
+	HalfTurns  turns {.members = std::move(members), .before = state.current_label,
+	                  .next = state.builder.AllocateId(), .first_lane = state.builder.AllocateId()};
+	state.half_turns    = &turns;
+	state.current_label = body;
+	for (const auto* inst: insts) emit_instruction(ctx, *inst);
+	state.half_turns = nullptr;
+
+	// What is used behind the loop. An instruction without a value of its own is read again by its users.
+	std::unordered_set<const IR::Inst*> leaving;
+	for (size_t i = insts.size(); i-- > 0;) {
+		const auto& inst = *insts[i];
+		if (std::ranges::any_of(inst.Uses(), [&](const IR::Use& use) {
+			    return !turns.members.contains(use.user) ||
+			           (use.user->Definition(0) == 0 && leaving.contains(use.user));
+		    })) {
+			leaving.insert(&inst);
+		}
+	}
+	for (const auto* inst: insts) {
+		const auto value = inst->Definition(0);
+		if (value == 0) continue;
+		if (!leaving.contains(inst)) {
+			inst->SetDefinition(0, UINT32_MAX); // Def() refuses it.
+			inst->SetDefinition(1, UINT32_MAX);
+			continue;
+		}
+		inst->SetDefinition(1, value); // Of the last round.
+		if (ShouldShareUniformHalf(*ctx.other_half, *inst)) continue;
+		const auto type = TypeId(state, inst->GetType());
+		const auto low  = state.builder.AllocateId();
+		turns.phis.insert(turns.phis.end(), {7u << spv::WordCountShift | spv::OpPhi, type, low,
+		                                     state.builder.Constant(spv::OpConstantNull, type), turns.before,
+		                                     value, turns.next});
+		inst->SetDefinition(0, low);
+	}
+	const auto op = [](spv::Op code, uint32_t words) { return words << spv::WordCountShift | code; };
+	std::vector<uint32_t> loop {op(spv::OpBranch, 2), head, op(spv::OpLabel, 2), head,
+	                            op(spv::OpPhi, 7), TypeU32(state), turns.first_lane, ConstantU32(state, 0),
+	                            turns.before, ConstantU32(state, 32), turns.next};
+	loop.insert(loop.end(), turns.phis.begin(), turns.phis.end());
+	loop.insert(loop.end(), {op(spv::OpLoopMerge, 4), merge, turns.next, spv::LoopControlDontUnrollMask,
+	                         op(spv::OpBranch, 2), body, op(spv::OpLabel, 2), body});
+	state.builder.InsertFunctionWords(start, loop);
+	state.builder.AddFunction(spv::OpBranch, turns.next);
+	EmitLabel(state, turns.next);
+	const auto again = Binary(state, spv::OpIEqual, TypeBool(state), turns.first_lane, ConstantU32(state, 0));
+	state.builder.AddFunction(spv::OpBranchConditional, again, head, merge);
+	EmitLabel(state, merge);
+}
+
+// How many of the instructions from the first one on are worth a loop of their own, or 0.
+size_t FindHalfTurns(const EmitterState& state, std::span<const IR::Inst* const> insts) {
+	// NVIDIA's driver goes by recursion through what a value in a loop is made of. A chain of about 6,000
+	// operations overflowed a stack of 1 MB, which ends the emulator, and one of 4,000 did not. An instruction
+	// makes up to about 15 of them. Chains through several loops do not add up, and without a loop there is
+	// no such limit.
+	constexpr uint32_t                            MaxChain = 128;
+	std::unordered_map<const IR::Inst*, uint32_t> chains; // Instructions in a row that end here.
+	size_t                                        count = 0;
+	for (; count < insts.size() && RunsInTurns(state, *insts[count]); count++) {
+		const auto& inst  = *insts[count];
+		uint32_t    chain = 0;
+		for (size_t arg = 0; arg < inst.NumArgs(); arg++) {
+			const auto found = chains.find(inst.Arg(arg).Resolve().TryInstruction());
+			if (found != chains.end()) chain = std::max(chain, found->second);
+		}
+		if (++chain > MaxChain) break;
+		chains.emplace(&inst, chain);
+	}
+	return count >= state.half_turns_least ? count : 0;
+}
+
 template <typename EmitInstruction>
 void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
 	ctx.state.current_block = block;
 	EmitLabel(ctx.state, block->Definition());
 	bool emitted_non_phi = false;
+	std::vector<const IR::Inst*> in_turns; // The instructions from here on, if halves may take turns.
+	if (ctx.state.half_turns_least != 0) {
+		for (const auto& inst: *block) in_turns.push_back(&inst);
+	}
+	size_t index = 0, skipped = 0;
 	for (const auto& inst: *block) {
+		const auto at = index++;
+		if (at < skipped) continue;
+		if (!in_turns.empty()) {
+			const auto rest = std::span<const IR::Inst* const>(in_turns).subspan(at);
+			if (const auto count = FindHalfTurns(ctx.state, rest); count != 0) {
+				EmitHalfTurns(ctx, rest.first(count), emit_instruction);
+				skipped         = at + count;
+				emitted_non_phi = true;
+				continue;
+			}
+		}
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
 			if (emitted_non_phi) {
 				ctx.Fail(inst, "appears after a non-Phi instruction");
@@ -442,6 +604,19 @@ void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState
 
 } // namespace
 
+uint32_t TakeInTurns(EmitterState& state, uint32_t type, uint32_t low, uint32_t high) {
+	EXIT_IF(low == 0 || high == 0);
+	if (low == high) return low;
+	auto& turns = *state.half_turns;
+	auto& id    = turns.taken[{low, high}];
+	if (id == 0) {
+		id = state.builder.AllocateId();
+		turns.phis.insert(turns.phis.end(), {7u << spv::WordCountShift | spv::OpPhi, type, id, low, turns.before,
+		                                     high, turns.next});
+	}
+	return id;
+}
+
 uint32_t TypeId(EmitterState& state, IR::Type type) {
 	switch (type) {
 		case IR::Type::U1: return TypeBool(state);
@@ -479,6 +654,9 @@ uint32_t ValueEmitContext::Def(IR::Value value) {
 	const auto* inst = value.ResolveInstruction();
 	if (inst == nullptr) {
 		Fail("direct SPIR-V emitter received a non-value argument");
+	}
+	if (inst->Definition(half) == UINT32_MAX) [[unlikely]] {
+		Fail(*inst, "is needed after its loop over the halves");
 	}
 	if (dispatcher_spills != nullptr && state.current_block != nullptr &&
 	    inst->Parent() != state.current_block) {
@@ -588,6 +766,9 @@ uint32_t ValueEmitContext::ShuffleInHalf(const IR::Inst& inst, size_t index, uin
 }
 
 uint32_t ValueEmitContext::Result(const IR::Inst& inst) {
+	if (state.half_turns != nullptr && !state.half_turns->members.contains(&inst)) {
+		return TakeInTurns(state, TypeId(state, inst.GetType()), inst.Definition(0), inst.Definition(1));
+	}
 	if (const auto id = inst.Definition(half); id != 0) {
 		return id;
 	}

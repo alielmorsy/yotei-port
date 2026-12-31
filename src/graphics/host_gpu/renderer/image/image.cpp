@@ -146,6 +146,11 @@ const bool g_narrow_image_stages = [] {
 
 } // namespace
 
+bool Image::IsSettled() const {
+	return backing.image != nullptr && backing.shared && backing.subresource_states.empty() &&
+	       backing.state.layout == ReadLayout() && m_scheduler.IsGraphicsDone(m_moved_tick);
+}
+
 void Image::NoteUse() noexcept {
 	m_used_before = std::exchange(m_used_section, m_scheduler.SectionCount());
 }
@@ -284,6 +289,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 			ChunkTrace::HeapLeave(serial, heap_refs.load(std::memory_order_relaxed));
 		}
 		HeapChanged();
+	}
+	if (!barriers.empty()) {
+		m_moved_tick = m_scheduler.CurrentTick();
 	}
 	state = {destination_stage, destination_access, destination_layout, by_dispatch};
 	if (ChunkTrace::g_enabled) [[unlikely]] {
@@ -902,7 +910,7 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 } // namespace ImageOps
 
 Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
-             VulkanImage native)
+             VulkanImage native, bool shared)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -925,6 +933,11 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.samples       = vulkan_sample_count(info.samples);
+	if (shared) [[unlikely]] {
+		create.sharingMode           = vk::SharingMode::eConcurrent;
+		create.queueFamilyIndexCount = static_cast<uint32_t>(graphics.image_families.size());
+		create.pQueueFamilyIndices   = graphics.image_families.data();
+	}
 
 	vk::ImageFormatProperties properties {};
 	if (!ImageOps::GetProperties(graphics, info, create.usage, create.flags, properties)) {

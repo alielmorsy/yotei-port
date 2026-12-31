@@ -7,6 +7,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/frameChain.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 
 #include <atomic>
@@ -80,6 +81,7 @@ private:
 		bool                      blocked         = false;
 		// Diagnostics: since when nothing but its turn is missing, as far as that was seen.
 		std::chrono::steady_clock::time_point ready_since {};
+		FrameChain                            chain;
 		// The store it is stopped before until dispatches on the card's compute queue are done, if any, and
 		// whether that one goes ahead since another queue waits for it.
 		GuestRange                stopped_store;

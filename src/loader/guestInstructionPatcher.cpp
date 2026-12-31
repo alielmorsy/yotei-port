@@ -6,11 +6,13 @@
 #include "common/assert.h"
 #include "common/logging/log.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/regionDefinitions.h"
 #include "loader/x64InstructionEmulator.h"
 
 #include <Zydis/Zydis.h>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <bitset>
 #include <climits>
 #include <cstddef>
@@ -51,6 +53,7 @@ struct PatchModule {
 	Xbyak::CodeGenerator patch_gen;
 	Xbyak::CodeGenerator trampoline_gen;
 	bool                 trampoline_exhaustion_reported = false;
+	const u8*            store_thunk = nullptr; // See GenerateStoreThunk.
 
 	PatchModule(u8* module_ptr, u64 module_size, u8* trampoline_ptr, u64 trampoline_size)
 	    : start(module_ptr), end(module_ptr + module_size), patch_gen(module_size, module_ptr),
@@ -1759,6 +1762,432 @@ GuestInstructionPatchResult PatchGuestInstructions(
 		Common::VirtualMemory::FlushInstructionCache(trampoline_addr, trampoline_size);
 	}
 	return result;
+}
+
+struct GuestStorePlan {
+	struct Span {
+		uintptr_t                           start = 0, end = 0;
+		std::vector<DecodedCodeInstruction> instructions;
+		std::vector<u8>                     original;
+		std::vector<size_t>                 sites; // Indices of those in it.
+	};
+	std::vector<GuestStoreSite> sites; // By address.
+	std::vector<Span>           spans; // By address.
+};
+
+namespace {
+
+// Calls stay where they are: their return address would lie in the stub, where no unwinder finds a way out.
+bool CanMoveForStore(const DecodedCodeInstruction& decoded) {
+	return decoded.instruction.length != 0 && decoded.instruction.meta.category != ZYDIS_CATEGORY_CALL &&
+	       decoded.instruction.meta.category != ZYDIS_CATEGORY_COND_BR &&
+	       !IsControlFlowTerminator(decoded.instruction);
+}
+
+// The bytes for the jump: the store alone if it is long enough, else with those behind or before it.
+std::optional<GuestStorePlan::Span> FindStoreSpan(const DecodedFunction& function, uintptr_t address,
+                                                  const DecodedCodeInstruction& site, uintptr_t covered_until) {
+	GuestStorePlan::Span span {
+	    .start = address, .end = address + site.instruction.length, .instructions = {site}};
+	if (span.end - span.start >= NearJumpSize) {
+		return span;
+	}
+	if (function.has_indirect_branch) {
+		return std::nullopt; // Nobody knows where it is jumped to.
+	}
+	auto forward = span;
+	while (forward.end - forward.start < NearJumpSize) {
+		const auto next = function.instructions.find(forward.end);
+		if (next == function.instructions.end() || function.branch_targets.contains(forward.end) ||
+		    !CanMoveForStore(next->second)) {
+			break;
+		}
+		forward.instructions.push_back(next->second);
+		forward.end += next->second.instruction.length;
+	}
+	if (forward.end - forward.start >= NearJumpSize) {
+		return forward;
+	}
+	while (span.end - span.start < NearJumpSize) {
+		auto previous = function.instructions.find(span.start);
+		if (previous == function.instructions.begin() || function.branch_targets.contains(span.start)) {
+			return std::nullopt;
+		}
+		--previous;
+		if (previous->first + previous->second.instruction.length != span.start || previous->first < covered_until ||
+		    !CanMoveForStore(previous->second)) {
+			return std::nullopt;
+		}
+		span.instructions.insert(span.instructions.begin(), previous->second);
+		span.start = previous->first;
+	}
+	return span;
+}
+
+// Whether any bytes in [begin, end) could be a jump or call to one of the addresses, wherever an instruction
+// begins. They may be something else, then a place is left out for nothing.
+void FindJumpsTo(const std::vector<uintptr_t>& addresses, uintptr_t begin, uintptr_t end, bool near_only,
+                 std::set<uintptr_t>& found) {
+	const auto check = [&](uintptr_t target) {
+		if (target >= addresses.front() && target <= addresses.back() &&
+		    std::ranges::binary_search(addresses, target)) {
+			found.insert(target);
+		}
+	};
+	const auto* code = reinterpret_cast<const u8*>(begin);
+	const auto  size = static_cast<size_t>(end - begin);
+	for (size_t at = 0; at + 1 < size; ++at) {
+		const auto op = code[at];
+		if (near_only) {
+			// JMP, Jcc, LOOP and JRCXZ with one byte.
+			if (op == 0xeb || (op & 0xf0u) == 0x70 || (op & 0xfcu) == 0xe0) {
+				check(begin + at + 2 + static_cast<intptr_t>(static_cast<s8>(code[at + 1])));
+			}
+			continue;
+		}
+		const size_t length = (op & 0xfeu) == 0xe8 ? 1 : op == 0x0f && (code[at + 1] & 0xf0u) == 0x80 ? 2 : 0;
+		if (length != 0 && at + length + sizeof(s32) <= size) {
+			s32 offset = 0;
+			std::memcpy(&offset, code + at + length, sizeof(offset));
+			check(begin + at + length + sizeof(offset) + static_cast<intptr_t>(offset));
+		}
+	}
+}
+
+// Whether any bytes could name one of the addresses at all: a jump, a displacement from the instruction, such as
+// of LEA, or the whole address.
+void FindReferencesTo(const std::vector<uintptr_t>& addresses, uintptr_t begin, uintptr_t end,
+                      std::set<uintptr_t>& found) {
+	FindJumpsTo(addresses, begin, end, true, found);
+	const auto check = [&](uintptr_t target) {
+		if (std::ranges::binary_search(addresses, target)) {
+			found.insert(target);
+		}
+	};
+	for (auto at = begin; at + sizeof(s32) <= end; ++at) {
+		s32 offset = 0;
+		std::memcpy(&offset, reinterpret_cast<const void*>(at), sizeof(offset));
+		check(at + sizeof(offset) + static_cast<intptr_t>(offset));
+		if (uintptr_t address = 0; at + sizeof(address) <= end) {
+			std::memcpy(&address, reinterpret_cast<const void*>(at), sizeof(address));
+			check(address);
+		}
+	}
+}
+
+// The moved instructions that do not start a span, by address. Nothing may jump there.
+std::vector<uintptr_t> InnerAddresses(const std::vector<GuestStorePlan::Span>& spans) {
+	std::vector<uintptr_t> inner;
+	for (const auto& span: spans) {
+		for (const auto& moved: span.instructions) {
+			if (moved.address != span.start) inner.push_back(moved.address);
+		}
+	}
+	std::ranges::sort(inner);
+	return inner;
+}
+
+bool IsJumpedInto(const GuestStorePlan::Span& span, const std::set<uintptr_t>& jumped_to) {
+	return std::ranges::any_of(span.instructions, [&](const auto& moved) {
+		return moved.address != span.start && jumped_to.contains(moved.address);
+	});
+}
+
+// Saves the rest of the registers behind GuestStoreFrame and calls host.store. A stub calls it with the site's
+// id on the stack, whose place gets the result. All registers but RSP are as before.
+const u8* GenerateStoreThunk(Xbyak::CodeGenerator& generator, const GuestStoreHost& host) {
+	constexpr size_t Shadow = 32, Vectors = 16 * 32, State = 32;
+	const auto*      entry  = generator.getCurr();
+	const std::array registers {rbx, rbp, rsi, rdi, r8, r9, r10, r11, r12, r13, r14, r15};
+	for (auto reg = registers.rbegin(); reg != registers.rend(); ++reg) {
+		generator.push(*reg);
+	}
+	generator.mov(rbx, rsp);
+	generator.cld();
+	generator.sub(rsp, Shadow + Vectors + State);
+	generator.and_(rsp, -32);
+	generator.stmxcsr(ptr[rsp + Shadow + Vectors]);
+	for (int i = 0; i < 16; ++i) {
+		generator.vmovdqa(ptr[rsp + Shadow + i * 32], Xbyak::Ymm(i));
+	}
+	generator.vzeroupper();
+	// The arguments for either calling convention.
+	generator.mov(rcx, rbx);
+	generator.lea(rdx, ptr[rsp + Shadow]);
+	generator.mov(rdi, rcx);
+	generator.mov(rsi, rdx);
+	generator.mov(rax, reinterpret_cast<u64>(host.store));
+	generator.call(rax);
+	generator.mov(ptr[rbx + offsetof(GuestStoreFrame, id)], rax);
+	for (int i = 0; i < 16; ++i) {
+		generator.vmovdqa(Xbyak::Ymm(i), ptr[rsp + Shadow + i * 32]);
+	}
+	generator.ldmxcsr(ptr[rsp + Shadow + Vectors]);
+	generator.mov(rsp, rbx);
+	for (const auto& reg: registers) {
+		generator.pop(reg);
+	}
+	generator.ret();
+	return entry;
+}
+
+// The store as it is if nobody watches its first page, else host.store. Nothing but the memory changes, not
+// even a flag: until PUSHFQ only LEA, MOV, shifts of BMI2 and JRCXZ run. A store that reaches into a second page
+// can still fault there.
+bool GenerateGuestStore(const DecodedCodeInstruction& decoded, GuestStoreSite& site, const GuestStoreHost& host,
+                        const u8* thunk, Xbyak::CodeGenerator& generator) {
+	using namespace Libs::Graphics;
+	constexpr u32 AddressBits = std::countr_zero(TRACKER_ADDRESS_SIZE);
+	constexpr u32 RegionBits  = std::countr_zero(TRACKER_REGION_SIZE);
+	constexpr u32 PageBits    = std::countr_zero(TRACKER_PAGE_SIZE);
+	static_assert(TRACKER_PAGE_STATE_SIZE == 2);
+	const auto&  form = site.form;
+	Xbyak::Label tracked, open, refused, done;
+	const auto   restore = [&] {
+		generator.pop(rdx);
+		generator.pop(rcx);
+		generator.pop(rax);
+		generator.lea(rsp, ptr[rsp + GuestRedZoneSize]);
+	};
+
+	generator.lea(rsp, ptr[rsp - GuestRedZoneSize]);
+	generator.push(rax);
+	generator.push(rcx);
+	generator.push(rdx);
+	if (form.base < 0 && form.index < 0) {
+		generator.mov(rax, static_cast<u64>(form.displacement));
+	} else {
+		Xbyak::RegExp address;
+		if (form.base >= 0) {
+			address = Xbyak::RegExp(Xbyak::Reg64(form.base));
+		}
+		if (form.index >= 0) {
+			const Xbyak::RegExp scaled(Xbyak::Reg64(form.index), form.scale);
+			address = form.base >= 0 ? address + scaled : scaled;
+		}
+		generator.lea(rax, ptr[address + static_cast<size_t>(form.displacement)]);
+	}
+	generator.mov(ecx, AddressBits);
+	generator.shrx(rcx, rax, rcx);
+	generator.jrcxz(tracked);
+	generator.jmp(open, Xbyak::CodeGenerator::T_NEAR);
+	generator.L(tracked);
+	generator.mov(ecx, RegionBits);
+	generator.shrx(rdx, rax, rcx);
+	generator.mov(rcx, reinterpret_cast<u64>(host.watchers));
+	generator.mov(rcx, ptr[rcx]);
+	generator.jrcxz(open);
+	generator.mov(rcx, ptr[rcx + rdx * 8]); // The region's pages.
+	generator.jrcxz(open);
+	generator.mov(edx, 64 - RegionBits);
+	generator.shlx(rax, rax, rdx);
+	generator.mov(edx, 64 - RegionBits + PageBits);
+	generator.shrx(rax, rax, rdx);
+	generator.movzx(ecx, word[rcx + rax * 2]); // Both kinds of watchers.
+	generator.jrcxz(open);
+	generator.pushfq();
+	generator.push(site.id);
+	generator.call(thunk);
+	generator.pop(rcx);
+	generator.popfq();
+	generator.jrcxz(refused);
+	restore();
+	generator.jmp(done, Xbyak::CodeGenerator::T_NEAR);
+	generator.L(open);
+	restore();
+	site.open_copy = reinterpret_cast<u64>(generator.getCurr());
+	if (!EncodeRelocatedInstruction(decoded, generator)) {
+		return false;
+	}
+	generator.jmp(done, Xbyak::CodeGenerator::T_NEAR);
+	generator.L(refused);
+	restore();
+	site.slow_copy = reinterpret_cast<u64>(generator.getCurr());
+	if (!EncodeRelocatedInstruction(decoded, generator) || Xbyak::GetError() != 0) {
+		return false;
+	}
+	generator.L(done);
+	return Xbyak::GetError() == 0;
+}
+
+} // namespace
+
+const std::vector<GuestStoreSite>& GuestStoreSites(const GuestStorePlan& plan) { return plan.sites; }
+
+std::shared_ptr<GuestStorePlan> PlanGuestStores(std::span<const std::pair<u64, u64>> segments,
+                                                std::span<const uintptr_t>           function_starts,
+                                                std::vector<GuestStoreSite>          sites) {
+	auto plan   = std::make_shared<GuestStorePlan>();
+	plan->sites = std::move(sites);
+	std::ranges::sort(plan->sites, {}, &GuestStoreSite::address);
+	std::vector<uintptr_t> starts(function_starts.begin(), function_starts.end());
+	std::ranges::sort(starts);
+
+	std::set<uintptr_t> jumped_to;
+	uintptr_t           covered_until = 0;
+	DecodedFunction     function;
+	uintptr_t           decoded_start = 0;
+	for (size_t index = 0; index < plan->sites.size(); ++index) {
+		auto&      site    = plan->sites[index];
+		const auto address = static_cast<uintptr_t>(site.address);
+		if (address < covered_until) { // Moves with the one before.
+			auto& span = plan->spans.back();
+			if (std::ranges::find(span.instructions, address, &DecodedCodeInstruction::address) !=
+			    span.instructions.end()) {
+				span.sites.push_back(index);
+				site.outcome = GuestStoreOutcome::Planned;
+			} else {
+				site.outcome = GuestStoreOutcome::Room;
+			}
+			continue;
+		}
+		const auto segment = std::ranges::find_if(segments, [&](const auto& known) {
+			return address >= known.first && address - known.first < known.second;
+		});
+		if (segment == segments.end()) {
+			continue;
+		}
+		const auto segment_end = static_cast<uintptr_t>(segment->first + segment->second);
+		const auto decoded     = DecodeCodeInstruction(address, segment_end);
+		if (decoded.instruction.length == 0) {
+			continue;
+		}
+		const auto next           = std::ranges::upper_bound(starts, address);
+		const auto function_start = next != starts.begin() ? *std::prev(next) : uintptr_t {0};
+		const auto function_end   = next != starts.end() ? std::min(*next, segment_end) : segment_end;
+		if (function_start < segment->first) {
+			continue;
+		}
+		if (decoded_start != function_start) {
+			function      = DecodeFunction(function_start, function_end, segment->first, segment_end, false);
+			decoded_start = function_start;
+		}
+		if (!function.instructions.contains(address)) {
+			continue; // Perhaps the middle of another instruction: the address may come from anybody's file.
+		}
+		auto span = FindStoreSpan(function, address, decoded, covered_until);
+		if (!span) {
+			site.outcome = GuestStoreOutcome::Room;
+			continue;
+		}
+		span->sites = {index};
+		span->original.assign(reinterpret_cast<const u8*>(span->start), reinterpret_cast<const u8*>(span->end));
+		if (span->instructions.size() > 1) {
+			// Short jumps of the functions beside it, and in what the flow of its own does not reach, such as
+			// landing pads. The others are known.
+			const auto inner = InnerAddresses({*span});
+			constexpr uintptr_t Reach = 130;
+			const auto          from  = std::max<uintptr_t>(segment->first, span->start - Reach);
+			const auto          to    = std::min(segment_end, span->end + Reach);
+			if (from < function_start) FindJumpsTo(inner, from, function_start, true, jumped_to);
+			if (function_end < to) FindJumpsTo(inner, function_end, to, true, jumped_to);
+			auto reached = function_start;
+			for (const auto& [start, known]: function.instructions) {
+				if (reached < start) FindJumpsTo(inner, reached, start, true, jumped_to);
+				reached = std::max<uintptr_t>(reached, start + known.instruction.length);
+			}
+			if (reached < function_end) FindJumpsTo(inner, reached, function_end, true, jumped_to);
+		}
+		site.outcome  = GuestStoreOutcome::Planned;
+		covered_until = span->end;
+		plan->spans.push_back(std::move(*span));
+	}
+
+	// Jumps from other functions, such as cold parts that lie elsewhere.
+	if (const auto inner = InnerAddresses(plan->spans); !inner.empty()) {
+		for (const auto& [start, size]: segments) {
+			FindJumpsTo(inner, start, start + size, false, jumped_to);
+		}
+	}
+	std::erase_if(plan->spans, [&](const GuestStorePlan::Span& span) {
+		const bool jump = IsJumpedInto(span, jumped_to);
+		for (const auto index: span.sites) {
+			if (jump) plan->sites[index].outcome = GuestStoreOutcome::Jump;
+		}
+		return jump;
+	});
+	return plan;
+}
+
+void PatchGuestStores(GuestStorePlan& plan, const GuestStoreHost& host,
+                      std::span<const std::pair<u64, u64>> reserved,
+                      std::span<const std::pair<u64, u64>> written) {
+	std::set<uintptr_t> jumped_to;
+	if (const auto inner = InnerAddresses(plan.spans); !inner.empty()) {
+		for (const auto& [start, size]: written) {
+			FindReferencesTo(inner, start, start + size, jumped_to);
+		}
+	}
+	for (const auto& span: plan.spans) {
+		const auto refuse = [&](GuestStoreOutcome outcome) {
+			for (const auto index: span.sites) {
+				plan.sites[index].outcome = outcome;
+			}
+		};
+		auto* module = GetContainingModule(reinterpret_cast<void*>(span.start));
+		if (module == nullptr) {
+			refuse(GuestStoreOutcome::NoSpace);
+			continue;
+		}
+		if (std::memcmp(reinterpret_cast<const void*>(span.start), span.original.data(), span.original.size()) != 0) {
+			refuse(GuestStoreOutcome::Changed);
+			continue;
+		}
+		if (std::ranges::any_of(reserved, [&](const auto& range) {
+			    return range.first < span.end && span.start < range.first + range.second;
+		    })) {
+			refuse(GuestStoreOutcome::Reserved);
+			continue;
+		}
+		if (IsJumpedInto(span, jumped_to)) {
+			refuse(GuestStoreOutcome::Jump);
+			continue;
+		}
+		std::unique_lock lock {module->mutex};
+		auto&            generator = module->trampoline_gen;
+		const auto       begin     = generator.getSize();
+		Xbyak::ClearError();
+		const auto* thunk = module->store_thunk != nullptr ? module->store_thunk : GenerateStoreThunk(generator, host);
+		const auto* stub  = generator.getCurr();
+		bool        done  = true;
+		for (const auto& decoded: span.instructions) {
+			const auto site = std::ranges::find_if(span.sites, [&](size_t index) {
+				return plan.sites[index].address == decoded.address;
+			});
+			done = done && Xbyak::GetError() == 0 &&
+			       (site != span.sites.end()
+			            ? GenerateGuestStore(decoded, plan.sites[*site], host, thunk, generator)
+			            : EncodeRelocatedInstruction(decoded, generator));
+		}
+		if (done && Xbyak::GetError() == 0) {
+			generator.jmp(reinterpret_cast<void*>(span.end), Xbyak::CodeGenerator::T_NEAR);
+		}
+		if (const int error = Xbyak::GetError(); !done || error != 0) {
+			generator.reset();
+			generator.setSize(begin);
+			Xbyak::ClearError();
+			if (error != 0 && !HandleTrampolineError(module, error)) {
+				EXIT("Guest store stub generation failed: %s\n", Xbyak::ConvertErrorToString(error));
+			}
+			refuse(GuestStoreOutcome::NoSpace);
+			continue;
+		}
+		module->store_thunk = thunk;
+		Common::VirtualMemory::FlushInstructionCache(reinterpret_cast<u64>(generator.getCode()) + begin,
+		                                             generator.getSize() - begin);
+
+		auto& patch_gen = module->patch_gen;
+		patch_gen.reset();
+		patch_gen.setSize(span.start - reinterpret_cast<uintptr_t>(patch_gen.getCode()));
+		patch_gen.jmp(stub, Xbyak::CodeGenerator::T_NEAR);
+		patch_gen.nop(span.end - span.start - NearJumpSize);
+		EXIT_IF(Xbyak::GetError() != 0);
+		Common::VirtualMemory::FlushInstructionCache(span.start, span.end - span.start);
+		for (const auto& moved: span.instructions) {
+			module->patched.insert(reinterpret_cast<u8*>(moved.address));
+		}
+		refuse(GuestStoreOutcome::Patched);
+	}
 }
 
 namespace {

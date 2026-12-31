@@ -38,6 +38,21 @@ struct Profile {
 
 inline constexpr Profile DefaultProfile {};
 
+// Where both halves of a wave run in one thread, that many instructions in a row without use of other
+// lanes become a loop over the halves instead of being there twice. 0 for never. Set once, before the
+// first shader is compiled. Not in the profile, which is part of the records in the shader store.
+inline uint32_t g_half_turns = 0;
+// A loop has its cost, and shorter stretches than this hardly shorten the compile.
+constexpr uint32_t HalfTurnsLeast = 128;
+// Modules with fewer words stay without such loops, and those that save little by them. The driver takes 0.3 s
+// for one of 35,000 words either way, while some need more registers with loops. 0 for tests of small shaders.
+inline uint32_t    g_half_turns_words = 0;
+constexpr uint32_t HalfTurnsWords     = 40'000;
+// For tests: SPIR-V with such loops fails a check (1) or is not valid (2).
+inline uint32_t g_pretend_bad_half_turns = 0;
+// Whether the module may have such loops.
+bool HasHalfTurns(std::span<const uint32_t> spirv);
+
 // Whether compute shaders with 64-lane waves may run each half as a subgroup of 32. KYTY_WAVE32_CS=0
 // keeps both halves in one thread; the shader store has a file for each setting.
 bool SplitsWaves();
@@ -82,7 +97,8 @@ bool NeedsMaximalReconvergence(std::span<const uint32_t> spirv);
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},
                                   const Profile&       profile         = DefaultProfile,
-                                  bool                 emit_debug_info = false);
+                                  bool                 emit_debug_info = false,
+                                  uint32_t half_turns = g_half_turns);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
 

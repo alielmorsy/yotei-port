@@ -8,11 +8,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <fmt/format.h>
 #include <functional>
 #include <future>
 #include <iterator>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -106,6 +108,7 @@ struct Sample {
 	uint64_t                      file_bytes   = 0;
 	uint64_t                      page_faults  = 0;
 	uint64_t                      allocated = 0, allocated_bytes = 0, freed = 0, freed_bytes = 0;
+	std::array<Amount, ThingCount> things {};
 	uint64_t                      longest      = 0; // Of the completion thread.
 };
 
@@ -154,6 +157,10 @@ Sample Take() {
 	sample.allocated_bytes = Detail::g_allocated.bytes.load(std::memory_order_relaxed);
 	sample.freed           = Detail::g_freed.pieces.load(std::memory_order_relaxed);
 	sample.freed_bytes     = Detail::g_freed.bytes.load(std::memory_order_relaxed);
+	for (size_t thing = 0; thing < ThingCount; ++thing) {
+		const auto& noted    = Detail::g_things[thing];
+		sample.things[thing] = {noted.pieces.load(std::memory_order_relaxed), noted.bytes.load(std::memory_order_relaxed)};
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	PROCESS_MEMORY_COUNTERS memory {};
 	if (K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory)) != 0) {
@@ -192,6 +199,10 @@ Frame Compare(const Sample& before, const Sample& after) {
 	frame.allocated_bytes  = since(before.allocated_bytes, after.allocated_bytes);
 	frame.freed            = since(before.freed, after.freed);
 	frame.freed_bytes      = since(before.freed_bytes, after.freed_bytes);
+	for (size_t thing = 0; thing < ThingCount; ++thing) {
+		frame.things[thing] = {since(before.things[thing].pieces, after.things[thing].pieces),
+		                       since(before.things[thing].bytes, after.things[thing].bytes)};
+	}
 	frame.page_faults      = static_cast<uint32_t>(after.page_faults - before.page_faults); // Windows counts to 2^32.
 	frame.card_over_budget = Detail::g_card_over_budget.load(std::memory_order_relaxed);
 	Attribute(frame);
@@ -206,6 +217,26 @@ Lines      g_lines;
 std::mutex g_summary_mutex; // Of the present thread, and taken by another only for a page of the log and at shutdown.
 Summary    g_summary;
 PartSums   g_game_parts;
+// Kept from the first TakeFrameTimes on, with the same mutex.
+struct FrameTimes {
+	Intervals game, shown, pictures;
+	FramePage page;
+};
+FrameTimes        g_frame_times;
+std::atomic<bool> g_keeps_times {false};
+
+// Its own `last` for each kind of event, whose thread may change.
+void AddInterval(Intervals FrameTimes::* kind, std::optional<Clock::time_point>& last) {
+	if (!g_keeps_times.load(std::memory_order_relaxed)) [[likely]] {
+		return;
+	}
+	const auto       now = Clock::now();
+	std::scoped_lock lock(g_summary_mutex);
+	if (last) {
+		(g_frame_times.*kind).Add(std::chrono::duration<double, std::milli>(now - *last).count());
+	}
+	last = now;
+}
 bool       g_summary_printed = false;
 
 // A console that somebody selects text in, or a slow disk, must not keep the present thread waiting.
@@ -385,6 +416,122 @@ std::string PartSums::Text() const {
 	return text;
 }
 
+static double At(const std::vector<double>& sorted, double share) {
+	return sorted.empty() ? 0.0 : sorted[static_cast<size_t>(share * static_cast<double>(sorted.size() - 1) + 0.5)];
+}
+
+double Intervals::Median() const {
+	auto sorted = m_ms;
+	std::ranges::sort(sorted);
+	return At(sorted, 0.5);
+}
+
+std::string Intervals::Text() const {
+	auto sorted = m_ms;
+	std::ranges::sort(sorted);
+	const auto median = At(sorted, 0.5);
+	double     change = 0.0;
+	for (size_t i = 1; i < m_ms.size(); ++i) {
+		change += std::abs(m_ms[i] - m_ms[i - 1]);
+	}
+	const auto over = [&](double times) {
+		return std::ranges::count_if(sorted, [&](double ms) { return ms > times * median; });
+	};
+	return fmt::format("{} median {:.1f} p95 {:.1f} p99 {:.1f} longest {:.1f}, change {:.1f}, over 1.5x {} 2x {}",
+	                   sorted.size(), median, At(sorted, 0.95), At(sorted, 0.99), At(sorted, 1.0),
+	                   change / static_cast<double>(std::max<size_t>(m_ms.size(), 2) - 1), over(1.5), over(2.0));
+}
+
+std::string FramePage::Text() const {
+	Intervals all;
+	for (const auto& frame: m_frames) {
+		all.Add(frame.ms);
+	}
+	const auto                median = all.Median();
+	std::vector<const Frame*> slow;
+	double                    count = 0, usual_ms = 0;
+	// Of a frame, in one order for all: pieces, bytes.
+	const auto amounts = [](auto& frame) {
+		return std::array {&frame.upload_bytes, &frame.file_bytes, &frame.page_faults, &frame.allocated,
+		                   &frame.allocated_bytes, &frame.freed, &frame.freed_bytes};
+	};
+	std::array<double, 7>                               usual_amounts {};
+	std::array<std::array<double, PartCount>, WhoCount> usual_parts {};
+	std::array<std::array<double, 2>, ThingCount>       usual_things {};
+	for (const auto& frame: m_frames) {
+		if (frame.ms > 1.5 * median) {
+			slow.push_back(&frame);
+			continue;
+		}
+		count++;
+		usual_ms += frame.ms;
+		const auto of = amounts(frame);
+		for (size_t i = 0; i < of.size(); ++i) usual_amounts[i] += static_cast<double>(*of[i]);
+		for (size_t thing = 0; thing < ThingCount; ++thing) {
+			usual_things[thing][0] += static_cast<double>(frame.things[thing].pieces);
+			usual_things[thing][1] += static_cast<double>(frame.things[thing].bytes);
+		}
+		for (size_t who = 0; who < WhoCount; ++who) {
+			for (size_t part = 0; part < PartCount; ++part) usual_parts[who][part] += frame.parts[who][part];
+		}
+	}
+	const auto mean = [&](double sum) { return sum / std::max(count, 1.0); };
+	std::ranges::stable_sort(slow, std::greater {}, &Frame::ms);
+	slow.resize(std::min(slow.size(), MaxSlow));
+	std::ranges::sort(slow, {}, &Frame::at_s);
+	std::string text;
+	constexpr std::array<std::string_view, WhoCount> Names {
+	    "GPU thread", "recording thread", "game", "present", "completion", "memory map", "files", "store", "profile",
+	    "freeing"};
+	for (const auto* frame: slow) {
+		fmt::format_to(std::back_inserter(text), "    SLOW_FRAME at {:.1f} s: {:.0f} ms, usual {:.0f}, {} | more or less than usual:",
+		               frame->at_s, frame->ms, mean(usual_ms), Name(frame->cause));
+		for (size_t who = 0; who < WhoCount; ++who) {
+			std::vector<std::pair<double, Part>> parts;
+			for (size_t part = 0; part < PartCount; ++part) {
+				const auto more = frame->parts[who][part] - mean(usual_parts[who][part]);
+				if (std::abs(more) >= 2.0) parts.emplace_back(more, static_cast<Part>(part));
+			}
+			if (parts.empty()) {
+				continue;
+			}
+			std::ranges::stable_sort(parts, std::greater {}, &std::pair<double, Part>::first);
+			fmt::format_to(std::back_inserter(text), " {}:", Names[who]);
+			for (const auto& [more, part]: parts) {
+				fmt::format_to(std::back_inserter(text), " {} {:+.0f}", Name(part), more);
+			}
+			text += ';';
+		}
+		// The frame's, then the usual ones.
+		constexpr double MB     = 1u << 20u;
+		const auto       amount = [&](std::string_view name, double now, double before) {
+			if (now >= 0.05 || before >= 0.05) {
+				fmt::format_to(std::back_inserter(text), ", {} {:.1f}/{:.1f}", name, now, before);
+			}
+		};
+		const auto of = amounts(*frame);
+		fmt::format_to(std::back_inserter(text), " | this/usual: longest submission {:.0f}", frame->submission_ms);
+		constexpr std::array<std::pair<std::string_view, double>, 7> Amounts {
+		    {{"uploads MB", MB}, {"files MB", MB}, {"page faults", 1.0}, {"memory pieces", 1.0}, {"MB", MB},
+		     {"memory pieces freed", 1.0}, {"MB", MB}}};
+		for (size_t i = 0; i < Amounts.size(); ++i) {
+			const auto& [name, unit] = Amounts[i];
+			amount(name, static_cast<double>(*of[i]) / unit, mean(usual_amounts[i]) / unit);
+		}
+		constexpr std::array<std::string_view, ThingCount> Things {"images loaded", "images made", "images freed",
+		                                                           "buffers made", "log pages"};
+		for (size_t thing = 0; thing < ThingCount; ++thing) {
+			amount(Things[thing], static_cast<double>(frame->things[thing].pieces), mean(usual_things[thing][0]));
+			amount("MB", static_cast<double>(frame->things[thing].bytes) / MB, mean(usual_things[thing][1]) / MB);
+		}
+		if (frame->paused_ms >= 1.0f) {
+			fmt::format_to(std::back_inserter(text), ", game paused {:.0f}", frame->paused_ms);
+		}
+		text += '\n';
+	}
+	return text;
+}
+
 bool Summary::Add(const Frame& frame) {
 	const auto add = [&](Sum& sum) {
 		sum.frames++;
@@ -457,6 +604,10 @@ void OnFlip() {
 		{
 			std::scoped_lock lock(g_summary_mutex);
 			g_game_parts.Add(frame, Who::Game);
+			if (g_keeps_times.load(std::memory_order_relaxed)) {
+				g_frame_times.shown.Add(ms);
+				g_frame_times.page.Add(frame);
+			}
 			g_summary.Count(is_long, now.allocated != last.allocated || now.freed != last.freed);
 		}
 		if (is_long) [[unlikely]] {
@@ -465,6 +616,31 @@ void OnFlip() {
 		average_ms = average_ms > 0 ? average_ms * 0.95 + ms * 0.05 : ms;
 	}
 	last = now;
+}
+
+void OnGameFrame() {
+	static std::optional<Clock::time_point> last;
+	AddInterval(&FrameTimes::game, last);
+}
+
+void OnPicture() {
+	static std::optional<Clock::time_point> last;
+	AddInterval(&FrameTimes::pictures, last);
+}
+
+std::string TakeFrameTimes() {
+	FrameTimes times;
+	{
+		std::scoped_lock lock(g_summary_mutex);
+		times = std::exchange(g_frame_times, {});
+	}
+	NoteThing(Thing::LogPage, 0);
+	if (!g_keeps_times.exchange(true, std::memory_order_relaxed)) {
+		return {};
+	}
+	return fmt::format("  FRAME_TIMES in ms, how many: the game ends a frame {} | it is shown {} | pictures handed to "
+	                   "Windows, with generated ones {}\n{}",
+	                   times.game.Text(), times.shown.Text(), times.pictures.Text(), times.page.Text());
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

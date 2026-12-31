@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 #if defined(_M_X64) || defined(__x86_64__)
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -76,6 +77,21 @@ constexpr size_t WhoCount  = static_cast<size_t>(Who::Count);
 constexpr size_t PartCount = static_cast<size_t>(Part::Count);
 constexpr size_t WaitCount = static_cast<size_t>(Part::Ran);
 
+// What is made, loaded or freed, noted only with the performance log.
+enum class Thing : uint8_t {
+	ImageLoaded,
+	ImageMade,
+	ImageFreed,
+	BufferMade,
+	LogPage, // Of the performance log itself.
+	Count
+};
+constexpr size_t ThingCount = static_cast<size_t>(Thing::Count);
+struct Amount {
+	uint64_t pieces = 0;
+	uint64_t bytes  = 0;
+};
+
 struct Cause {
 	Who  who  = Who::Gpu;
 	Part part = Part::NoList;
@@ -98,6 +114,7 @@ struct Frame {
 	uint64_t allocated_bytes = 0;
 	uint64_t freed           = 0;
 	uint64_t freed_bytes     = 0;
+	std::array<Amount, ThingCount> things {};
 	bool     card_over_budget = false;
 	Cause    cause;
 
@@ -123,6 +140,33 @@ private:
 	std::array<double, PartCount> m_parts {};
 	double                        m_ms     = 0;
 	uint32_t                      m_frames = 0;
+};
+
+// How even the time from one event to the next is.
+class Intervals {
+public:
+	void                      Add(double ms) { m_ms.push_back(ms); }
+	[[nodiscard]] double      Median() const;
+	[[nodiscard]] std::string Text() const;
+
+private:
+	std::vector<double> m_ms; // In order.
+};
+
+// The frames of one page of the performance log.
+class FramePage {
+public:
+	static constexpr size_t MaxSlow = 5;
+	static constexpr size_t MaxFrames = 1024; // If no page is taken.
+
+	void Add(const Frame& frame) {
+		if (m_frames.size() < MaxFrames) m_frames.push_back(frame);
+	}
+	// A line for each of the longest frames over 1.5 times the median, in order, against the mean of the others.
+	[[nodiscard]] std::string Text() const;
+
+private:
+	std::vector<Frame> m_frames;
 };
 
 class Summary {
@@ -179,6 +223,7 @@ struct Memory {
 	std::atomic<uint64_t> bytes {0};
 };
 inline Memory                      g_allocated, g_freed;
+inline std::array<Memory, ThingCount> g_things;
 
 inline uint64_t Ticks() noexcept {
 #if defined(_M_X64) || defined(__x86_64__)
@@ -271,12 +316,24 @@ inline void AddVideoMemory(uint64_t bytes, bool freed) noexcept {
 	memory.pieces.fetch_add(1, std::memory_order_relaxed);
 	memory.bytes.fetch_add(bytes, std::memory_order_relaxed);
 }
+// Any thread, with the performance log on.
+inline void NoteThing(Thing thing, uint64_t bytes) noexcept {
+	auto& noted = Detail::g_things[static_cast<size_t>(thing)];
+	noted.pieces.fetch_add(1, std::memory_order_relaxed);
+	noted.bytes.fetch_add(bytes, std::memory_order_relaxed);
+}
 inline void NoteCard(bool over_budget) noexcept {
 	Detail::g_card_over_budget.store(over_budget, std::memory_order_relaxed);
 }
 
 // Present thread, after each frame of the game.
 void OnFlip();
+// The game's thread that ends the frames, each time it does.
+void OnGameFrame();
+// A new picture, generated ones too, was handed to Windows once the card had finished the frame.
+void OnPicture();
+// Of the frames since the last call, for a page of the performance log. Nothing is kept before the first call.
+[[nodiscard]] std::string TakeFrameTimes();
 // At shutdown.
 void PrintSummary();
 // Of this process on all cards, by Windows' performance counters: what really lies where. Vulkan and DXGI count what

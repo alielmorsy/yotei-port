@@ -31,6 +31,7 @@
 namespace Libs::Graphics {
 
 class CardBurn;
+class EarlyResults;
 class UploadQueue;
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 } // namespace Libs::Graphics
@@ -141,6 +142,8 @@ public:
 	void               SetUploadJobs(UploadJobs* jobs) noexcept { m_upload_jobs = jobs; }
 	// Submissions wait on the card for the transfers it started before them.
 	void               SetUploadQueue(UploadQueue* queue) noexcept { m_upload_queue = queue; }
+	// The same of dispatches that ran early.
+	void               SetEarlyResults(EarlyResults* results) noexcept { m_early_results = results; }
 	// GPU thread, before the guest may rewrite memory: makes those that are pending.
 	void               DrainUploads() noexcept {
 		if (m_upload_jobs != nullptr) {
@@ -377,6 +380,8 @@ private:
 	UploadJobs*                          m_upload_jobs     = nullptr;
 	UploadQueue*                         m_upload_queue    = nullptr;
 	uint64_t                             m_upload_waited   = 0; // Its last transfer that a submission waits for.
+	EarlyResults*                        m_early_results   = nullptr;
+	uint64_t                             m_early_waited    = 0; // The same of its dispatches.
 	uint64_t                             m_signal_tick     = 0; // Of the section's last guest signal.
 	uint64_t                             m_address_write_tick = 0; // Of the last NoteAddressWrites.
 	uint64_t                             m_bind_waited     = 0; // Highest GraphicContext::texture_binds.

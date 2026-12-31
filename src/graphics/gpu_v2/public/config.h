@@ -40,6 +40,9 @@ struct GpuV2Config {
 	uint32_t draw_worth_waking = 4;     // Draws in a run that sleeping threads are woken for, 1..16.
 	uint32_t draw_priority     = 1;     // 0 normal, 1 above normal, 2 highest.
 	uint32_t finish_buffers    = 0;     // They also find buffers that are only read: 0 off, 1 on, 2 checked.
+	// Runs of noted draws or dispatches go on past a WAIT_REG_MEM that holds already: 0 off, 1 on, 2 checked, which
+	// also does by itself what was prepared behind one and compares.
+	uint32_t runs_past_waits   = 0;
 	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
 
 	// Memory coherence and readbacks.
@@ -64,6 +67,10 @@ struct GpuV2Config {
 	// Uploads of buffers from 256 KB cross PCIe on the transfer queue into 32 MB on the card, and the graphics
 	// queue copies them from there: 0 off, 1 on, 2 checked.
 	uint32_t upload_queue         = 0;
+	// Small results of compute queues that the processor waits for are also made early, on a second compute queue
+	// of the card, if nothing they read can still change: 0 off, 1 on, 2 the game gets the usual ones, and they
+	// are compared. Needs async_compute and vmem_load_in_place.
+	uint32_t early_results        = 0;
 	// Passes of the game's own upscaler that only it reads stay out while DLSS or FSR takes its place.
 	bool     skip_unread_passes   = true;
 	bool     scalar_publish_ring  = true; // These two are the demo's too.
@@ -82,6 +89,16 @@ struct GpuV2Config {
 	uint32_t vmem_open_after_writes     = 16;
 	// A store that faults is made together with those behind it to the same page: 0 off, 1 on, 2 checked.
 	uint32_t store_runs                 = 0;
+	// Stores of the game that fault often: 0 off, 1 records which, 2 patches and checks them, 3 patches those that
+	// passed the check. At most so many, 1..4096.
+	uint32_t store_sites                = 0;
+	uint32_t store_site_limit           = 400;
+	// A buffer of 8 MB or more that has to grow gets so many percent of its size on top, 0..100. It is made anew
+	// and copied each time, and the old ones stay until the card is done with them.
+	uint32_t buffer_reserve_percent     = 25;
+	// Idle textures stay up to so many MB while their blocks of system memory have room, also on a full card: there
+	// they give it nothing back. 0 keeps 512 MB, and half on a full card. 0..4096.
+	uint32_t kept_textures_mb           = 1024;
 
 	// The guest's time stamps tell when the card gets to them, not when the emulator reads their packet. A game
 	// that chooses its resolution or effects by them then does as on the console.

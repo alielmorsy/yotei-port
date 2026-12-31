@@ -2369,8 +2369,9 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 	}
 }
 
-void RenderExecutor::DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
-                                    std::array<vk::DescriptorBufferInfo, 2>& address_buffers) {
+std::span<const vk::WriteDescriptorSet>
+RenderExecutor::DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
+                               std::array<vk::DescriptorBufferInfo, 2>& address_buffers) {
 	size_t image_descriptor_count = 0;
 	for (const auto* prepared: bindings) {
 		const auto& program = prepared->runtime->module->info;
@@ -2470,6 +2471,7 @@ void RenderExecutor::DescribeWrites(std::span<PreparedBindings* const> bindings,
 			}
 		}
 	}
+	return m_descriptor_writes;
 }
 
 // What CommitBindings binds, for FillDescriptorInfos.

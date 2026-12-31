@@ -409,17 +409,18 @@ private:
 		}
 	}
 
-	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info);
+	// sampled: it begins as a texture, or takes the place of one, see GraphicContext::shares_images.
+	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, bool sampled = false);
 	// A retired image with info's guest range and native layout, zeroed as new memory is, or none.
-	[[nodiscard]] ImageId     ReuseImage(const ImageInfo& info);
+	[[nodiscard]] ImageId     ReuseImage(const ImageInfo& info, bool shared);
 	// Whether the image is what Image would create for info.
-	[[nodiscard]] bool        HasNativeLayout(const VulkanImage& image, const ImageInfo& info) const;
+	[[nodiscard]] bool        HasNativeLayout(const VulkanImage& image, const ImageInfo& info, bool shared) const;
 	// Frees the idle texture that no frame used for the longest time among those whose native image fits
 	// info, and returns that image, or none. The GPU may still read it.
-	[[nodiscard]] VulkanImage TakeIdleTexture(const ImageInfo& info);
+	[[nodiscard]] VulkanImage TakeIdleTexture(const ImageInfo& info, bool shared = false);
 	// The native image of a retired one that is large, was at any address and fits info, or none. It holds
 	// what it did, and the GPU may still use it.
-	[[nodiscard]] VulkanImage TakeRetiredImage(const ImageInfo& info);
+	[[nodiscard]] VulkanImage TakeRetiredImage(const ImageInfo& info, bool shared);
 	void                      ZeroImage(Image& image);
 	// Drops an image whose contents moved to its replacement, but keeps it and its stencil planes a
 	// few frames for ReuseImage: games flip depth and color uses of one target every frame.
@@ -443,6 +444,12 @@ private:
 	void                      ParkImage(Image& image);
 	void                      UnparkImage(ImageId id, Image& image);
 	[[nodiscard]] uint64_t    KeptLimit() const noexcept;
+	// The limit while so much of the textures' blocks is free: what they fill is not needed for new textures then.
+	[[nodiscard]] static constexpr uint64_t RaisedKeptLimit(uint64_t kept, uint64_t room, uint64_t most) noexcept {
+		constexpr uint64_t ForNew = 384ull << 20u;
+		// Memory comes back only once the card is done with a texture, so not all that lacks at once.
+		return std::min(most, room >= ForNew ? kept + (room - ForNew) : kept - std::min(kept, (ForNew - room) / 4));
+	}
 	void                      TrimKeptTextures();
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -572,6 +579,9 @@ private:
 	Common::LeastRecentlyUsedCache<ImageId, uint64_t> m_kept_textures; // Not in m_lru_cache.
 	uint64_t m_kept_bytes = 0, m_max_kept_bytes = 512ull << 20u;
 	uint64_t m_kept_cut   = 0; // How far a full card has lowered the limit, at most by half.
+	uint64_t m_most_kept_bytes = 0; // gpuBackend.keptTexturesMb
+	uint64_t m_kept_raised = 0, m_kept_room = 0; // The limit that gives, and the free room in their blocks.
+	uint32_t m_trim_line = 0, m_trims_stopped = 0; // For the log: who frees them, and how often for its time.
 	uint64_t m_lru_uses = 0, m_lru_moves = 0; // Since the last statistics.
 	// Of the whole session: block textures that got a new native image, and how long that took.
 	struct Created {

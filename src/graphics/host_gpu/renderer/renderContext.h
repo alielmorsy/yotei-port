@@ -86,6 +86,8 @@ private:
 };
 #endif
 
+class EarlyResults;
+
 class RenderContext {
 public:
 	explicit RenderContext(GraphicContext&              graphics,
@@ -117,6 +119,7 @@ public:
 	PageManager&        GetPageManager() { return m_page_manager; }
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
+	[[nodiscard]] EarlyResults* GetEarlyResults() const noexcept { return m_early_results.get(); }
 	// Null without threads for it, or when nothing reads the tables ahead.
 	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
@@ -207,6 +210,9 @@ private:
 	bool   WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store = false);
 	size_t TryDirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte, bool is_fill,
 	                           uint64_t size, LibKernel::Memory::GuestWriteSource source) noexcept;
+	template <size_t StageBytes> // At least the size, or a page.
+	size_t DirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte, bool is_fill,
+	                        uint64_t size, LibKernel::Memory::GuestWriteSource source) noexcept;
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
@@ -216,6 +222,8 @@ private:
 	// Right after the scheduler: it asks for it, and members after this one may record.
 	std::unique_ptr<Kyty::GpuV2::GpuV2Adapter> m_v2_adapter;
 #endif
+	// Null without gpuBackend.earlyResults or a second compute queue. Made once the caches exist, which look here.
+	std::unique_ptr<EarlyResults> m_early_results;
 	DescriptorHeap            m_descriptor_heap;
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;

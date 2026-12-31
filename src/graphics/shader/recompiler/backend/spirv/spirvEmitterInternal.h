@@ -105,6 +105,16 @@ inline bool EnvEnabledByDefault(const char* name) {
 	return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+// Instructions that the halves of a wave run in turn, in a loop of two rounds, see EmitHalfTurns.
+struct HalfTurns {
+	std::unordered_set<const IR::Inst*>               members;
+	std::map<std::pair<uint32_t, uint32_t>, uint32_t> taken; // Phis by the values of the halves.
+	std::vector<uint32_t>                             phis;  // Of the loop, as SPIR-V.
+	uint32_t                                          before     = 0; // Labels of the predecessors of the loop.
+	uint32_t                                          next       = 0;
+	uint32_t                                          first_lane = 0; // 0, then 32.
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -151,6 +161,8 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	HalfTurns*                                       half_turns              = nullptr;
+	size_t                                           half_turns_least        = 0; // Instructions, 0 for none.
 	// Each half of a wave is a subgroup, and lanes take values from each other. A group of one row makes sure
 	// that the lanes of a subgroup follow each other as in the guest's wave.
 	bool                                             linear_halves           = false;
@@ -380,6 +392,10 @@ uint32_t MrtOutputType(EmitterState& state, uint32_t index);
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
+// In a loop over the halves, the value of the round's half: a phi of what both had before the loop.
+uint32_t TakeInTurns(EmitterState& state, uint32_t type, uint32_t low, uint32_t high);
+// 0 or 32 with both halves of a wave in one thread.
+uint32_t FirstLaneOfHalf(EmitterState& state);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
                                                IR::DescriptorBindingKind kind, uint32_t resource,

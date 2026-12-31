@@ -932,6 +932,9 @@ target_link_libraries(virtual_memory_allocation_tests kyty_test_gtest)
 add_kyty_full_emulator_test(net_resolver_tests "${KYTY_TESTS_DIR}/NetResolverTests.cpp")
 target_link_libraries(net_resolver_tests kyty_test_gtest)
 
+add_kyty_full_emulator_test(store_site_tests "${KYTY_TESTS_DIR}/StoreSiteTests.cpp")
+target_link_libraries(store_site_tests kyty_test_gtest)
+
 add_kyty_full_emulator_test(agc_tests "${KYTY_TESTS_DIR}/AgcTests.cpp")
 target_link_libraries(agc_tests kyty_test_gtest)
 

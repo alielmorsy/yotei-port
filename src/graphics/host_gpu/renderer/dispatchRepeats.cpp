@@ -99,6 +99,7 @@ struct State {
 	uint64_t                                                 marks = 0;
 	uint32_t                                                 timed = 0, too_long = 0, calls = 0;
 	std::unordered_map<uint64_t, Cost>                       costs; // While slow ones are logged.
+	std::map<std::pair<std::string_view, uint64_t>, Cost>    misses; // Those not prepared, by reason and shader.
 	uint64_t                                                 first_ticks = Common::LongFrames::Detail::Ticks();
 	Clock::time_point                                        first_time  = Clock::now();
 };
@@ -275,6 +276,12 @@ void PrintCounts(std::FILE* out, const Counts& counts, double frames) {
 
 } // namespace
 
+const char* Name(NotNoted why) noexcept {
+	constexpr std::array<const char*, static_cast<size_t>(NotNoted::Count)> names {
+	    "off or counts from memory", "program not known", "waits for GPU words", "skipped or calls"};
+	return names[static_cast<size_t>(why)];
+}
+
 void CountNotNoted(NotNoted why) {
 	GetState().not_noted[static_cast<size_t>(why)]++;
 }
@@ -390,6 +397,31 @@ void PrintCosts(std::FILE* out, double frames) {
 		parts(*cost);
 	}
 	state.costs.clear();
+	std::fprintf(out, "    not prepared ahead, times and ms per frame, with the dearest shaders:");
+	for (auto next = state.misses.begin(); next != state.misses.end();) {
+		const auto                                    why = next->first.first;
+		Cost                                          sum;
+		std::vector<std::pair<uint64_t, const Cost*>> shaders;
+		for (; next != state.misses.end() && next->first.first == why; ++next) {
+			sum.Add(next->second);
+			shaders.emplace_back(next->first.second, &next->second);
+		}
+		std::ranges::sort(shaders, std::greater {}, [](const auto& entry) { return entry.second->Sum(); });
+		std::fprintf(out, " [%s %.1f, %.2f:", why.data(), sum.Times() / std::max(frames, 1.0), per_frame(sum.Sum()));
+		for (size_t i = 0; i < std::min<size_t>(shaders.size(), 5); ++i) {
+			std::fprintf(out, " %016llx x%.1f %.2f", static_cast<unsigned long long>(shaders[i].first),
+			             shaders[i].second->Times() / std::max(frames, 1.0), per_frame(shaders[i].second->Sum()));
+		}
+		std::fprintf(out, "]");
+	}
+	std::fprintf(out, "\n");
+	state.misses.clear();
+}
+
+uint32_t MissesOf(const char* why, uint64_t shader) {
+	const auto& misses = GetState().misses;
+	const auto  found  = misses.find({why, shader});
+	return found == misses.end() ? 0u : found->second.Times();
 }
 
 std::pair<uint32_t, uint32_t> CostsOf(uint64_t shader) {
@@ -435,6 +467,11 @@ void TimedDispatch::End() noexcept {
 		const size_t way  = timer.prepared ? 1 : 0;
 		cost.times[way]++;
 		for (size_t i = 0; i < Parts; ++i) cost.ticks[way][i] += timer.ticks[i];
+		if (way == 0 && timer.why != nullptr) {
+			auto& miss = GetState().misses[{timer.why, timer.shader}];
+			miss.times[0]++;
+			for (size_t i = 0; i < Parts; ++i) miss.ticks[0][i] += timer.ticks[i];
+		}
 		LogSlow(timer);
 	}
 	if (!timer.counts || !timer.noted) {
@@ -456,10 +493,8 @@ void Print(std::FILE* out) {
 	auto&      state  = GetState();
 	const auto frames = static_cast<double>(std::max(std::exchange(state.frames, 0u), 1u));
 	std::fprintf(out, "  DISPATCH_REPEATS per frame, not noted:");
-	constexpr std::array<const char*, static_cast<size_t>(NotNoted::Count)> reasons {
-	    "off or counts from memory", "program not known", "waits for GPU words", "skipped or calls"};
-	for (size_t i = 0; i < reasons.size(); ++i) {
-		std::fprintf(out, "%s %s %.1f", i == 0 ? "" : " |", reasons[i],
+	for (size_t i = 0; i < state.not_noted.size(); ++i) {
+		std::fprintf(out, "%s %s %.1f", i == 0 ? "" : " |", Name(static_cast<NotNoted>(i)),
 		             std::exchange(state.not_noted[i], 0) / frames);
 	}
 	std::fprintf(out, " | earlier ones without a place %.1f\n    all ", std::exchange(state.lost, 0u) / frames);

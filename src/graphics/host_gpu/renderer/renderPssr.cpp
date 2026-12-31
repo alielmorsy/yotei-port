@@ -485,6 +485,15 @@ void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
 	}
 }
 
+void RenderExecutor::KeepClearedInputs(const ShaderStageRuntime& stage) {
+	const auto& images = stage.module->info.info.images;
+	for (size_t i = 0; i < images.size(); ++i) {
+		if (images[i].numeric_class == Prospero::TextureNumericClass::Uint && !images[i].written) {
+			(void)ResolveTexture(images[i], stage.resources->images[i]);
+		}
+	}
+}
+
 bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer) {
 	const bool dlss =
 	    Config::Fsr3ToDlssEnabled() && Dlss::Capabilities() != nullptr && !Fsr::Enabled();
@@ -534,6 +543,9 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 				return false;
 			}
 #endif
+			if (m_fsr3_request && m_fsr3_replaced) {
+				KeepClearedInputs(input.stage);
+			}
 			break;
 		case Fsr3::ACCUMULATE:
 		case Fsr3::ACCUMULATE_2_002: {

@@ -280,7 +280,9 @@ void SlabAllocator::Shutdown() {
 	}
 	m_slabs.clear();
 	m_kept.clear();
-	m_vk = nullptr;
+	m_serials.clear();
+	m_small_bytes = {};
+	m_vk          = nullptr;
 }
 
 // Freeing also unmaps.
@@ -375,9 +377,10 @@ void SlabAllocator::Fill(const Slab& slab, uint32_t index, VkDeviceSize offset, 
 
 // The mutex is held, here and for the next two.
 bool SlabAllocator::TakeFromSlabs(uint32_t type, VkDeviceSize slab_size, uint32_t size, uint32_t alignment,
-                                  SlabContent content, SlabAllocation& out) {
+                                  SlabContent content, bool only_dense, SlabAllocation& out) {
 	// The fullest slabs first. Those hardly in use come after them, so that they get empty and can go, and the
-	// empty ones last. What is meant for a small slab goes into a large one with room before new memory is made.
+	// empty ones last. What is meant for a small slab goes into a large one with room before new memory is made:
+	// with only_dense not into one hardly in use or empty, unless that was made ahead and so costs nothing.
 	m_candidates.clear();
 	for (uint32_t i = 0; i < m_slabs.size(); i++) {
 		const auto& slab = m_slabs[i];
@@ -389,6 +392,9 @@ bool SlabAllocator::TakeFromSlabs(uint32_t type, VkDeviceSize slab_size, uint32_
 			continue;
 		}
 		const uint32_t tier = used == 0 ? 2 : used < slab.size / SparseShare ? 1 : 0;
+		if (only_dense && slab.size != slab_size && tier != 0 && !slab.warm) {
+			continue;
+		}
 		m_candidates.push_back({(slab.size == slab_size ? 0u : 3u) + tier, slab.size - used, i});
 	}
 	std::ranges::sort(m_candidates);
@@ -517,25 +523,42 @@ bool SlabAllocator::Allocate(const VkMemoryRequirements& requirements, uint32_t 
 	const auto alignment = std::max(requirements.alignment, step);
 	auto       size      = AlignUp(requirements.size, step);
 	const bool large     = owner != nullptr || size > LargeSlab / 2 || alignment > LargeSlab;
-	const bool small     = !host && size <= m_slab_size / 2 && alignment <= m_slab_size && min_slab <= m_slab_size;
-	const auto slab_size = small ? m_slab_size : LargeSlab;
+	const bool little     = !host && size <= m_slab_size / 2 && alignment <= m_slab_size && min_slab <= m_slab_size;
+	auto       slab_size  = little ? m_slab_size : LargeSlab;
+	bool       only_dense = little && !FramesCome();
 	if (large) {
 		size = AlignUp(size, LargeStep);
 	}
 	const auto take = [&] {
-		return large ? !host && owner == nullptr && TakeKept(type, size, out)
-		             : TakeFromSlabs(type, slab_size, static_cast<uint32_t>(size),
-		                             static_cast<uint32_t>(alignment), content, out);
+		if (large) {
+			return !host && owner == nullptr && TakeKept(type, size, out);
+		}
+		if (!TakeFromSlabs(type, slab_size, static_cast<uint32_t>(size), static_cast<uint32_t>(alignment), content,
+		                   only_dense, out)) {
+			return false;
+		}
+		out.little = little;
+		m_small_bytes[type] += little ? size : 0;
+		return true;
 	};
 	out.size = requirements.size;
 	{
 		std::scoped_lock lock(m_mutex);
+		const bool       many = m_slabs.size() >= m_most_blocks; // Free places are used again.
+		only_dense            = only_dense && !many;
 		if (take()) {
 			return true;
 		}
+		slab_size = many ? LargeSlab : slab_size;
 	}
 	Slab slab;
 	if (!MakeMemory(large ? size : slab_size, type, owner, slab)) {
+		if (std::exchange(only_dense, false)) {
+			std::scoped_lock lock(m_mutex);
+			if (take()) {
+				return true;
+			}
+		}
 		out = {};
 		return false;
 	}
@@ -630,7 +653,14 @@ void SlabAllocator::FreeDevice(const SlabAllocation& alloc) {
 		}
 		auto& slab = m_slabs[alloc.slab_index];
 		if (!slab.large) {
-			if (slab.heap.Free(alloc.node, alloc.serial) && --slab.count == 0) {
+			const auto used = slab.heap.UsedBytes();
+			if (!slab.heap.Free(alloc.node, alloc.serial)) {
+				return;
+			}
+			if (alloc.little) {
+				m_small_bytes[slab.type] -= used - slab.heap.UsedBytes();
+			}
+			if (--slab.count == 0) {
 				slab.idle_since = std::chrono::steady_clock::now();
 			}
 			return;
@@ -863,7 +893,7 @@ void SlabAllocator::TrimOne(bool over_budget) {
 			for (auto& slab: m_slabs) {
 				if (slab.memory != VK_NULL_HANDLE && !slab.large && slab.UsedBytes() == 0 &&
 				    ++empty[slab.type] > (over_budget ? 1u : MaxEmptySlabs) && (over_budget || !slab.warm) &&
-				    now - slab.idle_since >= KeptIdle) {
+				    now - slab.idle_since >= KeptIdle && (found == nullptr || slab.size > found->size)) {
 					found = &slab;
 				}
 			}
@@ -911,7 +941,52 @@ SlabHeapStats SlabAllocator::QuerySharedStats(uint32_t type) const {
 			stats.block_bytes += slab.size;
 		}
 	}
+	stats.small_bytes = type < m_small_bytes.size() ? m_small_bytes[type] : 0;
 	return stats;
+}
+
+void SlabAllocator::NoteFrame() noexcept {
+	m_last_frame.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+}
+
+bool SlabAllocator::FramesCome() const noexcept {
+	const std::chrono::steady_clock::duration last(m_last_frame.load(std::memory_order_relaxed));
+	return last.count() != 0 && std::chrono::steady_clock::now().time_since_epoch() - last < std::chrono::milliseconds(200);
+}
+
+SlabLoose SlabAllocator::QueryLoose() {
+	SlabLoose        found;
+	std::scoped_lock lock(m_mutex);
+	const auto       now  = std::chrono::steady_clock::now();
+	const auto       then = [&](std::chrono::seconds ago) { // The last serial given out by then.
+		uint64_t serial = 0;
+		for (const auto& [time, last]: m_serials) {
+			serial = now - time >= ago ? last : serial;
+		}
+		return serial;
+	};
+	while (m_serials.size() > 1 && now - m_serials[1].first >= std::chrono::seconds(60)) {
+		m_serials.pop_front();
+	}
+	const uint64_t ten = then(std::chrono::seconds(10)), minute = then(std::chrono::seconds(60));
+	m_serials.emplace_back(now, m_serial);
+	for (const auto& slab: m_slabs) {
+		const auto used = slab.UsedBytes();
+		if (slab.memory == VK_NULL_HANDLE || slab.host || slab.large || used == 0 ||
+		    slab.size - used <= slab.size / 4) {
+			continue;
+		}
+		found.blocks++;
+		found.bytes += slab.size;
+		slab.heap.ForEachUsed([&](uint32_t size, SlabContent content, uint64_t serial) {
+			auto& kind = content == SlabContent::Linear ? found.linear : found.optimal;
+			kind.count++;
+			kind.bytes += size;
+			kind.by_size[size <= 1u << 20u ? 0 : size <= 8u << 20u ? 1 : 2] += size;
+			kind.by_age[serial > ten ? 0 : serial > minute ? 1 : 2] += size;
+		});
+	}
+	return found;
 }
 
 SlabHoles SlabAllocator::QueryHoles(bool host) const {
@@ -930,7 +1005,7 @@ SlabHoles SlabAllocator::QueryHoles(bool host) const {
 			found.empty += hole;
 			found.empty_blocks++;
 		} else {
-			auto& shared = slab.size == m_slab_size ? found.small : found.large;
+			auto& shared = slab.size == m_slab_size ? found.little : found.large;
 			shared.blocks++;
 			shared.holes += hole;
 			shared.loose += hole > slab.size / 4 ? hole : 0;

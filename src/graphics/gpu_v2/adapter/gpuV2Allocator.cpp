@@ -130,12 +130,12 @@ SlabUsage GetSlabUsage(VmaAllocator allocator, bool device_local) {
 
 SlabUsage GetSharedUsage(VmaAllocator allocator, uint32_t memory_type) {
 	const auto stats = Get(allocator).slabs.QuerySharedStats(memory_type);
-	return {stats.active_bytes, stats.block_bytes};
+	return {stats.active_bytes, stats.block_bytes, stats.small_bytes};
 }
 
 void PrintHoles(VmaAllocator allocator, std::FILE* out) {
 	const auto mb = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
-	const auto& slabs = Get(allocator).slabs;
+	auto& slabs = Get(allocator).slabs;
 	for (const bool host: {false, true}) {
 		const auto holes = slabs.QueryHoles(host);
 		std::fprintf(out,
@@ -143,17 +143,31 @@ void PrintHoles(VmaAllocator allocator, std::FILE* out) {
 		             "%.1f + %u empty shared ones %.1f + %u shared ones of %.0f MB %.1f (in loose ones %.1f) + %u of 64 MB "
 		             "%.1f (in loose ones %.1f)\n",
 		             host ? "system memory" : "the card", mb(holes.Bytes()), holes.kept_blocks, mb(holes.kept),
-		             mb(holes.oversize), holes.empty_blocks, mb(holes.empty), holes.small.blocks,
-		             mb(slabs.SlabSize()), mb(holes.small.holes), mb(holes.small.loose), holes.large.blocks,
+		             mb(holes.oversize), holes.empty_blocks, mb(holes.empty), holes.little.blocks,
+		             mb(slabs.SlabSize()), mb(holes.little.holes), mb(holes.little.loose), holes.large.blocks,
 		             mb(holes.large.holes), mb(holes.large.loose));
 	}
+	const auto loose = slabs.QueryLoose();
+	std::fprintf(out, "  LOOSE_BLOCKS of the card: %u, %.1f MB, kept by", loose.blocks, mb(loose.bytes));
+	for (const auto& [name, kind]: {std::pair {"buffers", loose.linear}, std::pair {"images", loose.optimal}}) {
+		std::fprintf(out,
+		             " | %u %s %.1f MB: up to 1 MB %.1f, up to 8 MB %.1f, larger %.1f; made in the last 10 s %.1f, "
+		             "minute %.1f, before %.1f",
+		             kind.count, name, mb(kind.bytes), mb(kind.by_size[0]), mb(kind.by_size[1]), mb(kind.by_size[2]),
+		             mb(kind.by_age[0]), mb(kind.by_age[1]), mb(kind.by_age[2]));
+	}
+	std::fputc('\n', out);
 }
 
 void TrimSlabs(VmaAllocator allocator, bool over_budget) { Get(allocator).slabs.TrimOne(over_budget); }
 
-void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count) {
-	(void)Get(allocator).slabs.Warmup(memory_type, count, PoolSlab);
+void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count, bool little) {
+	auto&      slabs = Get(allocator).slabs;
+	const auto size  = little ? slabs.SlabSize() : PoolSlab;
+	(void)slabs.Warmup(memory_type, static_cast<uint32_t>(count * (PoolSlab / size)), size);
 }
+
+void NoteFrame(VmaAllocator allocator) { Get(allocator).slabs.NoteFrame(); }
 
 } // namespace Kyty::GpuV2
 

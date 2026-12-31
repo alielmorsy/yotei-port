@@ -602,6 +602,50 @@ TEST(LongFrames, SummaryCountsPastTheLastLine) {
 	EXPECT_EQ(text.find("390 ms at"), std::string::npos) << text;
 }
 
+TEST(LongFrames, IntervalsTellHowEvenTheyAre) {
+	using Common::LongFrames::Intervals;
+	EXPECT_EQ(Intervals {}.Text(), "0 median 0.0 p95 0.0 p99 0.0 longest 0.0, change 0.0, over 1.5x 0 2x 0");
+	Intervals even, uneven;
+	for (int i = 0; i < 40; ++i) {
+		even.Add(40.0);
+		uneven.Add(i % 10 == 9 ? 85.0 : i % 2 == 0 ? 30.0 : 40.0);
+	}
+	uneven.Add(65.0);
+	EXPECT_EQ(even.Text(), "40 median 40.0 p95 40.0 p99 40.0 longest 40.0, change 0.0, over 1.5x 0 2x 0");
+	EXPECT_EQ(uneven.Median(), 40.0);
+	const auto text = uneven.Text();
+	EXPECT_NE(text.find("41 median 40.0 p95 85.0 p99 85.0 longest 85.0"), std::string::npos) << text;
+	EXPECT_NE(text.find("over 1.5x 5 2x 4"), std::string::npos) << text;
+}
+
+TEST(LongFrames, SlowFramesAreHeldAgainstTheUsualOnes) {
+	using namespace Common::LongFrames;
+	FramePage page;
+	EXPECT_EQ(page.Text(), "");
+	for (int i = 0; i < 50; ++i) {
+		Frame frame;
+		frame.at_s                         = i;
+		frame.ms                           = 40;
+		frame.Of(Who::Gpu, Part::Readback) = 4;
+		frame.upload_bytes                 = 10u << 20u;
+		if (i % 7 == 3) { // Seven, of which the first two are the shortest.
+			frame.ms                                               = 70 + i;
+			frame.Of(Who::Gpu, Part::Readback)                     = 1;
+			frame.Of(Who::Gpu, Part::Protect)                      = 33;
+			frame.Of(Who::Game, Part::Ran)                         = 1; // Too little to tell.
+			frame.things[static_cast<size_t>(Thing::ImageLoaded)]  = {12, 30u << 20u};
+		}
+		page.Add(frame);
+	}
+	const auto text = page.Text();
+	EXPECT_EQ(std::ranges::count(text, '\n'), 5) << text;
+	EXPECT_EQ(text.find("at 3.0 s"), std::string::npos) << text;
+	EXPECT_LT(text.find("at 17.0 s: 87 ms, usual 40"), text.find("at 45.0 s: 115 ms, usual 40")) << text;
+	EXPECT_NE(text.find("GPU thread: page protection +33 readbacks -3;"), std::string::npos) << text;
+	EXPECT_EQ(text.find("game:"), std::string::npos) << text;
+	EXPECT_NE(text.find("uploads MB 10.0/10.0, images loaded 12.0/0.0, MB 30.0/0.0"), std::string::npos) << text;
+}
+
 TEST(LongFrames, SumsThePartsOfAThread) {
 	using namespace Common::LongFrames;
 	PartSums sums;

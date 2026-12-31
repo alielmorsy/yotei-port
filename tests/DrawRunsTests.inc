@@ -238,8 +238,21 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
                                KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
     }
     const auto table = tables + table_of(i) * step;
-    list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_USER_DATA_PS_0,
-                             static_cast<u32>(table), static_cast<u32>(table >> 32u)});
+    if (i >= write_at && i % 16 == 12) {
+      // A label of the list and a wait for it, and registers read from a list behind that.
+      const auto label = base + 0x78000 + i * 0x10, pairs = base + 0x7c000 + i * 0x20;
+      const std::array<u32, 4> words{Pm4::SPI_SHADER_USER_DATA_PS_0, static_cast<u32>(table),
+                                     Pm4::SPI_SHADER_USER_DATA_PS_0 + 1, static_cast<u32>(table >> 32u)};
+      std::memcpy(reinterpret_cast<void *>(pairs), words.data(), sizeof(words));
+      const auto low = static_cast<u32>(label), high = static_cast<u32>(label >> 32u);
+      list.insert(list.end(), {KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | 5u << 8u, 1u << 29u, low, high, i, 0, 0,
+                               KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13u, low, high, i, 0xffffffffu, 4u,
+                               KYTY_PM4(5, Pm4::IT_SET_SH_REG_INDIRECT, 0), static_cast<u32>(pairs),
+                               static_cast<u32>(pairs >> 32u), 0, 2});
+    } else {
+      list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::SPI_SHADER_USER_DATA_PS_0,
+                               static_cast<u32>(table), static_cast<u32>(table >> 32u)});
+    }
     // The library marks both ends of some draws. The marks do nothing, so they do not end a run either.
     const auto mark = [&](u32 tag) {
       if (i % 4 == 2) list.insert(list.end(), {KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, 1), Pm4::SQ_THREAD_TRACE_USERDATA_2, tag});
@@ -278,6 +291,7 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
   PerfDiag::GetStats().pipelines_kept = 0;
   PerfDiag::GetStats().indirect_noted = PerfDiag::GetStats().indirect_at_once = 0;
   PerfDiag::GetStats().dispatches_noted = PerfDiag::GetStats().run_parts = 0;
+  PerfDiag::GetStats().run_waits_noted = PerfDiag::GetStats().run_lists_behind = PerfDiag::GetStats().run_goes_back = 0;
   const bool counted = std::exchange(DispatchRepeats::g_enabled, true);
   DispatchRepeats::EndFrame();
   (void)DispatchRepeats::Take();
@@ -338,8 +352,9 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
       Require(name, "runs recorded in parts",
               (PerfDiag::GetStats().run_parts.exchange(0) != 0) == (long_runs && !g_guest_markers),
               "a long run was recorded as a whole, or a short one in parts");
+      const auto noted_now = PerfDiag::GetStats().indirect_noted.exchange(0);
       Require(name, "indirect draws",
-              PerfDiag::GetStats().indirect_noted.exchange(0) == indirect &&
+              (DrawRuns::s_breaks_points != 0 ? noted_now >= indirect : noted_now == indirect) &&
                   PerfDiag::GetStats().indirect_at_once.exchange(0) == at_once,
               "draws with arguments in memory were noted that must not be, or the other way round");
       (void)ahead->TakeCounts();
@@ -507,13 +522,14 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
       // the place of the one bound for the store, which must not go to the old one.
       {
         // s_load_dwordx4 s[4:7], s[0:1]; stores the literal through them and exports it.
-        static const auto storing = [] {
+        const auto storing_of = [](u32 literal) {
           std::vector<u32> code{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125), EncodeVop1(0x01, 0, InlineU32(0))};
-          AppendVMovLiteral(&code, 1, 0x3f800000u);
+          AppendVMovLiteral(&code, 1, literal);
           code.insert(code.end(), {EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0),
                                    EncodeExp0(0x00, 0xf), EncodeExp1(1, 1, 1, 1), EncodeSopp(0x01)});
           return code;
-        }();
+        };
+        static const auto storing = storing_of(0x3f800000u);
         constexpr uint64_t page = base + 0x64000, word = page + 0x800, indices = page - 2, table = tables + 0x8000;
         const auto address = store(storing, 0x2000);
         ShaderMapUserData(address, {.type = Prospero::ShaderBinaryType::kPs,
@@ -542,6 +558,41 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
         Require(name, "store to a replaced buffer",
                 LibKernel::Memory::TryReadBacking(word, &stored, sizeof(stored)) && stored == 0x3f800000u,
                 "a store went to a buffer that the indices of the same draw had replaced, got " + Hex(stored));
+
+        // A list of registers behind a wait, whose only offset is none until the draw before the wait has stored
+        // one that does nothing. Read too early it must lead back, and not end the emulator.
+        static const auto mending = storing_of(Pm4::SH_NOP);
+        constexpr uint64_t pairs = base + 0x66000, packets = base + 0x68000, label = base + 0x69000;
+        const auto mender = store(mending, 0x2800);
+        ShaderMapUserData(mender, {.type = Prospero::ShaderBinaryType::kPs,
+                                   .code_size_bytes = static_cast<u32>(mending.size() * sizeof(u32))});
+        const std::array<u32, 2> unknown{0x3ffu, 0};
+        static_assert(Pm4::SH_NUM <= 0x3ffu);
+        std::memcpy(reinterpret_cast<void *>(pairs), unknown.data(), sizeof(unknown));
+        const std::array<u32, 2> to_pairs{static_cast<u32>(pairs), static_cast<u32>(pairs >> 32u)};
+        std::memcpy(reinterpret_cast<void *>(table), to_pairs.data(), sizeof(to_pairs));
+        processor.GetShCtx().SetPsShaderBase(mender);
+        const auto low = static_cast<u32>(label), high = static_cast<u32>(label >> 32u);
+        const std::array<u32, 27> behind{
+            KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2,
+            KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | 5u << 8u, 1u << 29u, low, high, 1, 0, 0,
+            KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13u, low, high, 1, 0xffffffffu, 4u,
+            KYTY_PM4(5, Pm4::IT_SET_SH_REG_INDIRECT, 0), to_pairs[0], to_pairs[1], 0, 1,
+            KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, 0), 3, 2,
+            0x80000000u};
+        std::memcpy(reinterpret_cast<void *>(packets), behind.data(), sizeof(behind));
+        cache.EndDrawWindow();
+        auto &went_back = PerfDiag::GetStats().run_goes_back;
+        const auto earlier = went_back.load();
+        Pm4Execution mended;
+        Require(name, "list that a draw mends",
+                processor.Process(mended, {reinterpret_cast<const u32 *>(packets), behind.size()}) ==
+                        Pm4ProcessResult::Complete && runs->Empty(),
+                "the list did not finish");
+        const bool passes = g_runs_past_waits != 0 && DrawRuns::s_notes_stores;
+        Require(name, "list that a draw mends", (went_back.load() != earlier) == passes,
+                "it was not read too early, so nothing was tested, or it was with the setting off");
+        went_back.store(earlier);
       }
 
       // The check of buffers that a shader writes in part: a download finds bytes that changed though they
@@ -582,6 +633,13 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
   Require(name, "kept pipelines", PerfDiag::GetStats().pipelines_kept != 0,
           "no draw kept the pipeline of the last one, so nothing was tested");
   CheckLookedAhead(name, true);
+  const auto passed = PerfDiag::GetStats().run_waits_noted.load(), behind = PerfDiag::GetStats().run_lists_behind.load(),
+             back = PerfDiag::GetStats().run_goes_back.load();
+  const bool passes = g_runs_past_waits != 0 && DrawRuns::s_notes_stores;
+  Require(name, "waits in runs", (passed != 0) == passes && (behind != 0) == passes &&
+                                     (back != 0) == (passes && DrawRuns::s_breaks_points != 0),
+          std::to_string(passed) + " waits and " + std::to_string(behind) + " lists behind one in runs, gone back " +
+              std::to_string(back) + " times");
 
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);
@@ -1052,6 +1110,12 @@ void CheckStoresInRuns(VulkanHarness &vulkan) {
     dispatch(output + 2 * cases * step, 1u);
     label(output + 2 * cases * step, value(2 * cases));
     for (u32 i = 1; i <= behind; ++i) dispatch(output + (2 * cases + i) * step, value(2 * cases + i));
+    // A wait for a label that is noted, and a dispatch that a run could go on with.
+    constexpr uint64_t awaited = output + (2 * cases + 1 + behind) * step;
+    label(awaited, value(0));
+    list.insert(list.end(), {KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x13u, low(awaited), high(awaited), value(0),
+                             0xffffffffu, 4u});
+    dispatch(output + 2 * cases * step + step, value(2 * cases + 1));
     context.GetGpu().SendCommandSync([&] {
       CommandProcessor processor(context, 0);
       processor.BufferInit();
@@ -1064,6 +1128,8 @@ void CheckStoresInRuns(VulkanHarness &vulkan) {
       cache.ApplyHostStores();
       auto &stores = PerfDiag::GetStats().run_stores;
       stores = 0;
+      auto &waits = PerfDiag::GetWriteHistory().wait_ends;
+      waits = {};
       const std::span commands{reinterpret_cast<const u32 *>(commands_at), list.size()};
       const auto submitted = ahead->Submit(0, commands);
       ahead->Begin(submitted.get());
@@ -1075,8 +1141,16 @@ void CheckStoresInRuns(VulkanHarness &vulkan) {
       // The first round finds the shader. A store behind a dispatch that is not noted has no run to wait in.
       Require(name, "stores noted",
               g_dispatch_runs == 0 || round == 0 ||
-                  (DrawRuns::s_notes_stores ? stores.load() == cases + 1u : stores.load() == 0u),
+                  (DrawRuns::s_notes_stores ? stores.load() == cases + 2u : stores.load() == 0u),
               "noted " + std::to_string(stores.load()) + " stores in round " + std::to_string(round));
+      using Wait = PerfDiag::WriteHistory::WaitState;
+      const u32 through = waits[1].states[static_cast<size_t>(Wait::ByStore)];
+      Require(name, "waits that hold",
+              g_dispatch_runs == 0 || round == 0 ||
+                  (through == (DrawRuns::s_notes_stores && g_runs_past_waits == 0 ? 1u : 0u) &&
+                   waits[1].same_kind == through &&
+                   waits[1].items[1] == through && waits[1].wrong == 0),
+              std::to_string(through) + " waits for a noted label in round " + std::to_string(round));
       constexpr u32 count = 2 * cases + 1 + behind;
       cache.ReadMemory(output, count * step);
       for (u32 i = 0; i < count; ++i) {
@@ -1090,6 +1164,173 @@ void CheckStoresInRuns(VulkanHarness &vulkan) {
     });
   }
   DrawRuns::s_notes_stores = notes;
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
+// Runs of dispatches that go on past a WAIT_REG_MEM: for a label of their own, for memory that the processor wrote
+// before, for a word that a dispatch of the run changes, and with register lists behind it that a dispatch or a
+// packet writes. And waits that do not hold yet, until the processor or another list stores: what comes behind one
+// must not run before.
+void CheckRunsPastWaits(VulkanHarness &vulkan) {
+  constexpr const char *name = "RunsPastWaits";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x200000, step = 0x40;
+  constexpr uint64_t commands_at = base + 0x10000, memory = base + 0x80000, output = base + 0x100000;
+  constexpr u32 rounds = 4, outputs = 9;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+  // Stores s2 through s[4:7].
+  std::vector<u32> code{EncodeVop1(0x01, 0, InlineU32(0)), EncodeVop1(0x01, 1, 2),
+                        EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0)};
+  AppendEnd(&code);
+  std::memcpy(mapped, code.data(), code.size() * sizeof(u32));
+  ShaderMapUserData(base, {.type = Prospero::ShaderBinaryType::kCs,
+                           .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  constexpr u32 value_register = Pm4::COMPUTE_USER_DATA_0 + 2;
+  const auto low = [](uint64_t address) { return static_cast<u32>(address); };
+  const auto high = [](uint64_t address) { return static_cast<u32>(address >> 32u); };
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
+  const int past = g_runs_past_waits;
+  for (u32 round = 0; round < 3 * rounds; ++round) {
+    g_runs_past_waits = static_cast<int>(round / rounds);
+    const auto value = [&](u32 i) { return round * 100u + i + 10u; };
+    const auto out = [&](u32 i) { return output + i * step; };
+    const auto word = [&](u32 i) { return memory + i * 0x1000; }; // Each on a page of its own.
+    std::vector<u32> list{KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO, low(base >> 8u), low(base >> 40u),
+                          KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 8u << 1u};
+    const auto stores_to = [&](uint64_t address) {
+      list.insert(list.end(), {KYTY_PM4(6, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0 + 4, low(address),
+                               high(address), 4u,
+                               DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u)});
+    };
+    const auto dispatch = [&](uint64_t address, u32 stored) {
+      stores_to(address);
+      list.insert(list.end(), {KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), value_register, stored,
+                               KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+    };
+    const auto write = [&](uint64_t address, std::initializer_list<u32> words) {
+      list.insert(list.end(), {KYTY_PM4(4u + static_cast<u32>(words.size()), Pm4::IT_WRITE_DATA, 0), 0x100u,
+                               low(address), high(address)});
+      list.insert(list.end(), words);
+    };
+    const auto label = [&](uint64_t address, u32 stored) {
+      list.insert(list.end(), {KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | 5u << 8u, 1u << 29u, low(address),
+                               high(address), stored, 0, 0});
+    };
+    // function: 3 for equal, 4 for not equal.
+    const auto wait = [&](uint64_t address, u32 function, u32 reference) {
+      list.insert(list.end(), {KYTY_PM4(7, Pm4::IT_WAIT_REG_MEM, 0), 0x10u | function, low(address), high(address),
+                               reference, 0xffffffffu, 4u});
+    };
+    const auto from_list = [&](uint64_t registers, uint64_t address) {
+      stores_to(address);
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_SET_SH_REG_INDIRECT, 0), low(registers), high(registers), 0, 1,
+                               KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+    };
+    dispatch(out(0), value(0)), label(word(0), value(0)), wait(word(0), 3, value(0)), dispatch(out(1), value(1));
+    wait(word(1), 3, 1), dispatch(out(2), value(2)); // Memory that is ready.
+    dispatch(word(2), 2), wait(word(2), 4, 0), dispatch(out(3), value(3)); // It holds before and after the change.
+    dispatch(word(3) + 4, value(4)), label(word(0), 1), wait(word(0), 3, 1), from_list(word(3), out(4));
+    write(word(4), {1}), write(word(4), {value(5)}), wait(word(4), 3, value(5)), dispatch(out(5), value(5));
+    write(word(5), {value_register, value(6)}), label(word(0), 2), wait(word(0), 3, 2), from_list(word(5), out(6));
+    dispatch(out(7), value(7)), wait(word(6), 3, value(0)), dispatch(out(8), value(8)); // Not yet.
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 8});
+      auto &cache = context.GetBufferCache();
+      const auto read = [&](uint64_t address) {
+        u32 got = 0;
+        cache.ReadMemory(address, sizeof(got));
+        LibKernel::Memory::TryReadBacking(address, &got, sizeof(got));
+        return got;
+      };
+      const auto set = [&](uint64_t address, u32 stored) {
+        (void)read(address);
+        std::memcpy(reinterpret_cast<void *>(address), &stored, sizeof(stored));
+      };
+      set(word(1), 1), set(word(2), 1), set(word(3), value_register), set(word(3) + 4, 3), set(word(6), 0);
+      for (u32 i = 0; i < outputs; ++i) set(out(i), 0);
+      std::memcpy(reinterpret_cast<void *>(commands_at), list.data(), list.size() * sizeof(u32));
+      cache.EndDrawWindow(); // As before every list.
+      cache.ApplyHostStores();
+      auto &stats = PerfDiag::GetStats();
+      stats.run_waits_noted = stats.run_goes_back = 0;
+      const std::span commands{reinterpret_cast<const u32 *>(commands_at), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      const auto first = processor.Process(execution, commands);
+      ahead->End(false);
+      const std::string at = " in round " + std::to_string(round);
+      Require(name, "wait that does not hold", first == Pm4ProcessResult::Blocked && runs->Empty(),
+              "the list went on, or left dispatches noted" + at);
+      Require(name, "behind the wait", read(out(7)) == value(7) && read(out(8)) == 0,
+              "a dispatch behind the wait ran, or the one before did not" + at);
+      const auto noted = stats.run_waits_noted.load(), back = stats.run_goes_back.load();
+      Require(name, "waits noted",
+              g_dispatch_runs == 0 || round == 0 || (g_runs_past_waits == 0 ? noted == 0 && back == 0
+                                                                            : noted >= 6 && back != 0),
+              std::to_string(noted) + " noted, gone back " + std::to_string(back) + " times" + at);
+      if (round % 2 == 0) {
+        set(word(6), value(0));
+      } else {
+        const std::array<u32, 5> store{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(word(6)), high(word(6)),
+                                       value(0)};
+        CommandProcessor other(context, 0);
+        other.BufferInit();
+        Pm4Execution others;
+        Require(name, "other list", other.Process(others, store) == Pm4ProcessResult::Complete, "it did not finish");
+      }
+      ahead->Begin(submitted.get());
+      Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+              "the command processor did not finish the packets" + at);
+      ahead->End(true);
+      Require(name, "run end", runs->Empty(), "a list ended with dispatches that were not recorded" + at);
+      for (u32 i = 0; i < outputs; ++i) {
+        const auto got = read(out(i));
+        Require(name, "order", got == value(i),
+                "word " + std::to_string(i) + " expected " + Hex(value(i)) + ", got " + Hex(got) + at);
+      }
+    });
+  }
+  g_runs_past_waits = past;
+  Require(name, "check mode", PerfDiag::GetStats().dispatches_wrong == 0,
+          "what was prepared behind a wait is not what is found at its turn");
   context.GetGpu().SendCommandSync([&] {
     CommandProcessor processor(context, 0);
     processor.BufferInit();
@@ -1332,9 +1573,13 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
   auto &misses = stats.run_misses[1];
   auto &in_place = stats.wait_count[static_cast<size_t>(PerfDiag::WaitReason::SrtWalkerFault)];
   u32 noted = 0, no_tables = 0, changed = 0, waits_in_place = 0, left_words = 0; // Of the last list.
+  uint64_t prepared = 0;
+  // How many of the threads' own reads for the program failed lately, as last seen after the last list and before it: at 32
+  // each tries only every 16th. It is seen only if the GPU thread did a stage itself, else -1 or as before.
+  int own_misses = -1, own_misses_before = -1;
   // Runs a list in a window of its own, and returns how many of its dispatches were noted and how many of
-  // those waited for unfinished work.
-  const auto run = [&](const char *check, u32 dispatches, Writes writes) {
+  // those waited for unfinished work. Without the helper, the threads that prepare have to read all tables.
+  const auto run = [&](const char *check, u32 dispatches, Writes writes, bool helped = true) {
     std::pair<uint64_t, uint64_t> counts;
     context.GetGpu().SendCommandSync([&] {
       CommandProcessor processor(context, 0);
@@ -1395,7 +1640,8 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
       const auto faults = in_place.load();
       stats.gpu_srt_words = 0;
       const std::span commands{reinterpret_cast<const u32 *>(address), list.size()};
-      const auto submitted = ahead->Submit(0, commands);
+      const auto prepared_before = stats.dispatches_prepared.load();
+      const auto submitted = helped ? ahead->Submit(0, commands) : nullptr;
       ahead->Begin(submitted.get());
       Pm4Execution execution;
       auto result = processor.Process(execution, commands);
@@ -1414,6 +1660,11 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
       changed = static_cast<u32>(misses[static_cast<size_t>(PerfDiag::RunMiss::Words)].load());
       waits_in_place = static_cast<u32>(in_place.load() - faults);
       left_words = static_cast<u32>(stats.gpu_srt_words.load());
+      prepared = stats.dispatches_prepared.load() - prepared_before;
+      own_misses_before = own_misses;
+      if (const auto unserved = ahead->TakeUnserved(); !unserved.empty()) {
+        own_misses = static_cast<int>(std::ranges::max(unserved, {}, &TableReadAhead::Unserved::own_misses).own_misses);
+      }
       cache.ReadMemory(output, count * step);
       for (u32 i = 0; i < dispatches; ++i) {
         if (writes == Writes::Own && i == writer) continue; // It stored the descriptor.
@@ -1437,13 +1688,16 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
             fmt::format("{} dispatches were noted and {} waited, instead of {} and {}", got.first, got.second,
                         wanted.first, wanted.second));
   };
+  const auto seen_misses = [&] {
+    return fmt::format("; own misses last seen: {}, before that list {}", own_misses, own_misses_before);
+  };
   // Of the last list the threads could read all tables that they were to, nobody waited in place, and no word
   // was left to the GPU, which costs a copy.
   const auto expect_readable = [&](const char *check) {
     Require(name, check, no_tables == 0 && changed == 0 && waits_in_place == 0 && left_words == 0,
             fmt::format("other threads could not read the tables of {} dispatches and read {} too early, {} reads "
                         "waited in place, and {} words were left to the GPU",
-                        no_tables, changed, waits_in_place, left_words));
+                        no_tables, changed, waits_in_place, left_words) + seen_misses());
   };
   const auto sit_out = [&] {
     for (u32 i = 1; i < windows && g_dispatch_runs != 0; ++i) {
@@ -1458,6 +1712,18 @@ void CheckReadbackRuns(VulkanHarness &vulkan) {
   sit_out();
   // The threads failed at the tables of that list and read few of the next one, until some were right again.
   expect("after sitting out", run("after sitting out", count, Writes::Before), count - 1, 0);
+  // They try only now and then after so many failures, and what the helper reads does not end that. Without it one
+  // of their tries is due after 45 dispatches at the latest, and each table read then takes back four failures.
+  if (g_dispatch_runs != 0 && g_worker_reads != 0) {
+    bool recovered = false;
+    for (u32 i = 0; i < 8 && !recovered; ++i) {
+      expect("recovers", run("recovers", count, Writes::Before, false), count - 1, 0);
+      recovered = no_tables == 0 && prepared != 0;
+    }
+    Require(name, "recovers", recovered,
+            fmt::format("without the helper, other threads could still not read the tables of {} dispatches, and "
+                        "prepared {}", no_tables, prepared) + seen_misses());
+  }
   for (u32 i = 0; i < 6; ++i) {
     expect("written before the window", run("written before the window", count, Writes::Before), count - 1, 0);
     expect_readable("written before the window");
@@ -1993,10 +2259,12 @@ void CheckSlowLog() {
   }
   // The sums by shader.
   const auto sums_before = DispatchRepeats::CostsOf(0x1234u);
+  const auto misses_before = DispatchRepeats::MissesOf("a test", 0x1234u);
   for (const bool prepared : {true, false, true}) {
     const DispatchRepeats::TimedDispatch timed(true);
     DispatchRepeats::g_timer.shader = 0x1234u;
     DispatchRepeats::g_timer.prepared = prepared;
+    DispatchRepeats::g_timer.why = "a test";
   }
   const auto sums = DispatchRepeats::CostsOf(0x1234u);
   // Pages kept for address reads: known until anything changes, or another page takes the place.
@@ -2008,7 +2276,9 @@ void CheckSlowLog() {
                      !pages.Holds(7, {1, 2, 5}) && !pages.Holds(7 + 256, state);
   GpuTimer::Setting() = setting;
   PerfLog::Finish();
-  Require(name, "sums", sums.first == sums_before.first + 3 && sums.second == sums_before.second + 2,
+  Require(name, "sums",
+          sums.first == sums_before.first + 3 && sums.second == sums_before.second + 2 &&
+              DispatchRepeats::MissesOf("a test", 0x1234u) == misses_before + 1,
           "the times of a shader were counted wrong");
   Require(name, "kept pages", !unknown && known, "a page counts as kept though something changed, or never");
   Require(name, "lines", slow == 2 && off == 0 && fast, "the wrong parts were logged as slow");
@@ -2198,6 +2468,24 @@ void CheckRuns(VulkanHarness &vulkan) {
   CheckDispatchRuns(vulkan, true);
   CheckListsFromRuns(vulkan);
   CheckStoresInRuns(vulkan);
+  CheckRunsPastWaits(vulkan);
+  {
+    // All again with waits in the runs, and with places in them that have to be gone back to.
+    const int past = g_runs_past_waits;
+    for (const auto &[mode, breaks] : {std::pair{1, 0u}, {2, 0u}, {1, 3u}}) {
+      g_runs_past_waits = mode;
+      DrawRuns::s_breaks_points = breaks;
+      CheckDrawRuns(vulkan);
+      CheckDrawRuns(vulkan, true);
+      if (breaks == 0) {
+        CheckDispatchRuns(vulkan);
+        CheckListsFromRuns(vulkan);
+        CheckStoresInRuns(vulkan);
+      }
+    }
+    DrawRuns::s_breaks_points = 0;
+    g_runs_past_waits = past;
+  }
   CheckRunsWithHostWords(vulkan);
   CheckReadbackRuns(vulkan);
   const char *const ranges = std::getenv("KYTY_DRAW_RANGES");

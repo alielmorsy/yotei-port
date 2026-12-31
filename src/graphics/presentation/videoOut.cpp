@@ -17,6 +17,7 @@
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/presentation/framePacing.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/renderDoc.h"
@@ -197,6 +198,7 @@ struct VideoOutConfig {
 	uint64_t                            output_mode = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	uint64_t                            pre_vblanks = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
+	std::chrono::steady_clock::time_point flip_time {};
 	VideoOutFlipStatus                  flip_status;
 	VideoOutVblankStatus                vblank_status;
 	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
@@ -218,7 +220,8 @@ public:
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
-	bool Flip();
+	// at_vblank: false for a flip that was not ready at the last vblank, with display.flipsWhenReady.
+	bool Flip(bool at_vblank);
 	void Wait(VideoOutConfig& cfg, int index);
 
 private:
@@ -487,11 +490,19 @@ static int DeleteVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoOut
 	return result == LibKernel::KERNEL_ERROR_ENOENT ? OK : result;
 }
 
+static std::chrono::steady_clock::duration VblankPeriod() {
+	return std::chrono::steady_clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
+}
+
 // A flip is due once flip_rate + 1 vblanks have passed since the last flip, so a late frame flips
 // at the next vblank.
-static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
+static bool IsFlipDueLocked(const VideoOutConfig& cfg, bool at_vblank, std::chrono::steady_clock::time_point now) {
 	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
 
+	if (Config::FlipsWhenReadyEnabled()) {
+		const auto period = VblankPeriod();
+		return Graphics::IsFlipDue(now - cfg.flip_time, period * static_cast<int64_t>(interval), period, at_vblank);
+	}
 	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
 }
 
@@ -669,6 +680,7 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 	config.flip_status.currentBuffer = -1;
 	config.pre_vblanks               = 0;
 	config.flip_vblank               = 0;
+	config.flip_time                 = {};
 	config.vblank_status             = VideoOutVblankStatus();
 
 	return handle;
@@ -808,25 +820,33 @@ void VideoOutDriver::Impl::VblankEnd() {
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 	Common::LongFrames::Watch(Common::LongFrames::Who::Present);
 	using Clock       = std::chrono::steady_clock;
-	const auto period = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
+	const auto period = VblankPeriod();
+	const bool when_ready = Config::FlipsWhenReadyEnabled();
 
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
 		const auto sleep_begin = Clock::now();
 		const auto wake        = sleep_begin + total_wait;
-		// Frames that frame generation holds back until before the next vblank.
-		while (const auto due = m_presenter.NextDue()) {
+		// Until the next vblank: frames that frame generation holds back, and flips that missed the last one.
+		while (!token.stop_requested()) {
+			if (when_ready && Common::GuestPause::PausedForNs() == 0) {
+				(void)m_flip_queue.Flip(false);
+			}
 			const auto now = Clock::now();
-			if (*due > std::max(now, wake) || token.stop_requested()) {
+			const auto due = m_presenter.NextDue();
+			if (due && *due <= now) {
+				m_presenter.PresentDue();
+				continue;
+			}
+			if (now >= wake) {
 				break;
 			}
-			if (*due > now) {
-				Common::Thread::SleepNano(static_cast<uint64_t>((*due - now).count()));
+			auto until = due ? std::min(*due, wake) : wake;
+			if (when_ready) {
+				until = std::min(until, now + std::chrono::milliseconds(1));
 			}
-			m_presenter.PresentDue();
-		}
-		if (const auto wait = wake - Clock::now(); wait.count() > 0) {
-			Common::Thread::SleepNano(static_cast<uint64_t>(wait.count()));
+			Common::Thread::SleepNano(
+			    static_cast<uint64_t>(std::chrono::nanoseconds(until - now).count()));
 		}
 		if (token.stop_requested()) {
 			break;
@@ -839,7 +859,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		if (!guest_paused) {
 			VblankBegin();
 		}
-		bool presented = !guest_paused && m_flip_queue.Flip();
+		bool presented = !guest_paused && m_flip_queue.Flip(true);
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
@@ -1108,7 +1128,7 @@ void FlipQueue::Wait(VideoOutConfig& cfg, int index) {
 	}
 }
 
-bool FlipQueue::Flip() {
+bool FlipQueue::Flip(bool at_vblank) {
 	KYTY_PROFILER_BLOCK("FlipQueue::Flip");
 
 	m_mutex.Lock();
@@ -1143,7 +1163,8 @@ bool FlipQueue::Flip() {
 	// stay valid.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
-	bool due = true;
+	const auto now = std::chrono::steady_clock::now();
+	bool       due = true;
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
 	Graphics::Presenter::Frame* hidden      = nullptr; // The main port behind the headset image.
@@ -1152,7 +1173,7 @@ bool FlipQueue::Flip() {
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
-			due &= IsFlipDueLocked(*r.cfg);
+			due &= IsFlipDueLocked(*r.cfg, at_vblank, now);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
@@ -1191,6 +1212,7 @@ bool FlipQueue::Flip() {
 		}
 		auto& r = *it;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
+		r.cfg->flip_time   = now;
 		r.cfg->flip_status.count++;
 		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
 		r.cfg->flip_status.reserved0                = LibKernel::KernelReadTsc();

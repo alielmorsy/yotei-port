@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "common/longFrames.h"
+#include "graphics/host_gpu/renderer/frameChain.h"
 
 #include <algorithm>
 #include <array>
@@ -376,6 +377,13 @@ struct Stats {
 	// Copies of uploaded bytes (KYTY_UPLOAD_JOBS): jobs made by other threads, pieces and jobs made by the
 	// GPU thread itself, and waits for a job that another thread was making.
 	Counter upload_jobs {0}, upload_job_bytes {0}, upload_inline {0}, upload_inline_bytes {0};
+	// Buffers made anew because a request reached beyond them, their bytes, and the bytes of the old ones.
+	Counter buffer_joins {0}, buffer_join_bytes {0}, buffer_joined_bytes {0};
+	// Of them those that replace one of 8 MB or more: with room on top, without for a neighbour or the end of the
+	// addresses, the room, and small neighbours taken in with it.
+	Counter buffer_large_joins {0}, buffer_reserves {0}, buffer_blocked {0}, buffer_limited {0};
+	Counter buffer_room_bytes {0}, buffer_neighbours {0};
+	Counter buffer_join_largest {0}, buffer_join_address {0}; // The largest since the last page.
 	Counter upload_gpu_waits {0}, upload_gpu_wait_ns {0};
 	Counter upload_recorder_waits {0}, upload_recorder_wait_ns {0};
 	std::atomic<uint64_t> upload_wrong {0}; // Since the start, with KYTY_UPLOAD_JOBS=2.
@@ -384,6 +392,15 @@ struct Stats {
 	Counter               upload_queue_packages {0}, upload_queue_bytes {0}, upload_queue_full {0};
 	Counter               upload_queue_passed {0}, upload_queue_waited {0};
 	std::atomic<uint64_t> upload_queue_checked {0}, upload_queue_wrong {0}; // Since the start, with 2.
+	// gpuBackend.earlyResults: dispatches that ran early, and those that could not by EarlyResults::Refusal. Loads
+	// that took their bytes, and the time these waited. With 2 the time from there to the usual bytes.
+	Counter                early_made {0}, early_loads {0}, early_wait_ns {0};
+	std::array<Counter, 6> early_refused {};
+	Counter                early_checked_loads {0}, early_later_ns {0};
+	// Since the start: ranges compared, those that differ and those that nothing was written to; all words, and those
+	// of them that the early dispatch left alone.
+	std::atomic<uint64_t>  early_compared {0}, early_wrong {0}, early_missed {0}, early_words {0}, early_untouched {0};
+	std::atomic<uint64_t>  early_wrong_loads {0};
 	Counter                           compute_joint_barriers {0}; // CommandBuffer::SyncAll.
 	Counter                           compute_write_barriers {0}; // Before a writer.
 	Counter                           compute_bda_reused {0}; // Of the same window.
@@ -394,6 +411,9 @@ struct Stats {
 	Counter                           run_flushes {0}; // That did not end a run of noted draws or dispatches.
 	Counter                           run_stores {0};  // The same of labels and short stores.
 	Counter                           run_stores_awaited {0}; // That did, as another guest queue waits.
+	// WAIT_REG_MEMs that held already and were noted, register lists read behind one or behind a flush, times that
+	// one of these did not hold at its turn, and the draws or dispatches that were dropped for it.
+	Counter                           run_waits_noted {0}, run_lists_behind {0}, run_goes_back {0}, run_dropped {0};
 	Counter                           run_early_lists {0}; // Register lists read ahead of what is noted, see EarlyList.
 	Counter                           run_drops {0};       // Of those the ones that did not hold.
 	Counter                           old_vertex_tables {0}; // Draws prepared before a noted store to those.
@@ -542,6 +562,16 @@ struct WriteHistory {
 		uint32_t alone      = 0; // Runs of a single one.
 	};
 	std::array<std::map<uint32_t, RunEnds>, 2> run_ends;
+	// Of them those that a WAIT_REG_MEM ended, by draws and dispatches: whether it held when it was reached, by
+	// what was noted and by memory. And what a run past those that held would have gone on with.
+	enum class WaitState : uint8_t { ByStore, ByMemory, Open, ComputeBehind, Unknown, Count };
+	struct WaitEnds {
+		std::array<uint32_t, static_cast<size_t>(WaitState::Count)> states {};
+		uint32_t wrong = 0; // Seemed to hold, and did not or was held back once the run was recorded.
+		uint32_t same_kind = 0, other_kind = 0; // Runs behind it.
+		std::array<uint32_t, 2> items {}, in_short {}; // Draws and dispatches of those, and in short ones.
+	};
+	std::array<WaitEnds, 2> wait_ends;
 };
 
 struct Reader {
@@ -589,7 +619,9 @@ inline void RecordListWait(uint32_t queue, std::chrono::nanoseconds waited) noex
 	stats.list_wait_ns[queue].fetch_add(static_cast<uint64_t>(waited.count()), std::memory_order_relaxed);
 }
 
+inline thread_local RunMiss t_run_miss = RunMiss::Own; // The last one of this thread.
 inline void RecordRunMiss(bool dispatch, RunMiss why) noexcept {
+	t_run_miss = why;
 	GetStats().run_misses[dispatch ? 1 : 0][static_cast<size_t>(why)].fetch_add(1, std::memory_order_relaxed);
 }
 inline void RecordBdaSync(bool filled, std::chrono::steady_clock::duration time) {
@@ -806,6 +838,7 @@ public:
 		sum.ns += ns;
 		const bool game = Common::LongFrames::IsWatched(Common::LongFrames::Who::Game);
 		sum.game_ns += game ? ns : 0;
+		if (game && m_writer == FrameChain::Heights) FrameChain::NoteAwake();
 		sum.asked_ns += m_asked_ns;
 		sum.game_asked_ns += game ? m_asked_ns : 0;
 		sum.kinds[m_kind]++;
@@ -1509,6 +1542,31 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		             static_cast<unsigned long long>(s.upload_queue_checked.load(std::memory_order_relaxed)),
 		             static_cast<unsigned long long>(s.upload_queue_wrong.load(std::memory_order_relaxed)));
 	}
+	if (s.early_made.load(std::memory_order_relaxed) != 0 ||
+	    std::ranges::any_of(s.early_refused, [](const auto& count) { return count.load() != 0; })) {
+		const auto checked = s.early_checked_loads.exchange(0, std::memory_order_relaxed);
+		const auto refused = [&](size_t why) {
+			return static_cast<double>(s.early_refused[why].exchange(0, std::memory_order_relaxed)) / frames;
+		};
+		std::fprintf(out,
+		             "\n  EARLY_RESULTS per frame: %.2f made, loads that took them %.2f, waited %.3f ms | not made as an "
+		             "input buffer was not the processor's %.2f, an image not settled %.2f, one of the heap %.2f, the "
+		             "output read or in parts of words %.2f, no pipeline %.2f, no room %.2f | checked: %.2f loads, the usual bytes came %.2f "
+		             "ms later each | since the start: wrong loads %llu, ranges compared %llu, wrong %llu, "
+		             "without a word written %llu, words %llu, of them left alone %llu",
+		             s.early_made.exchange(0, std::memory_order_relaxed) / frames,
+		             s.early_loads.exchange(0, std::memory_order_relaxed) / frames,
+		             static_cast<double>(s.early_wait_ns.exchange(0, std::memory_order_relaxed)) / 1e6 / frames,
+		             refused(0), refused(1), refused(2), refused(3), refused(4), refused(5), checked / frames,
+		             static_cast<double>(s.early_later_ns.exchange(0, std::memory_order_relaxed)) / 1e6 /
+		                 std::max(static_cast<double>(checked), 1.0),
+		             static_cast<unsigned long long>(s.early_wrong_loads.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(s.early_compared.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(s.early_wrong.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(s.early_missed.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(s.early_words.load(std::memory_order_relaxed)),
+		             static_cast<unsigned long long>(s.early_untouched.load(std::memory_order_relaxed)));
+	}
 	std::fprintf(out,
 	             "\n  ADDRESS_READERS per frame, without looking for uploads again=%.1f (after another "
 	             "command %.1f, pages waited then %.1f), and the barriers after them:",
@@ -1689,6 +1747,17 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 		}
 		std::fprintf(out, "\n");
 		by_opcode.clear();
+		const auto  waits = std::exchange(GetWriteHistory().wait_ends[kind], {});
+		const auto  state = [&](WriteHistory::WaitState which) { return waits.states[static_cast<size_t>(which)] / frames; };
+		using enum WriteHistory::WaitState;
+		std::fprintf(out,
+		             "      by a WAIT_REG_MEM that held already: through a noted label %.1f, through memory %.1f (not "
+		             "after all, or held back for the compute queue %.2f) | not yet %.1f, compute queue behind %.1f, "
+		             "unknown %.1f | behind those that held: %.1f runs of the same kind, %.1f of the other, with %.1f draws (%.1f in short runs) and %.1f dispatches "
+		             "(%.1f)\n",
+		             state(ByStore), state(ByMemory), waits.wrong / frames, state(Open), state(ComputeBehind),
+		             state(Unknown), waits.same_kind / frames, waits.other_kind / frames, waits.items[0] / frames,
+		             waits.in_short[0] / frames, waits.items[1] / frames, waits.in_short[1] / frames);
 	}
 	std::fprintf(out,
 	             "    labels and short stores within runs, per frame: %.1f, ended a run for a queue that waits %.1f, "
@@ -1699,6 +1768,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             s.old_vertex_tables.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_early_lists.exchange(0, std::memory_order_relaxed) / frames,
 	             s.run_drops.exchange(0, std::memory_order_relaxed) / frames);
+	std::fprintf(out,
+	             "    runs past waits, per frame: %.1f waits, %.1f lists read behind one or a flush, gone back %.2f times "
+	             "with %.1f noted ones dropped\n",
+	             s.run_waits_noted.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_lists_behind.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_goes_back.exchange(0, std::memory_order_relaxed) / frames,
+	             s.run_dropped.exchange(0, std::memory_order_relaxed) / frames);
 	std::fprintf(out,
 	             "  BUFFER_LOOKUPS of reads per frame: by a noted one %.1f, without %.1f, of them with the place "
 	             "taken by another page %.1f\n",

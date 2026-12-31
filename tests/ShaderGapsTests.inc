@@ -285,3 +285,83 @@ bool ReportShaderGaps(const char *path) {
     std::printf("  %s\n", describe(row).c_str());
   return violations == 0;
 }
+
+// Translates the modules of a shader list for an NVIDIA card of 32 lanes, checks the SPIR-V, and writes
+// a line for each to <folder>/modules.txt: stage, hash, id, words, instructions, blocks, and whether it is
+// valid. Also writes the SPIR-V of the hashes that follow. Reads the list only, runs nothing on the card.
+// `half_turns` is the setting of that name. `whole` gives an upper bound: threads of 64 lanes, without halves.
+bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, const std::set<uint64_t> &hashes,
+                      uint32_t half_turns, bool whole) {
+  static constexpr ShaderProfile Base{.maintenance8 = true, .native_float_min_max = true,
+                                      .device_clock_period_ps = 1000000u, .robust_buffer_access = true,
+                                      .flushes_f32_denorms = true, .native_f16 = true, .ray_query = true,
+                                      .vulkan_memory_model = true};
+  const auto profile = Base;
+  ShaderRecompiler::Spirv::g_half_turns = half_turns;
+  // As in the game.
+  if (half_turns == ShaderRecompiler::Spirv::HalfTurnsLeast)
+    ShaderRecompiler::Spirv::g_half_turns_words = ShaderRecompiler::Spirv::HalfTurnsWords;
+  ShaderRecompiler::IR::g_threads_reconverge = true;
+  std::vector<PipelineCacheTestAccess::ModuleInputs> modules;
+  if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &) {
+        if (!hashes.empty() && !hashes.contains(inputs.hash)) return;
+        if (whole && inputs.stage == ShaderType::Compute) inputs.compute.host_subgroup_size = 64u;
+        modules.push_back(std::move(inputs));
+      })) return false;
+  std::filesystem::create_directories(folder);
+  std::vector<std::string> lines(modules.size());
+  std::atomic_size_t failed = 0, invalid = 0;
+  // Which ones were in work if the run ends early: begun ones without an end.
+  std::mutex progress_mutex;
+  std::ofstream progress(folder / "progress.txt");
+  const auto note = [&](const char *what, size_t i) {
+    const std::scoped_lock lock(progress_mutex);
+    progress << fmt::format("{} {} {:016x} {:016x}", what, i, modules[i].hash, modules[i].id) << std::endl;
+  };
+  Common::ParallelFor(modules.size(), [&](size_t i) {
+    const auto &inputs = modules[i];
+    note("begin", i);
+    const auto name = fmt::format("{} {:016x} {:016x}", ShaderRecompiler::StageName(inputs.stage), inputs.hash, inputs.id);
+    auto options = ListedOptions(inputs);
+    if (!options) return;
+    options->profile = &profile;
+    const auto failure = Common::FailedCheck([&] {
+      auto source = ShaderRecompiler::PrepareShaderSource(inputs.code, *options);
+      if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
+        lines[i] = name + " calls code of the game";
+        return;
+      }
+      const auto spirv = ShaderRecompiler::CompileProgram(ShaderRecompiler::TranslateProgram(source.decoded, *options),
+                                                          *options, inputs.specialization, inputs.push_data).spirv;
+      size_t instructions = 0, blocks = 0;
+      for (size_t at = 5; at < spirv.size(); at += spirv[at] >> spv::WordCountShift) {
+        instructions++;
+        blocks += (spirv[at] & spv::OpCodeMask) == spv::OpLabel;
+      }
+      spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+      std::string message;
+      tools.SetMessageConsumer([&](spv_message_level_t, const char *, const spv_position_t &, const char *text) {
+        if (message.empty()) message = text;
+      });
+      spvtools::ValidatorOptions rules;
+      rules.SetScalarBlockLayout(true);
+      rules.SetAllowOffsetTextureOperand(profile.maintenance8);
+      const bool valid = tools.Validate(spirv.data(), spirv.size(), rules);
+      if (!valid) invalid++;
+      lines[i] = fmt::format("{} {} {} {} {}", name, spirv.size(), instructions, blocks, valid ? "ok" : message);
+      if (!hashes.empty()) {
+        std::ofstream(folder / fmt::format("{:016x}_{:016x}.spv", inputs.hash, inputs.id), std::ios::binary)
+            .write(reinterpret_cast<const char *>(spirv.data()), static_cast<std::streamsize>(spirv.size() * sizeof(u32)));
+      }
+    });
+    if (failure) {
+      failed++;
+      lines[i] = fmt::format("{} failed {}:{} {}", name, failure->file, failure->line, failure->text);
+    }
+    note("end", i);
+  });
+  std::ofstream text(folder / "modules.txt");
+  for (const auto &line : lines) text << line << '\n';
+  std::printf("%zu modules, %zu failed, %zu not valid\n", modules.size(), failed.load(), invalid.load());
+  return failed == 0 && invalid == 0;
+}

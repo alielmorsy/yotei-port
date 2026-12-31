@@ -4,12 +4,15 @@
 #include "graphics/gpu_v2/public/config.h"
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <compare>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Kyty::GpuV2 {
@@ -25,6 +28,7 @@ struct SlabAllocation {
 	uint64_t       serial       = 0; // Never given out twice, so an old copy cannot free what came after it.
 	uint32_t       memory_type  = 0;
 	bool           dedicated    = false; // A block of its own.
+	bool           little        = false; // Meant for slabs of the configured size.
 
 	bool Valid() const { return memory != VK_NULL_HANDLE; }
 };
@@ -60,6 +64,20 @@ struct SlabHeapStats {
 	uint32_t alloc_count  = 0; // Allocations in them.
 	uint64_t active_bytes = 0;
 	uint64_t block_bytes  = 0;
+	uint64_t small_bytes  = 0; // Of active_bytes: meant for slabs of the configured size. QuerySharedStats only.
+};
+
+// What is in use in shared slabs of the card that are less than three quarters full, and keeps them.
+struct SlabLoose {
+	struct Kind {
+		uint32_t                count = 0;
+		uint64_t                bytes = 0;
+		std::array<uint64_t, 3> by_size {}; // Up to 1 MiB, up to 8 MiB, larger.
+		std::array<uint64_t, 3> by_age {};  // Made in the last 10 s, in the last minute, before. In steps of the queries.
+	};
+	uint32_t blocks = 0;
+	uint64_t bytes  = 0; // Of the slabs.
+	Kind     linear, optimal;
 };
 
 // What the blocks of the card, or those of system memory, hold beyond what is in use.
@@ -74,9 +92,9 @@ struct SlabHoles {
 	uint64_t oversize     = 0; // Of large ones that took a smaller user.
 	uint32_t empty_blocks = 0; // Shared ones without a user.
 	uint64_t empty        = 0;
-	Shared   small, large;     // The others, of the configured size and of 64 MiB.
+	Shared   little, large;     // The others, of the configured size and of 64 MiB.
 
-	uint64_t Bytes() const { return kept + oversize + empty + small.holes + large.holes; }
+	uint64_t Bytes() const { return kept + oversize + empty + little.holes + large.holes; }
 };
 
 // The host's own ways to the driver, and what it wants to hear about. All may be empty.
@@ -109,6 +127,15 @@ public:
 	// False, without any effect, if the node does not hold the allocation of this serial.
 	bool     Free(uint32_t node, uint64_t serial);
 	uint32_t UsedBytes() const { return m_used; }
+	// Calls it with the size, the content and the serial of each allocation.
+	template <typename Function>
+	void ForEachUsed(Function&& function) const {
+		for (const auto& node: m_nodes) {
+			if (node.serial != 0) {
+				function(node.size, static_cast<SlabContent>(node.content), static_cast<uint64_t>(node.serial));
+			}
+		}
+	}
 
 private:
 	struct Node {
@@ -175,6 +202,13 @@ public:
 	// Of the shared slabs of one type of memory: without blocks for a single allocation.
 	SlabHeapStats         QuerySharedStats(uint32_t type) const;
 	SlabHoles             QueryHoles(bool host) const;
+	SlabLoose             QueryLoose();
+	// A frame has ended. New memory costs a running game 15 ms, so while frames come, what is meant for a small slab
+	// rather goes into any large one with room. Otherwise it gets a new small one: long-lived buffers would keep
+	// large ones that hold little else.
+	void                  NoteFrame() noexcept;
+	// From so many blocks on, small slabs are no longer made. Drivers may stop at 4096.
+	void                  LimitBlocks(uint32_t most) { m_most_blocks = most; }
 	// Live VkDeviceMemory objects.
 	uint32_t              BlockCount() const;
 	// Makes slabs ahead: of `slab_bytes` of a type of memory. False if the driver has no more.
@@ -240,7 +274,8 @@ private:
 	bool     Allocate(const VkMemoryRequirements& requirements, uint32_t type, SlabContent content,
 	                  const VkMemoryDedicatedAllocateInfo* owner, SlabAllocation& out, VkDeviceSize min_slab = 0);
 	bool     TakeFromSlabs(uint32_t type, VkDeviceSize slab_size, uint32_t size, uint32_t alignment,
-	                       SlabContent content, SlabAllocation& out);
+	                       SlabContent content, bool only_dense, SlabAllocation& out);
+	bool     FramesCome() const noexcept;
 	bool     TakeKept(uint32_t type, VkDeviceSize size, SlabAllocation& out);
 	void     TakeLarge(uint32_t index, VkDeviceSize size, SlabAllocation& out);
 	bool     MakeMemory(VkDeviceSize size, uint32_t type, const VkMemoryDedicatedAllocateInfo* owner, Slab& out);
@@ -271,6 +306,10 @@ private:
 	uint32_t                              m_warmup_slabs = 0;
 	uint64_t                              m_kept_cut     = 0;
 	std::chrono::steady_clock::time_point m_last_trim;
+	std::array<uint64_t, VK_MAX_MEMORY_TYPES>        m_small_bytes {}; // In use, see SlabAllocation::little.
+	std::atomic<uint32_t>                            m_most_blocks {1024};
+	std::atomic<std::chrono::steady_clock::rep>      m_last_frame {0};
+	std::deque<std::pair<std::chrono::steady_clock::time_point, uint64_t>> m_serials; // At the last minute's queries.
 };
 
 } // namespace Kyty::GpuV2

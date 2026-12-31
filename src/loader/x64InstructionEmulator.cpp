@@ -1453,6 +1453,117 @@ bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter wri
 	return false;
 }
 
+StoreRefusal DescribeStore(uint64_t pc, StoreForm& form) {
+	form = {};
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(pc),
+	                                         ZYDIS_MAX_INSTRUCTION_LENGTH, &instruction, operands))) {
+		return StoreRefusal::NotDecoded;
+	}
+	form.kind            = ZydisMnemonicGetString(instruction.mnemonic);
+	form.length          = instruction.length;
+	const auto& target   = operands[0];
+	const auto& source   = operands[1];
+	const auto  bytes    = target.size / 8u;
+	bool        high     = false;
+	const bool  half     = instruction.mnemonic == ZYDIS_MNEMONIC_VEXTRACTF128 ||
+	                  instruction.mnemonic == ZYDIS_MNEMONIC_VEXTRACTI128;
+	const bool  vector   = half || IsVectorStore(instruction.mnemonic, high);
+	const bool  streamed = instruction.mnemonic == ZYDIS_MNEMONIC_MOVNTPS ||
+	                      instruction.mnemonic == ZYDIS_MNEMONIC_MOVNTPD ||
+	                      instruction.mnemonic == ZYDIS_MNEMONIC_MOVNTDQ ||
+	                      instruction.mnemonic == ZYDIS_MNEMONIC_VMOVNTPS ||
+	                      instruction.mnemonic == ZYDIS_MNEMONIC_VMOVNTPD ||
+	                      instruction.mnemonic == ZYDIS_MNEMONIC_VMOVNTDQ;
+	if (target.type != ZYDIS_OPERAND_TYPE_MEMORY || target.mem.type != ZYDIS_MEMOP_TYPE_MEM || bytes == 0 ||
+	    bytes > 32 || (!vector && instruction.mnemonic != ZYDIS_MNEMONIC_MOV) || streamed ||
+	    instruction.meta.category == ZYDIS_CATEGORY_STRINGOP ||
+	    instruction.encoding == ZYDIS_INSTRUCTION_ENCODING_EVEX ||
+	    (instruction.attributes & (ZYDIS_ATTRIB_HAS_LOCK | ZYDIS_ATTRIB_HAS_XRELEASE)) != 0) {
+		return StoreRefusal::Kind;
+	}
+	form.bytes = static_cast<uint8_t>(bytes);
+
+	// Where the bytes come from.
+	if (source.type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !vector && bytes <= 8) {
+		form.source    = StoreForm::Source::Immediate;
+		form.immediate = source.imm.value.u; // Sign-extended.
+	} else if (source.type != ZYDIS_OPERAND_TYPE_REGISTER) {
+		return StoreRefusal::Kind;
+	} else if (const auto kind = ZydisRegisterGetClass(source.reg.value);
+	           vector && (kind == ZYDIS_REGCLASS_XMM || kind == ZYDIS_REGCLASS_YMM)) {
+		form.source = StoreForm::Source::Vector;
+		form.reg    = static_cast<uint8_t>(ZydisRegisterGetId(source.reg.value));
+		form.offset = half ? ((operands[2].imm.value.u & 1u) != 0 ? 16u : 0u) : high ? 8u : 0u;
+		if (form.reg >= 16 || form.offset + bytes > 32) {
+			return StoreRefusal::Kind;
+		}
+	} else if (kind == ZYDIS_REGCLASS_GPR8 || kind == ZYDIS_REGCLASS_GPR16 || kind == ZYDIS_REGCLASS_GPR32 ||
+	           kind == ZYDIS_REGCLASS_GPR64) {
+		if (vector) {
+			return StoreRefusal::Kind;
+		}
+		form.reg = static_cast<uint8_t>(
+		    ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, source.reg.value) - ZYDIS_REGISTER_RAX);
+		form.offset = source.reg.value >= ZYDIS_REGISTER_AH && source.reg.value <= ZYDIS_REGISTER_BH ? 1u : 0u;
+	} else {
+		return StoreRefusal::Kind; // A segment register.
+	}
+
+	// Where they go.
+	if (instruction.address_width != 64 || target.mem.segment == ZYDIS_REGISTER_FS ||
+	    target.mem.segment == ZYDIS_REGISTER_GS) {
+		return StoreRefusal::Address;
+	}
+	const auto number = [](ZydisRegister reg, int8_t& out) {
+		if (reg == ZYDIS_REGISTER_NONE) {
+			return true;
+		}
+		if (ZydisRegisterGetClass(reg) != ZYDIS_REGCLASS_GPR64) {
+			return false;
+		}
+		out = static_cast<int8_t>(reg - ZYDIS_REGISTER_RAX);
+		return true;
+	};
+	form.displacement = target.mem.disp.value;
+	if (target.mem.base == ZYDIS_REGISTER_RIP) {
+		form.displacement += static_cast<int64_t>(pc + instruction.length);
+	} else if (!number(target.mem.base, form.base)) {
+		return StoreRefusal::Address;
+	}
+	if (!number(target.mem.index, form.index)) {
+		return StoreRefusal::Address;
+	}
+	form.scale = form.index >= 0 ? target.mem.scale : 0;
+	return target.mem.base == ZYDIS_REGISTER_RSP ? StoreRefusal::Stack : StoreRefusal::None;
+}
+
+bool HasRegisters(void* native_context, const GuestRegisters& registers) {
+	const Context context {static_cast<decltype(Context::native)>(native_context)};
+	// CF, PF, AF, ZF, SF, DF and OF.
+	constexpr uint64_t Computed = 0xcd5;
+	if (((context.GetFlags() ^ registers.flags) & Computed) != 0) {
+		return false;
+	}
+	for (uint8_t i = 0; i < 16; ++i) {
+		std::array<uint8_t, 32> now {};
+		if (static_cast<uint64_t>(context.Gpr(i)) != registers.gpr[i] || context.Xmm(i) == nullptr) {
+			return false;
+		}
+		std::memcpy(now.data(), context.Xmm(i), 16);
+		if (const auto* upper = context.UpperYmm(i); upper != nullptr) {
+			std::memcpy(now.data() + 16, upper, 16);
+		}
+		if (std::memcmp(now.data(), registers.ymm[i], sizeof(registers.ymm[i])) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 bool TryEmulateLoad(void* native_context, uint64_t fault_vaddr, LoadReader read) {
 	Context                 context {static_cast<decltype(Context::native)>(native_context)};
 	ZydisDecodedInstruction instruction {};
@@ -1662,6 +1773,8 @@ FoundLoop FindStoreLoop(uint64_t pc, RangeCheck readable) {
 }
 
 } // namespace
+
+bool IsLoopStore(uint64_t pc, RangeCheck readable) { return FindStoreLoop(pc, readable).loop != nullptr; }
 
 uint64_t LoopStoreEnd(void* native_context, uint64_t fault_vaddr, RangeCheck readable) {
 	Context    context {static_cast<decltype(Context::native)>(native_context)};

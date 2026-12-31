@@ -958,7 +958,8 @@ ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	return &module;
 }
 
-std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs) const {
+std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs,
+                                                                         uint32_t half_turns) const {
 	using ShaderRecompiler::IR::PushData;
 	// Compilation reads only the count of user data.
 	constexpr decltype(ShaderParams::user_data) user_data {};
@@ -1011,6 +1012,7 @@ std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleI
 		default: return {};
 	}
 	options.shader_hash     = inputs.hash;
+	options.half_turns      = half_turns;
 	options.user_data       = std::span(user_data).first(inputs.user_data_count);
 	options.back_code       = inputs.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
@@ -2144,7 +2146,7 @@ bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTab
 			stage->ahead         = nullptr;
 		}
 	}
-	if (g_worker_reads == 2) [[unlikely]] {
+	if (g_worker_reads == 2 || tables.checked) [[unlikely]] {
 		DrawRenderState again {.topology                 = state.topology,
 		                       .primitive_restart_enable = state.primitive_restart_enable,
 		                       .indirect_offsets         = state.indirect_offsets,
@@ -2254,7 +2256,7 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 		input_info.stage.buffer_ranges = nullptr;
 		input_info.stage.ahead         = nullptr;
 	}
-	if (g_dispatch_runs == 2) [[unlikely]] {
+	if (g_dispatch_runs == 2 || tables.checked) [[unlikely]] {
 		auto again = input_info;
 		if ((GetComputeProgram(regs, again) == nullptr ||
 		     !SameStage(stage.module, stage.resources, again.stage)) &&

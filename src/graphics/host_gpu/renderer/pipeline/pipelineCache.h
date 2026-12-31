@@ -427,6 +427,7 @@ public:
 		Stage    vertex, pixel;
 		uint64_t shader_map = 0; // ShaderMapVersion() before the shaders were looked up.
 		uint32_t mappings   = 0; // LibKernel::Memory::MappingEpoch() then.
+		bool     checked    = false; // The GPU thread also finds them itself and compares.
 		// GPU thread, for a stage that still holds: whether memory was mapped or unmapped since. What was worked
 		// out from the memory map beside the tables, as the sizes of buffers, is then to be done again.
 		[[nodiscard]] bool MapChanged() const;
@@ -849,6 +850,7 @@ private:
 	};
 	LoadStats                                                                  m_load_stats;
 	uint32_t                                                                   m_baked = 0; // At the start, and not kept.
+	uint32_t                                                                   m_other_modules = 0; // Of LoadOtherLists.
 	RecentPrograms                                                             m_recent_programs;
 	// The program with needs_readbacks that was last dispatched without being noted. Its words could be read
 	// then, which holds on while nothing but its own dispatches follows.
@@ -941,7 +943,8 @@ private:
 	                             std::span<const uint32_t> function_code) const;
 	// Compiles a listed module, on any thread; nothing if this build or host does not make the
 	// same module of it.
-	std::optional<RebuiltModule> RebuildModule(ModuleInputs inputs) const;
+	std::optional<RebuiltModule> RebuildModule(
+	    ModuleInputs inputs, uint32_t half_turns = ShaderRecompiler::Spirv::g_half_turns) const;
 	// Adds a module to the shader list on its first use if the list lacks it.
 	template <typename InputInfo>
 	void ListModule(const ShaderParams& params, const InputInfo& input_info,
@@ -1015,6 +1018,11 @@ private:
 	// Opens the shader list and rebuilds its modules that are not loaded. Returns the keys it added
 	// to the graphics pipelines.
 	std::vector<const GraphicsPipelineKey*> LoadShaderList(std::stop_token stop);
+	// The title's shader lists of other players, beside the own one.
+	[[nodiscard]] std::vector<std::filesystem::path> OtherShaderLists() const;
+	// Builds the large compute shaders that only those have, so that the game does not stop for them later:
+	// into the driver cache and the store. The own list gets one when the game uses it.
+	void LoadOtherLists(std::stop_token stop);
 	std::vector<const GraphicsPipelineKey*> LoadShaderManifest(
 	    const std::filesystem::path& manifest_path, std::stop_token stop);
 	friend ShaderManifestExportStats ExportShaderManifest(

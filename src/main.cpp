@@ -88,6 +88,13 @@ static void PrintUsage() {
 	::printf("  --no-gpu-vmem-store-in-place         Likewise for a store.\n");
 	::printf("  --no-gpu-vmem-open-unlocked          Open guest pages with the lock of their region held.\n");
 	::printf("  --no-gpu-vmem-fast-writes            Let the game's memory copies fault like other stores.\n");
+	::printf("  --gpu-store-sites <0-3>              Stores of the game that fault often: off, record them,\n"
+	         "                                       patch and check, patch. Default: 0.\n");
+	::printf("  --gpu-store-site-limit <1-4096>      How many of them are patched. Default: 400.\n");
+	::printf("  --gpu-kept-textures-mb <0-4096>      Idle textures that stay while their memory has room.\n"
+	         "                                       Default: 1024.\n");
+	::printf("  --gpu-buffer-reserve-percent <0-100> Room that a growing buffer of 8 MB or more gets on top.\n"
+	         "                                       Default: 25.\n");
 	::printf("  --gpu-draw-batch <1-8>               Draws a preparing thread takes at once. Default: 2.\n");
 	::printf("  --gpu-draw-worth-waking <1-16>       Draws in a row that wake those threads. Default: 4.\n");
 	::printf("  --gpu-draw-priority <0-2>            Their priority: normal, above, highest. Default: 1.\n");
@@ -129,6 +136,7 @@ static void PrintUsage() {
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
+	::printf("  --flips-when-ready                   Show a late frame at once, not at the next vblank.\n");
 	::printf("  --console-language <0-%u>            Console language. Default: 1 (English US).\n",
 	         Config::MAX_CONSOLE_LANGUAGE);
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
@@ -140,6 +148,9 @@ static void PrintUsage() {
 	::printf("  --shader-cache                       Keep compiled shaders and pipelines between boots.\n");
 	::printf("  --shader-list                        List the shaders met, and on later boots rebuild\n"
 	         "                                       those missing from the cache before the game starts.\n");
+	::printf("  --other-shader-lists-seconds <n>     Time a start may spend on shaders that only lists of other\n"
+	         "                                       players have (*<title>.v1.shaderlist). Default: 60; 0: off.\n");
+	::printf("  --other-shader-lists-min-kb <n>      Only shaders with at least this much code. Default: 8.\n");
 	::printf("  --no-background-shaders              After an update keep the shaders of the older build. Without\n"
 	         "                                       this, new ones are built while you play and used from the\n"
 	         "                                       next start on.\n");
@@ -154,6 +165,7 @@ static void PrintUsage() {
 	::printf("  --tessellation                      Draw tessellation patches; skipped by default.\n");
 	::printf("  --occlusion-queries                  Count occlusion query samples on the GPU.\n");
 	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
+	::printf("  --halves-in-turn                     Smaller compute shaders, which compile faster. Same results.\n");
 	::printf("  --native-rt                          Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
 	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
@@ -284,6 +296,7 @@ static constexpr Flag FLAGS[] = {
     {"--hdr", &ConfigOptions::hdr_enabled},
     {"--hide-cursor", &ConfigOptions::hide_cursor_enabled},
     {"--stretch", &ConfigOptions::stretch_enabled},
+    {"--flips-when-ready", &ConfigOptions::flips_when_ready},
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
     {"--trinity", &ConfigOptions::pro_enabled},
@@ -305,6 +318,7 @@ static constexpr Flag FLAGS[] = {
     {"--tessellation", &ConfigOptions::tessellation_enabled},
     {"--occlusion-queries", &ConfigOptions::occlusion_queries_enabled},
     {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
+    {"--halves-in-turn", &ConfigOptions::halves_in_turn},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},
@@ -360,11 +374,17 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
     {"--gpu-vmem-open-after-writes", &GpuV2Config::vmem_open_after_writes},
     {"--gpu-store-runs", &GpuV2Config::store_runs},
+    {"--gpu-store-sites", &GpuV2Config::store_sites},
+    {"--gpu-store-site-limit", &GpuV2Config::store_site_limit},
+    {"--gpu-buffer-reserve-percent", &GpuV2Config::buffer_reserve_percent},
+    {"--gpu-kept-textures-mb", &GpuV2Config::kept_textures_mb},
     {"--gpu-upload-queue", &GpuV2Config::upload_queue},
+    {"--gpu-early-results", &GpuV2Config::early_results},
     {"--gpu-draw-batch", &GpuV2Config::draw_batch},
     {"--gpu-draw-worth-waking", &GpuV2Config::draw_worth_waking},
     {"--gpu-draw-priority", &GpuV2Config::draw_priority},
     {"--gpu-finish-buffers", &GpuV2Config::finish_buffers},
+    {"--gpu-runs-past-waits", &GpuV2Config::runs_past_waits},
     {"--gpu-processor-lists-first", &GpuV2Config::processor_lists_first},
     {"--gpu-fault-window-kb", &GpuV2Config::fault_window_kb},
     {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},
@@ -613,6 +633,12 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		} else if (arg == "--vblank-frequency") {
 			if (!ParseUint32(value, options.config.vblank_frequency)) {
 				::printf("invalid vblank frequency: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--other-shader-lists-seconds" || arg == "--other-shader-lists-min-kb") {
+			if (!ParseUint32(value, arg.ends_with("seconds") ? options.config.other_shader_lists_seconds
+			                                                 : options.config.other_shader_lists_min_kb)) {
+				::printf("invalid number for %s: %s\n", arg.c_str(), value.c_str());
 				return false;
 			}
 		} else if (arg == "--flush-draws") {

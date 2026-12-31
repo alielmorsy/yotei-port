@@ -101,11 +101,16 @@ struct ConfigOptions {
 	bool                   network_connected           = false;
 	bool                   psn_emulation_enabled       = false;
 	uint32_t               vblank_frequency            = 60;
+	bool                   flips_when_ready            = false; // Late ones do not wait for a vblank.
 	uint32_t               console_language            = DEFAULT_CONSOLE_LANGUAGE;
 	bool                   vulkan_validation_enabled   = false;
 	bool                   shader_validation_enabled   = false;
 	bool                   shader_cache_enabled        = false;
 	bool                   shader_list_enabled         = false;
+	// Shader lists of other players in _PipelineCache: how long a start may build shaders from them, 0 for
+	// never, and how much code a shader has at least. 8 KB take the driver about a second.
+	uint32_t               other_shader_lists_seconds  = 60;
+	uint32_t               other_shader_lists_min_kb   = 8;
 	bool                   background_shaders_enabled  = BackgroundShadersByDefault();
 	bool                   pipelines_on_demand         = PipelinesOnDemandByDefault();
 	bool                   pause_on_compile_enabled    = false;
@@ -129,6 +134,7 @@ struct ConfigOptions {
 	bool                   tessellation_enabled        = false;
 	bool                   occlusion_queries_enabled   = false;
 	bool                   relaxed_shader_float        = false;
+	bool                   halves_in_turn              = true;
 	bool                   native_rt                   = false;
 	bool                   lod_stats_enabled           = false;
 	bool                   trophy_enabled              = true;
@@ -187,12 +193,15 @@ bool     GuestTscEnabled();
 bool     IsNetworkConnected();
 bool     PsnEmulationEnabled();
 uint32_t GetVblankFrequency();
+bool     FlipsWhenReadyEnabled();
 uint32_t GetConsoleLanguage();
 bool     VulkanValidationEnabled();
 
 bool                   ShaderValidationEnabled();
 bool                   ShaderCacheEnabled();
 bool                   ShaderListEnabled();
+uint32_t               OtherShaderListsSeconds();
+uint32_t               OtherShaderListsMinKb();
 bool                   BackgroundShadersEnabled();
 bool                   PipelinesOnDemandEnabled();
 bool                   PauseOnCompileEnabled();
@@ -223,6 +232,7 @@ uint32_t GetFlushDraws();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
 bool RelaxedShaderFloatEnabled();
+bool HalvesInTurnEnabled();
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

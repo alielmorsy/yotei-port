@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
+#include "graphics/host_gpu/renderer/earlyResults.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -735,6 +736,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	} else if (!m_context.GetPipelineCache().GetComputeProgram(cs_regs, input_info, missing)) {
 		return;
 	}
+	if (auto& timer = DispatchRepeats::g_timer; timer.on && !timer.prepared) [[unlikely]] {
+		using DispatchRepeats::NotNoted;
+		timer.why = noted == nullptr ? DispatchRepeats::Name(std::exchange(DispatchRepeats::g_not_noted, NotNoted::Off))
+		                             : PerfDiag::kRunMissNames[static_cast<size_t>(
+		                                   noted->ready ? PerfDiag::t_run_miss : noted->miss)];
+	}
 	if (use_thread_dimensions) {
 		input_info.dispatch_threads_num[0]    = thread_group_x;
 		input_info.dispatch_threads_num[1]    = thread_group_y;
@@ -1046,6 +1053,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	Enter(Part::Barriers);
 	target.EndCompute(access, writes_memory, false);
 	Enter(Part::Rest);
+	if (auto* early = m_context.GetEarlyResults(); early != nullptr && !async) [[unlikely]] {
+		early->Run(buffer, input_info.stage, bindings, pipeline, {thread_group_x, thread_group_y, thread_group_z});
+	}
 	FinishDepthWrites();
 	if (PassProbe::s_active && !async) [[unlikely]] {
 		m_pass_probe.Outputs(std::span {&descriptor_stage, 1u});

@@ -647,6 +647,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.memory_priority_enabled       = memory_priority.memoryPriority;
 	graphics.unused_attachments_enabled = unused_attachments.dynamicRenderingUnusedAttachments;
 	ShaderRecompiler::IR::g_threads_reconverge = maximal_reconvergence.shaderMaximalReconvergence;
+	ShaderRecompiler::Spirv::g_half_turns =
+	    Config::HalvesInTurnEnabled() ? ShaderRecompiler::Spirv::HalfTurnsLeast : 0u;
+	ShaderRecompiler::Spirv::g_half_turns_words = ShaderRecompiler::Spirv::HalfTurnsWords;
 	LOGF("Vulkan maximal reconvergence support: %s\n",
 	     maximal_reconvergence.shaderMaximalReconvergence ? "true" : "false");
 	LOGF("Vulkan unused attachments support: %s\n",
@@ -768,6 +771,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	std::fprintf(stderr, "Vulkan: async compute %s (%s compute queue family)\n",
 	             graphics.async_compute ? "on" : "off",
 	             graphics.has_dedicated_compute_queue ? "separate" : "no separate");
+	graphics.shares_images =
+	    g_early_results != 0 && graphics.async_compute &&
+	    physical_device.getQueueFamilyProperties()[graphics.compute_queue_family].queueCount > 1;
+	graphics.image_families = {queue_family, graphics.compute_queue_family};
+	if (g_early_results != 0) {
+		std::fprintf(stderr, "Vulkan: early results %s\n",
+		             graphics.shares_images ? "on" : "off, as there is no second compute queue");
+	}
 	graphics.sparse_buffers_enabled =
 	    GraphicContext::SupportsSparseBuffers(physical_device, queue_family);
 	device_features.sparseBinding         = graphics.sparse_buffers_enabled;
@@ -795,7 +806,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = queue_priorities});
 	if (graphics.has_dedicated_compute_queue && graphics.compute_queue_family != queue_family) {
 		queue_create_infos.push_back({.queueFamilyIndex = graphics.compute_queue_family,
-		                              .queueCount       = 1,
+		                              .queueCount       = graphics.shares_images ? 2u : 1u,
 		                              .pQueuePriorities = queue_priorities});
 	}
 	if (transfer_queue && graphics.transfer_queue_family != queue_family &&
@@ -1321,6 +1332,9 @@ void WindowContext::CreateVulkan() {
 		graphic_ctx.device.getQueue(graphic_ctx.compute_queue_family, 0,
 		                            &graphic_ctx.compute_queue);
 		EXIT_IF(graphic_ctx.compute_queue == nullptr);
+		if (graphic_ctx.shares_images) {
+			graphic_ctx.device.getQueue(graphic_ctx.compute_queue_family, 1, &graphic_ctx.early_queue);
+		}
 	} else {
 		graphic_ctx.compute_queue = graphic_ctx.queue;
 	}
@@ -1333,11 +1347,9 @@ void WindowContext::CreateVulkan() {
 			                            &graphic_ctx.ready_transfer_queue);
 		}
 	}
-	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
-	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
-	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
-	FrameGeneration::Init(graphic_ctx.physical_device, graphic_ctx.device,
-	                      VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	Dlss::Init(graphic_ctx, GraphicContext::UpscalerInstanceProcAddr, GraphicContext::UpscalerDeviceProcAddr);
+	Fsr::Init(graphic_ctx, GraphicContext::UpscalerDeviceProcAddr);
+	FrameGeneration::Init(graphic_ctx.physical_device, graphic_ctx.device, GraphicContext::UpscalerDeviceProcAddr);
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");

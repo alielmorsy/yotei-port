@@ -50,8 +50,9 @@ struct ImageBinding {
 class Image final {
 public:
 	// native: an image that fits info already, instead of a new one. Its older uses stay in its state.
+	// shared: a new one gets GraphicContext::image_families.
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
-	      VulkanImage native = {});
+	      VulkanImage native = {}, bool shared = false);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -199,6 +200,9 @@ public:
 		           ? vk::ImageLayout::eShaderReadOnlyOptimal
 		           : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
 	}
+	// Whether another queue may sample the image: it is shared and in its read layout, and all that wrote to it or
+	// brought it there is done on the card. So nothing changes it until a barrier is recorded that takes it out of that layout.
+	[[nodiscard]] bool IsSettled() const;
 	// gpuBackend.generalLayouts: storage that shaders sample in between keeps the layout it is stored in, once
 	// it came back from the read layout twice. Then no layout change parts the dispatches that use it, only
 	// the barriers they need. Never render targets, whose compression could suffer, nor what a resident heap
@@ -305,6 +309,7 @@ private:
 	uint8_t           m_general_turns   = 0;
 	uint64_t          m_used_section    = UINT64_MAX; // CommandScheduler::SectionCount of the last use.
 	uint64_t          m_used_before     = UINT64_MAX; // The same of the use before.
+	uint64_t          m_moved_tick      = 0; // Of the last barrier.
 	std::optional<Fill> m_fill;
 };
 

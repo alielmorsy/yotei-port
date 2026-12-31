@@ -25,6 +25,35 @@ using StoreWriter = bool (*)(uint64_t vaddr, const void* data, uint64_t size) no
 // other instructions or if `write` returns false.
 [[nodiscard]] bool TryEmulateStore(void* native_context, uint64_t fault_vaddr, StoreWriter write);
 
+// A plain store of 1 to 32 bytes, for code that makes it in another way. Registers are numbered as in the
+// instructions: RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8 to R15.
+struct StoreForm {
+	enum class Source : uint8_t { Gpr, Immediate, Vector };
+	const char* kind   = nullptr; // The mnemonic.
+	uint8_t     length = 0;       // Of the instruction.
+	uint8_t     bytes  = 0;
+	Source      source = Source::Gpr;
+	uint8_t     reg    = 0;
+	uint8_t     offset = 0; // Of the bytes in the register.
+	int8_t      base   = -1; // None: the displacement is the address, or added to the index.
+	int8_t      index  = -1;
+	uint8_t     scale  = 0;
+	int64_t     displacement = 0;
+	uint64_t    immediate    = 0;
+};
+enum class StoreRefusal : uint8_t { None, NotDecoded, Kind, Stack, Address };
+// Moves of registers and immediates only: no LOCK, XCHG, string, masked or streaming store, none relative to
+// the stack pointer, and no address with a segment or of 32 bits.
+[[nodiscard]] StoreRefusal DescribeStore(uint64_t pc, StoreForm& form);
+
+struct GuestRegisters {
+	uint64_t gpr[16] {};
+	uint64_t flags = 0;
+	uint8_t  ymm[16][32] {};
+};
+// Whether the context has these, of the flags those that instructions compute.
+[[nodiscard]] bool HasRegisters(void* native_context, const GuestRegisters& registers);
+
 using LoadReader = bool (*)(uint64_t vaddr, void* data, uint64_t size) noexcept;
 // Completes a load or memory-vs-immediate CMP that faulted at fault_vaddr with the bytes `read`
 // gives. Covers MOV, MOVZX and MOVSX(D) to 32/64-bit registers, VEX moves to XMM and YMM0..15,
@@ -106,6 +135,7 @@ constexpr uint32_t MaxStoreRun = 32; // Instructions.
 // code can be read.
 using RangeCheck = bool (*)(uint64_t vaddr, uint64_t size);
 [[nodiscard]] uint64_t LoopStoreEnd(void* native_context, uint64_t fault_vaddr, RangeCheck readable);
+[[nodiscard]] bool     IsLoopStore(uint64_t pc, RangeCheck readable);
 // Runs that loop for the caller until it is over or has stored up to `end`, by giving its bytes to
 // `write`. The guest goes on with the round after. False, with nothing changed, if it stored nothing.
 [[nodiscard]] bool TryEmulateLoop(void* native_context, uint64_t end, RangeCheck readable,

@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/uploadQueue.h"
+#include "graphics/host_gpu/renderer/earlyResults.h"
 #include "graphics/host_gpu/renderer/cardBurn.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
@@ -1087,6 +1088,11 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		// Holds for all later work of this queue, and through its tick for the compute queue.
 		submit.AddWait(m_graphics.texture_bind_semaphore, bind);
 		m_bind_waited = bind;
+	}
+	if (m_early_results != nullptr && m_early_results->Started() != m_early_waited) [[unlikely]] {
+		// They read what later commands of this queue may write, move or free. Mostly they are done long since.
+		m_early_waited = m_early_results->Started();
+		submit.AddWait(m_early_results->Timeline(), m_early_waited);
 	}
 	if (!m_command.IsInvalid()) {
 		if (m_command.OpenPass() != 0) {

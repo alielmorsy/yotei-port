@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
+#include "graphics/host_gpu/renderer/earlyResults.h"
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/perfLog.h"
@@ -51,6 +52,10 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
+	}
+	if (graphics.early_queue != nullptr && g_early_results != 0) {
+		m_early_results = std::make_unique<EarlyResults>(*this, g_early_results == 2);
+		m_command_scheduler.SetEarlyResults(m_early_results.get());
 	}
 	if (LibKernel::Memory::g_memory_map_seconds != 0 || LibKernel::Memory::g_trims_textures) {
 		m_memory_map = std::make_unique<MemoryMap>(graphics, m_texture_cache, m_page_manager);
@@ -101,6 +106,8 @@ RenderContext::~RenderContext() {
 		DrawStats::Shutdown();
 	}
 	m_command_scheduler.Shutdown();
+	m_command_scheduler.SetEarlyResults(nullptr);
+	m_early_results.reset();
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	m_v2_adapter.reset(); // The card is idle now.
 #endif
@@ -358,11 +365,31 @@ bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size
 	return true;
 }
 
+namespace {
+struct HotPageCount {
+	uint64_t page  = 0;
+	uint32_t count = 0;
+};
+constexpr size_t                                HotSlots = 8;
+thread_local std::array<HotPageCount, HotSlots> t_hot_pages {};
+} // namespace
+
 size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte,
                                           bool is_fill, uint64_t size,
                                           LibKernel::Memory::GuestWriteSource source) noexcept {
+	// The game's own stores come here on whatever stack they run, so without 4 KB for a stage.
+	constexpr size_t Small = 64;
+	return size <= Small ? DirectGuestWrite<Small>(vaddr, data, fill_byte, is_fill, size, source)
+	                     : DirectGuestWrite<TRACKER_PAGE_SIZE>(vaddr, data, fill_byte, is_fill, size, source);
+}
+
+template <size_t StageBytes>
+[[gnu::noinline]] size_t RenderContext::DirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte,
+                                                         bool is_fill, uint64_t size,
+                                                         LibKernel::Memory::GuestWriteSource source) noexcept {
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	const int mode = Config::GetGpuBackendConfig().vmem_fast_writes ? 1 : 0;
+	const int mode =
+	    Config::GetGpuBackendConfig().vmem_fast_writes ? std::max(1, LibKernel::Memory::FastWritesMode()) : 0;
 #else
 	const int mode = LibKernel::Memory::FastWritesMode();
 #endif
@@ -387,7 +414,7 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 	if (WaitLog::g_touch && !WaitLog::t_touching[1]) [[unlikely]] {
 		const uint32_t       fill = fill_byte * 0x01010101u;
 		const WaitLog::Touch touch(true, vaddr, is_fill ? &fill : data);
-		const auto           done = TryDirectGuestWrite(vaddr, data, fill_byte, is_fill, size, source);
+		const auto           done = DirectGuestWrite<StageBytes>(vaddr, data, fill_byte, is_fill, size, source);
 		touch.Done(done);
 		// The source is read here too. Closed to loads, it faults and is logged there.
 		const auto from = reinterpret_cast<uint64_t>(data);
@@ -410,18 +437,12 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 	const auto              tail_n =
 	    size > head_n ? std::min<uint64_t>(size - head_n, tail_expected.size()) : 0u;
 	const auto              tail_a = end - tail_n;
-	alignas(16) uint8_t     stage[TRACKER_PAGE_SIZE];
-	struct HotPageCount {
-		uint64_t page  = 0;
-		uint32_t count = 0;
-	};
-	constexpr size_t                            HotSlots      = 8;
+	alignas(16) uint8_t     stage[StageBytes];
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	const uint32_t OpenThreshold = Config::GetGpuBackendConfig().vmem_open_after_writes;
 #else
 	constexpr uint32_t OpenThreshold = 16;
 #endif
-	thread_local std::array<HotPageCount, HotSlots> hot_pages {};
 	const auto finish_chunk_fallback = [&](uint64_t dst_addr, uint64_t bytes, uint64_t chunk_end) {
 		stats.fast_writes_fallback.fetch_add(1, std::memory_order_relaxed);
 		(void)WaitWriteBacks(dst_addr, bytes, true);
@@ -498,7 +519,7 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 					m_image_heap.InvalidateMemory(cur, run_size);
 					stats.fast_writes_invalidated.fetch_add(1, std::memory_order_relaxed);
 				}
-				auto& slot = hot_pages[(page >> 12u) & (HotSlots - 1u)];
+				auto& slot = t_hot_pages[(page >> 12u) & (HotSlots - 1u)];
 				if (slot.page != page) {
 					slot = {page, 1u};
 				} else if (++slot.count >= OpenThreshold) {
@@ -682,19 +703,38 @@ bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexc
 		return done;
 	}
 	const int mode = LoadInPlaceMode();
-	if (mode == 0 || size == 0 || size > MaxLoadInPlace || !m_buffer_cache.LoadInPlace(vaddr, data, size)) {
+	if (mode == 0 || size == 0 || size > MaxLoadInPlace) {
 		return false;
 	}
+	const auto wait = [&](std::array<uint8_t, MaxLoadInPlace>& after) {
+		return HandleFault(PageFaultAccess::Read, vaddr) &&
+		       (Common::AlignDown(vaddr + size - 1, TRACKER_PAGE_SIZE) ==
+		            Common::AlignDown(vaddr, TRACKER_PAGE_SIZE) ||
+		        HandleFault(PageFaultAccess::Read, vaddr + size - 1)) &&
+		       LibKernel::Memory::TryReadBacking(vaddr, after.data(), size);
+	};
+	const bool in_memory = m_buffer_cache.LoadInPlace(vaddr, data, size);
+	if (!in_memory) {
+		if (m_early_results == nullptr || !m_early_results->Load(vaddr, data, size)) [[likely]] {
+			return false;
+		}
+		if (m_early_results->Checks()) [[unlikely]] {
+			const auto                          early = std::chrono::steady_clock::now();
+			std::array<uint8_t, MaxLoadInPlace> after {};
+			if (!wait(after)) {
+				return false;
+			}
+			const auto later = std::chrono::nanoseconds(std::chrono::steady_clock::now() - early);
+			EarlyResults::NoteCheck(std::memcmp(data, after.data(), size) == 0, static_cast<uint64_t>(later.count()));
+			std::memcpy(data, after.data(), size);
+		}
+	}
 	auto& stats = PerfDiag::GetStats();
-	if (mode == 2) [[unlikely]] {
+	if (mode == 2 && in_memory) [[unlikely]] {
 		std::array<uint8_t, MaxLoadInPlace> before {};
 		std::array<uint8_t, MaxLoadInPlace> after {};
 		std::memcpy(before.data(), data, size);
-		if (!HandleFault(PageFaultAccess::Read, vaddr) ||
-		    (Common::AlignDown(vaddr + size - 1, TRACKER_PAGE_SIZE) !=
-		         Common::AlignDown(vaddr, TRACKER_PAGE_SIZE) &&
-		     !HandleFault(PageFaultAccess::Read, vaddr + size - 1)) ||
-		    !LibKernel::Memory::TryReadBacking(vaddr, after.data(), size)) {
+		if (!wait(after)) {
 			return false;
 		}
 		stats.host_load_checks.fetch_add(1, std::memory_order_relaxed);
@@ -715,7 +755,7 @@ bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexc
 		}
 		std::memcpy(data, after.data(), size);
 	}
-	stats.host_loads.fetch_add(1, std::memory_order_relaxed);
+	stats.host_loads.fetch_add(in_memory ? 1 : 0, std::memory_order_relaxed);
 	constexpr uint32_t                  MaxLoads = 512;
 	constexpr std::chrono::milliseconds Window {16};
 	constexpr std::chrono::seconds      Rest {2};
@@ -1004,6 +1044,7 @@ void RenderContext::FinishFrame() {
 		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
 		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
 		             Common::LongFrames::TakeGameParts().c_str());
+		std::fputs(Common::LongFrames::TakeFrameTimes().c_str(), out);
 		DispatchRepeats::PrintCosts(out, static_cast<double>(diag_frames));
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		if (m_v2_adapter != nullptr) {
