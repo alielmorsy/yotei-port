@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono> // IWYU pragma: keep
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fmt/format.h>
 #include <memory>
@@ -179,6 +180,12 @@ static int ReserveCore() {
 	if (SetProcessDefaultCpuSets(GetCurrentProcess(), others.data(),
 	                             static_cast<ULONG>(others.size())) == 0) {
 		return -1;
+	}
+	// Other threads of the emulator leave that core, but this one may leave it too: a thread of a driver,
+	// which knows of no reserved cores, sometimes takes it for half a second. KYTY_STAY_ON_CORE=1 stays.
+	const char* stays = std::getenv("KYTY_STAY_ON_CORE");
+	if (stays == nullptr || std::strcmp(stays, "1") != 0) {
+		reserved.insert(reserved.end(), others.begin(), others.end());
 	}
 	if (SetThreadSelectedCpuSets(GetCurrentThread(), reserved.data(),
 	                             static_cast<ULONG>(reserved.size())) == 0) {
