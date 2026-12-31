@@ -26,9 +26,9 @@ sealed class KeyChip : Button
 
     public void Show(string input, bool waiting)
     {
-        var label = waiting ? "Press now" : input == "" ? "Not set" : Logic.Label(input);
-        AutomationProperties.SetName(this, Control.Action + ": " + (waiting ? "press the new one now" : label));
-        ToolTip.SetTip(this, small ? $"{Control.Action}: {label}" : null);
+        var label = waiting ? Tr("controls.pressNow") : input == "" ? Tr("controls.notSet") : Logic.Label(input);
+        AutomationProperties.SetName(this, Tr("controls.spoken", Control.Action, waiting ? Tr("controls.pressNew") : label));
+        ToolTip.SetTip(this, small ? Tr("controls.spoken", Control.Action, label) : null);
         text.Text = small && !waiting ? input switch { "" => "–", "Up" => "↑", "Down" => "↓", "Left" => "←", "Right" => "→", _ => label } : label;
         var tight = small && text.Text.Length > 2;
         var folds = tight && text.Text.Contains(' ') && !Classes.Contains("free");

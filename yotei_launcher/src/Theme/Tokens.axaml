@@ -53,6 +53,8 @@
   <!-- One folder per family: a missing letter (the ō in the body font) is looked up in the same folder first. -->
   <FontFamily x:Key="Body">avares://YoteiLauncher/Assets/Fonts/Body#Zen Kaku Gothic New, Segoe UI</FontFamily>
   <FontFamily x:Key="Display">avares://YoteiLauncher/Assets/Fonts/Display#Dela Gothic One, Segoe UI Black</FontFamily>
+  <!-- MainWindow puts others in place of these three for a language with other letters. -->
+  <FontWeight x:Key="DisplayWeight">Normal</FontWeight>
   <FontFamily x:Key="Mono">Consolas</FontFamily>
 
 </ResourceDictionary>

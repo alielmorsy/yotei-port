@@ -5,6 +5,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Styling;
@@ -15,11 +16,12 @@ namespace Yotei;
 
 public partial class MainWindow : Window
 {
+    /// The same in every language: a second start finds the window by it.
     public const string Name_ = "Yōtei Launcher";
-    static readonly (string Id, string Name, Func<Page> Make)[] Pages =
+    static readonly (string Id, Func<Page> Make)[] Pages =
     [
-        ("play", "Play", () => new PlayPage()), ("picture", "Picture", () => new PicturePage()), ("controls", "Controls", () => new ControlsPage()),
-        ("trophies", "Trophies", () => new TrophiesPage()), ("saves", "Saves", () => new SavesPage()), ("versions", "Versions", () => new VersionsPage()), ("system", "System", () => new SystemPage()),
+        ("play", () => new PlayPage()), ("picture", () => new PicturePage()), ("controls", () => new ControlsPage()),
+        ("trophies", () => new TrophiesPage()), ("saves", () => new SavesPage()), ("versions", () => new VersionsPage()), ("system", () => new SystemPage()),
     ];
     /// Where the dark stage begins. On a wide window it takes the room that the settings do not need.
     double Split => Math.Min(0.58, 960 / Math.Max(1, ClientSize.Width));
@@ -44,9 +46,9 @@ public partial class MainWindow : Window
         DataContext = model;
         InitializeComponent();
         Icon = own;
-        foreach (var (id, name, _) in Pages)
+        foreach (var (id, _) in Pages)
         {
-            var button = new Button { Content = name, Classes = { "nav" }, Tag = id };
+            var button = new Button { Classes = { "nav" }, Tag = id };
             button.Click += (_, _) => Show(id);
             Nav.Children.Add(button);
         }
@@ -231,19 +233,20 @@ public partial class MainWindow : Window
     void Follow()
     {
         if (closed) return;
+        Speak();
         var pad = model.Pad;
-        var xbox = pad?.Name == "Xbox controller";
-        ShortcutHint.Text = xbox ? "Hold Menu for shortcuts" : "Hold Options for shortcuts";
+        var xbox = pad?.Name == PadState.Xbox;
+        ShortcutHint.Text = Tr(xbox ? "shortcuts.hintXbox" : "shortcuts.hint");
         ShortcutHint.IsVisible = RoomForHint;
-        var hint = pad?.CanShake == true ? ShortcutHint.Text : "Open Controls";
+        var hint = pad?.CanShake == true ? ShortcutHint.Text : Tr("play.openControls");
         if (!Equals(ToolTip.GetTip(PadButton), hint)) ToolTip.SetTip(PadButton, hint);
-        HomeKey.Text = xbox ? "B    Home" : "Circle    Home";
-        LaunchKey.Text = xbox ? "A    Play" : "Cross    Play";
+        HomeKey.Text = Tr(xbox ? "shortcuts.homeXbox" : "shortcuts.home");
+        LaunchKey.Text = Tr(xbox ? "shortcuts.playXbox" : "shortcuts.play");
         LaunchKey.IsVisible = now == "play" && model.CanPlay;
         if (pad == null || !model.Still) shortcutsArmed = Shortcuts.IsVisible = false;
         PadDot.IsVisible = pad != null;
-        PadText.Text = pad == null ? "No controller" : pad.Battery is { } battery ? $"{battery} %{(pad.Charging ? ", charging" : "")}" : pad.Name;
-        AutomationProperties.SetName(PadButton, pad == null ? "No controller connected" : $"{pad.Name}, {PadText.Text}");
+        PadText.Text = pad == null ? Tr("pad.none") : pad.Battery != null ? pad.Power : pad.Title;
+        AutomationProperties.SetName(PadButton, pad == null ? Tr("pad.noneConnected") : pad.Title + Tr("list.comma") + PadText.Text);
         GoButton.Classes.Set("playing", model.Game.Kind == GameKind.Running);
         if (loaded) LoadIcon();
         if (loaded && page != null) LoadArt();
@@ -271,6 +274,31 @@ public partial class MainWindow : Window
     [DllImport("user32.dll")] static extern nint GetDC(nint window);
     [DllImport("user32.dll")] static extern int ReleaseDC(nint window, nint at);
     [DllImport("gdi32.dll")] static extern int GetDeviceCaps(nint at, int what);
+    string spoken = "";
+    /// The window's own words and the fonts for them. A page only reads its words when it is made, so the present one is made anew.
+    void Speak()
+    {
+        if (spoken == Localization.Locale) return;
+        var first = spoken == "";
+        spoken = Localization.Locale;
+        var look = Application.Current!.Resources;
+        foreach (var key in new[] { "Body", "Display", "DisplayWeight" }) look.Remove(key); // back to those of Tokens.axaml
+        if (Localization.Font is { Length: > 0 } font)
+        {
+            look["Body"] = new FontFamily($"avares://YoteiLauncher/Assets/Fonts/Body#Zen Kaku Gothic New, {font}, Segoe UI");
+            look["Display"] = new FontFamily($"{font}, Segoe UI");
+            look["DisplayWeight"] = FontWeight.Bold;
+        }
+        foreach (Button b in Nav.Children) b.Content = Tr("nav." + b.Tag);
+        AutomationProperties.SetName(MinimizeButton, Tr("window.minimize"));
+        AutomationProperties.SetName(MaximizeButton, Tr("window.maximize"));
+        AutomationProperties.SetName(CloseButton, Tr("window.close"));
+        (DpadKey.Text, TabKey.Text, ScrollKey.Text) = (Tr("shortcuts.dpad"), Tr("shortcuts.tab"), Tr("shortcuts.scroll"));
+        if (first) return;
+        // Later: the list where the language was chosen is still busy with the click.
+        Dispatcher.UIThread.Post(() => { if (!closed && loaded && page != null) Show(now, now == "system" ? "UiLanguage" : null); });
+    }
+
     [DllImport("kernel32.dll")] static extern bool SetProcessWorkingSetSize(IntPtr process, nint min, nint max);
 
     /// The game needs the memory: minimize, drop the page and its pictures, hand everything back.

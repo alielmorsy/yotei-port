@@ -2,6 +2,7 @@
 using System.Text.Json.Nodes;
 using Avalonia.Input;
 using Yotei;
+using static Yotei.Strings;
 
 static class LogicTests
 {
@@ -286,9 +287,56 @@ static class LogicTests
         Yes(own.FlipsWhenReady, "by hand it stays");
     }
 
+    // Every catalog says the same things with the same values, and a language that is not there falls back.
+    static void Languages()
+    {
+        static string Values(string text) => string.Join(",", System.Text.RegularExpressions.Regex.Matches(text, @"\{(\d+)").Select(m => m.Groups[1].Value).Distinct().Order());
+        var english = Strings.Catalog(Localization.English);
+        foreach (var locale in Localization.Locales)
+        {
+            var words = Strings.Catalog(locale);
+            Yes(Localization.NameOf(locale) != "", locale + " has a name");
+            foreach (var (id, text) in words)
+            {
+                Yes(english.ContainsKey(id), $"{locale}: {id} is not in the English catalog");
+                Same(Values(text), Values(english[id]), $"{locale}: the values of {id}");
+                Yes(text != "" || id == "language.font", $"{locale}: {id} is empty");
+            }
+        }
+        foreach (var c in Logic.Controls) Yes(english.ContainsKey("control." + c.Id) && !c.Button.Contains('.'), "words for " + c.Id);
+        foreach (var l in Localization.ConsoleLanguages) Yes(english.ContainsKey("system.console." + l.Locale), "a name for " + l.Locale);
+
+        Localization.Use("zh-Hans");
+        Yes(Localization.Locale == "zh-Hans" && Tr("nav.play") == Strings.Catalog("zh-Hans")["nav.play"], "a chosen language");
+        Same(Config.Text(Logic.BuildPatch(With(x => x.Detail = "low"))), Config.Text(InEnglish(() => Logic.BuildPatch(With(x => x.Detail = "low")))), "the game patch is the same in every language");
+        Localization.Use("nowhere");
+        Yes(Localization.Locale == Localization.SystemLocale, "an unknown one is that of Windows");
+        Localization.SystemLocale = "tr-TR";
+        Localization.Use("");
+        Yes(Localization.Locale == Localization.English, "Windows in a language without a catalog");
+        Localization.SystemLocale = "zh-Hans";
+        Localization.Use("");
+        Yes(Localization.Locale == "zh-Hans", "Windows in a language with one");
+        Localization.SystemLocale = Localization.English;
+        Localization.Use("");
+        Same(Tr("no.such.id"), "no.such.id", "an unknown id");
+
+        Yes(Settings.Parse("""{"uiLanguage":"zh-Hans"}""").UiLanguage == "zh-Hans" && Settings.Parse("""{"uiLanguage":"nowhere"}""").UiLanguage == "", "the setting");
+        var file = new JsonObject();
+        Config.Write(file, With(x => x.UiLanguage = "zh-Hans"), "", false);
+        Yes(file["launcher"]!["language"]!.ToString() == "zh-Hans" && Config.Read(file).UiLanguage == "zh-Hans", "its place in config.json");
+    }
+    static T InEnglish<T>(Func<T> work)
+    {
+        var before = Localization.Locale;
+        Localization.Use(Localization.English);
+        try { return work(); } finally { Localization.Use(before); }
+    }
+
     public static void Run()
     {
         Upscalers();
+        Languages();
         var s = With(_ => { });
         var facts = new LaunchFacts("F:\\game\\X", "", "p.json", "C:\\d l", "C:\\f", true, true);
 

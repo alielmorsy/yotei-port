@@ -7,11 +7,11 @@ namespace Yotei;
 public partial class PicturePage : Page
 {
     public static readonly Choice[] Outputs = Logic.Outputs.Select(o => new Choice(o.Id, o.Name, new Pixels(o.W, o.H).ToString())).ToArray();
-    public static readonly Choice[] Scales = Logic.Scales.Select(x => new Choice(x.Id, x.Name)).ToArray();
+    public static Choice[] Scales => Logic.Scales.Select(x => new Choice(x.Id, x.Name)).ToArray();
     public static readonly Choice[] Limits = [new(30, "30"), new(60, "60")];
-    public static readonly Choice[] Syncs = [new("Mailbox", "Mailbox"), new("Fifo", "Fifo (V-Sync)"), new("Immediate", "Immediate")];
-    public static readonly Choice[] Details = Logic.Details.Select(d => new Choice(d.Id, d.Name)).ToArray();
-    public static readonly Choice[] Textures = [new(0, "Full"), new(1, "Sharp (standard)"), new(2, "Medium"), new(3, "Soft"), new(4, "Very soft")];
+    public static Choice[] Syncs => [new("Mailbox", "Mailbox"), new("Fifo", Tr("picture.fifo")), new("Immediate", "Immediate")];
+    public static Choice[] Details => Logic.Details.Select(d => new Choice(d.Id, d.Title)).ToArray();
+    public static Choice[] Textures => Enumerable.Range(0, 5).Select(i => new Choice(i, Tr($"picture.textures.{i}"))).ToArray();
 
     public PicturePage() => InitializeComponent();
     public override void Shown() { M.PropertyChanged += Follow; Follow(null, null); }
@@ -19,7 +19,7 @@ public partial class PicturePage : Page
 
     void Follow(object? sender, PropertyChangedEventArgs? e)
     {
-        foreach (var c in Scales) c.Sub = Logic.RenderSize(M.S, (string)c.Value).ToString();
+        foreach (Choice c in ScaleList.ItemsSource!) c.Sub = Logic.RenderSize(M.S, (string)c.Value).ToString();
     }
 
     async void OnGetDlss(object? sender, RoutedEventArgs e) => await M.GetDlss();
@@ -31,7 +31,7 @@ public partial class PicturePage : Page
     {
         var (m, before) = (M, M.S.Copy());
         Logic.Suggest(m.S, m.Info);
-        m.Toast(m.S is { Output: "3840x2160", Scale: "twothirds" } && m.UpscalerName == "FSR 4" ? "Set as it was tested on an RX 7900 XT." : "Set from your card and screen. An estimate, not a test.", "Undo", () => { m.Use(before); m.Save(); });
+        m.Toast(m.S is { Output: "3840x2160", Scale: "twothirds" } && m.UpscalerName == "FSR 4" ? "Set as it was tested on an RX 7900 XT." : Tr("picture.suggested"), Tr("message.undo"), () => { m.Use(before); m.Save(); });
     }
 }
 
@@ -42,18 +42,18 @@ public sealed partial class Model
         get
         {
             var (pc, parts) = (Info.Pc, new List<string>());
-            if (pc.Gpu != "") parts.Add(pc.Gpu + (pc.Vram > 0 ? $" with {pc.Vram}\u00a0GB" : ""));
+            if (pc.Gpu != "") parts.Add(pc.Vram > 0 ? Tr("picture.card", pc.Gpu, pc.Vram) : pc.Gpu);
             if (pc.Cpu != "") parts.Add(Regex.Replace(pc.Cpu, @"\s+\d+-Core Processor.*|\s+CPU @.*", "", RegexOptions.IgnoreCase));
-            if (pc.Ram > 0) parts.Add($"{pc.Ram}\u00a0GB\u00a0memory");
-            parts.Add($"{Info.Screen}\u00a0screen");
-            return string.Join(", ", parts);
+            if (pc.Ram > 0) parts.Add(Tr("picture.memory", pc.Ram));
+            parts.Add(Tr("picture.screen", Info.Screen));
+            return string.Join(Tr("list.comma"), parts);
         }
     }
-    public string OutputHelp => "What you see on the screen. " + (Info.Screen == OutputSize ? "The same as your screen." : $"Your screen is {Info.Screen}.");
-    public string? ScaleWarn => !AllPatches ? VersionWarn : Info.PatchVersion != Logic.GameVersion ? $"Nobody has tested the sizes with version {Info.GameVersion} of the game yet."
-        : Logic.IsTested(S) ? null : "Nobody has tested this combination yet.";
+    public string OutputHelp => Info.Screen == OutputSize ? Tr("picture.sameAsScreen") : Tr("picture.otherThanScreen", Info.Screen);
+    public string? ScaleWarn => !AllPatches ? VersionWarn : Info.PatchVersion != Logic.GameVersion ? Tr("picture.sizesUntested", Info.GameVersion)
+        : Logic.IsTested(S) ? null : Tr("picture.untested");
     public bool AllPatches => Logic.Knows(Info.PatchVersion);
-    public string? VersionWarn => AllPatches ? null : $"Not possible with version {Info.GameVersion} of the game.";
+    public string? VersionWarn => AllPatches ? null : Tr("picture.impossible", Info.GameVersion);
     static readonly Choice Dlss = new("dlss", "DLSS"), Fsr4 = new("fsr4", "FSR 4"), Fsr31 = new("fsr4", "FSR 3.1"), Fsr3 = new("game", "FSR 3");
     static readonly Choice[] ForNvidia = [Dlss, Fsr3], ForAmd = [Fsr4, Fsr3], ByHand = [Fsr31, Fsr3], ByHandToo = [Dlss, Fsr31, Fsr3], Nothing = [];
     /// What this card can run with the files that are here; empty when there is nothing to choose. FSR 3.1 only for who wrote it into config.json.
@@ -69,13 +69,13 @@ public sealed partial class Model
     public bool AsksDlss => !PicksUpscaler && Logic.IsNvidia(Info);
     public bool AsksFsr4 => !Info.FsrUpscales && Logic.IsAmd(Info);
     public bool OneUpscaler => !PicksUpscaler && !AsksDlss && !AsksFsr4;
-    public string? UpscalerWarn => AsksDlss ? "DLSS is not here yet, so FSR 3 is used." : AsksFsr4 ? "FSR 4 is not here yet, so FSR 3 is used." : null;
-    public string UpscalerHelp => AsksDlss ? "Needs an NVIDIA RTX card. Comes from NVIDIA, under NVIDIA's licence." : AsksFsr4 ? "Needs an AMD card. Comes from AMD, under AMD's licence."
-        : (Upscalers.Contains(Dlss) ? "DLSS needs an NVIDIA RTX card. " : Upscalers.Contains(Fsr4) ? "FSR 4 needs an AMD card. " : "") + "FSR 3 is the game's own and runs on every card.";
+    public string? UpscalerWarn => AsksDlss ? Tr("picture.noDlss") : AsksFsr4 ? "FSR 4 is not here yet, so FSR 3 is used." : null;
+    public string UpscalerHelp => AsksDlss ? Tr("picture.dlssGet") : AsksFsr4 ? "Needs an AMD card. Comes from AMD, under AMD's licence."
+        : Upscalers.Contains(Dlss) ? Tr("picture.dlssHelp") : Upscalers.Contains(Fsr4) ? "FSR 4 needs an AMD card. FSR 3 is the game's own and runs on every card." : "FSR 3 is the game's own and runs on every card.";
     /// It needs sparse memory, which the emulator leaves off there: AMD's driver loses the card with it.
     public string? TextureWarn => Logic.IsAmd(Info) ? "Has no effect on AMD cards yet." : null;
-    public string? FrameGenWarn => HasFsr ? null : "Its files from AMD are not here yet.";
-    public string FrameGenHelp => HasFsr ? "Puts calculated frames between real ones. Looks smoother, but input reacts half a frame later." : "Puts calculated frames between real ones. Comes from AMD, under AMD's licence.";
+    public string? FrameGenWarn => HasFsr ? null : Tr("picture.noFsr");
+    public string FrameGenHelp => HasFsr ? Tr("picture.framesHelp") : Tr("picture.framesGet");
 
     // What really runs is shown. The player's own choice stays saved for the day the files are there.
     public string RealUpscaler
@@ -89,9 +89,9 @@ public sealed partial class Model
 
     // ---- the stage ----
     bool Native => RenderSize == OutputSize;
-    public string DrawnHead => Native ? "Every pixel is drawn" : $"{100.0 * RenderSize.W * RenderSize.H / (OutputSize.W * OutputSize.H):0}\u00a0% of the pixels are drawn";
-    public string DrawnText => Native ? "The sharpest and the slowest choice." : $"{UpscalerName} works out the rest.";
+    public string DrawnHead => Native ? Tr("picture.drawnAll") : Tr("picture.drawn", 100.0 * RenderSize.W * RenderSize.H / (OutputSize.W * OutputSize.H));
+    public string DrawnText => Native ? Tr("picture.drawnAllNote") : Tr("picture.drawnNote", UpscalerName);
     public double MadeShare => Generates ? S.FrameGenMax / 100 : 0;
-    public string FramesText => Generates ? $"40 real frames can become up to {Math.Floor(40 + 0.4 * S.FrameGenMax)} on the screen." : "Only real frames.";
-    public string FramesNote => Generates ? "White frames are real, striped ones are generated." : HasFsr ? "Turn on frame generation for smoother motion." : "Generated ones need the FidelityFX files.";
+    public string FramesText => Generates ? Tr("picture.framesUpTo", Math.Floor(40 + 0.4 * S.FrameGenMax)) : Tr("picture.framesReal");
+    public string FramesNote => Generates ? Tr("picture.framesLegend") : HasFsr ? Tr("picture.framesTurnOn") : Tr("picture.framesNeedFiles");
 }

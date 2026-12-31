@@ -2,7 +2,7 @@
 // clicks                                clicks and keys through all pages
 // controls [folder]                     the Controls page in detail, with pictures of its states if there is a folder
 // updates [real|shots <folder>]         new versions and downloads, see UpdatesTests.cs
-// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad amd nvidia intel (pretends such a card) loader fsr (AMD's files without and with the upscaler) dlss game (one that is ready to play) fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other newer (game version 2.002) advanced (System unfolded, to=<row>) gpu (GPU backend unfolded, to=<row>)
+// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: lang=zh-Hans (or another) pad amd nvidia intel (pretends such a card) loader fsr (AMD's files without and with the upscaler) dlss game (one that is ready to play) fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other newer (game version 2.002) advanced (System unfolded, to=<row>) gpu (GPU backend unfolded, to=<row>)
 //                                       Reads the folders in the player's own settings, writes only into a temporary folder.
 using System.Text.Json.Nodes;
 using Avalonia;
@@ -32,6 +32,7 @@ static class Tests
 
     static int Run(string[] args)
     {
+        Localization.SystemLocale = Localization.English; // the checks compare English words, whatever this PC speaks
         if (args is ["updates", "victim", var sandbox, _])
         {
             // This worker only installs into the parent's throwaway folder.
@@ -152,6 +153,7 @@ static class Tests
         model.Info = model.Emulator.Look(model.S);
         model.Info.Screen = new(2560, 1440);
         if (flags.Contains("amd")) { (model.Info.Screen, model.Info.Hz) = (new(3840, 2160), 240); Logic.Suggest(model.S, model.Info); }
+        if (flags.FirstOrDefault(f => f.StartsWith("lang=")) is { } lang) model.S.UiLanguage = lang[5..];
         if (flags.Contains("newer")) (model.Info.GameOk, model.Info.GameVersion) = (true, Logic.NewerVersion);
         if (flags.Contains("pad")) model.Pad = new("DualSense", 82, false, true, true, true);
         if (flags.Contains("running")) model.Game = new(GameKind.Running, DateTime.Now.AddMinutes(-12));

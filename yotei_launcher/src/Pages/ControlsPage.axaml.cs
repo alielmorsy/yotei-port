@@ -14,10 +14,10 @@ namespace Yotei;
 /// The controller with what each part does and the key it is set to. One switch: set the keyboard and mouse, or the controller's own buttons.
 public partial class ControlsPage : Page
 {
-    public static readonly Choice[] Devices = [new("keyboard", "Keyboard and mouse"), new("pad", "Controller")];
-    public static readonly Choice[] Looks = [new("auto", "When no controller is on"), new("always", "Always"), new("never", "Never")];
-    public static readonly Choice[] Lights = [new("game", "Game decides"), new("mine", "My colour")];
-    static readonly (string Colour, string Name)[] Colours = [("#F0AE14", "Ginkgo"), ("#C8102E", "Maple"), ("#1F5BFF", "PlayStation blue"), ("#00A86B", "Pine"), ("#8A3FFC", "Wisteria"), ("#FFFFFF", "Snow")];
+    public static Choice[] Devices => [new("keyboard", Tr("controls.keyboard")), new("pad", Tr("pad.other"))];
+    public static Choice[] Looks => [new("auto", Tr("controls.lookAuto")), new("always", Tr("controls.lookAlways")), new("never", Tr("controls.lookNever"))];
+    public static Choice[] Lights => [new("game", Tr("controls.lightGame")), new("mine", Tr("controls.lightMine"))];
+    static readonly (string Colour, string Id)[] Colours = [("#F0AE14", "ginkgo"), ("#C8102E", "maple"), ("#1F5BFF", "blue"), ("#00A86B", "pine"), ("#8A3FFC", "wisteria"), ("#FFFFFF", "snow")];
     static readonly Dictionary<string, string> Buttons = Logic.Preset("pad");
 
     public override bool Full => true;
@@ -36,11 +36,10 @@ public partial class ControlsPage : Page
     {
         InitializeComponent();
         static GameControl C(string id) => Logic.Controls.First(c => c.Id == id);
-        // "Tilt" sits on the Create button.
-        static KeyLabel One(string id, bool left) => new(C(id).Action, id == "GyroToggle" ? "Create" : C(id).Button, left, C(id));
-        static KeyLabel Stick(string name, string side, bool left) => new(name, side + " stick", left, [.. new[] { "Up", "Left", "Down", "Right" }.Select(d => C(side + "Stick" + d))]);
-        KeyLabel[] left = [One("L2", true), One("L1", true), One("GyroToggle", true), One("Up", true), One("Left", true), One("Down", true), One("Right", true), Stick("Walk", "Left", true), One("L3", true)];
-        KeyLabel[] right = [One("R2", false), One("R1", false), One("Options", false), One("Triangle", false), One("Circle", false), One("Cross", false), One("Square", false), Stick("Look", "Right", false), One("R3", false)];
+        static KeyLabel One(string id, bool left) => new(C(id).Action, C(id).Button, left, C(id));
+        static KeyLabel Stick(string name, string side, bool left) => new(name, Tr(side == "Left" ? "controls.leftStick" : "controls.rightStick"), left, [.. new[] { "Up", "Left", "Down", "Right" }.Select(d => C(side + "Stick" + d))]);
+        KeyLabel[] left = [One("L2", true), One("L1", true), One("GyroToggle", true), One("Up", true), One("Left", true), One("Down", true), One("Right", true), Stick(Tr("controls.walk"), "Left", true), One("L3", true)];
+        KeyLabel[] right = [One("R2", false), One("R1", false), One("Options", false), One("Triangle", false), One("Circle", false), One("Cross", false), One("Square", false), Stick(Tr("controls.look"), "Right", false), One("R3", false)];
 
         // The touchpad's row has the same order as the marks on the drawing.
         string[] touch = ["TouchPadSwipeLeft", "TouchPadSwipeUp", "TouchPad", "TouchPadSwipeDown", "TouchPadSwipeRight"];
@@ -77,8 +76,9 @@ public partial class ControlsPage : Page
         pad.Picked += Wait;
         Place.Children.Add(new ControlsMap(pad, left, right, swipes, touch, extras));
 
-        foreach (var (colour, name) in Colours)
+        foreach (var (colour, id) in Colours)
         {
+            var name = Tr("controls.colour." + id);
             var b = new Button { Classes = { "colour" }, Content = new Avalonia.Controls.Shapes.Ellipse { Fill = Brush.Parse(colour) }, Tag = colour };
             AutomationProperties.SetName(b, name);
             ToolTip.SetTip(b, name);
@@ -138,10 +138,10 @@ public partial class ControlsPage : Page
         var s = M.S;
         Hint.Text = waiting switch
         {
-            null => keyboard ? "Click a key or a part, then press the new one." : "Press buttons to test. Click a part to remap it.",
-            _ when !keyboard && M.Pad == null => "Connect a controller first.",
-            _ when !keyboard && !M.Pad!.CanShake => "The buttons of this controller cannot be read here.",
-            _ => $"{chips.First(c => c.Control.Id == waiting).Control.Action} · Press a {(keyboard ? "key or mouse button" : "button")}."
+            null => keyboard ? Tr("controls.hintKeys") : Tr("controls.hintPad"),
+            _ when !keyboard && M.Pad == null => Tr("controls.hintConnect"),
+            _ when !keyboard && !M.Pad!.CanShake => Tr("controls.hintUnreadable"),
+            _ => Tr(keyboard ? "controls.waitKey" : "controls.waitButton", chips.First(c => c.Control.Id == waiting).Control.Action)
         };
         Hint.Classes.Set("waiting", waiting != null);
         WayOut.IsVisible = waiting != null;
@@ -152,7 +152,7 @@ public partial class ControlsPage : Page
         }
         foreach (var l in labels) l.Settable = Settable(l.Chips[0].Control);
         foreach (StackPanel word in swipes.Children) word.IsVisible = word.Children[1].IsVisible;
-        ((TextBlock)((StackPanel)swipes.Children[2]).Children[0]).Text = keyboard ? "Press" : "Touchpad press"; // on its own it needs the whole name
+        ((TextBlock)((StackPanel)swipes.Children[2]).Children[0]).Text = keyboard ? Tr("controls.press") : Tr("control.TouchPad"); // on its own it needs the whole name
         DrawLayouts();
 
         pad.Keyboard = keyboard;
@@ -163,11 +163,11 @@ public partial class ControlsPage : Page
         MouseStrip.IsVisible = keyboard;
         PadStrip.IsVisible = !keyboard;
         LookWarn.IsVisible = M.Exe?.MouseLook != true;
-        LookHelp.Text = M.Exe?.MouseLook != true ? "Press F7 once in the game." : Logic.MouseLookOn(s, M.Pad != null) ? "On from the first second. F7 lets the pointer go." : "Off at the start. F7 turns it on in the game.";
+        LookHelp.Text = M.Exe?.MouseLook != true ? Tr("controls.mouseF7") : Logic.MouseLookOn(s, M.Pad != null) ? Tr("controls.mouseOn") : Tr("controls.mouseOff");
 
-        PadName.Text = M.Pad?.Name ?? "No controller";
-        PadPower.Text = M.Pad is not { } p ? "Connect one by cable or Bluetooth. It shows up by itself."
-            : p.Battery is { } battery ? $"{battery} %{(p.Charging ? ", charging" : "")}\n{(p.Wireless ? "Bluetooth" : "Cable")}" : "It does not report its battery.";
+        PadName.Text = M.Pad?.Title ?? Tr("pad.none");
+        PadPower.Text = M.Pad is not { } p ? Tr("controls.connect")
+            : p.Battery != null ? p.Power + "\n" + Tr(p.Wireless ? "pad.bluetooth" : "pad.cable") : Tr("controls.noBattery");
         Shake.IsEnabled = M.Pad?.CanShake == true;
         foreach (Button b in Swatches.Children) b.Classes.Set("here", s.LightMode == "mine" && string.Equals((string)b.Tag!, s.LightColor, StringComparison.OrdinalIgnoreCase));
         if (HueColour(Hue.Value) != s.LightColor && Color.Parse(s.LightColor).ToHsv() is { S: > 0 } colour) { following = true; Hue.Value = colour.H; following = false; }
@@ -175,7 +175,7 @@ public partial class ControlsPage : Page
 
     void DrawLayouts()
     {
-        (string Id, string Name)[] ready = keyboard ? [("mouse", "Mouse layout"), ("kyty", "Keyboard only")] : [("pad", "Standard buttons")];
+        var ready = (keyboard ? new[] { "mouse", "kyty" } : ["pad"]).Select(id => (Id: id, Name: Tr("controls.layout." + id))).ToArray();
         if (Layouts.Children.Count == 0 || (string)Layouts.Children[0].Tag! != ready[0].Id)
         {
             Layouts.Children.Clear();
@@ -184,7 +184,7 @@ public partial class ControlsPage : Page
                 var tick = new Avalonia.Controls.Shapes.Path { Data = Geometry.Parse("M1 6l4 4 8-9"), StrokeThickness = 2, Width = 14, Height = 12, VerticalAlignment = VerticalAlignment.Center };
                 var b = new Button { Classes = { "preset" }, Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { tick, new TextBlock { Text = name } } }, Tag = id };
                 tick.Stroke = Brush.Parse("#F2B01E");
-                b.Click += (_, _) => Change(Logic.Preset(id), $"{name} is set.");
+                b.Click += (_, _) => Change(Logic.Preset(id), Tr("controls.layoutSet", name));
                 Layouts.Children.Add(b);
             }
         }
@@ -194,7 +194,7 @@ public partial class ControlsPage : Page
             b.Classes.Set("active", active);
             var parts = ((StackPanel)b.Content!).Children;
             parts[0].Opacity = active ? 1 : 0;
-            AutomationProperties.SetName(b, ((TextBlock)parts[1]).Text + (active ? ", in use" : ""));
+            AutomationProperties.SetName(b, active ? Tr("controls.layoutInUse", ((TextBlock)parts[1]).Text) : ((TextBlock)parts[1]).Text);
         }
     }
 
@@ -241,7 +241,7 @@ public partial class ControlsPage : Page
         var id = waiting!;
         var (next, lost) = Logic.Bind(Map, id, input);
         waiting = null;
-        Change(next, lost == "" ? null : $"{Logic.Label(input)} was used for \"{Logic.Controls.First(c => c.Id == lost).Action}\". That one is empty now.");
+        Change(next, lost == "" ? null : Tr("controls.taken", Logic.Label(input), Logic.Controls.First(c => c.Id == lost).Action));
         Draw();
     }
 
@@ -253,10 +253,10 @@ public partial class ControlsPage : Page
         void Put(Dictionary<string, string> map) { if (forKeys) s.Keys = map; else s.PadKeys = map; }
         if (Logic.SameKeys(before, next)) return;
         Put(next);
-        if (say != null) M.Toast(say, "Undo", () =>
+        if (say != null) M.Toast(say, Tr("message.undo"), () =>
         {
             if (ReferenceEquals(model.S, s) && ReferenceEquals(forKeys ? s.Keys : s.PadKeys, next)) Put(before);
-            else model.Toast("The layout has changed since then.");
+            else model.Toast(Tr("controls.changedSince"));
         });
     }
 
@@ -285,8 +285,8 @@ public partial class ControlsPage : Page
             if (name == "Escape") Stop();
             else if (name == "Delete") Set("");
         }
-        else if (Logic.Reserved.Contains(name)) M.Toast($"{name} belongs to the emulator. Choose another key.");
-        else if (name == "") M.Toast("The emulator does not know that key. Choose another one.");
+        else if (Logic.Reserved.Contains(name)) M.Toast(Tr("controls.reserved", name));
+        else if (name == "") M.Toast(Tr("controls.unknownKey"));
         else Set(name);
     }
     void OnKeyLeft(object? sender, KeyEventArgs e)
@@ -338,7 +338,7 @@ public partial class ControlsPage : Page
             // A diagonal is two switches. Never silently choose the first one.
             if (!System.Numerics.BitOperations.IsPow2((uint)fresh))
             {
-                M.Toast("Press one button at a time.");
+                M.Toast(Tr("controls.oneAtATime"));
             }
             else { Set(fresh.ToString()); return; }
         }

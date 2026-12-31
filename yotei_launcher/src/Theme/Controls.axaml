@@ -50,8 +50,8 @@
       <Setter Property="Foreground" Value="{StaticResource Ink}"/>
       <Setter Property="BorderThickness" Value="0"/>
       <Setter Property="CornerRadius" Value="10"/>
-      <Setter Property="FontFamily" Value="{StaticResource Display}"/>
-      <Setter Property="FontWeight" Value="Normal"/>
+      <Setter Property="FontFamily" Value="{DynamicResource Display}"/>
+      <Setter Property="FontWeight" Value="{DynamicResource DisplayWeight}"/>
       <Setter Property="FontSize" Value="19"/>
       <Setter Property="Padding" Value="36,14"/>
       <Setter Property="Template">

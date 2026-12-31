@@ -50,9 +50,9 @@
                 <TextBlock x:Name="PadText" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center"/>
               </StackPanel>
             </Button>
-            <Button Classes="win" AutomationProperties.Name="Minimize" Click="OnMinimize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2 6h8"/></Button>
-            <Button Classes="win" AutomationProperties.Name="Maximize" Click="OnMaximize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2.5 2.5h7v7h-7z"/></Button>
-            <Button Classes="win close" AutomationProperties.Name="Close" Click="OnClose"><Path Width="12" Height="12" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.2" Data="M2.5 2.5l7 7m0-7l-7 7"/></Button>
+            <Button x:Name="MinimizeButton" Classes="win" Click="OnMinimize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2 6h8"/></Button>
+            <Button x:Name="MaximizeButton" Classes="win" Click="OnMaximize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2.5 2.5h7v7h-7z"/></Button>
+            <Button x:Name="CloseButton" Classes="win close" Click="OnClose"><Path Width="12" Height="12" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.2" Data="M2.5 2.5l7 7m0-7l-7 7"/></Button>
           </StackPanel>
         </ThemeVariantScope>
       </DockPanel>
@@ -63,9 +63,9 @@
       <Border x:Name="Shortcuts" Background="{DynamicResource Surface}" CornerRadius="10" Padding="20,12" IsVisible="False"
               BoxShadow="0 6 16 0 #48000000" IsHitTestVisible="False">
         <StackPanel Orientation="Horizontal" Spacing="20" TextElement.Foreground="{DynamicResource Text}">
-          <TextBlock FontWeight="Bold" Foreground="{StaticResource Ginkgo}" Text="D-pad"/>
-          <TextBlock Text="Left / right    Change tab"/>
-          <TextBlock Text="Up / down    Scroll"/>
+          <TextBlock FontWeight="Bold" Foreground="{StaticResource Ginkgo}" x:Name="DpadKey"/>
+          <TextBlock x:Name="TabKey"/>
+          <TextBlock x:Name="ScrollKey"/>
           <TextBlock x:Name="HomeKey"/>
           <TextBlock x:Name="LaunchKey" FontWeight="Bold" Foreground="{StaticResource Ginkgo}"/>
         </StackPanel>

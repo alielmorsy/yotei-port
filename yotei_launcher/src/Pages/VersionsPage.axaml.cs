@@ -11,10 +11,10 @@ public sealed record FolderLine(string Name, string What, bool Changes);
 
 public partial class VersionsPage : Page
 {
-    public static readonly FolderLine[] Folder =
+    public static FolderLine[] Folder =>
     [
-        new("YoteiLauncher.exe", "this launcher", true), new("kyty_emulator.exe", "the emulator", true), new("assets, fsr", "their files", true), new("game_patches", "yours stay", true),
-        new("game", "your game", false), new("dlss", "downloaded", false), new("_SaveData", "your saves", false), new("_PipelineCache", "shader list", false), new("config.json", "your settings", false),
+        new("YoteiLauncher.exe", Tr("versions.folder.launcher"), true), new("kyty_emulator.exe", Tr("versions.folder.emulator"), true), new("assets, fsr", Tr("versions.folder.files"), true), new("game_patches", Tr("versions.folder.patches"), true),
+        new("game", Tr("versions.folder.game"), false), new("dlss", Tr("versions.folder.dlss"), false), new("_SaveData", Tr("versions.folder.saves"), false), new("_PipelineCache", Tr("versions.folder.shaders"), false), new("config.json", Tr("versions.folder.settings"), false),
     ];
     readonly AvaloniaList<VersionLine> lines = [];
     bool working;

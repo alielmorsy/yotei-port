@@ -1,28 +1,28 @@
 <ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.PicturePage" x:DataType="ui:Model">
   <StackPanel>
     <DockPanel>
-      <Button DockPanel.Dock="Right" Content="Suggest for this PC" VerticalAlignment="Center" Margin="20,0,0,0" Click="OnSuggest"/>
-      <TextBlock Classes="h1" Text="Picture"/>
+      <Button DockPanel.Dock="Right" Content="{ui:Tr picture.suggest}" VerticalAlignment="Center" Margin="20,0,0,0" Click="OnSuggest"/>
+      <TextBlock Classes="h1" Text="{ui:Tr nav.picture}"/>
     </DockPanel>
     <TextBlock Classes="lead" Text="{Binding PcLine}" Margin="0,8,0,14"/>
 
     <Border Classes="group">
       <StackPanel>
-        <ui:Row x:Name="Output" Title="Resolution" Help="{Binding OutputHelp}" Warn="{Binding VersionWarn}" Tall="True">
+        <ui:Row x:Name="Output" Title="{ui:Tr picture.output}" Help="{Binding OutputHelp}" Warn="{Binding VersionWarn}" Tall="True">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Outputs}" ui:Pick.Value="{Binding S.Output}"/>
         </ui:Row>
-        <ui:Row x:Name="Scale" Title="Render size" Help="What the game really draws. Smaller is faster, the upscaler fills in the rest." Warn="{Binding ScaleWarn}" Tall="True">
-          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Scales}" ui:Pick.Value="{Binding S.Scale}"/>
+        <ui:Row x:Name="Scale" Title="{ui:Tr picture.scale}" Help="{ui:Tr picture.scale.help}" Warn="{Binding ScaleWarn}" Tall="True">
+          <ListBox Classes="seg" x:Name="ScaleList" ItemsSource="{x:Static ui:PicturePage.Scales}" ui:Pick.Value="{Binding S.Scale}"/>
         </ui:Row>
-        <ui:Row x:Name="Upscaler" Classes="last" Title="Upscaler" Help="{Binding UpscalerHelp}" Warn="{Binding UpscalerWarn}">
+        <ui:Row x:Name="Upscaler" Classes="last" Title="{ui:Tr picture.upscaler}" Help="{Binding UpscalerHelp}" Warn="{Binding UpscalerWarn}">
           <Panel>
-            <ListBox Classes="seg" IsVisible="{Binding PicksUpscaler}" AutomationProperties.Name="Upscaler" ItemsSource="{Binding Upscalers}" ui:Pick.Value="{Binding RealUpscaler}" ToolTip.Tip="{Binding UpscalerTip}"/>
+            <ListBox Classes="seg" IsVisible="{Binding PicksUpscaler}" AutomationProperties.Name="{ui:Tr picture.upscaler}" ItemsSource="{Binding Upscalers}" ui:Pick.Value="{Binding RealUpscaler}" ToolTip.Tip="{Binding UpscalerTip}"/>
             <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding AsksDlss}">
-              <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Dlss}" Click="OnLicence" AutomationProperties.Name="NVIDIA's licence"/>
+              <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Dlss}" Click="OnLicence" AutomationProperties.Name="{ui:Tr common.licenceNvidia}"/>
               <Button x:Name="GetDlss" Classes="ink" Content="{Binding GetDlssText}" IsEnabled="{Binding MayFetch}" Click="OnGetDlss"/>
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding AsksFsr4}">
-              <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence for FSR 4"/>
+              <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence for FSR 4"/>
               <Button x:Name="GetFsr4" Classes="ink" Content="{Binding GetFsr4Text}" IsEnabled="{Binding MayFetch}" Click="OnGetFsr4"/>
             </StackPanel>
             <TextBlock x:Name="OnlyUpscaler" IsVisible="{Binding OneUpscaler}" Text="{Binding UpscalerName}" VerticalAlignment="Center"/>
@@ -31,58 +31,58 @@
       </StackPanel>
     </Border>
 
-    <TextBlock Classes="h2" Text="Motion"/>
+    <TextBlock Classes="h2" Text="{ui:Tr picture.motion}"/>
     <Border Classes="group">
       <StackPanel>
-        <ui:Row x:Name="Fps" Title="Frame rate limit" Help="The game's Quality mode stops at 30. 60 lifts that." Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
+        <ui:Row x:Name="Fps" Title="{ui:Tr picture.fps}" Help="{ui:Tr picture.fps.help}" Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Limits}" ui:Pick.Value="{Binding S.Fps}"/>
         </ui:Row>
         <ui:Row x:Name="EvenFrames" Title="Even frame times" Help="{Binding EvenHelp}">
           <CheckBox AutomationProperties.Name="Even frame times" IsChecked="{Binding Even}"/>
         </ui:Row>
-        <ui:Row x:Name="FrameGen" Title="Frame generation" Help="{Binding FrameGenHelp}" Warn="{Binding FrameGenWarn}">
+        <ui:Row x:Name="FrameGen" Title="{ui:Tr picture.frameGen}" Help="{Binding FrameGenHelp}" Warn="{Binding FrameGenWarn}">
           <Panel>
-            <CheckBox IsVisible="{Binding HasFsr}" AutomationProperties.Name="Frame generation" IsChecked="{Binding RealFrameGen}"/>
+            <CheckBox IsVisible="{Binding HasFsr}" AutomationProperties.Name="{ui:Tr picture.frameGen}" IsChecked="{Binding RealFrameGen}"/>
             <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding !HasFsr}">
-              <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence"/>
+              <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="{ui:Tr common.licenceAmd}"/>
               <Button x:Name="GetFsr" Classes="ink" Content="{Binding GetFsrText}" IsEnabled="{Binding MayFetch}" Click="OnGetFsr"/>
             </StackPanel>
           </Panel>
         </ui:Row>
-        <ui:Row x:Name="FrameGenMax" Title="How many" Help="Generated frames for every 100 real ones, at most." Usable="{Binding Generates}">
-          <ui:Slide Minimum="1" Maximum="100" Unit=" %" Value="{Binding S.FrameGenMax}" AutomationProperties.Name="Generated frames for every 100 real ones"/>
+        <ui:Row x:Name="FrameGenMax" Title="{ui:Tr picture.frameGenMax}" Help="{ui:Tr picture.frameGenMax.help}" Usable="{Binding Generates}">
+          <ui:Slide Minimum="1" Maximum="100" Unit=" %" Value="{Binding S.FrameGenMax}" AutomationProperties.Name="{ui:Tr picture.howMany.spoken}"/>
         </ui:Row>
-        <ui:Row x:Name="PresentMode" Classes="last" Title="Screen sync" Help="Mailbox: no tearing, low delay. Fifo: classic V-Sync. Immediate: lowest delay, can tear.">
+        <ui:Row x:Name="PresentMode" Classes="last" Title="{ui:Tr picture.presentMode}" Help="{ui:Tr picture.presentMode.help}">
           <ComboBox ItemsSource="{x:Static ui:PicturePage.Syncs}" ui:Pick.Value="{Binding S.PresentMode}"/>
         </ui:Row>
       </StackPanel>
     </Border>
 
-    <TextBlock Classes="h2" Text="Detail"/>
+    <TextBlock Classes="h2" Text="{ui:Tr picture.detailHead}"/>
     <Border Classes="group">
       <StackPanel>
-        <ui:Row x:Name="RayTracing" Title="Ray tracing on the card" Help="Uses the ray tracing units of your graphics card.">
+        <ui:Row x:Name="RayTracing" Title="{ui:Tr picture.rayTracing}" Help="{ui:Tr picture.rayTracing.help}">
           <CheckBox IsChecked="{Binding S.RayTracing}"/>
         </ui:Row>
-        <ui:Row x:Name="Detail" Title="World detail" Help="Lower means simpler models in the distance and fewer shadows." Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
+        <ui:Row x:Name="Detail" Title="{ui:Tr picture.detail}" Help="{ui:Tr picture.detail.help}" Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Details}" ui:Pick.Value="{Binding S.Detail}"/>
         </ui:Row>
-        <ui:Row x:Name="TextureSkip" Classes="last" Title="Texture sharpness" Help="Leaving out the finest level saves a lot of video memory. For 8 GB cards, stay at Sharp." Warn="{Binding TextureWarn}">
+        <ui:Row x:Name="TextureSkip" Classes="last" Title="{ui:Tr picture.textureSkip}" Help="{ui:Tr picture.textureSkip.help}" Warn="{Binding TextureWarn}">
           <ComboBox ItemsSource="{x:Static ui:PicturePage.Textures}" ui:Pick.Value="{Binding S.TextureSkip}"/>
         </ui:Row>
       </StackPanel>
     </Border>
 
-    <TextBlock Classes="h2" Text="Window"/>
+    <TextBlock Classes="h2" Text="{ui:Tr picture.window}"/>
     <Border Classes="group">
       <StackPanel>
-        <ui:Row x:Name="Fullscreen" Title="Full screen" Help="F11 switches while you play. Better not minimize the game: the picture can stay black until the next start.">
+        <ui:Row x:Name="Fullscreen" Title="{ui:Tr picture.fullscreen}" Help="{ui:Tr picture.fullscreen.help}">
           <CheckBox IsChecked="{Binding S.Fullscreen}"/>
         </ui:Row>
-        <ui:Row x:Name="Hdr" Title="HDR" Help="Only for a screen with HDR turned on in Windows.">
+        <ui:Row x:Name="Hdr" Title="HDR" Help="{ui:Tr picture.hdr.help}">
           <CheckBox IsChecked="{Binding S.Hdr}"/>
         </ui:Row>
-        <ui:Row x:Name="Stretch" Classes="last" Title="Fill the window" Help="Stretches the picture when the shapes do not match.">
+        <ui:Row x:Name="Stretch" Classes="last" Title="{ui:Tr picture.stretch}" Help="{ui:Tr picture.stretch.help}">
           <CheckBox IsChecked="{Binding S.Stretch}"/>
         </ui:Row>
       </StackPanel>
@@ -98,7 +98,7 @@
         <Border Height="1" Background="{DynamicResource Line}" Margin="0,20,0,16"/>
         <TextBlock Text="{Binding FramesText}" FontWeight="Bold" FontSize="16" TextWrapping="Wrap"/>
         <TextBlock Classes="soft" Text="{Binding FramesNote}" Margin="0,4,0,12"/>
-        <ui:FrameStrip Share="{Binding MadeShare}" AutomationProperties.Name="Real and generated frames" AutomationProperties.ControlTypeOverride="Image"/>
+        <ui:FrameStrip Share="{Binding MadeShare}" AutomationProperties.Name="{ui:Tr picture.framesDrawing.spoken}" AutomationProperties.ControlTypeOverride="Image"/>
       </StackPanel>
     </ScrollViewer>
   </ui:Page.Stage>

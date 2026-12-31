@@ -28,30 +28,30 @@ public partial class PlayPage : Page
         var (s, info, game) = (M.S, M.Info, M.Game);
         Setup.IsVisible = !M.Ready;
         Intro.IsVisible = !M.Ready;
-        Intro.Text = M.Exe == null ? "Two things are needed, then you can play." : "Put your game into the folder “game”.";
+        Intro.Text = M.Exe == null ? Tr("play.needBoth") : Tr("play.needGame");
         Summary.IsVisible = M.Ready;
         var native = M.RenderSize == M.OutputSize;
-        Scaler.Content = native ? "Native" : M.UpscalerName;
+        Scaler.Content = native ? Tr("picture.scale.native") : M.UpscalerName;
         ToolTip.SetTip(Scaler, native ? null : M.UpscalerTip);
-        SourceSize.Text = native ? "" : $"from {M.RenderSize}";
-        Tracing.Content = s.RayTracing ? "On the graphics card" : "Without card support";
-        Generation.Content = M.Generates ? $"On, up to {s.FrameGenMax} %" : "Off";
-        InputDevice.Content = M.Pad?.Name ?? "Keyboard and mouse";
+        SourceSize.Text = native ? "" : Tr("play.from", M.RenderSize);
+        Tracing.Content = s.RayTracing ? Tr("play.tracingOn") : Tr("play.tracingOff");
+        Generation.Content = M.Generates ? Tr("play.framesOn", s.FrameGenMax) : Tr("play.framesOff");
+        InputDevice.Content = M.Pad?.Title ?? Tr("controls.keyboard");
         var hasExe = M.Exe != null;
-        ExeOk.IsVisible = hasExe; ExeFind.IsVisible = !hasExe; ExeText.Text = hasExe ? $"{M.Exe!.Label}, next to this launcher" : $"Download it under Versions, or put it next to this launcher, into {Emulator.Root}";
-        GameOk.IsVisible = info.GameOk; GameFind.IsVisible = !info.GameOk; GameText.Text = info.GameOk ? info.GameDir : $"Put your own copy into {Emulator.GameFolder}. eboot.bin has to be in it or one folder deeper.";
+        ExeOk.IsVisible = hasExe; ExeFind.IsVisible = !hasExe; ExeText.Text = hasExe ? Tr("play.exeHere", M.Exe!.Label) : Tr("play.exeMissing", Emulator.Root);
+        GameOk.IsVisible = info.GameOk; GameFind.IsVisible = !info.GameOk; GameText.Text = info.GameOk ? info.GameDir : Tr("play.gameMissing", Emulator.GameFolder);
         ExeFind.Classes.Set("ink", !hasExe); GameOpen.Classes.Set("ink", hasExe);
         StyleStep(ExeStep, ExeStepText, hasExe, "1");
         StyleStep(GameStep, GameStepText, info.GameOk, "2");
-        var wrong = info.GameOk && !Logic.Knows(info.PatchVersion) ? $"This is version {info.GameVersion}. Resolution, frame limit and detail only work with {Logic.GameVersion} and {Logic.NewerVersion}." : M.PatchWarning;
+        var wrong = info.GameOk && !Logic.Knows(info.PatchVersion) ? Tr("play.otherVersion", info.GameVersion, Logic.GameVersion, Logic.NewerVersion) : M.PatchWarning;
         Wrong.IsVisible = wrong != null;
         Wrong.Text = wrong;
 
-        (Line1.Text, Line2.Text) = !M.Ready ? (hasExe ? "The game is missing" : "Something is missing", "This page looks again when you come back to it")
-            : M.Busy ? ("Starting", "The window can stay black for a moment")
-            : game.Kind == GameKind.Running ? ($"Playing for {Since(DateTime.Now - game.Since)}", "Comes back when you quit")
-            : game.Kind == GameKind.Other ? ("The emulator is already running.", "Close that one first")
-            : (s.Backup ? "Your save is copied first." : "Your save is not copied first.", $"Game version {(info.GameVersion == "" ? "unknown" : info.GameVersion)}");
+        (Line1.Text, Line2.Text) = !M.Ready ? (Tr(hasExe ? "play.noGame" : "play.incomplete"), Tr("play.looksAgain"))
+            : M.Busy ? (Tr("play.starting"), Tr("play.startingNote"))
+            : game.Kind == GameKind.Running ? (Tr("play.playingFor", Since(DateTime.Now - game.Since)), Tr("play.playingNote"))
+            : game.Kind == GameKind.Other ? (Tr("play.other"), Tr("play.otherNote"))
+            : (Tr(s.Backup ? "play.saveCopied" : "play.saveNotCopied"), info.GameVersion == "" ? Tr("play.versionUnknown") : Tr("play.version", info.GameVersion));
 
         PlayBtn.Classes.Set("playing", game.Kind == GameKind.Running);
         StateDot.IsVisible = M.Busy || game.Kind is GameKind.Running or GameKind.Other;
@@ -60,16 +60,16 @@ public partial class PlayPage : Page
         Problem.IsVisible = game.Kind == GameKind.Failed;
         var badKey = game.Tail.Contains("Invalid input mapping");
         var badConfig = game.Tail.Contains(": wrong value for "); // the emulator read config.json and stopped
-        ProblemHead.Text = $"The game stopped with an error (code 0x{game.Code:X}).";
-        ProblemText.Text = game.Tail == "" ? "The emulator wrote no message." : game.Tail;
-        ProblemHelp.Text = badKey ? "One of your keys is not known to this emulator version. Set it again under Controls."
-            : badConfig ? "Change that setting in config.json, in the launcher's folder, then play again."
-            : s.Logs ? $"The log is in the launcher's folder, in {(M.Modern ? "_kyty.txt" : "_kyty_launcher.txt")}." : "Try once more. If it stops again, turn on logs to find out why.";
+        ProblemHead.Text = Tr("play.failed", game.Code);
+        ProblemText.Text = game.Tail == "" ? Tr("play.failedSilent") : game.Tail;
+        ProblemHelp.Text = badKey ? Tr("play.badKey")
+            : badConfig ? Tr("play.badConfig")
+            : s.Logs ? Tr("play.seeLog", M.Modern ? "_kyty.txt" : "_kyty_launcher.txt") : Tr("play.tryAgain");
         ToKeys.IsVisible = badKey;
         Retry.IsVisible = !badKey && !badConfig && !s.Logs;
     }
 
-    static string Since(TimeSpan t) => t.TotalMinutes < 1 ? "less than a minute" : t.TotalHours < 1 ? $"{(int)t.TotalMinutes} min" : $"{(int)t.TotalHours} h {t.Minutes} min";
+    static string Since(TimeSpan t) => t.TotalMinutes < 1 ? Tr("play.moment") : t.TotalHours < 1 ? Tr("play.minutes", (int)t.TotalMinutes) : Tr("play.hours", (int)t.TotalHours, t.Minutes);
 
     void OnOutput(object? sender, RoutedEventArgs e) => M.Go("picture", "Output");
     void OnScaler(object? sender, RoutedEventArgs e) => M.Go("picture", M.RenderSize == M.OutputSize ? "Scale" : "Upscaler");
@@ -88,7 +88,7 @@ public partial class PlayPage : Page
     async void OnPlay(object? sender, RoutedEventArgs e) => await M.Play();
     async void OnRetry(object? sender, RoutedEventArgs e) { M.S.Logs = true; await M.Play(); }
     void OnKeys(object? sender, RoutedEventArgs e) => M.Go("controls", "keyboard");
-    async void OnCopy(object? sender, RoutedEventArgs e) => await Clipboards.Put(this, M, $"Code 0x{M.Game.Code:X}\n{M.Game.Tail}");
+    async void OnCopy(object? sender, RoutedEventArgs e) => await Clipboards.Put(this, M, Tr("play.code", M.Game.Code) + "\n" + M.Game.Tail);
     async void OnFolder(object? sender, RoutedEventArgs e) => await M.Try(() => { M.Emulator.OpenFolder("emulator"); return Task.CompletedTask; });
     void OnGetExe(object? sender, RoutedEventArgs e) => M.Go("versions");
     async void OnGameFolder(object? sender, RoutedEventArgs e) => await M.Try(() => { M.Emulator.OpenFolder("game"); return Task.CompletedTask; });

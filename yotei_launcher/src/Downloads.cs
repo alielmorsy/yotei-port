@@ -38,16 +38,16 @@ public static class Downloads
         {
             using var answer = await http.GetAsync(Api + path, stop);
             if (answer.StatusCode == HttpStatusCode.NotFound) return null;
-            if (answer.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests) throw new Offline("GitHub answers no more questions for now. " + Again(answer.Headers));
-            if (!answer.IsSuccessStatusCode) throw new Offline($"GitHub has a problem ({(int)answer.StatusCode}). Try again later.");
+            if (answer.StatusCode is HttpStatusCode.Forbidden or HttpStatusCode.TooManyRequests) throw new Offline(Tr("fault.rateLimit", Again(answer.Headers)));
+            if (!answer.IsSuccessStatusCode) throw new Offline(Tr("fault.github", (int)answer.StatusCode));
             return JsonNode.Parse(await answer.Content.ReadAsStringAsync(stop));
         }
-        catch (Exception e) when (IsNetwork(e, stop) || e is JsonException) { throw new Offline("GitHub cannot be reached."); }
+        catch (Exception e) when (IsNetwork(e, stop) || e is JsonException) { throw new Offline(Tr("fault.offline")); }
     }
 
     static string Again(HttpResponseHeaders headers) =>
         headers.TryGetValues("x-ratelimit-reset", out var all) && long.TryParse(all.First(), out var at) && at is > 0 and < 99999999999
-            ? $"Try again after {DateTimeOffset.FromUnixTimeSeconds(at).ToLocalTime():HH:mm}." : "Try again in an hour.";
+            ? Tr("fault.tryAfter", DateTimeOffset.FromUnixTimeSeconds(at).ToLocalTime()) : Tr("fault.tryInAnHour");
 
     static bool IsNetwork(Exception e, CancellationToken stop) =>
         e is HttpRequestException or HttpIOException or IOException { InnerException: SocketException } || (e is OperationCanceledException && !stop.IsCancellationRequested);
@@ -78,7 +78,7 @@ public static class Downloads
                     progress?.Invoke(done);
                 }
                 if (done != file.Size || !Convert.ToHexString(hash.GetHashAndReset()).Equals(file.Hash, StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidDataException($"{file.Name} did not arrive as GitHub describes it. Nothing was changed.");
+                    throw new InvalidDataException(Tr("fault.notAsDescribed", file.Name));
                 disk.Flush(true);
             }
             File.Move(part, to, true);
@@ -86,7 +86,7 @@ public static class Downloads
         catch (Exception e)
         {
             try { File.Delete(part); } catch (Exception x) when (x is IOException or UnauthorizedAccessException) { }
-            if (IsNetwork(e, stop)) throw new Offline($"The connection broke while {file.Name} was loading. Nothing was changed.");
+            if (IsNetwork(e, stop)) throw new Offline(Tr("fault.brokeOff", file.Name));
             throw;
         }
     }
