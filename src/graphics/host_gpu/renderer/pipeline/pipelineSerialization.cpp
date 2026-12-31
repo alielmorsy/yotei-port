@@ -75,6 +75,9 @@ ShaderBuild g_shader_build {
         [](const ShaderModule& module) {
             return ShaderRecompiler::Frontend::ListedNodesPc(module.info.shader_hash) != UINT32_MAX;
         }, // RTX 50 cards rotated nodes that are not in the list.
+        [](const ShaderModule& module) {
+            return module.info.stage == ShaderType::Compute;
+        }, // RTX 50 cards ran lanes that are done in other shaders too, see EmitConditionRef.
     }};
 
 namespace {
