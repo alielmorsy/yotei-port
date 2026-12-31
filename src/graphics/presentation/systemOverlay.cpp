@@ -323,6 +323,15 @@ std::vector<std::string_view> WrapTrophyTitle(std::string_view text, float font_
 	}
 }
 
+// Catalog text for the console language, null-terminated for ImGui.
+const char* Translate(const char* key) {
+	return Common::Localization::Get(Config::GetConsoleLanguage(), key).data();
+}
+
+std::string Translate(const char* key, std::initializer_list<std::string_view> values) {
+	return Common::Localization::Format(Config::GetConsoleLanguage(), key, values);
+}
+
 // ImGui's built-in font covers Latin only. Merge installed fonts for the selected console language.
 void AddSystemFontFallbacks(ImGuiIO& io) {
 	io.Fonts->AddFontDefault();
@@ -2044,7 +2053,7 @@ struct SystemOverlay::Impl {
 		    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize;
 		if (ImGui::Begin("##kyty_shader_warmup", nullptr, flags)) {
 			ImGui::PushFont(nullptr, 24.0f * scale);
-			ImGui::TextUnformatted("Preparing Shader Cache");
+			ImGui::TextUnformatted(Translate("shader_cache.title"));
 			ImGui::PopFont();
 			if (!game_label.empty()) {
 				ImGui::TextDisabled("%s", game_label.c_str());
@@ -2057,26 +2066,28 @@ struct SystemOverlay::Impl {
 			switch (state.phase) {
 				case ShaderWarmUpPhase::ReadingCache:
 					if (state.file_bytes > 0) {
-						phase_text = fmt::format(
-						    "Loading cache file ({:.1f} MB)...",
-						    static_cast<double>(state.file_bytes) / 1'000'000.0);
+						phase_text =
+						    Translate("shader_cache.loading_file_size",
+							          {fmt::format("{:.1f}", static_cast<double>(state.file_bytes) /
+							                                     1'000'000.0)});
 					} else {
-						phase_text = "Loading cache file...";
+						phase_text = Translate("shader_cache.loading_file");
 					}
-					bar_text = "Reading...";
+					bar_text = Translate("shader_cache.reading");
 					break;
 				case ShaderWarmUpPhase::LoadingModules:
-					phase_text = fmt::format("Reading shaders ({} programs, {} records)...",
-					                         state.loaded_programs, state.loaded_modules);
-					bar_text   = "Decoding...";
+					phase_text = Translate("shader_cache.reading_shaders",
+					                       {fmt::to_string(state.loaded_programs),
+					                        fmt::to_string(state.loaded_modules)});
+					bar_text   = Translate("shader_cache.decoding");
 					break;
 				case ShaderWarmUpPhase::RebuildingShaders:
 				case ShaderWarmUpPhase::CompilingPipelines:
-					phase_text = fmt::format("{} ({} / {})...",
-					                         state.phase == ShaderWarmUpPhase::RebuildingShaders
-					                             ? "Rebuilding listed shaders"
-					                             : "Compiling pipelines",
-					                         state.done_pipelines, state.total_pipelines);
+					phase_text = Translate(state.phase == ShaderWarmUpPhase::RebuildingShaders
+					                           ? "shader_cache.rebuilding_shaders"
+					                           : "shader_cache.compiling_pipelines",
+					                       {fmt::to_string(state.done_pipelines),
+					                        fmt::to_string(state.total_pipelines)});
 					if (state.total_pipelines > 0) {
 						fraction = std::clamp(static_cast<float>(state.done_pipelines) /
 						                          static_cast<float>(state.total_pipelines),
@@ -2088,13 +2099,13 @@ struct SystemOverlay::Impl {
 					}
 					break;
 				case ShaderWarmUpPhase::SavingCache:
-					phase_text = "Saving driver pipeline cache...";
+					phase_text = Translate("shader_cache.saving");
 					fraction   = 1.0f;
 					bar_text   = "100%";
 					break;
 				case ShaderWarmUpPhase::Idle:
 				default:
-					phase_text = "Initializing shader cache...";
+					phase_text = Translate("shader_cache.initializing");
 					bar_text   = "...";
 					break;
 			}
@@ -2106,11 +2117,13 @@ struct SystemOverlay::Impl {
 			if (elapsed_s >= 60.0) {
 				const auto mins = static_cast<uint64_t>(state.elapsed_ms / 60000);
 				const auto secs = static_cast<uint64_t>((state.elapsed_ms % 60000) / 1000);
-				elapsed_text    = fmt::format("Elapsed {}:{:02}", mins, secs);
+				elapsed_text    = fmt::format("{}:{:02}", mins, secs);
 			} else {
-				elapsed_text = fmt::format("Elapsed {:.1f}s", elapsed_s);
+				elapsed_text = fmt::format("{:.1f}s", elapsed_s);
 			}
-			const auto threads_text = fmt::format("{} threads", state.threads);
+			elapsed_text = Translate("shader_cache.elapsed", {elapsed_text});
+			const auto threads_text =
+			    Translate("shader_cache.threads", {fmt::to_string(state.threads)});
 			ImGui::TextDisabled("%s", threads_text.c_str());
 			const float elapsed_width = ImGui::CalcTextSize(elapsed_text.c_str()).x;
 			ImGui::SameLine(std::max(0.0f, ImGui::GetWindowWidth() - elapsed_width - 26.0f * scale));
@@ -2156,20 +2169,28 @@ struct SystemOverlay::Impl {
 		    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
 		    ImGuiWindowFlags_AlwaysAutoResize;
 		if (ImGui::Begin("##kyty_shader_compile_hud", nullptr, flags)) {
-			const auto detail = hud.upscaler ? std::string(" | compiling upscaler shaders")
-			                    : hud.current_shader_id != 0
-			                        ? fmt::format(" | compiling 0x{:016x}", hud.current_shader_id)
-			                        : std::string();
-			const auto text = hud.active_compiles > 0
-			                      ? fmt::format("Compiling shaders... {} cached | {} active | last {}ms{}",
-			                                    hud.compiled_count, hud.active_compiles,
-			                                    hud.last_pipeline_ms, detail)
-			                      : fmt::format("Compiled shaders: {} cached | last {}ms",
-			                                    hud.compiled_count, hud.last_pipeline_ms);
+			const auto  cached  = fmt::to_string(hud.compiled_count);
+			const auto  last_ms = fmt::to_string(hud.last_pipeline_ms);
+			std::string text;
+			if (hud.active_compiles > 0) {
+				text = Translate("shader_compile.active",
+				                 {cached, fmt::to_string(hud.active_compiles), last_ms});
+				if (hud.upscaler) {
+					text += " | ";
+					text += Translate("shader_compile.upscaler");
+				} else if (hud.current_shader_id != 0) {
+					text += " | ";
+					text += Translate("shader_compile.shader",
+					                  {fmt::format("0x{:016x}", hud.current_shader_id)});
+				}
+			} else {
+				text = Translate("shader_compile.finished", {cached, last_ms});
+			}
 			if (const auto paused_ns = Common::GuestPause::PausedForNs(); paused_ns != 0) {
-				ImGui::TextColored({1.0f, 0.85f, 0.45f, 1.0f},
-				                   "Game paused for shader compilation: %.0f s",
-				                   static_cast<double>(paused_ns) / 1e9);
+				const auto paused =
+				    Translate("shader_compile.paused",
+					          {fmt::format("{:.0f}", static_cast<double>(paused_ns) / 1e9)});
+				ImGui::TextColored({1.0f, 0.85f, 0.45f, 1.0f}, "%s", paused.c_str());
 			}
 			ImGui::TextColored({0.55f, 0.80f, 1.0f, 1.0f}, "%s", text.c_str());
 		}
