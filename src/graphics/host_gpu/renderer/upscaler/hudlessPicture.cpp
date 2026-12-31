@@ -30,6 +30,14 @@ const bool g_enabled = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// upscaling.frameGeneration.overlayPercent: how much of the scene an even layer over it may hide and still
+// move along with it. 0: such a layer is UI, which stands still.
+const float g_least_scene = [] {
+	const char* value   = std::getenv("KYTY_FRAME_GENERATION_OVERLAY");
+	const int   percent = value != nullptr ? std::clamp(std::atoi(value), 0, 90) : 50;
+	return percent != 0 ? 1.0f - static_cast<float>(percent) / 100.0f : 2.0f;
+}();
+
 void Barrier(vk::CommandBuffer command, vk::Image undefined = nullptr) {
 	constexpr auto stages = vk::PipelineStageFlagBits2::eAllCommands | vk::PipelineStageFlagBits2::eHost;
 	const vk::MemoryBarrier2 memory {
@@ -151,7 +159,8 @@ void HudlessPicture::NoteLastPass(std::span<const uint32_t> constants) {
 	const HudlessPass::Parameters parameters {
 	    .curve     = {value(21), value(22), value(23), value(24)},
 	    .size      = {m_resource.width, m_resource.height},
-	    .tolerance = noise + 1.5f / 1023.0f}; // Both pictures are rounded to 10 bits.
+	    .tolerance = noise + 1.5f / 1023.0f, // Both pictures are rounded to 10 bits.
+	    .least_scene = g_least_scene};
 	if (std::ranges::all_of(parameters.curve, [](float x) { return std::isfinite(x); }) &&
 	    parameters.curve[0] > 0.0f && parameters.curve[1] > 0.0f && noise <= 4.0f / 255.0f) {
 		m_last_pass = parameters;

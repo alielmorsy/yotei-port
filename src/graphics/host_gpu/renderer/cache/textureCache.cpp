@@ -1,5 +1,10 @@
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 
+#include "graphics/host_gpu/renderer/cache/blockMover.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
+
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/config.h"
@@ -331,6 +336,12 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool sampled) {
 		}
 	}
 	RegisterImage(id);
+	NoteBlockUser(id);
+	if (!m_early_targets.empty() && !info.IsBlock()) [[unlikely]] {
+		m_targets_again += std::erase_if(m_early_targets, [&](const EarlyTarget& early) {
+			return early.data == info.data && early.format == info.pixel_format;
+		});
+	}
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::CreateImage(m_slot_images[id].serial, info.data.address, info.data.size);
 	}
@@ -582,6 +593,68 @@ void TextureCache::RegisterImage(ImageId id) {
 			other.MarkBufferModified();
 		}
 	});
+}
+
+void TextureCache::NoteBlockUser([[maybe_unused]] ImageId id) {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	Kyty::GpuV2::SetBlockUser(m_graphics.allocator, m_slot_images[id].backing.allocation,
+	                          Kyty::GpuV2::BlockUser::Image, id.index);
+#endif
+}
+
+BlockStay TextureCache::WhyStays(ImageId id, VkDeviceMemory block) {
+	std::scoped_lock lock {m_lock};
+	const auto*      image = m_slot_images.try_get(id);
+	if (image == nullptr || image->backing.image == nullptr) {
+		return BlockStay::Leaving;
+	}
+	if (block != VK_NULL_HANDLE) {
+		VmaAllocationInfo info {};
+		vmaGetAllocationInfo(m_graphics.allocator, image->backing.allocation, &info);
+		if (info.deviceMemory != block) {
+			return BlockStay::Leaving; // The slot has another image now.
+		}
+	}
+	// Retired ones wait for their next turn, the other unregistered ones for the card.
+	if (!image->registered && std::ranges::none_of(m_retired_images, [&](const auto& entry) { return entry.first == id; })) {
+		return BlockStay::Leaving;
+	}
+	if (image->usage.video_out) {
+		return BlockStay::Shown;
+	}
+	if (image->stays) {
+		return BlockStay::Upscaler;
+	}
+	if (image->info.IsBlock() || image->backing.first_level != 0 || image->backing.bind != 0) {
+		return BlockStay::Compressed;
+	}
+	if (image->binding.is_bound || image->binding.is_target) {
+		return BlockStay::InUse;
+	}
+	return BlockStay::Moves;
+}
+
+std::optional<TextureCache::MovedImage> TextureCache::MoveImage(ImageId id) {
+	std::scoped_lock lock {m_lock};
+	auto&            image = m_slot_images[id];
+	auto             twin  = image.MakeTwin();
+	if (twin.image == nullptr) {
+		return std::nullopt;
+	}
+	auto [before, views] = image.MoveTo(std::move(twin));
+	NoteBlockUser(id);
+	// The id stays, so all that is known by it follows. Views are kept in two more places: by the lookups of
+	// textures, which other threads read as well, and in the descriptors of the resident heap.
+	if (image.registered) { // Lookups know no other.
+		m_resolve_cache.Invalidate(image.info.data);
+	}
+	for (const auto plane: image.stencil_ids) {
+		m_resolve_cache.Invalidate(m_slot_images[plane].info.data);
+	}
+	if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {
+		m_scheduler.Context().GetImageHeap().NoteMoved(image.serial);
+	}
+	return MovedImage {std::move(before), std::move(views)};
 }
 
 void TextureCache::UnregisterImage(ImageId id) {
@@ -4282,6 +4355,12 @@ void TextureCache::DumpDiagStats(FILE* out, double seconds) {
 	             "for the time in %u frames | freed ones made again within 256 frames %u\n",
 	             m_kept_bytes / (1024.0 * 1024.0), KeptLimit() / (1024.0 * 1024.0), m_kept_room / (1024.0 * 1024.0),
 	             trims.count, trims.bytes / (1024.0 * 1024.0), std::exchange(m_trims_stopped, 0u), trims.recreated);
+	std::fprintf(out,
+	             "    OLD_TARGETS that left a full card before their usual age: %llu (%.1f MB), made again within 256 "
+	             "frames %llu\n",
+	             static_cast<unsigned long long>(std::exchange(m_targets_early, 0)),
+	             std::exchange(m_targets_early_bytes, 0) / (1024.0 * 1024.0),
+	             static_cast<unsigned long long>(std::exchange(m_targets_again, 0)));
 	if (m_lazy_linear_readback) {
 		std::scoped_lock write_back_lock {m_write_back_mutex};
 		std::fprintf(out,
@@ -4337,6 +4416,9 @@ void TextureCache::Evict() {
 	std::scoped_lock lock {m_lock};
 	m_lock.HoldFor(LockUse::Collect);
 	const uint64_t   tick = m_gc_tick - 1u; // Of the frame that ended last.
+	while (!m_early_targets.empty() && tick - m_early_targets.front().tick > 256u) {
+		m_early_targets.pop_front();
+	}
 	TrimRetiredImages();
 	PerfDiag::RecordPeak(PerfDiag::GetStats().scratch_peak, m_tiler.EndFrame());
 	if (m_graphics.CanReportMemoryUsage()) {
@@ -4369,13 +4451,22 @@ void TextureCache::Evict() {
 	const uint64_t texture_age = m_card_full ? std::min(age, m_frames_of_3s) : age;
 	// KYTY_KEEP_TARGETS: only then does what the card alone holds leave it.
 	const bool exhausted = m_card_full || m_total_used_memory >= m_full_gc_memory;
+	// gpuBackend.oldTargetFrames: while an area loads the targets of the last one stay beside the new ones.
+	const uint64_t old_targets = Config::GetGpuBackendConfig().old_target_frames;
+	const uint64_t target_age  = m_card_full && old_targets != 0 ? std::min(age, old_targets) : age;
+	const auto     age_of      = [&](const Image& image) {
+		if (image.info.IsBlock()) {
+			return image.SafeToDownload() ? age : texture_age;
+		}
+		return image.SafeToDownload() ? target_age : age;
+	};
 	std::vector<ImageId> candidates;
 	// Deleting depth recursively deletes its stencil association, so finish LRU traversal
 	// first.
-	m_lru_cache.ForEachItemBelow(tick - texture_age,
+	m_lru_cache.ForEachItemBelow(tick - std::min(texture_age, target_age),
 	                             [&](ImageId id) { candidates.push_back(id); });
 	// The list only tells about when, see TouchImage. Looked at where the image is loaded anyway.
-	const auto in_use = [&](const Image& image) { return image.used_tick > tick - texture_age; };
+	const auto in_use = [&](const Image& image) { return image.used_tick > tick - std::min(texture_age, age_of(image)); };
 	if (m_card_full) {
 		// The limit counts images: thousands of tiny ones that a loading screen left kept 1 GB of
 		// idle targets waiting behind them. Without the table textures, which stay anyway, there is
@@ -4410,8 +4501,7 @@ void TextureCache::Evict() {
 			ParkImage(*owner);
 			continue;
 		}
-		if (tick - owner->used_tick < age &&
-		    (!owner->info.IsBlock() || owner->SafeToDownload())) {
+		if (tick - owner->used_tick < age_of(*owner)) {
 			continue;
 		}
 		// Before the edges are hashed below, as these come every frame.
@@ -4465,6 +4555,11 @@ void TextureCache::Evict() {
 		if (download &&
 		    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id, true, true))) {
 			continue;
+		}
+		if (const auto& gone = m_slot_images[id]; download && !gone.info.IsBlock() && tick - gone.used_tick < age) {
+			m_targets_early++;
+			m_targets_early_bytes += size;
+			m_early_targets.push_back({gone.info.data, gone.info.pixel_format, tick});
 		}
 		downloaded += download ? size : 0;
 		freed += size;

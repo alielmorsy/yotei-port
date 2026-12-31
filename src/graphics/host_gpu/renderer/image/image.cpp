@@ -584,6 +584,66 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 	}
 }
 
+VulkanImage Image::MakeTwin() {
+	VulkanImage         twin;
+	vk::ImageCreateInfo create {};
+	create.usage         = backing.usage;
+	create.flags         = backing.flags;
+	create.imageType     = backing.image_type;
+	create.extent        = backing.extent;
+	create.mipLevels     = backing.mip_levels;
+	create.arrayLayers   = backing.layers;
+	create.format        = backing.format;
+	create.tiling        = vk::ImageTiling::eOptimal;
+	create.initialLayout = vk::ImageLayout::eUndefined;
+	create.samples       = vulkan_sample_count(backing.samples);
+	if (backing.shared) [[unlikely]] {
+		create.sharingMode           = vk::SharingMode::eConcurrent;
+		create.queueFamilyIndexCount = static_cast<uint32_t>(m_graphics.image_families.size());
+		create.pQueueFamilyIndices   = m_graphics.image_families.data();
+	}
+	if (backing.image == nullptr || !m_graphics.CreateImage(create, twin, info.IsBlock())) {
+		return {};
+	}
+	return twin;
+}
+
+std::pair<VulkanImage, std::vector<vk::ImageView>> Image::MoveTo(VulkanImage&& twin) {
+	m_scheduler.EndRendering();
+	// One that nothing was ever written to has nothing to copy.
+	const bool filled =
+	    !backing.subresource_states.empty() || backing.state.layout != vk::ImageLayout::eUndefined;
+	if (filled) {
+		Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+		        m_scheduler.Current().Handle());
+	}
+	auto                       old = std::exchange(backing, std::move(twin));
+	std::vector<vk::ImageView> old_views;
+	for (const auto& cached: std::exchange(views, {})) {
+		old_views.push_back(cached.view);
+	}
+	SetVulkanObjectNameF(m_graphics.device, backing.image, "Kyty.Image[guest=0x{:016x} size=0x{:x} moved]",
+	                     info.data.address, info.data.size);
+	if (filled) {
+		std::vector<vk::ImageCopy> copies(old.mip_levels);
+		for (uint32_t level = 0; level < old.mip_levels; ++level) {
+			auto& copy          = copies[level];
+			copy.srcSubresource = {ImageAspectMask(old.format), level, 0, old.layers};
+			copy.dstSubresource = copy.srcSubresource;
+			copy.extent         = vk::Extent3D {std::max(old.extent.width >> level, 1u),
+			                                    std::max(old.extent.height >> level, 1u),
+			                                    std::max(old.extent.depth >> level, 1u)};
+		}
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		        m_scheduler.Current().Handle());
+		GpuTimer::Note(GpuTimer::ImageCopy);
+		m_scheduler.Current().Handle().copyImage(old.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
+		                                         vk::ImageLayout::eTransferDstOptimal,
+		                                         static_cast<uint32_t>(copies.size()), copies.data());
+	}
+	return {std::move(old), std::move(old_views)};
+}
+
 uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) noexcept {
 	if (row_size == 0 || rows == 0 || row_size > capacity) {
 		return 0;

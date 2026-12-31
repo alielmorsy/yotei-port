@@ -623,6 +623,11 @@ void ImageHeap::ForEachChanged(Fn&& fn) {
 	}
 }
 
+void ImageHeap::NoteMoved(uint64_t serial) {
+	const auto [first, last] = m_by_serial.equal_range(serial);
+	for (auto entry = first; entry != last; ++entry) Mark(entry->second, State::Stale);
+}
+
 // Moves the slots of every view off marked elements; pending draws keep reading those.
 void ImageHeap::Repoint() {
 	for (const auto index: m_marked) [[unlikely]] {

@@ -272,7 +272,8 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 			       image.backing.extent.height == extent.height;
 		};
 		const auto resource = [&](const TextureBinding& binding, bool write) {
-			const auto& image  = cache.GetImage(binding.image_id);
+			auto& image = cache.GetImage(binding.image_id);
+			image.stays = true; // See BlockStay::Upscaler.
 			const auto& view   = binding.desc.view_info;
 			const auto  extent = binding.desc.info.MipExtent(view.base_level);
 			// Upscalers take a depth image in its backing format and depth aspect.
@@ -448,6 +449,7 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		              ImageSubresourceRange {view.base_level, 1, view.base_layer, 1},
 		              buffer.Handle());
 		const bool depth = image.info.IsDepth();
+		image.stays      = true; // See BlockStay::Upscaler.
 		resources[i]     = {
 		        .image  = static_cast<VkImage>(image.backing.image),
 		        .format = static_cast<VkFormat>(depth ? image.backing.format : view.format),

@@ -108,9 +108,9 @@ struct ConfigOptions {
 	bool                   shader_cache_enabled        = false;
 	bool                   shader_list_enabled         = false;
 	// Shader lists of other players in _PipelineCache: how long a start may build shaders from them, 0 for
-	// never, and how much code a shader has at least. 8 KB take the driver about a second.
-	uint32_t               other_shader_lists_seconds  = 60;
-	uint32_t               other_shader_lists_min_kb   = 8;
+	// never, and whether the rest is built while the game runs, which also needs the next option.
+	uint32_t               other_shader_lists_seconds    = 60;
+	bool                   other_shader_lists_background = true;
 	bool                   background_shaders_enabled  = BackgroundShadersByDefault();
 	bool                   pipelines_on_demand         = PipelinesOnDemandByDefault();
 	bool                   pause_on_compile_enabled    = false;
@@ -201,7 +201,7 @@ bool                   ShaderValidationEnabled();
 bool                   ShaderCacheEnabled();
 bool                   ShaderListEnabled();
 uint32_t               OtherShaderListsSeconds();
-uint32_t               OtherShaderListsMinKb();
+bool                   OtherShaderListsBackground();
 bool                   BackgroundShadersEnabled();
 bool                   PipelinesOnDemandEnabled();
 bool                   PauseOnCompileEnabled();

@@ -76,6 +76,11 @@ public:
 	             const ImageSubresourceRange& destination_range);
 	void CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler);
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
+	// A native image of the same kind with other memory, or one without a handle if there is none to have.
+	[[nodiscard]] VulkanImage                MakeTwin();
+	// Copies all levels, layers and aspects to the twin, which takes the place of the native image. Gives that one
+	// and its views, which the commands recorded so far may use.
+	std::pair<VulkanImage, std::vector<vk::ImageView>> MoveTo(VulkanImage&& twin);
 
 	// The guest bytes of a buffer-modified image while they are those of one fill: value over and over
 	// or, with head_bytes, only that much of it at the start of each 256-byte block, as DCC stores a
@@ -272,6 +277,7 @@ public:
 	size_t           lru_id             = 0;
 	bool             kept               = false; // lru_id is of the cache's idle textures.
 	bool             parked             = false; // In no list of the collector, as image heaps select it.
+	bool             stays              = false; // DLSS or FSR got its handle: see BlockStay::Upscaler.
 	// The GPU wrote to its memory, but not from its start on, and only some images take note of that. Kept
 	// when idle, it would show the old bytes long after.
 	bool             missed_write       = false;

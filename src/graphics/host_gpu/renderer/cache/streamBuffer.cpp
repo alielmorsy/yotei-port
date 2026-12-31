@@ -1,4 +1,8 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 #include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include "common/alignment.h"
@@ -162,6 +166,21 @@ void Buffer::InitNormal(vk::BufferUsageFlags flags) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(m_size)};
 	}
+}
+
+VkDeviceMemory Buffer::Memory() const {
+	if (m_allocation == nullptr) {
+		return VK_NULL_HANDLE;
+	}
+	VmaAllocationInfo info {};
+	vmaGetAllocationInfo(m_graphics->allocator, m_allocation, &info);
+	return info.deviceMemory;
+}
+
+void Buffer::NoteBlockUser([[maybe_unused]] uint32_t id) const {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	Kyty::GpuV2::SetBlockUser(m_graphics->allocator, m_allocation, Kyty::GpuV2::BlockUser::Buffer, id);
+#endif
 }
 
 bool Buffer::TryInitHostImported(vk::BufferUsageFlags flags, void* host_pointer) {

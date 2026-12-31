@@ -8,6 +8,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/blockMover.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -118,6 +119,9 @@ public:
 	const PageManager&  GetPageManager() const { return m_page_manager; }
 	PageManager&        GetPageManager() { return m_page_manager; }
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	BlockMover&         GetBlockMover() { return m_block_mover; }
+#endif
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 	[[nodiscard]] EarlyResults* GetEarlyResults() const noexcept { return m_early_results.get(); }
 	// Null without threads for it, or when nothing reads the tables ahead.
@@ -231,6 +235,9 @@ private:
 	ResolveCache              m_resolve_cache;
 	TextureCache              m_texture_cache;
 	ImageHeap                 m_image_heap;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	BlockMover                m_block_mover {*this};
+#endif
 	PipelineCache             m_pipeline_cache; // Warm-up needs the image heap's descriptor layout.
 	OcclusionQueries          m_occlusion_queries;
 	QueryResults              m_query_results;

@@ -19,9 +19,11 @@
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <source_location>
 #include <span>
 #include <string>
@@ -45,6 +47,7 @@ class RenderExecutor;
 class ResolveCache;
 class TextureCache;
 struct TextureBinding;
+enum class BlockStay : uint32_t;
 struct TextureCacheTestAccess;
 
 namespace BcAlias {
@@ -101,6 +104,16 @@ public:
 		TouchImage(image);
 		return image;
 	}
+	// Without counting as a use.
+	[[nodiscard]] Image& GetUntouched(ImageId id) { return m_slot_images[id]; }
+	// Whether BlockMover may give the image other memory, if it lies in this block (null: any).
+	[[nodiscard]] BlockStay WhyStays(ImageId id, VkDeviceMemory block);
+	struct MovedImage { // What an image had before, for the commands recorded so far.
+		VulkanImage                before;
+		std::vector<vk::ImageView> views;
+	};
+	// Between frames. Nothing if there is no memory for it, and then nothing has changed.
+	[[nodiscard]] std::optional<MovedImage> MoveImage(ImageId id);
 	void MarkGpuWritten(ImageId id);
 	// Fetches what binding the image as a texture looks at. GPU thread, like all that adds images.
 	void FetchImage(ImageId id) const noexcept {
@@ -427,6 +440,7 @@ private:
 	void                      RetireImage(ImageId id, std::source_location from = std::source_location::current());
 	void                      TrimRetiredImages();
 	void                      RegisterImage(ImageId id);
+	void                      NoteBlockUser(ImageId id); // See BlockMover.
 	void                      UnregisterImage(ImageId id);
 	void                      DeleteImage(ImageId id, bool retire = false);
 	// alias: another use of its address replaces it.
@@ -593,6 +607,15 @@ private:
 	uint64_t m_few_idle       = 0; // Got a new one as too few were idle.
 	std::vector<std::pair<ImageId, uint64_t>>         m_retired_images; // Unregistered; GC tick.
 	uint32_t                                          m_reused_images = 0; // Since the last print.
+	// gpuBackend.oldTargetFrames: GPU-written images that left before their usual age. Those made again within 256
+	// frames would have been there still.
+	struct EarlyTarget {
+		GuestRange data;
+		vk::Format format = vk::Format::eUndefined;
+		uint64_t   tick   = 0;
+	};
+	std::deque<EarlyTarget>                           m_early_targets;
+	uint64_t m_targets_early = 0, m_targets_early_bytes = 0, m_targets_again = 0; // Since the last print.
 	// Of GPU-written images, since the last print. See KYTY_KEEP_TARGETS.
 	uint64_t m_parked_reused = 0, m_target_refills = 0, m_target_refill_bytes = 0;
 	uint64_t m_keep_checked = 0, m_keep_wrong = 0; // Of the whole session.

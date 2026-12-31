@@ -266,6 +266,8 @@ struct ShaderWarmUpState {
 	std::atomic<uint32_t> total_pipelines {0};
 	std::atomic<uint32_t> threads {0};
 	std::atomic<int64_t>  start_steady_ms {0};
+	std::atomic<int64_t>  limit_steady_ms {0}; // When limit_ms is over.
+	std::atomic<uint64_t> limit_ms {0};
 	std::atomic<uint64_t> file_bytes {0};
 };
 
@@ -709,6 +711,12 @@ void SetShaderWarmUpPhase(ShaderWarmUpPhase phase) noexcept {
 	g_shader_warmup.phase.store(static_cast<uint8_t>(phase), std::memory_order_relaxed);
 }
 
+void SetShaderWarmUpTimeLimit(uint32_t seconds) noexcept {
+	const auto ms = uint64_t {seconds} * 1000u;
+	g_shader_warmup.limit_ms.store(ms, std::memory_order_relaxed);
+	g_shader_warmup.limit_steady_ms.store(SteadyNowMs() + static_cast<int64_t>(ms), std::memory_order_relaxed);
+}
+
 void SetShaderWarmUpFileBytes(uint64_t file_bytes) noexcept {
 	g_shader_warmup.file_bytes.store(file_bytes, std::memory_order_relaxed);
 }
@@ -747,6 +755,9 @@ ShaderWarmUpSnapshot GetShaderWarmUpSnapshot() noexcept {
 	snapshot.elapsed_ms      = start_ms > 0 && now_ms > start_ms
 	                               ? static_cast<uint64_t>(now_ms - start_ms)
 	                               : 0u;
+	snapshot.limit_ms        = g_shader_warmup.limit_ms.load(std::memory_order_relaxed);
+	snapshot.left_ms         = static_cast<uint64_t>(std::max<int64_t>(
+        g_shader_warmup.limit_steady_ms.load(std::memory_order_relaxed) - now_ms, 0));
 	return snapshot;
 }
 
@@ -2086,6 +2097,15 @@ struct SystemOverlay::Impl {
 						fraction = 1.0f;
 						bar_text = "100%";
 					}
+					break;
+				case ShaderWarmUpPhase::BuildingOthers:
+					phase_text = fmt::format("Preparing shaders that other players met ({} / {})...",
+					                         state.done_pipelines, state.total_pipelines);
+					fraction   = state.limit_ms == 0 ? 1.0f
+					                                 : std::clamp(1.0f - static_cast<float>(state.left_ms) /
+					                                                         static_cast<float>(state.limit_ms),
+					                                              0.0f, 1.0f);
+					bar_text   = fmt::format("{} s left at most", (state.left_ms + 999u) / 1000u);
 					break;
 				case ShaderWarmUpPhase::SavingCache:
 					phase_text = "Saving driver pipeline cache...";

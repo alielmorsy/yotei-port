@@ -33,7 +33,10 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.store_sites       = std::min(gpu.store_sites, 3u);
 	gpu.store_site_limit  = std::clamp(gpu.store_site_limit, 1u, 4096u);
 	gpu.buffer_reserve_percent = std::min(gpu.buffer_reserve_percent, 100u);
+	gpu.buffer_growth          = std::min(gpu.buffer_growth, 1u);
 	gpu.kept_textures_mb  = std::min(gpu.kept_textures_mb, 4096u);
+	gpu.move_blocks       = std::min(gpu.move_blocks, 2u);
+	gpu.old_target_frames = std::min(gpu.old_target_frames, 80u);
 	gpu.draw_batch        = std::clamp(gpu.draw_batch, 1u, 8u);
 	gpu.draw_worth_waking = std::clamp(gpu.draw_worth_waking, 1u, 16u);
 	gpu.draw_priority     = std::min(gpu.draw_priority, 2u);
@@ -245,8 +248,8 @@ uint32_t OtherShaderListsSeconds() {
 	return g_config->other_shader_lists_seconds;
 }
 
-uint32_t OtherShaderListsMinKb() {
-	return g_config->other_shader_lists_min_kb;
+bool OtherShaderListsBackground() {
+	return g_config->other_shader_lists_background;
 }
 
 bool BackgroundShadersEnabled() {

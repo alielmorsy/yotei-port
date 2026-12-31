@@ -70,6 +70,7 @@ const char* Name(Part part) {
 		case Part::Save: return "saving the pipeline cache";
 		case Part::Profile: return "writing the profile";
 		case Part::Free: return "freeing video memory";
+		case Part::WriteFault: return "write fault handler";
 		case Part::Ran: return "running";
 		case Part::Unknown: return "unknown";
 		case Part::Count: break;
@@ -186,7 +187,8 @@ Frame Compare(const Sample& before, const Sample& after) {
 		}
 		// The thread is on a core all the time in these, and they are too many to ask Windows each time.
 		float ran = ms(since(before.threads[who].ran, after.threads[who].ran));
-		for (const auto part: {Part::Protect, Part::PageLock, Part::TrackerLock, Part::DrawThreads}) {
+		for (const auto part:
+		     {Part::Protect, Part::PageLock, Part::TrackerLock, Part::DrawThreads, Part::WriteFault}) {
 			ran -= frame.Of(static_cast<Who>(who), part);
 		}
 		frame.ran[who] = std::max(ran, 0.0f);
@@ -217,13 +219,145 @@ Lines      g_lines;
 std::mutex g_summary_mutex; // Of the present thread, and taken by another only for a page of the log and at shutdown.
 Summary    g_summary;
 PartSums   g_game_parts;
+double     g_last_game_ran_ms = 0.0;
+uint32_t   g_last_game_frames = 0;
 // Kept from the first TakeFrameTimes on, with the same mutex.
 struct FrameTimes {
-	Intervals game, shown, pictures;
-	FramePage page;
+	Intervals              game, shown, pictures;
+	std::vector<GameFrame> game_frames;
+	FramePage              page;
 };
 FrameTimes        g_frame_times;
 std::atomic<bool> g_keeps_times {false};
+
+struct GameReadbackSite {
+	uint64_t block  = 0;
+	uint64_t writer = 0;
+	uint64_t ns     = 0;
+};
+thread_local std::array<GameReadbackSite, 8> t_game_rb_sites {};
+thread_local size_t                          t_game_rb_count        = 0;
+thread_local double                          t_last_suspend_wait_ms = 0.0;
+
+std::pair<uint64_t, uint64_t> TakeTopGameReadback() noexcept {
+	const size_t count = std::exchange(t_game_rb_count, 0);
+	if (count == 0) {
+		return {0, 0};
+	}
+	size_t best = 0;
+	for (size_t i = 1; i < count; ++i) {
+		if (t_game_rb_sites[i].ns > t_game_rb_sites[best].ns) {
+			best = i;
+		}
+	}
+	return {t_game_rb_sites[best].block, t_game_rb_sites[best].writer};
+}
+
+class GameSampler final {
+public:
+	void EnsureStarted() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && (defined(_M_X64) || defined(__x86_64__))
+		std::scoped_lock lock(m_start_mutex);
+		if (!m_stopped && !m_thread.joinable()) {
+			m_thread = std::jthread([this](const std::stop_token& stop) { Run(stop); });
+		}
+#endif
+	}
+
+	std::vector<uint64_t> Take() {
+		std::vector<uint64_t> out;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && (defined(_M_X64) || defined(__x86_64__))
+		std::scoped_lock lock(m_mutex);
+		out.assign(m_samples.begin(), m_samples.begin() + static_cast<std::ptrdiff_t>(m_count));
+		m_count = 0;
+#endif
+		return out;
+	}
+
+	void Stop() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && (defined(_M_X64) || defined(__x86_64__))
+		std::jthread thread;
+		{
+			std::scoped_lock lock(m_start_mutex);
+			m_stopped = true;
+			thread    = std::move(m_thread);
+		}
+		if (thread.joinable()) {
+			thread.request_stop();
+			thread.join();
+		}
+#endif
+	}
+
+private:
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && (defined(_M_X64) || defined(__x86_64__))
+	void Run(const std::stop_token& stop) {
+		const DWORD own_tid     = GetCurrentThreadId();
+		const DWORD own_pid     = GetCurrentProcessId();
+		uint32_t    cached_tid  = 0;
+		HANDLE      cached_handle = nullptr;
+		// Nobody lets the game go on if this thread loses its core in between.
+		SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+		while (!stop.stop_requested()) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			if (stop.stop_requested()) {
+				break;
+			}
+			const auto&    track = Detail::g_tracks[static_cast<size_t>(Who::Game)];
+			const uint32_t tid   = track.thread_id.load(std::memory_order_acquire);
+			// Not in what has a part of its own, or most samples would be of its waits.
+			if (tid == 0 || tid == own_tid || track.current.load(std::memory_order_relaxed) != 0) {
+				continue;
+			}
+			if (tid != cached_tid) {
+				if (cached_handle != nullptr) {
+					CloseHandle(cached_handle);
+					cached_handle = nullptr;
+				}
+				cached_tid = tid;
+				HANDLE h   = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+				                            THREAD_QUERY_LIMITED_INFORMATION,
+				                        FALSE, tid);
+				if (h != nullptr && GetProcessIdOfThread(h) == own_pid) {
+					cached_handle = h;
+				} else if (h != nullptr) {
+					CloseHandle(h);
+				}
+			}
+			if (cached_handle == nullptr) {
+				continue;
+			}
+			// Hold no lock and allocate nothing while the target thread is suspended.
+			alignas(16) CONTEXT ctx {};
+			ctx.ContextFlags = CONTEXT_CONTROL;
+			uint64_t rip     = 0;
+			if (SuspendThread(cached_handle) != static_cast<DWORD>(-1)) {
+				if (GetThreadContext(cached_handle, &ctx) != 0) {
+					rip = ctx.Rip;
+				}
+				(void)ResumeThread(cached_handle);
+			}
+			if (rip != 0) {
+				std::scoped_lock lock(m_mutex);
+				if (m_count < m_samples.size()) {
+					m_samples[m_count++] = rip;
+				}
+			}
+		}
+		if (cached_handle != nullptr) {
+			CloseHandle(cached_handle);
+		}
+	}
+
+	std::mutex                  m_start_mutex;
+	std::mutex                  m_mutex;
+	std::array<uint64_t, 4096>  m_samples {};
+	size_t                      m_count   = 0;
+	bool                        m_stopped = false;
+	std::jthread                m_thread;
+#endif
+};
+GameSampler g_game_sampler;
 
 // Its own `last` for each kind of event, whose thread may change.
 void AddInterval(Intervals FrameTimes::* kind, std::optional<Clock::time_point>& last) {
@@ -296,6 +430,10 @@ void Watch(Who who) noexcept {
 	}();
 	if (track.thread.load(std::memory_order_relaxed) != own) {
 		track.thread.store(own, std::memory_order_release);
+	}
+	const uint32_t tid = GetCurrentThreadId();
+	if (track.thread_id.load(std::memory_order_relaxed) != tid) {
+		track.thread_id.store(tid, std::memory_order_release);
 	}
 #endif
 }
@@ -400,6 +538,10 @@ void PartSums::Add(const Frame& frame, Who who) {
 	m_frames++;
 }
 
+double PartSums::Average(Part part) const {
+	return m_parts[static_cast<size_t>(part)] / static_cast<double>(std::max(m_frames, 1u));
+}
+
 std::string PartSums::Text() const {
 	const double                         frames = std::max(m_frames, 1u);
 	std::vector<std::pair<double, Part>> parts;
@@ -426,20 +568,27 @@ double Intervals::Median() const {
 	return At(sorted, 0.5);
 }
 
+double Intervals::MeanChange() const {
+	if (m_ms.size() < 2) {
+		return 0.0;
+	}
+	double change = 0.0;
+	for (size_t i = 1; i < m_ms.size(); ++i) {
+		change += std::abs(m_ms[i] - m_ms[i - 1]);
+	}
+	return change / static_cast<double>(m_ms.size() - 1);
+}
+
 std::string Intervals::Text() const {
 	auto sorted = m_ms;
 	std::ranges::sort(sorted);
 	const auto median = At(sorted, 0.5);
-	double     change = 0.0;
-	for (size_t i = 1; i < m_ms.size(); ++i) {
-		change += std::abs(m_ms[i] - m_ms[i - 1]);
-	}
-	const auto over = [&](double times) {
+	const auto over   = [&](double times) {
 		return std::ranges::count_if(sorted, [&](double ms) { return ms > times * median; });
 	};
 	return fmt::format("{} median {:.1f} p95 {:.1f} p99 {:.1f} longest {:.1f}, change {:.1f}, over 1.5x {} 2x {}",
 	                   sorted.size(), median, At(sorted, 0.95), At(sorted, 0.99), At(sorted, 1.0),
-	                   change / static_cast<double>(std::max<size_t>(m_ms.size(), 2) - 1), over(1.5), over(2.0));
+	                   MeanChange(), over(1.5), over(2.0));
 }
 
 std::string FramePage::Text() const {
@@ -618,9 +767,147 @@ void OnFlip() {
 	last = now;
 }
 
+void NoteGameReadback(uint64_t address, uint64_t writer, uint64_t ns) noexcept {
+	if (!g_keeps_times.load(std::memory_order_relaxed)) [[likely]] {
+		return;
+	}
+	const uint64_t block = address & ~uint64_t {0xffff};
+	for (size_t i = 0; i < t_game_rb_count; ++i) {
+		if (t_game_rb_sites[i].block == block) {
+			t_game_rb_sites[i].ns += ns;
+			if (t_game_rb_sites[i].writer == 0 && writer != 0) {
+				t_game_rb_sites[i].writer = writer;
+			}
+			return;
+		}
+	}
+	if (t_game_rb_count < t_game_rb_sites.size()) {
+		t_game_rb_sites[t_game_rb_count++] = {block, writer, ns};
+		return;
+	}
+	size_t lowest = 0;
+	for (size_t i = 1; i < t_game_rb_sites.size(); ++i) {
+		if (t_game_rb_sites[i].ns < t_game_rb_sites[lowest].ns) {
+			lowest = i;
+		}
+	}
+	if (ns > t_game_rb_sites[lowest].ns) {
+		t_game_rb_sites[lowest] = {block, writer, ns};
+	}
+}
+
+void NoteSuspendWait(double ms) noexcept {
+	if (!g_keeps_times.load(std::memory_order_relaxed)) [[likely]] {
+		return;
+	}
+	t_last_suspend_wait_ms = ms;
+}
+
+std::string FormatFrameAlt(const std::vector<GameFrame>& frames) {
+	if (frames.empty()) {
+		return {};
+	}
+	constexpr size_t MaxFrames = 10;
+	size_t           start     = 0;
+	if (frames.size() > MaxFrames) {
+		double best = -1.0;
+		for (size_t i = 0; i + MaxFrames <= frames.size(); ++i) {
+			double change = 0.0;
+			for (size_t j = i + 1; j < i + MaxFrames; ++j) {
+				change += std::abs(frames[j].frame_ms - frames[j - 1].frame_ms);
+			}
+			if (change > best) {
+				best  = change;
+				start = i;
+			}
+		}
+	}
+	const size_t end = std::min(frames.size(), start + MaxFrames);
+	std::string  out = "  FRAME_ALT (frame/rb/suspend/flip ms, top_rb):";
+	for (size_t i = start; i < end; ++i) {
+		const auto& f = frames[i];
+		fmt::format_to(std::back_inserter(out), "{} {:.1f}/{:.1f}/{:.1f}/{:.1f}", i == start ? "" : " |",
+		               f.frame_ms, f.rb_ms, f.suspend_wait_ms, f.flip_wait_ms);
+		if (f.top_rb_addr != 0) {
+			if (f.top_rb_writer != 0) {
+				fmt::format_to(std::back_inserter(out), " 0x{:x}/{:016x}", f.top_rb_addr, f.top_rb_writer);
+			} else {
+				fmt::format_to(std::back_inserter(out), " 0x{:x}", f.top_rb_addr);
+			}
+		} else {
+			out += " -";
+		}
+	}
+	out += '\n';
+	return out;
+}
+
+std::string FormatGameSample(double kernel_ms, double user_ms, std::span<const uint64_t> rips, bool rip_enabled) {
+	std::string out = "  GT_SAMPLE:";
+	if (kernel_ms >= 0.0) {
+		fmt::format_to(std::back_inserter(out), " kernel {:.2f} ms/fr, user {:.2f} ms/fr", kernel_ms, user_ms);
+	}
+	if (!rip_enabled) {
+		out += " (RIP sampling off)\n";
+		return out;
+	}
+	if (rips.empty()) {
+		out += kernel_ms >= 0.0 ? ", 0 samples\n" : " 0 samples\n";
+		return out;
+	}
+	std::vector<uint64_t> sorted(rips.begin(), rips.end());
+	std::ranges::sort(sorted);
+	std::vector<std::pair<size_t, uint64_t>> counts;
+	for (size_t i = 0; i < sorted.size();) {
+		size_t j = i + 1;
+		while (j < sorted.size() && sorted[j] == sorted[i]) {
+			++j;
+		}
+		counts.emplace_back(j - i, sorted[i]);
+		i = j;
+	}
+	std::ranges::stable_sort(counts, std::greater {}, &std::pair<size_t, uint64_t>::first);
+	fmt::format_to(std::back_inserter(out), "{}{} samples, top5 RIPs:", kernel_ms >= 0.0 ? ", " : " ",
+	               sorted.size());
+	const size_t limit = std::min<size_t>(counts.size(), 5);
+	for (size_t i = 0; i < limit; ++i) {
+		const double pct = 100.0 * static_cast<double>(counts[i].first) / static_cast<double>(sorted.size());
+		fmt::format_to(std::back_inserter(out), "{} 0x{:x} {:.1f}%", i == 0 ? "" : ",", counts[i].second, pct);
+	}
+	out += '\n';
+	return out;
+}
+
 void OnGameFrame() {
+	if (!g_keeps_times.load(std::memory_order_relaxed)) [[likely]] {
+		return;
+	}
 	static std::optional<Clock::time_point> last;
-	AddInterval(&FrameTimes::game, last);
+	static uint64_t                         last_ticks = 0, last_rb_ticks = 0, last_flip_ticks = 0;
+	const auto                              now        = Clock::now();
+	const auto                              now_ticks  = Detail::Ticks();
+	const auto                              rb_ticks   = OwnTicks(Part::Readback);
+	const auto                              flip_ticks = OwnTicks(Part::FlipSlot);
+	const auto                              suspend_ms = std::exchange(t_last_suspend_wait_ms, 0.0);
+	const auto [top_addr, top_writer]                  = TakeTopGameReadback();
+	std::scoped_lock lock(g_summary_mutex);
+	if (last) {
+		const auto   since    = [](uint64_t from, uint64_t to) { return to > from ? to - from : 0; };
+		const double frame_ms = std::chrono::duration<double, std::milli>(now - *last).count();
+		g_frame_times.game.Add(frame_ms);
+		const double scale =
+		    frame_ms / static_cast<double>(std::max<uint64_t>(since(last_ticks, now_ticks), 1));
+		const double rb_ms   = static_cast<double>(since(last_rb_ticks, rb_ticks)) * scale;
+		const double flip_ms = static_cast<double>(since(last_flip_ticks, flip_ticks)) * scale;
+		if (g_frame_times.game_frames.size() < FramePage::MaxFrames) {
+			g_frame_times.game_frames.push_back(
+			    {frame_ms, rb_ms, suspend_ms, flip_ms, top_addr, top_writer});
+		}
+	}
+	last            = now;
+	last_ticks      = now_ticks;
+	last_rb_ticks   = rb_ticks;
+	last_flip_ticks = flip_ticks;
 }
 
 void OnPicture() {
@@ -638,9 +925,13 @@ std::string TakeFrameTimes() {
 	if (!g_keeps_times.exchange(true, std::memory_order_relaxed)) {
 		return {};
 	}
+	std::string alt;
+	if (times.game.MeanChange() > 20.0 && !times.game_frames.empty()) {
+		alt = FormatFrameAlt(times.game_frames);
+	}
 	return fmt::format("  FRAME_TIMES in ms, how many: the game ends a frame {} | it is shown {} | pictures handed to "
-	                   "Windows, with generated ones {}\n{}",
-	                   times.game.Text(), times.shown.Text(), times.pictures.Text(), times.page.Text());
+	                   "Windows, with generated ones {}\n{}{}",
+	                   times.game.Text(), times.shown.Text(), times.pictures.Text(), alt, times.page.Text());
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -706,11 +997,66 @@ VideoMemory QueryVideoMemory() {
 }
 
 std::string TakeGameParts() {
-	std::scoped_lock lock(g_summary_mutex);
-	return std::exchange(g_game_parts, {}).Text();
+	PartSums parts;
+	{
+		std::scoped_lock lock(g_summary_mutex);
+		parts              = std::exchange(g_game_parts, {});
+		g_last_game_ran_ms = parts.Average(Part::Ran);
+		g_last_game_frames = parts.Frames();
+	}
+	return parts.Text();
+}
+
+std::string TakeGameSample(bool sample_rip) {
+	double   ran_ms = 0.0;
+	uint32_t frames = 0;
+	{
+		std::scoped_lock lock(g_summary_mutex);
+		ran_ms = g_last_game_ran_ms;
+		frames = g_last_game_frames;
+	}
+	std::vector<uint64_t> rips;
+	if (sample_rip) {
+		g_game_sampler.EnsureStarted();
+		rips = g_game_sampler.Take();
+	}
+	double kernel_ms = -1.0;
+	double user_ms   = -1.0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	{
+		static std::mutex times_mutex;
+		static void*      last_handle = nullptr;
+		static uint64_t   last_kernel = 0;
+		static uint64_t   last_user   = 0;
+		std::scoped_lock  lock(times_mutex);
+		void* const       handle = Detail::g_tracks[static_cast<size_t>(Who::Game)].thread.load(
+            std::memory_order_acquire);
+		FILETIME creation {}, exit {}, kernel {}, user {};
+		if (handle != nullptr && GetThreadTimes(handle, &creation, &exit, &kernel, &user) != 0) {
+			const auto to_u64 = [](const FILETIME& ft) noexcept {
+				return (static_cast<uint64_t>(ft.dwHighDateTime) << 32u) | ft.dwLowDateTime;
+			};
+			const uint64_t cur_kernel = to_u64(kernel);
+			const uint64_t cur_user   = to_u64(user);
+			if (handle == last_handle && frames > 0) {
+				const double denom = static_cast<double>(frames);
+				kernel_ms = static_cast<double>(cur_kernel > last_kernel ? cur_kernel - last_kernel : 0) * 1e-4 / denom;
+				user_ms   = static_cast<double>(cur_user > last_user ? cur_user - last_user : 0) * 1e-4 / denom;
+			}
+			last_handle = handle;
+			last_kernel = cur_kernel;
+			last_user   = cur_user;
+		}
+	}
+#endif
+	if (frames == 0 || ran_ms <= 25.0 || (kernel_ms < 0.0 && rips.empty())) {
+		return {};
+	}
+	return FormatGameSample(kernel_ms, user_ms, rips, sample_rip);
 }
 
 void PrintSummary() {
+	g_game_sampler.Stop();
 	std::string text;
 	{
 		std::scoped_lock lock(g_summary_mutex);

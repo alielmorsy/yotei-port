@@ -555,6 +555,83 @@ TEST_F(GpuV2SlabAllocator, HolesAddUp) {
 	slabs.FreeDevice(allocs[3]);
 }
 
+TEST_F(GpuV2SlabAllocator, ADrainedSlabRunsEmpty) {
+	std::array<SlabAllocation, 7> users; // Six fill a large slab but for 4 MiB, so the last is in another.
+	for (auto& user: users) {
+		ASSERT_TRUE(slabs.AllocateDevice(10 * MIB, 1, user));
+	}
+	ASSERT_NE(users[0].memory, users[6].memory);
+	ASSERT_EQ(slabs.BlockCount(), 2u);
+	slabs.SetOwner(users[6], 77);
+	const auto loose = slabs.ListLoose();
+	ASSERT_EQ(loose.size(), 1u);
+	EXPECT_EQ(loose[0].memory, users[6].memory);
+	EXPECT_EQ(loose[0].used, 10u * MIB);
+	EXPECT_EQ(loose[0].owners, std::vector<uint64_t> {77});
+	slabs.Drain(loose[0].memory);
+	EXPECT_FALSE(slabs.HasRoom(10 * MIB, 256)); // Only there.
+	EXPECT_FALSE(slabs.HasRoom(40 * MIB, 256));
+	EXPECT_EQ(slabs.BlockCount(), 2u); // Asking makes nothing, and leaves nothing behind.
+	EXPECT_EQ(slabs.GetStats().active_bytes, 70u * MIB);
+	slabs.FreeDevice(users[0]);
+	EXPECT_TRUE(slabs.HasRoom(10 * MIB, 256));
+	ASSERT_TRUE(slabs.AllocateDevice(10 * MIB, 1, users[0]));
+	EXPECT_EQ(users[0].memory, users[1].memory);
+	SlabAllocation more; // Still before new memory.
+	ASSERT_TRUE(slabs.AllocateDevice(10 * MIB, 1, more));
+	EXPECT_EQ(more.memory, users[6].memory);
+	EXPECT_EQ(slabs.BlockCount(), 2u);
+	slabs.FreeDevice(more);
+	slabs.FreeDevice(users[6]);
+	users[6] = {};
+	slabs.Drain(VK_NULL_HANDLE);
+	EXPECT_TRUE(slabs.ListLoose().empty());
+	slabs.FreeDevice(users[1]);
+	slabs.FreeDevice(users[2]);
+	EXPECT_FALSE(slabs.HasRoom(32 * MIB, 256)); // The empty one does not count.
+	// Small ones: into a large slab with room, and into an empty small one, which goes first.
+	EXPECT_TRUE(slabs.HasRoom(4 * MIB, 256));
+	SlabAllocation little;
+	ASSERT_TRUE(slabs.AllocateDevice(MIB, 1, little));
+	EXPECT_EQ(little.memory, users[0].memory);
+	std::vector<SlabAllocation> fill(24);
+	for (auto& alloc: fill) {
+		ASSERT_TRUE(slabs.AllocateDevice(MIB, 1, alloc)); // One more than fits there.
+	}
+	EXPECT_NE(fill.back().memory, users[0].memory);
+	slabs.Drain(VK_NULL_HANDLE);
+	const auto blocks = slabs.BlockCount();
+	slabs.FreeDevice(fill.back());
+	fill.back() = {};
+	EXPECT_TRUE(slabs.HasRoom(4 * MIB, 256));
+	EXPECT_EQ(slabs.BlockCount(), blocks);
+	fill.push_back(little);
+	for (const auto& alloc: fill) {
+		slabs.FreeDevice(alloc);
+	}
+	users[1] = users[2] = {};
+	for (const auto& user: users) {
+		slabs.FreeDevice(user);
+	}
+}
+
+TEST_F(GpuV2SlabAllocator, TheLargestEmptySlabGoes) {
+	SlabAllocation little; // Its slab comes first in the list.
+	SlabAllocation target;
+	ASSERT_TRUE(slabs.AllocateDevice(MIB, 1, little));
+	ASSERT_TRUE(slabs.AllocateDevice(12 * MIB, 1, target));
+	ASSERT_EQ(slabs.BlockCount(), 2u);
+	slabs.FreeDevice(little);
+	slabs.FreeDevice(target);
+	std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+	slabs.TrimOne(true);
+	EXPECT_EQ(slabs.BlockCount(), 1u);
+	EXPECT_EQ(slabs.QuerySharedStats(vk.DeviceLocalMemType()).block_bytes, slabs.SlabSize());
+	std::this_thread::sleep_for(std::chrono::milliseconds(60));
+	slabs.TrimOne(true);
+	EXPECT_EQ(slabs.BlockCount(), 1u); // One stays for the next.
+}
+
 TEST_F(GpuV2SlabAllocator, SmallOnesKeepNoLooseLargeSlab) {
 	const auto     type = vk.DeviceLocalMemType();
 	SlabAllocation target;

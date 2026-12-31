@@ -8,6 +8,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <vector>
 
 namespace Kyty::GpuV2 {
 
@@ -23,6 +24,25 @@ struct SlabUsage {
 [[nodiscard]] SlabUsage GetSharedUsage(VmaAllocator allocator, uint32_t memory_type);
 // What of their blocks is not in use, for the log.
 void PrintHoles(VmaAllocator allocator, std::FILE* out);
+// Who has a piece of a block: this in the upper half, and in the lower one the number it has there.
+enum class BlockUser : uint32_t {
+	Unknown,
+	Buffer, // BufferId
+	Image,  // ImageId
+};
+void SetBlockUser(VmaAllocator allocator, VmaAllocation allocation, BlockUser user, uint32_t id);
+
+struct LooseBlock {
+	VkDeviceMemory        memory = VK_NULL_HANDLE;
+	uint64_t              used   = 0;
+	uint64_t              holes  = 0;
+	std::vector<uint64_t> users;
+};
+// The shared blocks of the card in use that are less than three quarters full.
+[[nodiscard]] std::vector<LooseBlock> ListLooseBlocks(VmaAllocator allocator);
+// See SlabAllocator::Drain and HasRoom.
+void               DrainBlock(VmaAllocator allocator, VkDeviceMemory memory);
+[[nodiscard]] bool HasRoomInBlocks(VmaAllocator allocator, uint64_t size, uint64_t alignment);
 // Gives back at most one unused block of memory, see SlabAllocator::TrimOne.
 void TrimSlabs(VmaAllocator allocator, bool over_budget);
 // Makes slabs of 64 MiB ahead, or as many bytes in slabs of gpuBackend.deviceBlockMb.

@@ -381,8 +381,10 @@ struct Stats {
 	Counter buffer_joins {0}, buffer_join_bytes {0}, buffer_joined_bytes {0};
 	// Of them those that replace one of 8 MB or more: with room on top, without for a neighbour or the end of the
 	// addresses, the room, and small neighbours taken in with it.
+	Counter buffer_large_joined_bytes {0}; // Of all that those replace.
 	Counter buffer_large_joins {0}, buffer_reserves {0}, buffer_blocked {0}, buffer_limited {0};
 	Counter buffer_room_bytes {0}, buffer_neighbours {0};
+	Counter buffer_growth_reserves {0}, buffer_growth_capped {0}, buffer_clean_merges {0};
 	Counter buffer_join_largest {0}, buffer_join_address {0}; // The largest since the last page.
 	Counter upload_gpu_waits {0}, upload_gpu_wait_ns {0};
 	Counter upload_recorder_waits {0}, upload_recorder_wait_ns {0};
@@ -831,12 +833,15 @@ public:
 		if (!m_counts) [[likely]] {
 			return;
 		}
-		const auto ns = Since(m_start);
-		auto&      sites = GetSites();
-		std::scoped_lock lock {sites.mutex};
-		auto& sum = sites.sums[{m_address >> 16u, m_writer}];
-		sum.ns += ns;
+		const auto ns   = Since(m_start);
 		const bool game = Common::LongFrames::IsWatched(Common::LongFrames::Who::Game);
+		if (game) {
+			Common::LongFrames::NoteGameReadback(m_address, m_writer, ns);
+		}
+		auto&            sites = GetSites();
+		std::scoped_lock lock {sites.mutex};
+		auto&            sum = sites.sums[{m_address >> 16u, m_writer}];
+		sum.ns += ns;
 		sum.game_ns += game ? ns : 0;
 		if (game && m_writer == FrameChain::Heights) FrameChain::NoteAwake();
 		sum.asked_ns += m_asked_ns;

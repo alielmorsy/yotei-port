@@ -150,6 +150,7 @@ uint32_t TlsfHeap::Allocate(uint32_t size, uint32_t alignment, SlabContent conte
 	taken.size    = size;
 	taken.serial  = serial;
 	taken.content = static_cast<uint64_t>(content);
+	taken.owner   = 0;
 	m_used += size;
 	return node;
 }
@@ -282,6 +283,7 @@ void SlabAllocator::Shutdown() {
 	m_kept.clear();
 	m_serials.clear();
 	m_small_bytes = {};
+	m_draining    = VK_NULL_HANDLE;
 	m_vk          = nullptr;
 }
 
@@ -395,7 +397,8 @@ bool SlabAllocator::TakeFromSlabs(uint32_t type, VkDeviceSize slab_size, uint32_
 		if (only_dense && slab.size != slab_size && tier != 0 && !slab.warm) {
 			continue;
 		}
-		m_candidates.push_back({(slab.size == slab_size ? 0u : 3u) + tier, slab.size - used, i});
+		const uint32_t group = slab.memory == m_draining ? 6u : (slab.size == slab_size ? 0u : 3u) + tier;
+		m_candidates.push_back({group, slab.size - used, i});
 	}
 	std::ranges::sort(m_candidates);
 	for (auto first = m_candidates.begin(); first != m_candidates.end();) {
@@ -889,12 +892,26 @@ void SlabAllocator::TrimOne(bool over_budget) {
 			found = &m_slabs[m_kept.front()];
 			m_kept.erase(m_kept.begin());
 		} else {
-			std::array<uint32_t, VK_MAX_MEMORY_TYPES> empty {};
+			struct Empty {
+				uint32_t count   = 0;
+				Slab*    largest = nullptr; // Of those that may go.
+			};
+			std::array<Empty, VK_MAX_MEMORY_TYPES> empty {};
 			for (auto& slab: m_slabs) {
-				if (slab.memory != VK_NULL_HANDLE && !slab.large && slab.UsedBytes() == 0 &&
-				    ++empty[slab.type] > (over_budget ? 1u : MaxEmptySlabs) && (over_budget || !slab.warm) &&
-				    now - slab.idle_since >= KeptIdle && (found == nullptr || slab.size > found->size)) {
-					found = &slab;
+				if (slab.memory == VK_NULL_HANDLE || slab.large || slab.UsedBytes() != 0) {
+					continue;
+				}
+				auto& of_type = empty[slab.type];
+				of_type.count++;
+				if ((over_budget || !slab.warm) && now - slab.idle_since >= KeptIdle &&
+				    (of_type.largest == nullptr || slab.size > of_type.largest->size)) {
+					of_type.largest = &slab;
+				}
+			}
+			for (const auto& [count, largest]: empty) {
+				if (count > (over_budget ? 1u : MaxEmptySlabs) && largest != nullptr &&
+				    (found == nullptr || largest->size > found->size)) {
+					found = largest;
 				}
 			}
 		}
@@ -954,6 +971,57 @@ bool SlabAllocator::FramesCome() const noexcept {
 	return last.count() != 0 && std::chrono::steady_clock::now().time_since_epoch() - last < std::chrono::milliseconds(200);
 }
 
+std::vector<LooseSlab> SlabAllocator::ListLoose() const {
+	std::vector<LooseSlab> found;
+	std::scoped_lock       lock(m_mutex);
+	for (const auto& slab: m_slabs) {
+		const auto used = slab.UsedBytes();
+		if (slab.memory != VK_NULL_HANDLE && !slab.host && !slab.large && used != 0 &&
+		    slab.size - used > slab.size / 4) {
+			auto& loose = found.emplace_back();
+			loose.memory = slab.memory;
+			loose.size   = slab.size;
+			loose.used   = used;
+			slab.heap.ForEachUsed(
+			    [&](uint32_t, SlabContent, uint64_t, uint64_t owner) { loose.owners.push_back(owner); });
+		}
+	}
+	return found;
+}
+
+void SlabAllocator::SetOwner(const SlabAllocation& alloc, uint64_t owner) {
+	std::scoped_lock lock(m_mutex);
+	if (alloc.serial != 0 && !alloc.dedicated && alloc.slab_index < m_slabs.size()) {
+		m_slabs[alloc.slab_index].heap.SetOwner(alloc.node, alloc.serial, owner);
+	}
+}
+
+void SlabAllocator::Drain(VkDeviceMemory memory) {
+	std::scoped_lock lock(m_mutex);
+	m_draining = memory;
+}
+
+bool SlabAllocator::HasRoom(VkDeviceSize size, VkDeviceSize alignment) {
+	if (m_vk == nullptr || size == 0 || size > LargeSlab / 2) {
+		return false;
+	}
+	SlabAllocation   place;
+	std::scoped_lock lock(m_mutex);
+	// Takes the place that Allocate would, and gives it back.
+	if (!TakeFromSlabs(m_vk->DeviceLocalMemType(), size <= m_slab_size / 2 ? m_slab_size : LargeSlab,
+	                   static_cast<uint32_t>(AlignUp(size, TlsfHeap::UNIT)), static_cast<uint32_t>(alignment),
+	                   SlabContent::Linear, false, place)) {
+		return false;
+	}
+	auto&      slab = m_slabs[place.slab_index];
+	// An empty large one is no room, or one would run empty for another. An empty one of the configured size is, as
+	// Allocate takes it before any large one.
+	const bool good = slab.memory != m_draining && (slab.count > 1 || slab.size != LargeSlab);
+	(void)slab.heap.Free(place.node, place.serial);
+	slab.count--;
+	return good;
+}
+
 SlabLoose SlabAllocator::QueryLoose() {
 	SlabLoose        found;
 	std::scoped_lock lock(m_mutex);
@@ -978,8 +1046,10 @@ SlabLoose SlabAllocator::QueryLoose() {
 		}
 		found.blocks++;
 		found.bytes += slab.size;
-		slab.heap.ForEachUsed([&](uint32_t size, SlabContent content, uint64_t serial) {
-			auto& kind = content == SlabContent::Linear ? found.linear : found.optimal;
+		slab.heap.ForEachUsed([&](uint32_t size, SlabContent content, uint64_t serial, uint64_t owner) {
+			// What the host puts into a block itself counts as optimal whatever it is, so its owner tells.
+			const bool linear = owner != 0 ? owner >> 32u == 1u : content == SlabContent::Linear;
+			auto&      kind   = linear ? found.linear : found.optimal;
 			kind.count++;
 			kind.bytes += size;
 			kind.by_size[size <= 1u << 20u ? 0 : size <= 8u << 20u ? 1 : 2] += size;

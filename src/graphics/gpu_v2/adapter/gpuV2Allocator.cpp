@@ -159,6 +159,26 @@ void PrintHoles(VmaAllocator allocator, std::FILE* out) {
 	std::fputc('\n', out);
 }
 
+std::vector<LooseBlock> ListLooseBlocks(VmaAllocator allocator) {
+	std::vector<LooseBlock> blocks;
+	for (auto& slab: Get(allocator).slabs.ListLoose()) {
+		blocks.push_back({slab.memory, slab.used, slab.size - slab.used, std::move(slab.owners)});
+	}
+	return blocks;
+}
+
+void SetBlockUser(VmaAllocator allocator, VmaAllocation allocation, BlockUser user, uint32_t id) {
+	if (allocation != nullptr) {
+		Get(allocator).slabs.SetOwner(Get(allocation), uint64_t {static_cast<uint32_t>(user)} << 32u | id);
+	}
+}
+
+void DrainBlock(VmaAllocator allocator, VkDeviceMemory memory) { Get(allocator).slabs.Drain(memory); }
+
+bool HasRoomInBlocks(VmaAllocator allocator, uint64_t size, uint64_t alignment) {
+	return Get(allocator).slabs.HasRoom(size, alignment);
+}
+
 void TrimSlabs(VmaAllocator allocator, bool over_budget) { Get(allocator).slabs.TrimOne(over_budget); }
 
 void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count, bool little) {

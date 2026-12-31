@@ -43,6 +43,22 @@ void TestInsertAndVisitOrder() {
   Check(none.empty(), "ForEachItemBelow visited items below an empty tick");
 }
 
+void TestInsertBeside() {
+  Common::LeastRecentlyUsedCache<std::string, uint64_t> cache;
+  const auto a = cache.Insert("a", 10);
+  const auto b = cache.Insert("b", 20);
+  const auto next = cache.InsertBeside(a, "a2");
+  const auto last = cache.InsertBeside(b, "b2");
+  Check(cache.LastTick(next) == 10 && cache.LastTick(last) == 20, "a new item is not as old as the one beside it");
+  cache.Free(a);
+  cache.Free(b);
+  (void)cache.Insert("c", 30);
+  const auto all = Collect(cache, UINT64_MAX);
+  Check(all.size() == 3 && all[0] == "a2" && all[1] == "b2" && all[2] == "c",
+        "items that took the place of others are out of order");
+  Check(Collect(cache, 10).size() == 1, "the order does not match the ticks");
+}
+
 void TestEarlyExitCallback() {
   Common::LeastRecentlyUsedCache<std::string, uint64_t> cache;
   (void)cache.Insert("a", 10);
@@ -148,6 +164,7 @@ void TestFreeAndIdReuse() {
 
 int main() {
   TestInsertAndVisitOrder();
+  TestInsertBeside();
   TestEarlyExitCallback();
   TestTouchReordersAndSkips();
   TestFreeAndIdReuse();

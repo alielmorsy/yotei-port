@@ -56,6 +56,9 @@
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -507,6 +510,38 @@ struct ImageHeapTestAccess {
     return heap.m_memories.back()->dirty_pages.back() != 0u;
   }
 };
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct BlockMoverTestAccess {
+  // As a step does, with the comparison. between: after the move and before that.
+  static bool MoveImage(BlockMover &mover, ImageId id, const std::function<void()> &between = {}) {
+    if (!between) {
+      return mover.Move(static_cast<uint64_t>(Kyty::GpuV2::BlockUser::Image) << 32u | id.index, true) != VK_NULL_HANDLE;
+    }
+    auto &textures = mover.m_context.GetTextureCache();
+    auto moved = textures.MoveImage(id);
+    if (!moved) return false;
+    between();
+    mover.Compare(moved->before, textures.GetUntouched(id));
+    mover.m_context.GetCommandScheduler().DeferOperation(
+        [&graphics = mover.m_context.GetGraphics(), old = std::move(*moved)]() mutable {
+          if (!old.views.empty()) graphics.DeleteViews(std::move(old.views));
+          graphics.DeleteImage(old.before);
+        });
+    return true;
+  }
+  static BlockStay WhyStays(TextureCache &cache, ImageId id) { return cache.WhyStays(id, VK_NULL_HANDLE); }
+  // Without the pause between two blocks, and whether the card is full or not.
+  static void Step(BlockMover &mover) {
+    mover.m_next_choice = {};
+    mover.Step(true);
+  }
+  static void Stop(BlockMover &mover) { mover.Stop(); }
+  static uint64_t Compared(const BlockMover &mover) { return mover.m_checks->compared; }
+  static uint64_t Spoiled(const BlockMover &mover) { return mover.m_checks->spoiled; }
+  static uint64_t Wrong(const BlockMover &mover) { return mover.m_checks->wrong; }
+};
+#endif
 
 struct TextureCacheTestAccess {
   static_assert(std::same_as<decltype(TextureCache::m_slot_images),
@@ -1124,13 +1159,67 @@ struct PipelineCacheTestAccess {
     return rebuilt.has_value();
   }
 
-  // Of the shader lists of other players: how many modules the last warm-up built from them.
-  static uint32_t OtherModules(const PipelineCache &cache) { return cache.m_other_modules; }
+  // From the shader lists of other players: how many shaders and pipelines the cache took over.
+  static uint32_t OthersBuilt(const PipelineCache &cache) { return cache.m_others_built; }
+  // The same once the background work is done.
+  static uint32_t WaitForOthers(PipelineCache &cache, std::chrono::seconds limit, uint32_t enough) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (cache.m_others != nullptr && std::chrono::steady_clock::now() < deadline) {
+      {
+        const std::scoped_lock lock(cache.m_others->mutex);
+        if ((cache.m_others->running == 0 && cache.m_others->background == 0) || cache.m_others->built >= enough) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    cache.StoreBuilt();
+    return cache.m_others_built;
+  }
+
+  static uint32_t OthersTogether(const PipelineCache &cache) {
+    return cache.m_others != nullptr ? cache.m_others->most : 0;
+  }
+  static void SetOthersCacheLimit(PipelineCache &cache, uint64_t bytes) { cache.m_others_cache_limit = bytes; }
+  static std::vector<GraphicsPipelineKey> KnownPipelines(const PipelineCache &cache) {
+    return {cache.m_known_graphics.begin(), cache.m_known_graphics.end()};
+  }
+
+  // Lists each graphics pipeline there is with states and stages that make none.
+  static void ListBadPipelines(PipelineCache &cache) {
+    const auto list = [&](GraphicsPipelineKey key, const auto &change) {
+      change(key);
+      cache.ListPipeline(key);
+    };
+    for (const auto &key : cache.m_known_graphics) {
+      list(key, [](auto &bad) { bad.rendering.color_count = 99; });
+      list(key, [](auto &bad) { bad.rendering.color_formats[0] = static_cast<vk::Format>(0x7fffffff); });
+      list(key, [](auto &bad) { bad.stage_ids[0] = 77; });
+      list(key, [](auto &bad) { std::swap(bad.stage_ids[0], bad.stage_ids[3]); });
+      list(key, [](auto &bad) { bad.static_params.samples = 64; });
+      list(key, [](auto &bad) { bad.static_params.samples = 3; });
+      list(key, [](auto &bad) { bad.static_params.patch_control_points = 3; });
+      list(key, [](auto &bad) { bad.static_params.topology = vk::PrimitiveTopology::ePatchList; });
+      list(key, [](auto &bad) {
+        bad.static_params.topology = vk::PrimitiveTopology::ePatchList;
+        bad.static_params.patch_control_points = 1000;
+      });
+      list(key, [](auto &bad) { std::memset(&bad.static_params.blend_enable[0], 2, 1); });
+      list(key, [](auto &bad) {
+        bad.vertex_input.binding_count = 1;
+        bad.vertex_input.bindings[0].stride = 0x40000000;
+      });
+      list(key, [](auto &bad) {
+        bad.vertex_input.binding_count = bad.vertex_input.attribute_count = 1;
+        bad.vertex_input.attributes[0].offset = 0x40000000;
+      });
+      list(key, [](auto &bad) { bad.vertex_input.attribute_count = 1; }); // Of a binding that there is not.
+    }
+  }
 
   // Lists a compute shader under a hash.
-  static void ListCompute(PipelineCache &cache, const std::vector<uint32_t> &code, uint64_t hash) {
+  static void ListCompute(PipelineCache &cache, const std::vector<uint32_t> &code, uint64_t hash,
+                          uint32_t stride = 0) {
     PipelineCache::ModuleInputs inputs;
-    inputs.id = hash;
+    inputs.id = hash + stride;
     inputs.stage = ShaderType::Compute;
     inputs.hash = hash;
     inputs.user_data_count = 4;
@@ -1139,6 +1228,7 @@ struct PipelineCacheTestAccess {
     inputs.specialization.buffers.resize(1);
     inputs.compute.threads_num[0] = inputs.compute.threads_num[1] = inputs.compute.threads_num[2] = 1;
     inputs.compute.host_subgroup_size = cache.m_graphics.SupportsComputeWave64() ? 64 : 32;
+    inputs.specialization.buffers[0].packed_stride = stride;
     cache.ListInputs(inputs);
   }
 
@@ -11931,11 +12021,14 @@ public:
   void CheckBdaPageTableUploads() {
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
     EnsureRuntimeContext();
-    for (const uint32_t percent : {0u, 25u}) {
-      Config::ConfigOptions options{.printf_direction = Config::LogDirection::Silent};
-      options.gpu_backend.buffer_reserve_percent = percent;
-      Config::Load(options);
-      CheckBdaPageTableUploads(percent);
+    for (const uint32_t growth : {0u, 1u}) { // The room of large buffers is the same with both.
+      for (const uint32_t percent : {0u, 25u}) {
+        Config::ConfigOptions options{.printf_direction = Config::LogDirection::Silent};
+        options.gpu_backend.buffer_reserve_percent = percent;
+        options.gpu_backend.buffer_growth = growth;
+        Config::Load(options);
+        CheckBdaPageTableUploads(percent);
+      }
     }
     Config::Load({.printf_direction = Config::LogDirection::Silent});
 #else
@@ -12019,6 +12112,223 @@ public:
     }
     DestroyBuffer(&readback);
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // gpuBackend.bufferGrowth: 24 steps of growth across several arenas, an unmapped boundary, a
+  // card-written neighbour (untouched by speculative reserve, then preserved on direct overlap),
+  // a read-by-address buffer, and a clean swallowed neighbour ordered against UploadFirst.
+  void CheckBufferGrowth() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    constexpr const char *name = "BufferGrowth";
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t arena_span = 4 * 1024 * 1024; // 4 MiB mapped per arena.
+    constexpr uint64_t gap_span = 2 * 1024 * 1024;   // 2 MiB unmapped gap after arena 0.
+    constexpr uint64_t base0 = 0x0000000209000000ull;
+    constexpr uint64_t base1 = base0 + arena_span + gap_span;
+    constexpr uint64_t base2 = base1 + arena_span;
+    constexpr uint64_t total_direct = 3 * arena_span;
+    EnsureRuntimeContext();
+
+    int64_t direct = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), total_direct, 0x10000, 0, &direct) == 0,
+            "buffer growth allocation failed");
+    const std::array<uint64_t, 3> bases{base0, base1, base2};
+    for (size_t i = 0; i < bases.size(); ++i) {
+      void *mapped = reinterpret_cast<void *>(bases[i]);
+      Require(name, "map",
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, arena_span, 0x33, 0x10,
+                                                       direct + static_cast<int64_t>(i * arena_span), 0x10000) == 0 &&
+                  mapped == reinterpret_cast<void *>(bases[i]),
+              "buffer growth mapping failed");
+      std::memset(mapped, 0, arena_span);
+    }
+
+    const auto run_mode = [&](uint32_t mode) {
+      Config::ConfigOptions options{.printf_direction = Config::LogDirection::Silent};
+      options.gpu_backend.buffer_growth = mode;
+      Config::Load(options);
+
+      uint64_t joins_delta = 0;
+      uint64_t reserves_delta = 0;
+      uint64_t capped_delta = 0;
+      uint64_t clean_delta = 0;
+
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.GetGpu().SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        for (const auto b : bases) {
+          context.MapMemory(b, arena_span);
+        }
+        auto &cache = context.GetBufferCache();
+        auto &scheduler = context.GetCommandScheduler();
+        auto &stats = PerfDiag::GetStats();
+        constexpr auto never = std::numeric_limits<uint64_t>::max();
+        BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, never, never);
+
+        const auto read_word = [&](const Libs::Graphics::Buffer &buffer, uint64_t offset) {
+          auto readback = CreateHostBuffer(name, sizeof(u32), vk::BufferUsageFlagBits::eTransferDst, {0});
+          scheduler.EndRendering();
+          const auto command = scheduler.Current().Handle();
+          const vk::MemoryBarrier before{.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                                         .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+          command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                  vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0, nullptr);
+          const vk::BufferCopy copy{offset, 0, sizeof(u32)};
+          command.copyBuffer(buffer.Handle(), readback.buffer, 1, &copy);
+          const vk::MemoryBarrier after{.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+          command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1,
+                                  &after, 0, nullptr, 0, nullptr);
+          scheduler.Finish();
+          const auto value = ReadBuffer(name, readback, 1)[0];
+          DestroyBuffer(&readback);
+          return value;
+        };
+        const auto write_guest = [&](uint64_t addr, u32 value) {
+          Require(name, "guest write", context.InvalidateMemory(addr, sizeof(value)), "page not mapped");
+          std::memcpy(reinterpret_cast<void *>(addr), &value, sizeof(value));
+        };
+
+        const auto joins_before = stats.buffer_joins.load(std::memory_order_relaxed);
+        const auto reserves_before = stats.buffer_growth_reserves.load(std::memory_order_relaxed);
+        const auto capped_before = stats.buffer_growth_capped.load(std::memory_order_relaxed);
+        const auto clean_before = stats.buffer_clean_merges.load(std::memory_order_relaxed);
+
+        // Arena 0: 24 steps of 64 KiB growth starting at 256 KiB (reaches 1792 KiB), plus read-by-address mark.
+        constexpr uint64_t step_bytes = 4 * page; // 64 KiB
+        constexpr uint64_t start_bytes = 16 * page; // 256 KiB
+        write_guest(base0, 0x11110000u);
+        (void)cache.ObtainBuffer(base0, start_bytes, false);
+        cache.KeepForAddressReads(base0, start_bytes);
+        for (u32 step = 1; step <= 24; ++step) {
+          const uint64_t cur_bytes = start_bytes + uint64_t{step} * step_bytes;
+          const uint64_t slot = base0 + cur_bytes - sizeof(u32);
+          write_guest(slot, 0x11110000u + step);
+          const auto [buf, off] = cache.ObtainBuffer(base0, cur_bytes, false);
+          Require(name, "arena0 read_by_address", buf->read_by_address,
+                  "read_by_address was lost across growth");
+          Require(name, "arena0 page owner", BufferCacheTestAccess::PageOwner(cache, slot) == cache.OwnerOf(base0),
+                  "page table owner mismatch after growth");
+          if (step == 1 || step == 12 || step == 24) {
+            Require(name, "arena0 bytes", read_word(*buf, off + cur_bytes - sizeof(u32)) == 0x11110000u + step &&
+                                              read_word(*buf, off) == 0x11110000u,
+                    "arena0 bytes corrupted after growth");
+          }
+        }
+
+        // Arena 0 tail against the unmapped gap: speculative reserve must stop at base0 + arena_span.
+        if (mode != 0) {
+          const uint64_t near_end = base0 + arena_span - 24 * page; // 384 KiB before unmapped gap
+          write_guest(near_end, 0x22220001u);
+          (void)cache.ObtainBuffer(near_end, 16 * page, false); // 256 KiB
+          write_guest(near_end + 18 * page, 0x22220002u);
+          const auto [buf, off] = cache.ObtainBuffer(near_end, 20 * page, false);
+          Require(name, "unmapped clamp",
+                  buf->CpuAddress() + buf->Size() <= base0 + arena_span &&
+                      !BufferCacheTestAccess::PageOwner(cache, base0 + arena_span),
+                  "speculative growth crossed into unmapped memory");
+          Require(name, "unmapped tail bytes", read_word(*buf, off + 18 * page) == 0x22220002u,
+                  "arena0 tail bytes wrong");
+        }
+
+        // Arena 1: 24 steps of 64 KiB growth from 64 KiB (reaches 1.56 MiB) + clean neighbour in path.
+        write_guest(base1 + 20 * page, 0x33330099u);
+        (void)cache.ObtainBuffer(base1 + 20 * page, 2 * page, false); // Clean neighbour ahead of growth. One page would come from the stream ring.
+        for (u32 step = 1; step <= 24; ++step) {
+          const uint64_t cur_bytes = uint64_t{step} * step_bytes;
+          if (cur_bytes != 20 * page + page) {
+            write_guest(base1 + cur_bytes - sizeof(u32), 0x33330000u + step);
+          }
+          (void)cache.ObtainBuffer(base1, cur_bytes, false);
+        }
+        const auto [grown1, grown1_off] = cache.ObtainBuffer(base1, 24 * step_bytes, false);
+        Require(name, "arena1 neighbour bytes", read_word(*grown1, grown1_off + 20 * page) == 0x33330099u,
+                "a clean neighbour lost its bytes");
+        // Verify UploadFirst ordering after a clean neighbour was merged: write new bytes and read in same submit.
+        scheduler.Finish();
+        const uint64_t clean_base = base2 + 2 * 1024 * 1024; // Behind all that arenas 1 and 2 grow to.
+        const uint64_t clean_nb = clean_base + 24 * page;
+        write_guest(clean_nb, 0x44440001u);
+        (void)cache.ObtainBuffer(clean_nb, 2 * page, false);
+        write_guest(clean_base, 0x44440000u);
+        (void)cache.ObtainBuffer(clean_base, 16 * page, false);
+        scheduler.Finish();
+        const auto [merged_buf, merged_off] = cache.ObtainBuffer(clean_base, 20 * page, false);
+        write_guest(clean_nb, 0x44440002u);
+        const auto [after_buf, after_off] = cache.ObtainBuffer(clean_nb, 2 * page, false);
+        Require(name, "clean merge upload order",
+                read_word(*after_buf, after_off) == 0x44440002u && merged_off == 0 &&
+                    (mode == 0 || after_buf == merged_buf),
+                "UploadFirst overwrote newly uploaded bytes on a clean merged neighbour");
+
+        // Arena 2: card-written neighbour sitting inside the speculative reserve window.
+        const uint64_t gpu_nb = base2 + 24 * page; // 384 KiB from base2 (inside 256+256 KiB reserve).
+        const auto [gpu_buf, gpu_off] = cache.ObtainBuffer(gpu_nb, page, true);
+        gpu_buf->Fill(gpu_off, sizeof(u32), 0x55551234u);
+        cache.StampGpuWrites();
+        write_guest(base2, 0x55550001u);
+        (void)cache.ObtainBuffer(base2, 16 * page, false); // 256 KiB
+        const auto [grown2, grown2_off] = cache.ObtainBuffer(base2, 20 * page, false); // Grows right toward gpu_nb.
+        if (mode != 0) {
+          Require(name, "gpu neighbour kept separate",
+                  grown2->CpuAddress() + grown2->Size() <= gpu_nb &&
+                      cache.OwnerOf(base2) != cache.OwnerOf(gpu_nb),
+                  "speculative reserve swallowed a card-written neighbour");
+        }
+        Require(name, "gpu neighbour intact before direct join",
+                cache.HasGpuDirtyBytes(gpu_nb, sizeof(u32)) &&
+                    read_word(cache.GetBuffer(cache.OwnerOf(gpu_nb)),
+                              cache.GetBuffer(cache.OwnerOf(gpu_nb)).Offset(gpu_nb)) == 0x55551234u,
+                "card-written neighbour lost bytes before direct join");
+        // Now explicitly overlap the card-written neighbour and verify GPU bytes survive both on GPU and readback.
+        const auto [joined2, joined2_off] = cache.ObtainBuffer(base2, 26 * page, false);
+        Require(name, "gpu neighbour bytes after direct join",
+                cache.HasGpuDirtyBytes(gpu_nb, sizeof(u32)) &&
+                    read_word(*joined2, joined2_off + (gpu_nb - base2)) == 0x55551234u &&
+                    read_word(*joined2, joined2_off) == 0x55550001u,
+                "card-written neighbour lost bytes after direct join");
+        cache.ReadMemory(gpu_nb, sizeof(u32));
+        u32 readback_word = 0;
+        LibKernel::Memory::TryReadBacking(gpu_nb, &readback_word, sizeof(readback_word));
+        Require(name, "gpu neighbour readback", readback_word == 0x55551234u,
+                "ReadMemory of card-written neighbour returned wrong bytes after join");
+
+        joins_delta = stats.buffer_joins.load(std::memory_order_relaxed) - joins_before;
+        reserves_delta = stats.buffer_growth_reserves.load(std::memory_order_relaxed) - reserves_before;
+        capped_delta = stats.buffer_growth_capped.load(std::memory_order_relaxed) - capped_before;
+        clean_delta = stats.buffer_clean_merges.load(std::memory_order_relaxed) - clean_before;
+
+        for (const auto b : bases) {
+          context.UnmapMemory(b, arena_span);
+        }
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      return std::array<uint64_t, 4>{joins_delta, reserves_delta, capped_delta, clean_delta};
+    };
+
+    const auto old_counts = run_mode(0);
+    const auto new_counts = run_mode(1);
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+
+    for (const auto b : bases) {
+      Require(name, "unmap", LibKernel::Memory::KernelMunmap(b, arena_span) == 0, "unmap failed");
+    }
+    Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(direct, total_direct) == 0, "release failed");
+    Require(name, "fewer joins", new_counts[0] < old_counts[0] / 2,
+            "geometric growth did not cut joins enough: " + std::to_string(new_counts[0]) + " vs " +
+                std::to_string(old_counts[0]));
+    Require(name, "growth counters", new_counts[1] > 0 && new_counts[2] > 0 && new_counts[3] > 0,
+            "growth stats were not counted");
+    std::printf("[gpu]     %-32s ok (joins %llu -> %llu)\n", name,
+                static_cast<unsigned long long>(old_counts[0]), static_cast<unsigned long long>(new_counts[0]));
+#endif
   }
 
   // A shader reads the HTile of a depth image that was drawn to: the words must hold the depths of each tile,
@@ -35284,6 +35594,7 @@ public:
 #include "DispatchReplayGpuTests.inc"
 #include "GuestInputGpuTests.inc"
 #include "OptHeapTests.inc"
+#include "MovedBlocksGpuTests.inc"
 #include "HugeTextureGpuTests.inc"
 #include "ParticleCountGpuTests.inc"
 #include "UploadJobsGpuTests.inc"
@@ -64996,32 +65307,56 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     const auto write = [](const std::filesystem::path &path, std::string_view bytes) {
       std::ofstream(path, std::ios::binary).write(bytes.data(), std::ssize(bytes));
     };
+    double start_seconds = 0; // Of the last start.
+    uint64_t cache_limit = 0; // For the driver cache, 0 for the usual one.
+    uint32_t enough = UINT32_MAX; // So many built in all are waited for.
+    uint32_t together = 0; // Most that ran in the background at a time.
+    std::vector<uint64_t> words; // Of the compute modules.
+    std::vector<GraphicsPipelineKey> known;
+    uint32_t in_all = 0;      // Built by it and in the background.
     const auto built = [&](bool anew = true) { // By a start on which no game follows.
       if (anew) {
-        for (const auto &path : {mine, own, driver_cache, folder / "MINE00000.shaders.used"})
+        for (const auto &path : {mine, own, driver_cache, folder / "MINE00000.shaders.used",
+                                 folder / "MINE00000.shaders.others"})
           std::filesystem::remove(path);
       }
       RenderContext context(vulkan.RuntimeContext(), mine, false, own);
       auto &cache = context.GetPipelineCache();
       PipelineCacheTestAccess::UseDriverCache(cache, driver_cache);
+      if (cache_limit != 0) PipelineCacheTestAccess::SetOthersCacheLimit(cache, cache_limit);
+      const auto start = std::chrono::steady_clock::now();
       cache.RunWarmUp();
-      return PipelineCacheTestAccess::OtherModules(cache);
+      start_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      const auto at_start = PipelineCacheTestAccess::OthersBuilt(cache);
+      in_all = PipelineCacheTestAccess::WaitForOthers(cache, std::chrono::seconds(60), enough);
+      together = PipelineCacheTestAccess::OthersTogether(cache);
+      known = PipelineCacheTestAccess::KnownPipelines(cache);
+      words.clear();
+      for (const auto *module : PipelineCacheTestAccess::Modules(cache))
+        if (module->info.stage == ShaderType::Compute) words.push_back(module->spirv_words);
+      std::ranges::sort(words);
+      return at_start;
     };
-    const auto friends = read(list); // The compute, vertex and pixel shader above.
-    Config::Load({.other_shader_lists_min_kb = 0, .printf_direction = Config::LogDirection::Silent});
+    const auto friends = read(list); // The compute, vertex and pixel shader above, and the pipeline.
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
     Require(name, "others, none", built() == 0, "shaders were built without a list of others");
     write(theirs, friends);
-    Require(name, "others, added", built() == 1 && read(own).empty() && read(theirs) == friends,
-            "a compute shader of another list was not built, or one of the lists was written to");
-    Require(name, "others, second start", built(false) == 0, "a shader of another list was built twice");
+    Require(name, "others, added", built() == 2 && read(own).empty() && read(theirs) == friends,
+            "the shaders of another list were not built, or one of the lists was written to");
+    Require(name, "others, second start", built(false) == 0 && read(own).empty(),
+            "a shader of another list was built twice, or listed though the game never used it");
     const auto session = run(mine, own, driver_cache);
     Require(name, "others, used",
-            session.output == value && session.compiled[static_cast<size_t>(ShaderType::Compute)] == 0 &&
-                session.compiled[static_cast<size_t>(ShaderType::Pixel)] == 1 && !read(own).empty(),
-            "the game compiled a shader that was built from another list, or did not list what it used");
+            session.output == value && session.prewarmed == std::array<size_t, 2>{} &&
+                session.pipelines == cold.pipelines && session.compiled == warm.compiled,
+            "the game compiled a shader that was built from another list, or a start loaded one nobody used");
     Require(name, "others, in the own list", built(false) == 0, "a listed shader was built from another list");
+    for (const auto &path : {mine, theirs, folder / "MINE00000.shaders.others"}) std::filesystem::remove(path);
+    Require(name, "others, listed when used", run(mine, own).prewarmed == cold.pipelines,
+            "the own list lacks what the game used from another one");
+    write(theirs, friends);
     write(folder / "MINE00000.v1 (1).shaderlist", friends);
-    Require(name, "others, doubled", built() == 1, "a shader in two lists was not built once");
+    Require(name, "others, doubled", built() == 2, "a shader in two lists was not built once");
     std::filesystem::remove(folder / "MINE00000.v1 (1).shaderlist");
     write(theirs, friends.substr(0, friends.size() - 3));
     Require(name, "others, cut off", built() == 0, "a list that was cut off was used");
@@ -65031,7 +65366,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     Require(name, "others, damaged", built() == 0, "a damaged list was used");
     write(folder / "MINE00000.v1 (1).shaderlist", friends);
     write(folder / "MINE00000.v1 (0).shaderlist", friends.substr(0, friends.size() - 3));
-    Require(name, "others, damaged beside a whole one", built() == 1, "a damaged list cost a whole one its shaders");
+    Require(name, "others, damaged beside a whole one", built() == 2, "a damaged list cost a whole one its shaders");
     std::filesystem::remove(folder / "MINE00000.v1 (1).shaderlist");
     std::filesystem::remove(folder / "MINE00000.v1 (0).shaderlist");
     write(theirs, "");
@@ -65051,11 +65386,100 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     Require(name, "others, wrong hash", !read(theirs).empty() && built() == 0,
             "a shader was built under the hash of another");
     write(theirs, friends);
+    Require(name, "others, pipeline", built() == 2 && known.size() == 1, "the pipeline of another list was not built");
+    const auto good = known;
+    {
+      // Two more variants of the compute shader, and pipelines that no driver may get.
+      const auto hash = XXH3_64bits(compute.data(), compute.size() * sizeof(u32));
+      RenderContext context(vulkan.RuntimeContext(), {}, true, theirs);
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::ListCompute(cache, compute, hash, 4);
+      PipelineCacheTestAccess::ListCompute(cache, compute, hash, 8);
+      PipelineCacheTestAccess::ListBadPipelines(cache);
+    }
+    Require(name, "others, newest variant", read(theirs).size() > friends.size() && built() == 2 && built(false) == 0,
+            "more than the last variant of a shader was built");
+    Require(name, "others, bad pipelines", known == good, "a pipeline that makes no sense was taken from another list");
+    // A driver that takes longer than the start may: the game starts all the same.
+    write(theirs, friends);
+    const auto build = g_shader_build;
+    g_shader_build.pretend_slow_ms = 2500;
+    Config::Load({.other_shader_lists_seconds = 1, .printf_direction = Config::LogDirection::Silent});
+    Require(name, "others, time over", built() == 0 && start_seconds >= 0.9 && start_seconds < 2.2 && in_all == 2,
+            fmt::format("the start took {:.1f} s, and {} were built in all", start_seconds, in_all));
+    g_shader_build = build;
+    const auto late = run(mine, own, driver_cache);
+    Require(name, "others, built late", late.output == value && late.compiled == warm.compiled,
+            "the game compiled a shader that was built in the background");
+    {
+      ScopedEnv one_thread("KYTY_SHADER_THREADS", "1");
+      g_shader_build.pretend_slow_ms = 1500;
+      Config::Load({.other_shader_lists_seconds = 1, .other_shader_lists_background = false,
+                    .printf_direction = Config::LogDirection::Silent});
+      Require(name, "others, no background", built() == 0 && in_all == 1,
+              fmt::format("{} were built in all, not only the one that ran", in_all));
+      g_shader_build = build;
+      Require(name, "others, the next start goes on", built(false) == 1 && built(false) == 0,
+              "a start did not build what the last one left");
+    }
+    // After a crash the driver cache's file lacks what was built since its last save.
     Config::Load({.printf_direction = Config::LogDirection::Silent});
-    Require(name, "others, small", built() == 0, "a small shader held up the start");
-    Config::Load({.other_shader_lists_seconds = 0, .other_shader_lists_min_kb = 0,
-                  .printf_direction = Config::LogDirection::Silent});
-    Require(name, "others, off", built() == 0, "shaders of another list were built though that is off");
+    Require(name, "others, built", built() == 2, "the shaders of another list were not built");
+    const auto noted = folder / "MINE00000.shaders.others";
+    auto unsaved = read(noted);
+    Require(name, "others, saved", unsaved.size() > 16 && unsaved[8] != 0, "no shader counts as saved");
+    unsaved.replace(8, 8, 8, ' ');
+    write(noted, unsaved);
+    Require(name, "others, after a crash", built(false) == 2 && built(false) == 0,
+            "shaders that the driver cache's file lacks count as built");
+    cache_limit = 1;
+    Require(name, "others, full driver cache", built() == 0 && in_all == 0, "more was built into a full driver cache");
+    cache_limit = 0;
+    {
+      // Newest last: two small shaders, two large ones and two small ones.
+      std::vector<std::vector<u32>> codes(6);
+      for (u32 i = 0; i < codes.size(); i++) {
+        AppendVMovU32(&codes[i], 1, value + 1 + i);
+        // A loaded word, as the number of the only thread is known, and all steps with it.
+        codes[i].insert(codes[i].end(), {EncodeMubuf0(0x0c), EncodeMubuf1(0, 0, 0), EncodeVop1(0x01, 2, Vgpr(0))});
+        for (u32 step = 0; step < (i / 2 == 1 ? 400u : 20u); ++step)
+          codes[i].insert(codes[i].end(), {EncodeVop2(0x25, 2, Vgpr(0), 2), EncodeVop2(0x1d, 1, Vgpr(2), 1)});
+        codes[i].insert(codes[i].end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 0, 0)});
+        AppendEnd(&codes[i]);
+      }
+      {
+        RenderContext context(vulkan.RuntimeContext(), {}, true, theirs);
+        for (const auto &code : codes)
+          PipelineCacheTestAccess::ListCompute(context.GetPipelineCache(), code,
+                                               XXH3_64bits(code.data(), code.size() * sizeof(u32)));
+      }
+      Require(name, "others, many", built() == 8 && words.size() == 7 && words[5] > words[4],
+              fmt::format("{} modules were built, and the large ones have {} words, the others up to {}", words.size(),
+                          words.size() == 7 ? words[5] : 0, words.size() == 7 ? words[4] : 0));
+      const auto large = words[5];
+      {
+        ScopedEnv threads("KYTY_SHADER_THREADS", "6");
+        g_shader_build.pretend_slow_ms = 2000;
+        Config::Load({.other_shader_lists_seconds = 1, .printf_direction = Config::LogDirection::Silent});
+        Require(name, "others, two at a time", built() == 0 && in_all == 8 && together >= 1 && together <= 2,
+                fmt::format("{} were built in all, up to {} at a time in the background", in_all, together));
+      }
+      {
+        // Giants that find no memory hold up nothing else. The start does not get to them.
+        ScopedEnv one_thread("KYTY_SHADER_THREADS", "1");
+        g_shader_build.pretend_slow_ms = 700;
+        g_shader_build.pretend_giant_words = large;
+        enough = 6;
+        (void)built();
+        Require(name, "others, no room for giants", in_all == 6 && words.size() == 5 && words.back() < large,
+                fmt::format("{} of 6 small ones were built beside two giants without room", in_all));
+        enough = UINT32_MAX;
+      }
+      g_shader_build = build;
+      write(theirs, friends);
+    }
+    Config::Load({.other_shader_lists_seconds = 0, .printf_direction = Config::LogDirection::Silent});
+    Require(name, "others, off", built() == 0 && in_all == 0, "shaders of another list were built though that is off");
     Config::Load({.printf_direction = Config::LogDirection::Silent});
   }
   // With a driver cache a start only loads what the last sessions used, and the game the rest.
@@ -73575,6 +73999,14 @@ int main(int argc, char **argv) {
     CheckPm4Predication(vulkan.RuntimeRenderer());
     return 0;
   }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  if (argc == 2 && std::strcmp(argv[1], "--moved-blocks-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckMovedBlocks();
+    vulkan.CheckImageHeapChanges();
+    return 0;
+  }
+#endif
   if (argc == 2 && std::strcmp(argv[1], "--image-heap-changes-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckResidentImageHeap();
@@ -74154,6 +74586,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
+    vulkan.CheckBufferGrowth();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
@@ -74446,6 +74879,9 @@ int main(int argc, char **argv) {
   CheckIndirectImageKeySwitch(vulkan);
   vulkan.CheckResidentImageHeap();
   vulkan.CheckImageHeapChanges();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  vulkan.CheckMovedBlocks();
+#endif
   vulkan.CheckHugeTextureLayer();
   vulkan.CheckParticleCounts();
   vulkan.CheckUploadJobs();
@@ -74496,6 +74932,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
+  vulkan.CheckBufferGrowth();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckGuestInput();
   vulkan.CheckBvhMirror();

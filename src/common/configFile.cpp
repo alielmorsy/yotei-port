@@ -49,6 +49,7 @@ constexpr Key KEYS[] = {
     {"upscaling.fsr.folder", Kind::Text, "--fsr-folder"},
     {"upscaling.frameGeneration.enabled", Kind::Flag, "--frame-generation"},
     {"upscaling.frameGeneration.maxPercent", Kind::Number, "--frame-generation-max"},
+    {"upscaling.frameGeneration.overlayPercent", Kind::Number, "KYTY_FRAME_GENERATION_OVERLAY"},
     {"graphics.rayTracing", Kind::Flag, "--native-rt"},
     {"graphics.skipTextureLevels", Kind::Number, "--skip-texture-levels"},
     {"graphics.readbackLinearImages", Kind::Flag, "--readback-linear-images"},
@@ -104,7 +105,10 @@ constexpr Key KEYS[] = {
     {"gpuBackend.storeSites", Kind::Number, "--gpu-store-sites"},
     {"gpuBackend.storeSiteLimit", Kind::Number, "--gpu-store-site-limit"},
     {"gpuBackend.bufferReservePercent", Kind::Number, "--gpu-buffer-reserve-percent"},
+    {"gpuBackend.bufferGrowth", Kind::Number, "--gpu-buffer-growth"},
     {"gpuBackend.keptTexturesMb", Kind::Number, "--gpu-kept-textures-mb"},
+    {"gpuBackend.moveBlocks", Kind::Number, "--gpu-move-blocks"},
+    {"gpuBackend.oldTargetFrames", Kind::Number, "--gpu-old-target-frames"},
     {"gpuBackend.drawBatch", Kind::Number, "--gpu-draw-batch"},
     {"gpuBackend.drawWorthWaking", Kind::Number, "--gpu-draw-worth-waking"},
     {"gpuBackend.drawPriority", Kind::Number, "--gpu-draw-priority"},
@@ -116,10 +120,11 @@ constexpr Key KEYS[] = {
     {"gpuBackend.gpuProfileGroups", Kind::Flag, "--gpu-profile-groups"},
     {"gpuBackend.gpuDebugLabels", Kind::Flag, "--gpu-debug-labels"},
     {"gpuBackend.cpuSampleStride", Kind::Number, "--gpu-cpu-sample-stride"},
+    {"gpuBackend.sampleGameThread", Kind::Flag, "--gpu-sample-game-thread"},
     {"shaders.cache", Kind::Flag, "--shader-cache"},
     {"shaders.list", Kind::Flag, "--shader-list"},
     {"shaders.otherLists.seconds", Kind::Number, "--other-shader-lists-seconds"},
-    {"shaders.otherLists.minKb", Kind::Number, "--other-shader-lists-min-kb"},
+    {"shaders.otherLists.background", Kind::Flag, "--other-shader-lists-background"},
     {"shaders.background", Kind::Flag, "KYTY_BACKGROUND_SHADERS"},
     {"shaders.onDemand", Kind::Flag, "KYTY_PIPELINES_ON_DEMAND"},
     {"shaders.threads", Kind::Number, "KYTY_SHADER_THREADS"},
@@ -295,7 +300,7 @@ bool AddGroup(const Json& group, const std::string& prefix, std::vector<std::str
 			if (!AddGroup(value, name + ".", arguments, file)) {
 				return false;
 			}
-		} else if (!known) {
+		} else if (!known && name != "shaders.otherLists.minKb") { // Of older versions; it does nothing now.
 			file.unknown.push_back(name);
 		}
 	}

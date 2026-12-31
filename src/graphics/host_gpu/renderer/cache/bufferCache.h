@@ -154,6 +154,17 @@ public:
 	// Opens a hot closed CPU-dirty page directly without taking a fault; false if GPU-dirty.
 	[[nodiscard]] bool     TryOpenPageForWrites(uint64_t page);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+	[[nodiscard]] const Buffer* TryGetBuffer(BufferId id) const { return m_slot_buffers.try_get(id); }
+	// The same bytes in a new buffer, as when one grows. Between passes. The old one goes when the card is done.
+	BufferId               RemakeBuffer(BufferId id);
+	// Whether a readback still copies out of it on another queue.
+	[[nodiscard]] bool     IsBeingRead(const Buffer& buffer) const {
+		return std::ranges::any_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+			return transfer.busy && transfer.source == &buffer;
+		});
+	}
+	// No area has loaded for a second or more.
+	[[nodiscard]] bool     IsQuiet() const noexcept { return m_gc_tick - m_busy_tick >= 60; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// Finds the buffer of memory that shaders read by address, and keeps it from the collector as
 	// long as all such buffers that nothing else uses stay below a limit.
@@ -636,6 +647,7 @@ private:
 	uint64_t m_next_write_back    = 0; // The first m_gc_tick that may copy out of GPU-written buffers again.
 	uint64_t m_write_backs        = 0; // Diagnostics.
 	uint32_t m_large_join_lines   = 0;
+	uint64_t m_busy_tick          = 0; // The last m_gc_tick with large uploads.
 	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
 	struct ParticleCount {
 		ParticleCounts::Slot*    slot = nullptr;

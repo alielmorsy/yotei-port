@@ -186,6 +186,7 @@ void BufferCache::ChangeRegister(BufferId id, [[maybe_unused]] bool replaced) {
 			m_total_used_memory += buffer.Size();
 		}
 		buffer.lru_id = m_lru_cache.Insert(id, m_gc_tick);
+		buffer.NoteBlockUser(id.index);
 		static thread_local std::vector<vk::DeviceAddress> addresses; // Keeps its memory.
 		addresses.clear();
 		addresses.reserve(size_pages);
@@ -1470,7 +1471,8 @@ void BufferCache::ReadMemory(uint64_t vaddr, uint64_t size, bool is_write) {
 		     "addr=0x%016" PRIx64 " size=0x%016" PRIx64 "\n",
 		     vaddr, size);
 	}
-	const Common::LongFrames::Scope reading(Common::LongFrames::Part::Readback);
+	const Common::LongFrames::PausePart pause_fault(Common::LongFrames::Part::WriteFault);
+	const Common::LongFrames::Scope     reading(Common::LongFrames::Part::Readback);
 	const auto reason = PerfDiag::CurrentWaitReason();
 	// Another thread waits for writes and copies itself, so the GPU thread keeps recording. The
 	// last attempt blocks the GPU thread, which ends a race with writes that never stop.
@@ -1920,9 +1922,50 @@ static_assert(ReserveForGrowth(64 * MiB, 1040 * MiB, 65 * MiB, 1039 * MiB, 0, UI
 static_assert(ReserveForGrowth(16 * MiB, 81 * MiB, 16 * MiB, 80 * MiB, 0, 1024 * MiB, 0).second == 81 * MiB);
 static_assert(ReserveForGrowth(16 * MiB, 21 * MiB, 16 * MiB, 20 * MiB, 0, 1024 * MiB, 25).second == 21 * MiB);
 
+// The same for a smaller buffer, with gpuBackend.bufferGrowth: from 256 KiB on it gets its own size on top, at most
+// 2 MiB, and a smaller one that has grown often enough (leaps) the 2 MiB at once.
+static constexpr std::pair<uint64_t, uint64_t> RoomForSmaller(uint64_t begin, uint64_t end, uint64_t old_begin,
+                                                              uint64_t old_end, uint64_t low, uint64_t high,
+                                                              bool leaps) {
+	constexpr uint64_t Least = 256 * 1024;
+	constexpr uint64_t Most  = 2 * MiB;
+	const uint64_t     size  = old_end - old_begin;
+	if (size < Least && !leaps) {
+		return {begin, end};
+	}
+	const uint64_t want  = size < Least ? Most : std::min(size, Most);
+	const uint64_t sides = begin < old_begin && end > old_end ? 2 : 1;
+	const auto     room  = Common::AlignDown(want / sides, BufferCache::CACHING_PAGESIZE);
+	if (begin < old_begin) {
+		begin -= std::min(room, begin - std::min(begin, low));
+	}
+	if (end > old_end) {
+		end += std::min(room, std::max(end, high) - end);
+	}
+	return {begin, end};
+}
+constexpr uint64_t KiB = 1024;
+static_assert(RoomForSmaller(16 * MiB, 16 * MiB + 320 * KiB, 16 * MiB, 16 * MiB + 256 * KiB, 0, 1024 * MiB, false) ==
+              std::pair {16 * MiB, 16 * MiB + 576 * KiB});
+static_assert(RoomForSmaller(16 * MiB, 21 * MiB, 16 * MiB, 20 * MiB, 0, 1024 * MiB, false) ==
+              std::pair {16 * MiB, 23 * MiB});
+static_assert(RoomForSmaller(16 * MiB, 21 * MiB, 16 * MiB, 20 * MiB, 0, 22 * MiB, true) ==
+              std::pair {16 * MiB, 22 * MiB});
+static_assert(RoomForSmaller(15 * MiB, 21 * MiB, 16 * MiB, 20 * MiB, 0, 1024 * MiB, false) ==
+              std::pair {14 * MiB, 22 * MiB});
+static_assert(RoomForSmaller(16 * MiB, 16 * MiB + 64 * KiB, 16 * MiB, 16 * MiB + 48 * KiB, 0, 1024 * MiB, false) ==
+              std::pair {16 * MiB, 16 * MiB + 64 * KiB});
+static_assert(RoomForSmaller(16 * MiB, 16 * MiB + 64 * KiB, 16 * MiB, 16 * MiB + 48 * KiB, 0, 1024 * MiB, true) ==
+              std::pair {16 * MiB, 18 * MiB + 64 * KiB});
+
 BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t size) {
 	static constexpr int      StreamLeapThreshold = 16;
 	static constexpr uint64_t StreamLeapSize      = CACHING_PAGESIZE * 128;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool growth = Config::GetGpuBackendConfig().buffer_growth != 0;
+#else
+	constexpr bool growth = false;
+#endif
 
 	auto       begin      = vaddr;
 	auto       end        = vaddr + size;
@@ -1953,7 +1996,8 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 		const bool  expands_right = buffer_end > end;
 		begin                     = std::min(begin, buffer_begin);
 		end                       = std::max(end, buffer_end);
-		if (!has_stream_leap && (stream_score += buffer.StreamScore()) > StreamLeapThreshold) {
+		stream_score += buffer.StreamScore();
+		if (!growth && !has_stream_leap && stream_score > StreamLeapThreshold) {
 			has_stream_leap = true;
 			// Reserve space in the incoming stream's direction of growth.
 			// The old buffer extending left of the request predicts growth to the right, and vice versa.
@@ -1975,12 +2019,94 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 		}
 	}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const auto old_size = largest.second - largest.first;
+	if (growth && old_size != 0 && old_size < LargeBuffer) {
+		constexpr uint32_t MaxNeighbours   = 8;
+		constexpr uint64_t MaxSwallowBytes = 2 * MiB;
+		const bool lower = vaddr < LOWER_ADDRESS_SIZE;
+		const auto low   = lower ? CACHING_PAGESIZE * 2 : LibKernel::Memory::kExtendedMemoryBase;
+		const auto high  = lower ? LOWER_ADDRESS_SIZE
+		                         : LibKernel::Memory::kExtendedMemoryBase + LibKernel::Memory::kExtendedMemorySize;
+		bool capped = false;
+		auto [from, to] = RoomForSmaller(begin, end, largest.first, largest.second, low, high,
+		                                 stream_score > StreamLeapThreshold);
+		if (m_scheduler.Context().IsMapped(vaddr, size)) {
+			// Keep speculative room inside mapped memory so unmapped gaps are not backed or bridged.
+			if (to > end && !m_scheduler.Context().IsMapped(end, to - end)) {
+				uint64_t lo = end, hi = to;
+				while (hi - lo > CACHING_PAGESIZE) {
+					const auto mid = Common::AlignDown(lo + (hi - lo) / 2, CACHING_PAGESIZE);
+					if (m_scheduler.Context().IsMapped(end, mid - end)) {
+						lo = mid;
+					} else {
+						hi = mid;
+					}
+				}
+				to     = m_scheduler.Context().IsMapped(end, lo - end) ? lo : end;
+				capped = true;
+			}
+			if (from < begin && !m_scheduler.Context().IsMapped(from, begin - from)) {
+				uint64_t lo = from, hi = begin;
+				while (hi - lo > CACHING_PAGESIZE) {
+					const auto mid = Common::AlignUp(lo + (hi - lo) / 2, CACHING_PAGESIZE);
+					if (m_scheduler.Context().IsMapped(mid, begin - mid)) {
+						hi = mid;
+					} else {
+						lo = mid;
+					}
+				}
+				from   = m_scheduler.Context().IsMapped(hi, begin - hi) ? hi : begin;
+				capped = true;
+			}
+		}
+		uint32_t taken     = 0;
+		uint64_t swallowed = 0;
+		bool     blocked   = false;
+		const auto may_swallow = [&](const Buffer& next, uint64_t limit_lo, uint64_t limit_hi) {
+			return next.CpuAddress() >= limit_lo && next.CpuAddress() + next.Size() <= limit_hi &&
+			       !next.in_place && taken < MaxNeighbours && swallowed + next.Size() <= MaxSwallowBytes &&
+			       !m_memory_tracker.IsRegionGpuModified(next.CpuAddress(), next.Size());
+		};
+		while (to != end && last != m_buffers.end() && last->first < to) {
+			const auto& next = m_slot_buffers[last->second];
+			if (!may_swallow(next, end, to)) {
+				to      = last->first;
+				blocked = true;
+				break;
+			}
+			swallowed += next.Size();
+			++last;
+			++taken;
+		}
+		while (from != begin && first != m_buffers.begin()) {
+			const auto  before     = std::prev(first);
+			const auto& next       = m_slot_buffers[before->second];
+			const auto  before_end = next.CpuAddress() + next.Size();
+			if (before_end <= from) {
+				break;
+			}
+			if (!may_swallow(next, from, begin)) {
+				from    = before_end;
+				blocked = true;
+				break;
+			}
+			swallowed += next.Size();
+			first = before;
+			++taken;
+		}
+		const auto room  = (begin - from) + (to - end);
+		auto&      stats = PerfDiag::GetStats();
+		stats.buffer_growth_reserves.fetch_add(room != 0 ? 1 : 0, std::memory_order_relaxed);
+		stats.buffer_growth_capped.fetch_add(capped || blocked ? 1 : 0, std::memory_order_relaxed);
+		begin = from;
+		end   = to;
+	}
 	// One buffer grew by half a megabyte 24 times in the frame in which an area loads: 1.8 GB of new video memory,
 	// and Windows moved 1.6 GB out of the card. Small neighbours are taken into the room, or they would leave none.
 	// Each is one more copy between two barriers, so not any number. None costs a wait: what the card wrote is
 	// copied by the card, and the old buffers stay until it is done.
 	if (const auto percent = Config::GetGpuBackendConfig().buffer_reserve_percent;
-	    percent != 0 && largest.second - largest.first >= LargeBuffer) [[unlikely]] {
+	    percent != 0 && old_size >= LargeBuffer) [[unlikely]] {
 		constexpr uint32_t MostNeighbours = 32;
 		const bool lower = vaddr < LOWER_ADDRESS_SIZE;
 		const auto low   = lower ? CACHING_PAGESIZE * 2 : LibKernel::Memory::kExtendedMemoryBase;
@@ -2024,7 +2150,7 @@ BufferCache::OverlapResult BufferCache::ResolveOverlaps(uint64_t vaddr, uint64_t
 		begin = from;
 		end   = to;
 	}
-	if (largest.second - largest.first >= LargeBuffer) [[unlikely]] {
+	if (old_size >= LargeBuffer) [[unlikely]] {
 		PerfDiag::GetStats().buffer_large_joins.fetch_add(1, std::memory_order_relaxed);
 	}
 #endif
@@ -2076,13 +2202,30 @@ void BufferCache::JoinOverlap(BufferId new_id, BufferId overlap_id, bool accumul
 	auto& new_buffer = m_slot_buffers[new_id];
 	auto& overlap    = m_slot_buffers[overlap_id];
 	EXIT_IF(new_buffer.in_place);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool growth = Config::GetGpuBackendConfig().buffer_growth != 0;
+#else
+	constexpr bool growth = false;
+#endif
 	if (accumulate_stream_score) {
-		new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
+		constexpr int MaxStreamScore = 64;
+		if (growth) {
+			new_buffer.stream_score =
+			    std::min(new_buffer.stream_score + overlap.StreamScore() + 1, MaxStreamScore);
+		} else {
+			new_buffer.IncreaseStreamScore(overlap.StreamScore() + 1);
+		}
 	}
 	new_buffer.read_by_address |= overlap.read_by_address;
 	new_buffer.CopyFrom(m_scheduler.Current(), overlap, 0,
 	                    overlap.CpuAddress() - new_buffer.CpuAddress(), overlap.Size());
-	{
+	if (growth && !m_memory_tracker.IsRegionGpuModified(overlap.CpuAddress(), overlap.Size())) {
+		// CopyFrom writes into new_buffer in place in the current command buffer, so UploadFirst must
+		// not hoist a later CPU upload in this section ahead of it. Clean buffers have no GPU-written
+		// pages, so guest readbacks and hot-page copies never consult m_write_log for them.
+		NoteUploadInPlace(overlap.CpuAddress(), overlap.Size());
+		PerfDiag::GetStats().buffer_clean_merges.fetch_add(1, std::memory_order_relaxed);
+	} else {
 		PerfDiag::ScopedWriter writer(PerfDiag::Writer::BufferMerge);
 		NoteGpuWrite(overlap.CpuAddress(), overlap.Size());
 	}
@@ -2311,10 +2454,22 @@ BufferId BufferCache::CreateBuffer(uint64_t vaddr, uint64_t size) {
 			    std::distance(overlap.first, overlap.last), count, old));
 		}
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool keep_score = Config::GetGpuBackendConfig().buffer_growth != 0 || !overlap.has_stream_leap;
+#else
+	const bool keep_score = !overlap.has_stream_leap;
+#endif
+	uint64_t joined_bytes = 0, largest_joined = 0;
 	for (auto it = overlap.first; it != overlap.last;) {
-		const auto old_id = (it++)->second;
-		PerfDiag::GetStats().buffer_joined_bytes.fetch_add(m_slot_buffers[old_id].Size(), std::memory_order_relaxed);
-		JoinOverlap(id, old_id, !overlap.has_stream_leap);
+		const auto old_id   = (it++)->second;
+		const auto old_size = m_slot_buffers[old_id].Size();
+		joined_bytes += old_size;
+		largest_joined = std::max(largest_joined, old_size);
+		JoinOverlap(id, old_id, keep_score);
+	}
+	PerfDiag::GetStats().buffer_joined_bytes.fetch_add(joined_bytes, std::memory_order_relaxed);
+	if (largest_joined >= LargeBuffer) {
+		PerfDiag::GetStats().buffer_large_joined_bytes.fetch_add(joined_bytes, std::memory_order_relaxed);
 	}
 	Register(id);
 	if (PerfDiag::g_enabled) {
@@ -3374,15 +3529,23 @@ void BufferCache::DumpDiagStats(FILE* out) {
 	const auto reserve = take(stats.buffer_reserves);
 	const auto room    = take(stats.buffer_room_bytes);
 	const auto taken   = take(stats.buffer_neighbours);
-	const auto blocked = take(stats.buffer_blocked);
-	const auto limited = take(stats.buffer_limited);
-	const auto largest = take(stats.buffer_join_largest);
+	const auto blocked      = take(stats.buffer_blocked);
+	const auto limited      = take(stats.buffer_limited);
+	const auto largest      = take(stats.buffer_join_largest);
+	const auto large_copied = take(stats.buffer_large_joined_bytes);
+	const auto g_reserves   = take(stats.buffer_growth_reserves);
+	const auto g_capped     = take(stats.buffer_growth_capped);
+	const auto clean_merges = take(stats.buffer_clean_merges);
 	std::fprintf(out,
 	             "  BUFFER_JOINS: %llu buffers made anew (%.1f MB) to grow, %.1f MB copied from the old ones | %llu "
 	             "of them of 8 MB or more: with room on top %llu (%.1f MB, with %llu small neighbours), less or none for a "
-	             "neighbour too large for it %llu, none for the end of the addresses %llu | the largest %.1f MB at 0x%llx\n",
+	             "neighbour too large for it %llu, none for the end of the addresses %llu | the largest %.1f MB at 0x%llx"
+	             " | below 8 MB: %llu joins, %.1f MB copied, from there on: %llu joins, %.1f MB copied"
+	             " | growth: reserves %llu, capped %llu, clean merges %llu\n",
 	             joins, made / (1024.0 * 1024.0), copied / (1024.0 * 1024.0), large, reserve, room / (1024.0 * 1024.0),
-	             taken, blocked, limited, largest / (1024.0 * 1024.0), take(stats.buffer_join_address));
+	             taken, blocked, limited, largest / (1024.0 * 1024.0), take(stats.buffer_join_address),
+	             joins - std::min(joins, large), (copied - std::min(copied, large_copied)) / (1024.0 * 1024.0), large,
+	             large_copied / (1024.0 * 1024.0), g_reserves, g_capped, clean_merges);
 	std::fprintf(out,
 	             "  KNOWN_WRITES: since the start %llu ranges and %llu image lookups left out, %llu new ranges "
 	             "without an image or fill, %llu looked up between fills, wrong %llu\n",
@@ -3449,6 +3612,9 @@ void BufferCache::RunGarbageCollector() {
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
 	}
+	// So much comes only while an area loads. Nothing should move then, see BlockMover.
+	constexpr uint64_t LargeUploads = 32 * MiB;
+	m_busy_tick = uploaded > LargeUploads ? tick : m_busy_tick;
 	if (m_total_used_memory < m_trigger_gc_memory && !m_graphics.IsCardFull()) {
 		return;
 	}
@@ -3538,6 +3704,28 @@ void BufferCache::RunGarbageCollector() {
 		Unregister(id);
 		RetireBuffer(id);
 	}
+}
+
+BufferId BufferCache::RemakeBuffer(BufferId id) {
+	const auto address = m_slot_buffers[id].CpuAddress();
+	const auto size    = m_slot_buffers[id].Size();
+	m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Table);
+	const auto remade = m_slot_buffers.insert(
+	    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, address,
+	    AllFlags | vk::BufferUsageFlagBits::eShaderDeviceAddress, size);
+	auto& buffer = m_slot_buffers[remade];
+	buffer.IncreaseStreamScore(m_slot_buffers[id].StreamScore());
+	SetVulkanObjectNameF(m_graphics.device, buffer.Handle(), "Kyty.GameBuffer[guest=0x{:016x} size=0x{:x}]", address,
+	                     size);
+	// No use, so for the collector it is as old as the one before.
+	const auto place = m_lru_cache.InsertBeside(m_slot_buffers[id].lru_id, remade);
+	// Notes all of it as written by the card, as it has to: an upload may not go ahead of the copy, which would
+	// bring the old bytes back, and a readback has to wait for it.
+	JoinOverlap(remade, id, false);
+	Register(remade);
+	m_lru_cache.Free(buffer.lru_id);
+	buffer.lru_id = place;
+	return remade;
 }
 
 void BufferCache::ProcessFaultBuffer() {

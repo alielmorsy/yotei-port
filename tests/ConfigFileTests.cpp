@@ -109,7 +109,7 @@ TEST_F(ConfigFile, FullExample) {
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "folder": "" },
-    "frameGeneration": { "enabled": true, "maxPercent": 20 }
+    "frameGeneration": { "enabled": true, "maxPercent": 20, "overlayPercent": 50 }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
   "advanced": {
@@ -117,15 +117,15 @@ TEST_F(ConfigFile, FullExample) {
     "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
   },
   "gpuBackend": {
-    "deviceBlockMb": 32, "strictBudgetGc": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50,
+    "deviceBlockMb": 32, "strictBudgetGc": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50, "sampleGameThread": true,
     "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "promptImageReadback": false, "queriesOnCard": false, "imageFills": true, "generalLayouts": true, "trueCardTimes": true, "signalSections": true, "skipUnreadPasses": false,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "texturePriority": 25, "forceDescriptorPool": true, "imageHeapSlots": 2048,
-    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "storeSites": 1, "storeSiteLimit": 50, "bufferReservePercent": 10, "keptTexturesMb": 700, "uploadQueue": 1, "earlyResults": 1,
+    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "storeSites": 1, "storeSiteLimit": 50, "bufferReservePercent": 10, "bufferGrowth": 1, "keptTexturesMb": 700, "moveBlocks": 1, "oldTargetFrames": 20, "uploadQueue": 1, "earlyResults": 1,
     "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "processorListsFirst": 0, "drawPipe": true, "faultWindowKb": 64
   },
   "shaders": {
-    "cache": true, "list": true, "otherLists": { "seconds": 90, "minKb": 4 }, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "otherLists": { "seconds": 90, "minKb": 4, "background": false }, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -170,6 +170,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_TRUE(gpu.signal_sections && !gpu.skip_unread_passes);
 	EXPECT_TRUE(gpu.gpu_profile_groups);
 	EXPECT_TRUE(gpu.gpu_debug_labels);
+	EXPECT_TRUE(gpu.sample_game_thread);
 	EXPECT_FALSE(gpu.enable_memory_priority);
 	EXPECT_EQ(gpu.texture_priority, 25u);
 	EXPECT_TRUE(gpu.force_descriptor_pool);
@@ -185,7 +186,10 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(gpu.store_sites, 1u);
 	EXPECT_EQ(gpu.store_site_limit, 50u);
 	EXPECT_EQ(gpu.buffer_reserve_percent, 10u);
+	EXPECT_EQ(gpu.buffer_growth, 1u);
 	EXPECT_EQ(gpu.kept_textures_mb, 700u);
+	EXPECT_EQ(gpu.move_blocks, 1u);
+	EXPECT_EQ(gpu.old_target_frames, 20u);
 	EXPECT_EQ(gpu.upload_queue, 1u);
 	EXPECT_EQ(gpu.early_results, 1u);
 	EXPECT_EQ(gpu.draw_batch, 3u);
@@ -199,7 +203,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
-	EXPECT_TRUE(config.other_shader_lists_seconds == 90u && config.other_shader_lists_min_kb == 4u);
+	EXPECT_TRUE(config.other_shader_lists_seconds == 90u && !config.other_shader_lists_background);
 	EXPECT_EQ(Variable("KYTY_ASYNC_COMPUTE"), "0");
 	EXPECT_EQ(Variable("KYTY_LAST_PARTICLE_COUNT"), "1");
 	EXPECT_EQ(Variable("KYTY_SHADER_THREADS"), "8");
@@ -287,12 +291,13 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	ASSERT_EQ(LaunchWith(R"({ "gpuBackend": { "deviceBlockMb": 1000, "pipeSpinUs": 7 } })",
 	                     {"--gpu-pipe-spin-us", "99999", "--gpu-pipe-capacity-mb", "9",
 	                      "--gpu-image-heap-slots", "99999", "--gpu-texture-priority", "101", "--gpu-vmem-protect-max-gap-pages", "5000",
-	                      "--no-gpu-vmem-fast-writes", "--gpu-vmem-open-after-writes", "0", "--gpu-store-runs", "9", "--gpu-store-sites", "9", "--gpu-store-site-limit", "0", "--gpu-buffer-reserve-percent", "900", "--gpu-kept-textures-mb", "9000", "--gpu-upload-queue", "9", "--gpu-early-results", "9", "--gpu-push-descriptor-mode", "Incremental"}),
+	                      "--no-gpu-vmem-fast-writes", "--gpu-vmem-open-after-writes", "0", "--gpu-store-runs", "9", "--gpu-store-sites", "9", "--gpu-store-site-limit", "0", "--gpu-buffer-reserve-percent", "900", "--gpu-buffer-growth", "9", "--gpu-kept-textures-mb", "9000", "--gpu-move-blocks", "9", "--gpu-old-target-frames", "900", "--gpu-upload-queue", "9", "--gpu-early-results", "9", "--gpu-push-descriptor-mode", "Incremental"}),
 	          0);
 	EXPECT_EQ(g_run->config.gpu_backend.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Incremental);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.push_descriptor_mode, Kyty::GpuV2::PushDescriptorMode::Off);
 	EXPECT_FALSE(g_run->config.gpu_backend.gpu_profile_groups);
-	EXPECT_TRUE(g_run->config.gpu_backend.async_compute && !g_run->config.gpu_backend.gpu_debug_labels);
+	EXPECT_TRUE(g_run->config.gpu_backend.async_compute && !g_run->config.gpu_backend.gpu_debug_labels &&
+	            !g_run->config.gpu_backend.sample_game_thread);
 	EXPECT_TRUE(g_run->config.gpu_backend.enable_memory_priority &&
 	            !g_run->config.gpu_backend.force_descriptor_pool);
 	EXPECT_FALSE(g_run->config.gpu_backend.image_fills);
@@ -323,7 +328,11 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_EQ(gpu.store_sites, 3u);
 	EXPECT_EQ(gpu.store_site_limit, 1u);
 	EXPECT_EQ(gpu.buffer_reserve_percent, 100u);
+	EXPECT_EQ(gpu.buffer_growth, 1u);
+	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.buffer_growth, 0u);
 	EXPECT_EQ(gpu.kept_textures_mb, 4096u);
+	EXPECT_EQ(gpu.move_blocks, 2u);
+	EXPECT_EQ(gpu.old_target_frames, 80u);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.store_sites, 0u);
 }
 

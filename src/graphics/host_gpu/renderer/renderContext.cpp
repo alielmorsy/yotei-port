@@ -35,6 +35,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 namespace Libs::Graphics {
 
@@ -788,6 +789,11 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store) {
 	if (tick == 0) {
 		return false;
 	}
+	const Common::LongFrames::PausePart      pause_fault(Common::LongFrames::Part::WriteFault);
+	std::optional<Common::LongFrames::Scope> reading;
+	if (!GuestGpu::IsGpuThread()) {
+		reading.emplace(Common::LongFrames::Part::Readback);
+	}
 	PerfDiag::ReadWait timed {vaddr, !GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation()};
 	timed.Waits(PerfDiag::ReadWait::Image, 0);
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
@@ -1001,6 +1007,9 @@ void RenderContext::Evict() {
 	const Common::LongFrames::RunningScope evicting(Common::LongFrames::Part::Eviction);
 	m_texture_cache.Evict();
 	m_buffer_cache.RunGarbageCollector();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	m_block_mover.Run();
+#endif
 	PerfDiag::GetStats().evict_ns.fetch_add(
 	    static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count()),
 	    std::memory_order_relaxed);
@@ -1044,6 +1053,12 @@ void RenderContext::FinishFrame() {
 		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
 		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
 		             Common::LongFrames::TakeGameParts().c_str());
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		const bool sample_rip = Config::GetGpuBackendConfig().sample_game_thread;
+#else
+		const bool sample_rip = false;
+#endif
+		std::fputs(Common::LongFrames::TakeGameSample(sample_rip).c_str(), out);
 		std::fputs(Common::LongFrames::TakeFrameTimes().c_str(), out);
 		DispatchRepeats::PrintCosts(out, static_cast<double>(diag_frames));
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
@@ -1102,6 +1117,7 @@ void RenderContext::FinishFrame() {
 		}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		Kyty::GpuV2::PrintHoles(m_graphics.allocator, out);
+		m_block_mover.DumpDiagStats(out);
 #endif
 		g_fault_sites.Print(out, diag_sec);
 		m_texture_cache.DumpDiagStats(out, diag_sec);

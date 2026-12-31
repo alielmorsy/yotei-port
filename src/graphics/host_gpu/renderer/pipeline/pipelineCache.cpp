@@ -1396,6 +1396,7 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 
 void PipelineCache::RunWarmUp(std::stop_token stop) {
 	// It drops entries.
+	DropOthers(); // Its threads look at the renewal.
 	m_renewal.reset();
 	FinishBuilds();
 	m_last_pixel    = {};
@@ -1404,6 +1405,9 @@ void PipelineCache::RunWarmUp(std::stop_token stop) {
 	WarmUp(m_shader_store_path, stop);
 	if (!stop.stop_requested() && Config::BackgroundShadersEnabled()) {
 		StartRenewal();
+	}
+	if (!stop.stop_requested()) {
+		StartOthers();
 	}
 	m_stored.clear();
 	m_list_bytes = {};
@@ -1414,6 +1418,7 @@ PipelineCache::~PipelineCache() {
 	m_read_ahead.reset();
 	m_compile_pool.reset();
 	Save();
+	DropOthers();
 	m_renewal.reset();
 	for (const auto& pipeline: m_graphics_pipelines | std::views::values) DestroyPipeline(pipeline);
 	for (const auto& pipeline: m_compute_pipelines | std::views::values) DestroyPipeline(pipeline);
@@ -1543,11 +1548,14 @@ void PipelineCache::NoteDriverCacheSaved(uint64_t size) {
 
 bool PipelineCache::IsDriverCacheFull() const {
 	constexpr uint64_t Reserve = uint64_t {256} << 20u; // For what the game itself adds.
-	size_t             size    = 0;
-	return m_driver_cache != nullptr && m_driver_cache_limit != 0 &&
-	       m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) ==
-	           vk::Result::eSuccess &&
-	       size + Reserve >= m_driver_cache_limit;
+	return m_driver_cache_limit != 0 && HoldsDriverCache(m_driver_cache_limit - std::min(m_driver_cache_limit, Reserve));
+}
+
+bool PipelineCache::HoldsDriverCache(uint64_t bytes) const {
+	size_t size = 0;
+	return m_driver_cache != nullptr &&
+	       m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) == vk::Result::eSuccess &&
+	       size >= bytes;
 }
 
 bool PipelineCache::IsCompilingLive() {
@@ -1565,12 +1573,15 @@ void PipelineCache::CheckpointDriverCache(bool baked) {
 	if (baked || now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
+		m_next_others_save       = now + OtherWork::SaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
-		m_store.Post([this, baked] {
+		m_store.Post([this, baked, others = std::exchange(m_others_unsaved, {})] {
 			Common::LongFrames::Watch(Common::LongFrames::Who::Store);
 			const Common::LongFrames::Scope saving(Common::LongFrames::Part::Save);
 			// Ahead of the file, the mark would outlive a crash that the pipelines do not.
-			if (WriteDriverCache() && baked) NoteBaked();
+			if (!WriteDriverCache()) return;
+			NoteOthersSaved(others);
+			if (baked) NoteBaked();
 		});
 	}
 }
@@ -1591,6 +1602,9 @@ void PipelineCache::LoadStats::Note(const Load& load) {
 
 void PipelineCache::Save() {
 	FinishBuilds();
+	if (m_others != nullptr) {
+		m_others->stop.request_stop(); // Nobody waits for the driver here either.
+	}
 	if (const auto loads = m_load_stats.loads.exchange(0), misses = m_load_stats.misses.exchange(0);
 	    loads + misses != 0) {
 		const auto ms      = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
@@ -1633,6 +1647,7 @@ void PipelineCache::Save() {
 	if (m_driver_cache_dirty || (renewed && m_driver_cache != nullptr)) {
 		m_driver_cache_dirty = false;
 		written              = WriteDriverCache();
+		if (written) NoteOthersSaved(m_others_unsaved);
 	}
 	if (m_renewal != nullptr) {
 		if (written) {
@@ -2901,7 +2916,11 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	BuildPipeline(pipeline, &iter->first, stages, m_on_demand && m_known_graphics.contains(key));
+	const bool known = m_known_graphics.contains(key);
+	if (known) {
+		ListPipeline(key); // It may have come from a list of others.
+	}
+	BuildPipeline(pipeline, &iter->first, stages, m_on_demand && known);
 	return pipeline;
 }
 
@@ -3056,6 +3075,7 @@ void PipelineCache::CompilePipeline(Pipeline& pipeline, const GraphicsPipelineKe
 			stages->Load();
 			(void)CreatePipeline(pipeline, key, stages->Get(), false);
 		}
+		LogSlowCompile(stages->Get(), start, "the game");
 		{
 			std::scoped_lock lock(m_built_mutex);
 			m_built.push_back(missed ? nullptr : key);
@@ -3098,6 +3118,7 @@ void PipelineCache::StoreBuilt() {
 	if (!built.empty()) {
 		CheckpointDriverCache();
 	}
+	TakeOthers();
 }
 
 void PipelineCache::FinishBuilds() {

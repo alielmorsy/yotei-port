@@ -186,6 +186,8 @@ struct GraphicContext {
 	[[nodiscard]] uint64_t GetCacheMemoryUsage() const;
 	// Whether the process holds more of the card than Windows grants it, those blocks included.
 	[[nodiscard]] bool     IsCardFull() const;
+	// Whether the thread that frees has video memory left to give back, which new memory can wait for.
+	[[nodiscard]] bool     IsFreeing() const noexcept { return m_freeing_device_bytes != 0; }
 	// Whether copies of finished writes may not wait behind others (KYTY_READY_TRANSFER_QUEUE=0: off).
 	[[nodiscard]] static bool     FinishedCopiesFirst();
 	[[nodiscard]] static uint32_t TransferQueueCount(vk::PhysicalDevice device, uint32_t family);

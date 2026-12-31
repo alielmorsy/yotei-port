@@ -10,6 +10,7 @@
 #include "common/guestPause.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/platform/sysDbg.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
@@ -882,6 +883,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Unknown: return false;
 		}
 		const Libs::Graphics::WaitLog::PcScope pc_scope(info->exception_address);
+		std::optional<Common::LongFrames::Scope>                 write_fault;
 		std::optional<Libs::Graphics::PerfDiag::WriteFaultTimer> timed;
 		std::optional<Libs::Graphics::FaultSiteScope>            site;
 		std::optional<StoreSites::FaultScope>                    store_site;
@@ -934,6 +936,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		if (access == GpuAccess::Write) {
 			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
+			write_fault.emplace(Common::LongFrames::Part::WriteFault);
 			timed.emplace();
 			site.emplace(info->exception_address);
 			if (StoreSites::Current() != StoreSites::Mode::Off) [[unlikely]] {

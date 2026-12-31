@@ -4,9 +4,11 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/compileLimit.h"
 #include "common/file.h"
 #include "common/guestPause.h"
 #include "common/longFrames.h"
+#include "common/mappedOutput.h"
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
@@ -37,6 +39,8 @@
 #include <shared_mutex>
 #include <span>
 #include <stop_token>
+#include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <unordered_map>
@@ -178,6 +182,10 @@ struct ShaderBuild {
 	bool     pretend_opcodes = false;
 	bool     pretend_refused = false;
 	bool     pretend_missing = false;
+	// For tests: how much longer a pipeline from a list of others takes.
+	uint32_t pretend_slow_ms = 0;
+	// For tests: from how many words on such a pipeline is a giant for which there never is memory. 0 for none.
+	uint64_t pretend_giant_words = 0;
 };
 extern ShaderBuild g_shader_build;
 
@@ -759,6 +767,58 @@ private:
 		KYTY_CLASS_NO_COPY(Renewal);
 	};
 
+	// Builds what only the shader lists of other players have, on threads of the lowest priority: before the
+	// game starts for a limited time, and then on while it runs.
+	struct OtherWork {
+		struct Job {
+			std::optional<GraphicsPipelineKey> key; // None for a compute shader.
+			// By stage: the listed record of a module to build, or else the module that there is.
+			std::array<std::span<const uint8_t>, 4> records;
+			std::array<const ShaderModule*, 4>      own {};
+			const std::string*                      from  = nullptr; // The name of its list.
+			uint64_t                                words = 0; // Of its SPIR-V once a start put it off.
+		};
+		struct Result {
+			std::optional<GraphicsPipelineKey> key;
+			std::vector<RebuiltModule>         modules; // Without a handle one is in the store already.
+		};
+		// More take the driver too long before the start: 300,000 words took it 6 s to 20 s.
+		static constexpr uint64_t WordsAtStart   = 300'000;
+		static constexpr uint64_t WordsPerSecond = 15'000; // Of one compile beside others.
+		// From 1 GiB on a start may discard the driver cache, see HasLeftovers, and all of this with it.
+		static constexpr uint64_t DriverCacheBytes = uint64_t {900} << 20u;
+		// A save in play writes all of the driver cache, which costs frames.
+		static constexpr auto     SaveInterval     = std::chrono::minutes {30};
+		[[nodiscard]] static bool IsGiant(uint64_t words) {
+			const auto pretended = g_shader_build.pretend_giant_words;
+			return pretended != 0 ? words >= pretended : words > Common::CompileLimit::BackgroundWords;
+		}
+
+		std::deque<Common::MappedInput>       lists; // The records are in them.
+		std::deque<std::string>               names;
+		std::chrono::steady_clock::time_point deadline; // Of the start.
+		std::stop_source                      stop;
+
+		std::mutex                            mutex; // For everything below.
+		std::condition_variable               changed;
+		std::deque<Job>                       jobs; // The likeliest first, and at the end what was put off.
+		std::vector<Result>                   results;
+		Common::CompileLimit                  limit {true};
+		uint32_t                              running    = 0; // Jobs.
+		uint32_t                              background = 0; // Threads, and as many jobs may run then.
+		uint32_t                              most       = 0; // Jobs that ran together in the background.
+		uint32_t                              built      = 0;
+		bool                                  giant      = false; // One runs in the background.
+		std::chrono::steady_clock::time_point next_giant; // After one that found no memory.
+		std::chrono::steady_clock::time_point next_size_check;
+
+		std::vector<std::jthread> threads; // Last, so that they end before the rest is destroyed.
+
+		OtherWork() = default;
+		~OtherWork() { stop.request_stop(); }
+		KYTY_CLASS_NO_COPY(OtherWork);
+	};
+
 	GraphicContext&                        m_graphics;
 	const ShaderRecompiler::Spirv::Profile m_profile;
 	ShaderRecompiler::IR::ImageHeapSource* m_image_heap;
@@ -850,7 +910,18 @@ private:
 	};
 	LoadStats                                                                  m_load_stats;
 	uint32_t                                                                   m_baked = 0; // At the start, and not kept.
-	uint32_t                                                                   m_other_modules = 0; // Of LoadOtherLists.
+	uint32_t                                                                   m_others_built = 0; // By OtherWork, and taken over.
+	// Modules and graphics pipelines (GraphicsPipelineKeyHash) that came from lists of others, in
+	// <store>.others. Only those in `saved` are known to be in the driver cache's file, and the rest is built
+	// again.
+	std::unordered_set<uint64_t>                                               m_other_ids;
+	std::vector<uint64_t>                                                      m_others_unsaved; // Built since the last save.
+	struct OthersFile {
+		std::unordered_set<uint64_t> saved, unsaved;
+	};
+	OthersFile                                                                 m_others_file; // Of the store thread once the warm-up is done.
+	std::chrono::steady_clock::time_point                                      m_next_others_save;
+	uint64_t                                                                   m_others_cache_limit = OtherWork::DriverCacheBytes;
 	RecentPrograms                                                             m_recent_programs;
 	// The program with needs_readbacks that was last dispatched without being noted. Its words could be read
 	// then, which holds on while nothing but its own dispatches follows.
@@ -900,6 +971,7 @@ private:
 	std::vector<const GraphicsPipelineKey*> m_built;
 	std::atomic<bool>                       m_any_built {false};
 	std::unique_ptr<Renewal>                m_renewal; // Null without background work.
+	std::unique_ptr<OtherWork>              m_others;  // Null without a list of others.
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
@@ -1001,6 +1073,7 @@ private:
 	[[nodiscard]] static bool HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache);
 	// Whether the next start might discard the driver cache for its size alone if more were added.
 	[[nodiscard]] bool IsDriverCacheFull() const;
+	[[nodiscard]] bool HoldsDriverCache(uint64_t bytes) const; // At least so many.
 	// Whether a worker of a pool builds something for the running game, or is about to.
 	[[nodiscard]] static bool IsCompilingLive();
 
@@ -1011,8 +1084,11 @@ private:
 	// The program of the shader that has this saved plan, which is added if there is none. Null if the
 	// plan is damaged.
 	ProgramEntry* ProgramWithPlan(ProgramKey key, std::span<const uint8_t> plan);
-	// Adds a module that the store lacks.
+	// Adds a module, also to the store unless its handle is gone: then it is there.
 	void AddRebuilt(RebuiltModule&& rebuilt);
+	// The module of a shader, whatever its plan, whose field has the value. Null if there is none.
+	[[nodiscard]] const ShaderModule* FindStored(ProgramKey key, uint64_t ShaderModule::* field,
+	                                             uint64_t value) const;
 	// Appends which code makes the modules that follow, unless the store says so already.
 	void StoreCode();
 	// Opens the shader list and rebuilds its modules that are not loaded. Returns the keys it added
@@ -1020,9 +1096,27 @@ private:
 	std::vector<const GraphicsPipelineKey*> LoadShaderList(std::stop_token stop);
 	// The title's shader lists of other players, beside the own one.
 	[[nodiscard]] std::vector<std::filesystem::path> OtherShaderLists() const;
-	// Builds the large compute shaders that only those have, so that the game does not stop for them later:
-	// into the driver cache and the store. The own list gets one when the game uses it.
+	// Builds the newest variant of the shaders and pipelines that only those have, so that the game does not
+	// stop for them later: into the driver cache and the store. The own list gets one when the game uses it.
+	// Returns when the time is over, whatever the driver still does.
 	void LoadOtherLists(std::stop_token stop);
+	// After the warm-up: has what is left of it built in the background.
+	void StartOthers();
+	void BuildOthers(OtherWork& work, bool background);
+	void BuildOther(OtherWork& work, OtherWork::Job& job, bool background);
+	// GPU thread, or the warm-up: takes over what was built since the last call.
+	void TakeOthers();
+	// Waits for the compiles that run.
+	void DropOthers();
+	// Store thread, or after it: the driver cache's file has these now.
+	void NoteOthersSaved(const std::vector<uint64_t>& ids);
+	void WriteOthers();
+	// Whether a module or graphics pipeline came from a list of others and the game never used it. A start
+	// neither builds it again nor merges it, as that can take minutes, and does not list it.
+	[[nodiscard]] bool IsOthers(uint64_t id) const { return m_other_ids.contains(id) && !m_listed.contains(id); }
+	// One line for a compile of over 5 s. Any thread. from: whose shader it is.
+	static void LogSlowCompile(std::span<const ShaderModule* const> stages,
+	                           std::chrono::steady_clock::time_point start, std::string_view from);
 	std::vector<const GraphicsPipelineKey*> LoadShaderManifest(
 	    const std::filesystem::path& manifest_path, std::stop_token stop);
 	friend ShaderManifestExportStats ExportShaderManifest(
@@ -1067,9 +1161,12 @@ private:
 	// driver failed, which is no reason to end the game.
 	template <typename Create>
 	bool BuildRenewed(Renewal& renewal, Pipeline& pipeline, const Create& create);
-	// Until the driver can compile this many words without the game noticing, 0 for a translation.
-	// False if it was stopped.
-	static bool WaitForRoom(uint64_t words, const std::stop_token& stop);
+	// The right to have the driver compile this many words without the game noticing, 0 for a translation. It
+	// counts for the others that ask as long as it is held. Null if there is no room now.
+	using Room = std::unique_ptr<Common::CompileLimit::InBackground>;
+	[[nodiscard]] static Room TryRoom(uint64_t words);
+	// Waits for it. Null if it was stopped.
+	[[nodiscard]] static Room WaitForRoom(uint64_t words, const std::stop_token& stop);
 	// With the mutex held.
 	void WriteResult(Renewal& renewal, const Renewal::Result& result);
 	void SaveRenewal(Renewal& renewal);

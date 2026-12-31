@@ -91,8 +91,12 @@ static void PrintUsage() {
 	::printf("  --gpu-store-sites <0-3>              Stores of the game that fault often: off, record them,\n"
 	         "                                       patch and check, patch. Default: 0.\n");
 	::printf("  --gpu-store-site-limit <1-4096>      How many of them are patched. Default: 400.\n");
+	::printf("  --gpu-move-blocks <0-2>              Empty mostly unused blocks of a full card. 2: compare contents.\n");
+	::printf("  --gpu-old-target-frames <0-80>       Unused targets leave a full card after so many frames. 0: usual.\n");
 	::printf("  --gpu-kept-textures-mb <0-4096>      Idle textures that stay while their memory has room.\n"
 	         "                                       Default: 1024.\n");
+	::printf("  --gpu-buffer-growth <0-1>            Growing buffers of 256 KB to 8 MB get room on top, too.\n"
+	         "                                       Default: 0.\n");
 	::printf("  --gpu-buffer-reserve-percent <0-100> Room that a growing buffer of 8 MB or more gets on top.\n"
 	         "                                       Default: 25.\n");
 	::printf("  --gpu-draw-batch <1-8>               Draws a preparing thread takes at once. Default: 2.\n");
@@ -104,6 +108,8 @@ static void PrintUsage() {
 	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
 	::printf("  --gpu-cpu-sample-stride <num>        Time 1 in <num> draws and dispatches on the\n"
 	         "                                       processor; 0 is off. Default: 64.\n");
+	::printf("  --gpu-sample-game-thread             With the performance log, sample the game frame thread's\n"
+	         "                                       RIP at 1 kHz when it runs long. Default: off.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
 	::printf(
@@ -150,7 +156,7 @@ static void PrintUsage() {
 	         "                                       those missing from the cache before the game starts.\n");
 	::printf("  --other-shader-lists-seconds <n>     Time a start may spend on shaders that only lists of other\n"
 	         "                                       players have (*<title>.v1.shaderlist). Default: 60; 0: off.\n");
-	::printf("  --other-shader-lists-min-kb <n>      Only shaders with at least this much code. Default: 8.\n");
+	::printf("  --no-other-shader-lists-background   Do not build the rest of them while you play.\n");
 	::printf("  --no-background-shaders              After an update keep the shaders of the older build. Without\n"
 	         "                                       this, new ones are built while you play and used from the\n"
 	         "                                       next start on.\n");
@@ -312,6 +318,7 @@ static constexpr Flag FLAGS[] = {
     {"--shader-cache", &ConfigOptions::shader_cache_enabled},
     {"--shader-list", &ConfigOptions::shader_list_enabled},
     {"--background-shaders", &ConfigOptions::background_shaders_enabled},
+    {"--other-shader-lists-background", &ConfigOptions::other_shader_lists_background},
     {"--pipelines-on-demand", &ConfigOptions::pipelines_on_demand},
     {"--pause-on-compile", &ConfigOptions::pause_on_compile_enabled},
     {"--auto-pause-on-compile", &ConfigOptions::auto_pause_on_compile},
@@ -354,6 +361,7 @@ static constexpr Flag FLAGS[] = {
     {"--gpu-draw-pipe", nullptr, true, &GpuV2Config::draw_pipe},
     {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
     {"--gpu-debug-labels", nullptr, true, &GpuV2Config::gpu_debug_labels},
+    {"--gpu-sample-game-thread", nullptr, true, &GpuV2Config::sample_game_thread},
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
     {"--redzone", &ConfigOptions::red_zone_protection_enabled},
 #endif
@@ -377,7 +385,10 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-store-sites", &GpuV2Config::store_sites},
     {"--gpu-store-site-limit", &GpuV2Config::store_site_limit},
     {"--gpu-buffer-reserve-percent", &GpuV2Config::buffer_reserve_percent},
+    {"--gpu-buffer-growth", &GpuV2Config::buffer_growth},
     {"--gpu-kept-textures-mb", &GpuV2Config::kept_textures_mb},
+    {"--gpu-move-blocks", &GpuV2Config::move_blocks},
+    {"--gpu-old-target-frames", &GpuV2Config::old_target_frames},
     {"--gpu-upload-queue", &GpuV2Config::upload_queue},
     {"--gpu-early-results", &GpuV2Config::early_results},
     {"--gpu-draw-batch", &GpuV2Config::draw_batch},
@@ -635,9 +646,8 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 				::printf("invalid vblank frequency: %s\n", value.c_str());
 				return false;
 			}
-		} else if (arg == "--other-shader-lists-seconds" || arg == "--other-shader-lists-min-kb") {
-			if (!ParseUint32(value, arg.ends_with("seconds") ? options.config.other_shader_lists_seconds
-			                                                 : options.config.other_shader_lists_min_kb)) {
+		} else if (arg == "--other-shader-lists-seconds") {
+			if (!ParseUint32(value, options.config.other_shader_lists_seconds)) {
 				::printf("invalid number for %s: %s\n", arg.c_str(), value.c_str());
 				return false;
 			}

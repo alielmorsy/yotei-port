@@ -56,6 +56,10 @@ public:
 	[[nodiscard]] bool               IsCoherent() const noexcept { return m_coherent; }
 	// Not in system memory, whatever its usage prefers.
 	[[nodiscard]] bool               IsOnCard() const noexcept { return m_on_card; }
+	// Of the block it lies in, see BlockMover.
+	void                             NoteBlockUser(uint32_t id) const;
+	// The block it lies in, or null if its memory is not the allocator's.
+	[[nodiscard]] VkDeviceMemory     Memory() const;
 	[[nodiscard]] MemoryUsage        Usage() const noexcept { return m_usage; }
 	[[nodiscard]] uint64_t           CpuAddress() const noexcept { return m_cpu_address; }
 	[[nodiscard]] vk::DeviceAddress  BufferDeviceAddress() const noexcept {

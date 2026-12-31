@@ -459,6 +459,7 @@ TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 	EXPECT_FALSE(game.TryStart(Large));
 	{
 		const CompileLimit::InBackground background(Large);
+		EXPECT_EQ(CompileLimit::BytesInBackground(), CompileLimit::BackgroundBytes(Large));
 		EXPECT_TRUE(game.TryStart(Large));
 		game.Finish(Large);
 	}
@@ -680,6 +681,71 @@ TEST(LongFrames, OnlyTheOutermostPartOfAWatchedThreadCounts) {
 	EXPECT_EQ(track.current.load(), 0u);
 	EXPECT_NE(of(Part::Save), 0u);
 	EXPECT_EQ(of(Part::Files), 0u);
+}
+
+TEST(LongFrames, WriteFaultIsItsOwnPartAndPausesForReadback) {
+	using namespace Common::LongFrames;
+	const auto&    track     = Detail::g_tracks[static_cast<size_t>(Who::Profile)];
+	const auto     of        = [&](Part part) { return track.done[static_cast<size_t>(part)].load(); };
+	const uint64_t wf_before = of(Part::WriteFault);
+	const uint64_t rb_before = of(Part::Readback);
+	std::thread([&] {
+		Watch(Who::Profile);
+		const Scope outer(Part::WriteFault);
+		for (const auto t = Detail::Ticks(); Detail::Ticks() == t;) {
+		}
+		{
+			const PausePart paused(Part::WriteFault);
+			const Scope     inner(Part::Readback);
+			EXPECT_EQ(track.current.load() & ((1u << Detail::PartBits) - 1u),
+			          static_cast<uint64_t>(Part::Readback));
+			for (const auto t = Detail::Ticks(); Detail::Ticks() == t;) {
+			}
+		}
+		EXPECT_EQ(track.current.load() & ((1u << Detail::PartBits) - 1u),
+		          static_cast<uint64_t>(Part::WriteFault));
+	}).join();
+	EXPECT_EQ(track.current.load(), 0u);
+	EXPECT_GT(of(Part::WriteFault), wf_before);
+	EXPECT_GT(of(Part::Readback), rb_before);
+
+	Frame frame;
+	frame.ms                              = 40;
+	frame.Of(Who::Game, Part::WriteFault) = 6;
+	frame.ran[static_cast<size_t>(Who::Game)] = 20;
+	Attribute(frame);
+	const auto line = Describe(frame);
+	EXPECT_NE(line.find("write fault handler 6"), std::string::npos) << line;
+}
+
+TEST(LongFrames, FrameAltPicksAlternatingWindow) {
+	using namespace Common::LongFrames;
+	std::vector<GameFrame> frames;
+	for (int i = 0; i < 6; ++i) {
+		frames.push_back({33.0, 0.0, 0.0, 0.0, 0, 0});
+	}
+	for (int i = 0; i < 10; ++i) {
+		const bool odd = (i % 2) == 1;
+		frames.push_back({odd ? 53.0 : 17.5, odd ? 34.8 : 0.0, 0.0, odd ? 0.5 : 0.0,
+		                  odd ? 0x503dcd0000ull : 0ull, odd ? 0xa6f3a76234a50f1aull : 0ull});
+	}
+	const auto line = FormatFrameAlt(frames);
+	EXPECT_EQ(line.find("33.0"), std::string::npos) << line;
+	EXPECT_NE(line.find("FRAME_ALT (frame/rb/suspend/flip ms, top_rb): 17.5/0.0/0.0/0.0 - | 53.0/34.8/0.0/0.5 "
+	                    "0x503dcd0000/a6f3a76234a50f1a"),
+	          std::string::npos)
+	    << line;
+}
+
+TEST(LongFrames, GameSampleFormatsKernelAndTopRips) {
+	using namespace Common::LongFrames;
+	const auto off = FormatGameSample(4.25, 31.5, {}, false);
+	EXPECT_EQ(off, "  GT_SAMPLE: kernel 4.25 ms/fr, user 31.50 ms/fr (RIP sampling off)\n");
+
+	const std::array<uint64_t, 6> rips {0x1000, 0x2000, 0x1000, 0x1000, 0x3000, 0x2000};
+	const auto                    on = FormatGameSample(3.0, 28.0, rips, true);
+	EXPECT_EQ(on, "  GT_SAMPLE: kernel 3.00 ms/fr, user 28.00 ms/fr, 6 samples, top5 RIPs: 0x1000 50.0%, "
+	              "0x2000 33.3%, 0x3000 16.7%\n");
 }
 
 // An emitter as the game lays it out, with its GPU. Read is the game's load of the count, Step what it

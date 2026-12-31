@@ -96,9 +96,20 @@ struct GpuV2Config {
 	// A buffer of 8 MB or more that has to grow gets so many percent of its size on top, 0..100. It is made anew
 	// and copied each time, and the old ones stay until the card is done with them.
 	uint32_t buffer_reserve_percent     = 25;
+	// 1: smaller ones that have to grow get their own size on top, from 256 KB on and at most 2 MB, and joining
+	// buffers without card-written bytes no longer counts as a write of the card. Those of 8 MB or more then
+	// have only bufferReservePercent. 0: as before.
+	uint32_t buffer_growth              = 0;
 	// Idle textures stay up to so many MB while their blocks of system memory have room, also on a full card: there
 	// they give it nothing back. 0 keeps 512 MB, and half on a full card. 0..4096.
 	uint32_t kept_textures_mb           = 1024;
+	// On a full card buffers and images leave blocks that are mostly holes, a little per frame, so that these can go
+	// back: 0 off, 1 on, 2 also compares the contents.
+	uint32_t move_blocks                = 0;
+	// Unused images that the card wrote leave a full card after so many frames, 0..80. 0: after 20 to 80, as the
+	// usage goes. They are written back to the game's memory first, and that can overwrite what the game stores
+	// there meanwhile (see GuestGpu::Evict). The fewer frames, the more often such a write back comes.
+	uint32_t old_target_frames          = 0;
 
 	// The guest's time stamps tell when the card gets to them, not when the emulator reads their packet. A game
 	// that chooses its resolution or effects by them then does as on the console.
@@ -108,6 +119,8 @@ struct GpuV2Config {
 	bool     gpu_profile_groups = false;
 	bool     gpu_debug_labels   = false;
 	uint32_t cpu_sample_stride  = 64; // Samples 1 in N draws and dispatches; 0 is off.
+	// With the performance log: samples the game frame thread's RIP at 1 kHz when it runs long. Off by default.
+	bool     sample_game_thread = false;
 	bool     enable_validation  = false;
 };
 

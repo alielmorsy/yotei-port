@@ -35,6 +35,21 @@ public:
 		return id;
 	}
 
+	// A new item right behind another one and as old, for what takes its place.
+	[[nodiscard]] size_t InsertBeside(size_t other, Object object) {
+		const auto id     = Insert(std::move(object), m_items[other].tick);
+		auto&      item   = m_items[id];
+		auto&      before = m_items[other];
+		if (before.next != &item) {
+			Detach(item);
+			item.prev         = &before;
+			item.next         = before.next;
+			before.next->prev = &item;
+			before.next       = &item;
+		}
+		return id;
+	}
+
 	void Touch(size_t id, Tick tick) {
 		auto& item = m_items[id];
 		if (item.tick >= tick) {

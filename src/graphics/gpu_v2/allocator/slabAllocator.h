@@ -80,6 +80,14 @@ struct SlabLoose {
 	Kind     linear, optimal;
 };
 
+// A shared slab of the card in use that is less than three quarters full.
+struct LooseSlab {
+	VkDeviceMemory memory = VK_NULL_HANDLE;
+	VkDeviceSize   size   = 0;
+	VkDeviceSize   used   = 0;
+	std::vector<uint64_t> owners; // One for each allocation, see SetOwner.
+};
+
 // What the blocks of the card, or those of system memory, hold beyond what is in use.
 struct SlabHoles {
 	struct Shared {
@@ -127,12 +135,17 @@ public:
 	// False, without any effect, if the node does not hold the allocation of this serial.
 	bool     Free(uint32_t node, uint64_t serial);
 	uint32_t UsedBytes() const { return m_used; }
-	// Calls it with the size, the content and the serial of each allocation.
+	void     SetOwner(uint32_t node, uint64_t serial, uint64_t owner) {
+		if (node < m_nodes.size() && serial != 0 && m_nodes[node].serial == serial) {
+			m_nodes[node].owner = owner;
+		}
+	}
+	// Calls it with the size, the content, the serial and the owner of each allocation.
 	template <typename Function>
 	void ForEachUsed(Function&& function) const {
 		for (const auto& node: m_nodes) {
 			if (node.serial != 0) {
-				function(node.size, static_cast<SlabContent>(node.content), static_cast<uint64_t>(node.serial));
+				function(node.size, static_cast<SlabContent>(node.content), static_cast<uint64_t>(node.serial), node.owner);
 			}
 		}
 	}
@@ -147,6 +160,7 @@ private:
 		uint32_t list_next = NONE; // Also links the nodes that are not in use.
 		uint64_t serial : 62  = 0;
 		uint64_t content : 2  = 0;
+		uint64_t owner        = 0;
 	};
 	static constexpr uint32_t ROWS = 18; // Enough for MAX_SIZE and an alignment as large.
 
@@ -203,6 +217,14 @@ public:
 	SlabHeapStats         QuerySharedStats(uint32_t type) const;
 	SlabHoles             QueryHoles(bool host) const;
 	SlabLoose             QueryLoose();
+	std::vector<LooseSlab> ListLoose() const;
+	// The slab is to run empty: others are taken before it. Null: none is.
+	void                  Drain(VkDeviceMemory memory);
+	// Whether device memory of this size finds a place without new memory, neither in the slab that is to run empty
+	// nor in an empty large one.
+	bool                  HasRoom(VkDeviceSize size, VkDeviceSize alignment);
+	// Who has the memory, for ListLoose: anything but 0. Blocks of their own have none.
+	void                  SetOwner(const SlabAllocation& alloc, uint64_t owner);
 	// A frame has ended. New memory costs a running game 15 ms, so while frames come, what is meant for a small slab
 	// rather goes into any large one with room. Otherwise it gets a new small one: long-lived buffers would keep
 	// large ones that hold little else.
@@ -307,6 +329,7 @@ private:
 	uint64_t                              m_kept_cut     = 0;
 	std::chrono::steady_clock::time_point m_last_trim;
 	std::array<uint64_t, VK_MAX_MEMORY_TYPES>        m_small_bytes {}; // In use, see SlabAllocation::little.
+	VkDeviceMemory                                   m_draining = VK_NULL_HANDLE;
 	std::atomic<uint32_t>                            m_most_blocks {1024};
 	std::atomic<std::chrono::steady_clock::rep>      m_last_frame {0};
 	std::deque<std::pair<std::chrono::steady_clock::time_point, uint64_t>> m_serials; // At the last minute's queries.

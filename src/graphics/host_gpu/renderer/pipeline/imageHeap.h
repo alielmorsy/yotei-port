@@ -58,6 +58,9 @@ public:
 	}
 	[[nodiscard]] bool HasCleanWatchedTable(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// GPU thread, between draws: the image of this serial has a new handle, so its elements need new views. The next
+	// discovery gives its slots new elements, and pending draws keep the old ones.
+	void NoteMoved(uint64_t serial);
 	// At a suspend point.
 	void RunGarbageCollector();
 	void DumpDiagStats(FILE* out);

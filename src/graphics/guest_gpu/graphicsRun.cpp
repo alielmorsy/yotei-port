@@ -445,10 +445,13 @@ void GuestGpu::SuspendPoint() {
 	}
 	{
 		const Common::LongFrames::Scope waiting(Common::LongFrames::Part::GpuThread);
-		if (BurnProbe::Enabled()) [[unlikely]] {
+		if (BurnProbe::Enabled() || PerfDiag::g_enabled) [[unlikely]] {
 			const auto start = std::chrono::steady_clock::now();
 			m_suspend_point_ready.acquire();
 			wait_ns = BurnProbe::NsSince(start);
+			if (PerfDiag::g_enabled) {
+				Common::LongFrames::NoteSuspendWait(static_cast<double>(wait_ns) / 1e6);
+			}
 		} else {
 			m_suspend_point_ready.acquire();
 		}
