@@ -1,8 +1,10 @@
-  // Dispatches of listed shaders in the guest's async compute lists run on the card's compute queue. Each
+  // Dispatches of the guest's async compute lists that touch only buffers run on the card's compute queue. Each
   // case gives the same result there as on the graphics queue. A closed gate holds the compute queue still,
-  // which shows what waits for it and what does not.
-  void CheckAsyncCompute(bool async) {
-    const char *name = async ? "AsyncCompute" : "AsyncComputeOff";
+  // which shows what waits for it and what does not. The timer's modes must change nothing of that.
+  void CheckAsyncCompute(bool async, GpuTimer::Mode timing = GpuTimer::Mode::Submissions) {
+    const bool timed = timing != GpuTimer::Mode::Submissions;
+    const char *name = timed ? (async ? "AsyncComputeTimed" : "AsyncComputeOffTimed")
+                             : (async ? "AsyncCompute" : "AsyncComputeOff");
     constexpr uint64_t base = 0x0000000207b00000ull;
     constexpr uint64_t size = 0x200000, block = 0x8000, code_base = base + size - 0x10000;
     constexpr u32 queue = 0x25;
@@ -12,6 +14,10 @@
       return;
     }
     m_runtime_context.async_compute = async;
+    const auto old_timing = std::exchange(GpuTimer::Setting(), timing);
+    // The first list goes there at once, however short.
+    const auto old_lists = std::exchange(ComputeRuns::s_lists_before, 0u);
+    const auto old_least = std::exchange(ComputeRuns::s_least_dispatches, 1u);
     auto &stats = PerfDiag::GetStats();
     stats.async_dispatches = 0;
     for (auto &waits : stats.async_waits) waits = 0;
@@ -75,22 +81,21 @@
     std::memset(mapped, 0, size);
 
     uint64_t next_code = code_base;
-    const auto old_shaders = g_async_compute_shaders;
-    const auto place = [&](const std::vector<u32> &code, bool listed) {
+    const auto place = [&](const std::vector<u32> &code) {
       const auto at = next_code;
       const auto bytes = code.size() * sizeof(u32);
       std::memcpy(reinterpret_cast<void *>(at), code.data(), bytes);
       ShaderMapUserData(at, {.type = Prospero::ShaderBinaryType::kCs,
                              .code_size_bytes = static_cast<u32>(bytes)});
-      if (listed) g_async_compute_shaders.push_back(XXH3_64bits(code.data(), bytes));
       next_code += Common::AlignUp(bytes, uint64_t{256});
       return at;
     };
-    const auto plain = place(adds(1), false);
-    const auto cloth = place(adds(10), true);
-    const auto cloth_by_address = place(by_address, true);
-    const auto long_cloth = place(walk(1, 14000), true);
-    const auto wide = place(walk(2, 900), false);
+    // The first is for lists of the graphics queue, the next two for those of the compute queue.
+    const auto plain = place(adds(1));
+    const auto cloth = place(adds(10));
+    const auto cloth_by_address = place(by_address);
+    const auto long_cloth = place(walk(1, 14000));
+    const auto wide = place(walk(2, 900));
     LibKernel::Memory::InstallGpuResources(&context);
     gpu.SendCommandSync([&] {
       CommandProcessor processor(context, 0);
@@ -283,13 +288,15 @@
       finish();
     }
     {
-      // The same guest queue goes on with work that stays on the graphics queue, and again.
+      // The same guest queue goes on with work that stays on the graphics queue, as its waves are to run in
+      // order. So does the rest of the list, and the next one moves again.
       volatile u32 done = 0;
       store(1, 40);
       List list;
       dispatch(list, cloth, 1, 7);
       flush(list);
       dispatch(list, plain, 7, 8);
+      list.back() |= 1u << 3u; // ORDERED_APPEND_ENABLE
       flush(list);
       dispatch(list, cloth, 8, 9);
       release(list, &done, 1);
@@ -301,6 +308,16 @@
       open();
       Require(name, "same queue label", reaches(done, 1, Long), "a label was lost");
       check(9, 61, "one guest queue on two queues");
+      const auto before = stats.async_dispatches.load();
+      volatile u32 done_again = 0;
+      List again;
+      dispatch(again, cloth, 9, 10);
+      release(again, &done_again, 1);
+      gpu.SubmitCompute(queue, again);
+      Require(name, "label behind a mixed list", reaches(done_again, 1, Long), "a label was lost");
+      check(10, 71, "list behind a mixed one");
+      Require(name, "mixed list", stats.async_dispatches.load() == before + (async ? 1 : 0),
+              "the queue did not move again");
     }
     {
       // A thread reads what the compute queue still has to write, without any label.
@@ -532,6 +549,128 @@
       check(2, 70, "first queue");
       check(5, 90, "second queue");
     }
+    {
+      // A compute list gets ready while a graphics list has its dispatches noted. It takes its turn right behind
+      // that run, before the packet that ended it.
+      volatile u32 label = 0, begun = 0, last = 0;
+      finish();
+      List waiting, list;
+      wait(waiting, &label, 1);
+      release(waiting, &begun, 1);
+      gpu.SubmitCompute(queue, waiting);
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&label), high(&label), 1});
+      for (u32 i = 0; i < 100; ++i) dispatch(list, plain, 0, 1 + i % 20);
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&last), high(&last), 1});
+      const auto yields = stats.run_yields.load();
+      gpu.Submit(list);
+      Require(name, "list behind a run", reaches(begun, 1, Long) && reaches(last, 1, Long), "a list was lost");
+      finish();
+      // One that will stay on the graphics queue has time.
+      const bool moves = scheduler.GetComputeRuns().Expects(queue - 0x20u + 1u);
+      Require(name, "turn behind a run", g_dispatch_runs == 0 || stats.run_yields.load() == yields + (moves ? 1 : 0),
+              "a ready compute list did not begin right behind a noted run, or one without a hurry did");
+    }
+    {
+      // A compute list gets ready while a graphics list has labels noted within its runs. One that makes what the
+      // processor reads ends the run at the first label. Any other lets the runs go on for its 2 ms, and ends one
+      // then: not at every label.
+      constexpr u32 Labels = 400;
+      constexpr u32 Reader = 1;
+      const u32 id = queue - 0x20u + 1u;
+      const auto old_before = std::exchange(ComputeRuns::s_lists_before, 1000u); // So this queue does not move.
+      gpu.SendCommandSync([&] { for (u32 i = 0; i < 16; ++i) scheduler.GetComputeRuns().EndList(id); });
+      for (const bool reads : {false, true}) {
+        volatile u32 label = 0, begun = 0, last = 0;
+        finish();
+        List waiting, list;
+        wait(waiting, &label, 1);
+        release(waiting, &begun, 1);
+        gpu.SubmitCompute(queue, waiting);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        gpu.SendCommandSync([&] { if (reads) scheduler.GetComputeRuns().NoteForProcessor(id); });
+        const auto writes = [&](volatile u32 *to, u32 value) {
+          list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(to), high(to), value});
+        };
+        writes(&label, 1);
+        for (u32 i = 1; i <= Labels; ++i) {
+          for (u32 k = 0; k < 20; ++k) dispatch(list, plain, 0, 1 + k);
+          writes(&last, i);
+        }
+        dispatch(list, plain, 0, 1);
+        const auto awaited = stats.run_stores_awaited.load(), first = stats.processor_yields.load();
+        const auto old_labels = std::exchange(g_async_order_labels, 1); // Else no store of a packet is noted.
+        gpu.Submit(list);
+        Require(name, "labels beside a ready list", reaches(begun, 1, Long) && reaches(last, Labels, Long),
+                "a list was lost");
+        finish();
+        g_async_order_labels = old_labels;
+        const auto ended = stats.run_stores_awaited.load() - awaited;
+        // Two if the first came before the list may be left again.
+        Require(name, "run beside a ready list",
+                g_dispatch_runs == 0 || !DrawRuns::s_notes_stores || (ended >= 1 && ended <= 2),
+                "a ready list ended " + std::to_string(ended) + " runs");
+        Require(name, "turn for the processor",
+                stats.processor_yields.load() - first == (reads ? 1u : 0u),
+                "a list that makes what the processor reads had no turn at once, or another one had");
+      }
+      ComputeRuns::s_lists_before = old_before;
+      ComputeRuns runs;
+      runs.NoteForProcessor(Reader);
+      const bool serves = runs.ServesProcessor(Reader) && !runs.ServesProcessor(Reader + 1);
+      for (u32 i = 0; i < 100; ++i) runs.EndList(Reader);
+      Require(name, "queue for the processor", serves && !runs.ServesProcessor(Reader),
+              "a queue does not count as one for the processor, or does so for ever");
+      runs.NoteForProcessor(Reader);
+      const int old_lists = g_processor_lists;
+      g_processor_lists = 0;
+      const bool off = !runs.ServesProcessor(Reader);
+      g_processor_lists = old_lists;
+      Require(name, "no queue for the processor", off, "a list for the processor goes first though that is off");
+    }
+    for (const int first : {1, 2, 3}) {
+      // The processor waits for a buffer that the compute queue still has to write. From then on lists of the guest
+      // queue that write it go first, if those of buffers do, and with 3 their work is submitted at the label.
+      const int old_lists = g_processor_lists;
+      g_processor_lists = first;
+      volatile u32 done = 0;
+      const u32 id = queue - 0x20u + 1u, from = 30, to = 31;
+      store(from, 40);
+      finish();
+      bool serves = false;
+      const auto age = [&] { for (u32 i = 0; i < 16; ++i) scheduler.GetComputeRuns().EndList(id); };
+      gpu.SendCommandSync([&] {
+        age();
+        serves = scheduler.GetComputeRuns().ServesProcessor(id);
+      });
+      Require(name, "queue before a wait", !serves, "a queue counts as one for the processor for ever");
+      const auto recorded = stats.async_dispatches.load();
+      List list, again;
+      dispatch(list, cloth, from, to);
+      close();
+      gpu.SubmitCompute(queue, list);
+      while (async && stats.async_dispatches.load() == recorded) std::this_thread::yield();
+      u32 value = 0;
+      std::jthread reader([&] { value = read(to); });
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      open();
+      reader.join();
+      dispatch(again, cloth, from, to);
+      release(again, &done, 1);
+      release(again, &done, 2); // Nothing new is recorded for this one.
+      const auto submits = stats.processor_submits.load();
+      gpu.SubmitCompute(queue, again);
+      Require(name, "list after a wait", reaches(done, 2, Long), "a label was lost");
+      Require(name, "submission at a label", !async || stats.processor_submits.load() - submits == (first == 3 ? 1u : 0u),
+              "what the processor waits for was not submitted once at its label, or was though that is off");
+      gpu.SendCommandSync([&] { serves = scheduler.GetComputeRuns().ServesProcessor(id); });
+      g_processor_lists = old_lists;
+      // Without the compute queue nothing holds up the first list, so there may be no wait.
+      Require(name, "queue after a wait", !async || serves == (first >= 2),
+              "a buffer that the processor waited for does not bring its queue forward, or does so though that is off");
+      Require(name, "read of a wait", !async || value == 50, "a readback missed the write: " + std::to_string(value));
+      finish();
+    }
     bool cut = false;
     for (u32 round = 0; round < 20 && !cut; ++round) {
       // The submission that CountWork makes right after a run of noted dispatches does not take over
@@ -548,7 +687,7 @@
       // writes what is read. A busy card may not be that far, then another round tries it.
       constexpr u32 Dispatches = 17;
       dispatch(list, cloth, 1, 2);
-      dispatch(list, place(adds(11 + round), true), 1, 3);
+      dispatch(list, place(adds(11 + round)), 1, 3);
       for (u32 i = 2; i < Dispatches; ++i) dispatch(list, cloth, 1, i + 1 == Dispatches ? 6 : 2);
       dispatch(list, cloth, 1, 2, 0); // Without groups it is not noted, and ends the run.
       close();
@@ -570,6 +709,73 @@
       Require(name, "readback of a run", value == 120 + round, "a readback missed the write: " + std::to_string(value));
     }
     Require(name, "noted run", !async || cut, "nothing was submitted right behind a run in 20 rounds");
+    {
+      // A pass-change submission on the graphics queue keeps held async-compute labels held until
+      // the compute queue finishes, and delivers them in order once it does.
+      const auto saved_in_pass = std::exchange(g_submit_in_pass, 0);
+      const bool saved_between = g_submit_between_passes;
+      const auto saved_diag = std::exchange(PerfDiag::g_enabled, true);
+      g_submit_between_passes = true;
+      volatile u32 held_done = 0;
+      store(1, 200);
+      finish();
+      List list;
+      dispatch(list, cloth, 1, 7);
+      release(list, &held_done, 1);
+      close();
+      gpu.SubmitCompute(queue, list);
+      if (async) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (!scheduler.HoldsSignals() && std::chrono::steady_clock::now() < deadline) {
+          std::this_thread::yield();
+        }
+        Require(name, "held label queued", scheduler.HoldsSignals(), "compute label was not held");
+      }
+      bool pass_cut_ok = false;
+      bool still_held = false;
+      std::string cut_state;
+      gpu.SendCommandSync([&] {
+        scheduler.EndTrialFrame();
+        scheduler.BeginList(0);
+        const auto before_submits = stats.submits_between_passes.load();
+        const auto tick = scheduler.CurrentTick();
+        // It only submits early once the card is through with the graphics work before.
+        const bool ready = scheduler.IsGraphicsDone(tick - 1u);
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (!scheduler.IsGraphicsDone(tick - 1u) && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
+        const bool done = scheduler.IsGraphicsDone(tick - 1u);
+        RenderState empty_pass{};
+        empty_pass.width = 16;
+        empty_pass.height = 16;
+        empty_pass.num_layers = 1;
+        scheduler.Current().BeginRendering(empty_pass);
+        for (u32 w = 0; w < 16; ++w) scheduler.CountWork(0, false);
+        const bool stayed_open = scheduler.CurrentTick() == tick && scheduler.Current().OpenPass() != 0;
+        scheduler.CountWork(0, true);
+        pass_cut_ok = stayed_open && scheduler.CurrentTick() == tick + 1u &&
+                      scheduler.Current().OpenPass() == 0 &&
+                      stats.submits_between_passes.load() == before_submits + 1u;
+        still_held = scheduler.HoldsSignals();
+        cut_state = fmt::format("stayed open {}, ticks {}, open pass {}, counted {}, card ready {} then {}, compute open {}",
+                                stayed_open, scheduler.CurrentTick() - tick, scheduler.Current().OpenPass(),
+                                stats.submits_between_passes.load() - before_submits, ready, done,
+                                scheduler.RecordsCompute());
+      });
+      Require(name, "pass-change submit with held label", pass_cut_ok,
+              "pass-change submit did not flush as expected: " + cut_state);
+      if (async) {
+        Require(name, "held label stays held", still_held && !reaches(held_done, 1, Short),
+                "pass-change submission released a held async-compute label early");
+      }
+      open();
+      Require(name, "held label fires after gate", reaches(held_done, 1, Long),
+              "held async-compute label was lost after pass-change submission");
+      check(7, 210, "compute result after pass-change submit");
+      g_submit_between_passes = saved_between;
+      g_submit_in_pass = saved_in_pass;
+      PerfDiag::g_enabled = saved_diag;
+      finish();
+    }
     {
       // Both queues in turn, handed over at once, with the CPU's bytes changing in between.
       constexpr u32 Rounds = 200;
@@ -676,8 +882,8 @@
       check(4, 230, "order between groups of dispatches");
     }
     {
-      // The word is used again, with a store of the command processor between: that one waits for the label
-      // before it, as after a flush.
+      // The word is used again, with a store of the command processor between: that one is held as well, and
+      // the list goes on. The wait behind both asks for the last of them.
       volatile u32 word = 0, done = 0;
       store(1, 300);
       List list;
@@ -696,12 +902,12 @@
       gpu.SubmitCompute(queue, list);
       if (async) {
         const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
-        while (stats.async_dispatches.load() < recorded + 2 && std::chrono::steady_clock::now() < end) {
+        while (stats.async_dispatches.load() < recorded + 4 && std::chrono::steady_clock::now() < end) {
           std::this_thread::yield();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(Short));
-        Require(name, "reused word", stats.async_dispatches.load() == recorded + 2 && word == 0,
-                "a store overtook the held label of the same word, or the list stopped before it");
+        Require(name, "reused word", stats.async_dispatches.load() == recorded + 4 && word == 0 && done == 0,
+                "a store or label came early, or the list stopped at one");
       }
       open();
       Require(name, "reused word done", reaches(done, 1, Long) && word == 1, "a label was lost or stored late");
@@ -757,6 +963,85 @@
       g_async_order_labels = 0;
     }
     {
+      // 1: a store after a flush is held like a label, and what comes behind it on that queue is recorded.
+      g_async_order_labels = 1;
+      volatile u32 done = 0, last = 0;
+      store(1, 470);
+      List first, second;
+      dispatch(first, cloth, 1, 2);
+      flush(first);
+      first.insert(first.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(&done), high(&done), 5});
+      dispatch(second, cloth, 2, 3);
+      release(second, &last, 1);
+      const auto recorded = stats.async_dispatches.load();
+      close();
+      gpu.SubmitCompute(queue, first);
+      gpu.SubmitCompute(queue, second);
+      if (async) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (stats.async_dispatches.load() < recorded + 2 && std::chrono::steady_clock::now() < end) {
+          std::this_thread::yield();
+        }
+        Require(name, "held store", stats.async_dispatches.load() == recorded + 2 && !reaches(done, 5, Short) &&
+                                        last == 0,
+                "a store after a flush stopped its list, or came before the dispatches were done");
+      }
+      open();
+      Require(name, "held store done", reaches(last, 1, Long) && done == 5, "a store was lost or came late");
+      check(3, 490, "list behind a held store");
+      finish();
+      g_async_order_labels = 0;
+    }
+    for (const bool dma : {false, true}) {
+      // 2: only the guest's threads wait for the store, and nothing else can run. They get it at once, held or
+      // with a list stopped before it. Graphics work right behind reads the result, and so does the CPU.
+      g_async_order_labels = 2;
+      auto *const label = reinterpret_cast<volatile u32 *>(slot(33));
+      volatile u32 after = 0, returned = 0;
+      const u32 start = dma ? 520 : 500;
+      store(1, start);
+      *label = 0;
+      List list, next;
+      dispatch(list, cloth, 1, 2);
+      flush(list);
+      if (dma) {
+        list.insert(list.end(), {KYTY_PM4(7, Pm4::IT_DMA_DATA, 0), 2u << 29u, 5, 0,
+                                 static_cast<u32>(slot(33)), static_cast<u32>(slot(33) >> 32u), 4});
+      } else {
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, low(label), high(label), 5});
+      }
+      dispatch(next, plain, 2, 3);
+      release(next, &after, 1);
+      close();
+      gpu.SubmitCompute(queue, list);
+      const bool early = reaches(*label, 5, Long);
+      store(1, start + 50); // The guest may reuse it now.
+      gpu.Submit(next);
+      const bool went_on = reaches(after, 1, Long);
+      bool finished = false;
+      gpu.SendCommandSync([&] {
+        scheduler.Flush();
+        finished = scheduler.IsFinished(scheduler.CurrentTick() - 1);
+      });
+      u32 value = 0;
+      std::jthread reader([&] {
+        value = read(2);
+        returned = 1;
+      });
+      const bool waited = !async || !reaches(returned, 1, Short);
+      open();
+      reader.join();
+      Require(name, dma ? "idle fill" : "idle store", early && went_on,
+              "a store waited for the card while nothing could run");
+      Require(name, "idle store order", !async || !finished,
+              "graphics work behind an idle store did not wait for the compute queue");
+      Require(name, "idle store readback", waited && value == start + 10,
+              "a readback behind an idle store did not get the finished data: " + std::to_string(value));
+      check(3, start + 11, "graphics work behind an idle store");
+      finish();
+      g_async_order_labels = 0;
+    }
+    {
       // Memory goes away, and the renderer with it, while dispatches still use it.
       store(1, 7);
       List list;
@@ -780,8 +1065,34 @@
             "dispatches ran on the wrong queue");
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
-    scheduler.GetGpuTimer().Print(stdout, 1.0, 1);
-    g_async_compute_shaders = old_shaders;
+    {
+      auto &timer = scheduler.GetGpuTimer();
+      (void)timer.CardBusyMs(); // Reads what is done.
+      const auto text = timer.Profile().Text(1.0, 1000);
+      const auto lists = [&](uint64_t shader, const char *on) {
+        std::istringstream lines(text);
+        const auto hash = std::format("0x{:016x}:", shader);
+        for (std::string line; std::getline(lines, line);) {
+          if (line.find(hash) != std::string::npos && line.find(on) != std::string::npos) return true;
+        }
+        return false;
+      };
+      const auto hash_of = [](const std::vector<u32> &code) {
+        return XXH3_64bits(code.data(), code.size() * sizeof(u32));
+      };
+      const auto plain_hash = hash_of(adds(1)), cloth_hash = hash_of(adds(10));
+      Require(name, "profile", timer.Profile().Empty() == !timed, "shaders were timed without the mode, or not with it");
+      if (timed) {
+        Require(name, "profile of the graphics queue", lists(plain_hash, "graphics queue"), text);
+        Require(name, "profile of dispatches moved aside", lists(cloth_hash, async ? "compute queue" : "graphics queue"),
+                text);
+        Require(name, "profile of one queue", async || text.find("compute queue") == std::string::npos, text);
+      }
+      timer.Print(stdout, 1.0, 1);
+      GpuTimer::Setting() = old_timing;
+    }
+    ComputeRuns::s_lists_before = old_lists;
+    ComputeRuns::s_least_dispatches = old_least;
     g_async_early_labels = old_early_labels;
     g_async_order_labels = old_order_labels;
     m_runtime_context.async_compute = false;
@@ -790,5 +1101,332 @@
             LibKernel::Memory::KernelMunmap(base, size) == 0 &&
                 LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
             "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // gpuBackend.earlyResults: a small result of a compute queue that a thread waits for is there while the graphics
+  // queue still stands, also one of a texture. With checks the thread gets the usual bytes, and all are compared.
+  void CheckEarlyResults(bool checks) {
+    const char *const name = checks ? "EarlyResultsChecked" : "EarlyResults";
+    constexpr uint64_t base = 0x0000000208100000ull, size = 0x100000, block = 0x8000;
+    constexpr uint64_t code_base = base + 0xf0000, texture = base + 0xc0000;
+    constexpr u32 queue = 0x25, Long = 20000, Rounds = 40; // More than there are slots.
+    EnsureRuntimeContext();
+    if (m_early_queue == nullptr) {
+      std::printf("[gpu]     %-32s skipped, no second compute queue\n", name);
+      return;
+    }
+    auto &graphics = m_runtime_context;
+    graphics.async_compute = graphics.shares_images = true;
+    graphics.early_queue = m_early_queue;
+    graphics.image_families = {m_queue_family, m_compute_queue_family};
+    const int old_early = g_early_results;
+    g_early_results = checks ? 2 : 1;
+    // The usual dispatches stay on the graphics queue.
+    const auto old_lists = std::exchange(ComputeRuns::s_lists_before, 1000u);
+    auto &stats = PerfDiag::GetStats();
+    for (auto &count : stats.early_refused) count = 0;
+    stats.early_missed = stats.early_words = stats.early_untouched = 0;
+    stats.early_made = 0;
+    stats.early_checked_loads = 0;
+    stats.early_later_ns = 0;
+    stats.early_compared = 0;
+    stats.early_wrong = 0;
+    stats.early_wrong_loads = 0;
+    vk::Semaphore gate = nullptr;
+    {
+      RenderContext context(graphics);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      void *mapped = reinterpret_cast<void *>(base);
+      int64_t direct = -1;
+      Require(name, "allocation",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                  LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+              "guest allocation failed");
+      std::memset(mapped, 0, size);
+      // v1 = the thread's word of s[0:3] plus 1, or the thread's texel of s[8:15]; stored to s[4:7].
+      const auto place = [&](uint64_t at, bool samples, u32 stores = 0x1c) { // buffer_store_dword or _byte
+        std::vector<u32> code{EncodeVop2(0x1a, 20, InlineU32(2), 0)};
+        if (samples) {
+          code.insert(code.end(), {EncodeVop1(0x01, 1, InlineU32(0)), EncodeMimg0(0x00, 1), EncodeMimg1(1, 0, 2)});
+        } else {
+          code.insert(code.end(), {EncodeMubuf0(0x0c), EncodeMubuf1(1, 0, 20), EncodeVop2(0x25, 1, InlineU32(1), 1)});
+        }
+        code.insert(code.end(), {EncodeMubuf0(stores), EncodeMubuf1(1, 1, 20)});
+        AppendEnd(&code);
+        const auto bytes = code.size() * sizeof(u32);
+        std::memcpy(reinterpret_cast<void *>(at), code.data(), bytes);
+        ShaderMapUserData(at, {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = static_cast<u32>(bytes)});
+        return at;
+      };
+      const auto adds = place(code_base, false), samples = place(code_base + 0x100, true),
+                 bytes = place(code_base + 0x200, false, 0x18);
+      LibKernel::Memory::InstallGpuResources(&context);
+      gpu.SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        context.MapMemory(base, size);
+      });
+
+      using List = std::vector<u32>;
+      const auto slot = [](u32 index) { return base + index * block; };
+      const auto dispatch = [&](List &list, uint64_t shader, u32 from, u32 to) {
+        list.insert(list.end(), {KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO,
+                                 static_cast<u32>(shader >> 8u), static_cast<u32>(shader >> 40u),
+                                 KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_NUM_THREAD_X, 32, 1, 1,
+                                 KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 16u << 1u,
+                                 KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0});
+        for (const u32 index : {from, to}) {
+          ShaderBufferResource buffer{};
+          buffer.UpdateAddress48(slot(index));
+          buffer.fields[2] = 0x200; // Of which the shader takes 0x80 bytes.
+          buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+          list.insert(list.end(), std::begin(buffer.fields), std::end(buffer.fields));
+        }
+        // 64x4 texels in rows of 256 bytes.
+        list.insert(list.end(), {static_cast<u32>(texture >> 8u),
+                                 static_cast<u32>(texture >> 40u) |
+                                     (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u) | 3u << 30u,
+                                 63u >> 2u | 3u << 14u,
+                                 DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+                                 0, 0, 0, 0});
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT});
+      };
+      u32 submitted = 0;
+      const auto submit = [&](List list) {
+        ++submitted;
+        volatile u32 label = 0;
+        const auto at = reinterpret_cast<uint64_t>(&label);
+        list.insert(list.end(), {KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | 5u << 8u, 1u << 29u,
+                                 static_cast<u32>(at), static_cast<u32>(at >> 32u), 1, 0, 0});
+        gpu.SubmitCompute(queue, list);
+        const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(Long);
+        while (label != 1 && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+        Require(name, "label", label == 1, "the label of list " + std::to_string(submitted) + " was lost");
+        gpu.WaitForIdle(); // The list is read no more.
+      };
+      const auto store = [](uint64_t at, u32 value) { *reinterpret_cast<volatile u32 *>(at) = value; };
+      const auto finish = [&] {
+        gpu.WaitForIdle();
+        gpu.SendCommandSync([&] { scheduler.Finish(); });
+      };
+      const auto usual = [&](u32 index) {
+        u32 value = 0;
+        cache.ReadMemory(slot(index), sizeof(value));
+        (void)LibKernel::Memory::TryReadBacking(slot(index), &value, sizeof(value));
+        return value;
+      };
+      vk::SemaphoreTypeCreateInfo timeline{};
+      timeline.semaphoreType = vk::SemaphoreType::eTimeline;
+      vk::SemaphoreCreateInfo semaphore_info{};
+      semaphore_info.pNext = &timeline;
+      RequireVk(name, "gate", m_device.createSemaphore(&semaphore_info, nullptr, &gate), "vkCreateSemaphore");
+      uint64_t gates = 0;
+      const auto close = [&] { // Holds the graphics queue still.
+        ++gates;
+        const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+        vk::TimelineSemaphoreSubmitInfo values{};
+        values.waitSemaphoreValueCount = 1;
+        values.pWaitSemaphoreValues = &gates;
+        vk::SubmitInfo info{};
+        info.pNext = &values;
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &gate;
+        info.pWaitDstStageMask = &stage;
+        Common::LockGuard lock(graphics.queue_mutex);
+        RequireVk(name, "gate", m_queue.submit(1, &info, nullptr), "vkQueueSubmit");
+      };
+      const auto open = [&] {
+        vk::SemaphoreSignalInfo info{};
+        info.semaphore = gate;
+        info.value = gates;
+        RequireVk(name, "gate", m_device.signalSemaphore(&info), "vkSignalSemaphore");
+      };
+      const auto refused = [&](EarlyResults::Refusal why) {
+        return stats.early_refused[static_cast<size_t>(why)].load();
+      };
+      const auto load = [&](uint64_t at, u32 &value) { return context.LoadInPlace(at, &value, sizeof(value)); };
+      // Nobody has waited for them so far, so the first ones do not run early. Then a thread waits.
+      for (const auto &[shader, to] : {std::pair{adds, 2u}, std::pair{samples, 3u}, std::pair{bytes, 7u}}) {
+        List list;
+        dispatch(list, shader, 1, to);
+        submit(list); // Makes the buffers, for whose part of the page table the GPU thread waits for the queue.
+        finish();
+        close();
+        submit(list);
+        std::jthread waiter([&, at = slot(to)] { cache.ReadMemory(at, 1); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        open();
+        waiter.join();
+        finish();
+      }
+      Require(name, "before a wait", stats.early_made.load() == 0, "a dispatch ran early that nobody waits for");
+
+      for (u32 round = 0; round < Rounds; ++round) {
+        const auto made = stats.early_made.load();
+        store(slot(1), 100 + round);
+        List list;
+        dispatch(list, adds, 1, 2);
+        dispatch(list, samples, 1, 3);
+        close();
+        submit(list);
+        Require(name, "made", stats.early_made.load() == made + 2, "a dispatch with finished inputs did not run early");
+        store(slot(1), 5000); // The guest may reuse it now.
+        std::jthread opens;
+        if (checks) {
+          opens = std::jthread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            open();
+          });
+        }
+        // With checks the load waits for the graphics queue as well, which opens the page.
+        u32 value = 0, other = 0, texel = 1;
+        const bool early = load(slot(2), value);
+        Require(name, "early", early && value == 101 + round,
+                "an early result was not there or is wrong: " + std::to_string(value));
+        if (!checks) {
+          Require(name, "early texel", load(slot(2) + 4, other) && other == 1 && load(slot(3), texel) && texel == 0,
+                  "an early result was not there or is wrong");
+          Require(name, "bytes that it left alone", !load(slot(2) + 0x100, other),
+                  "bytes that the shader did not write came from the early dispatch");
+          if (round + 1 == Rounds) {
+            const u32 stored = 7000;
+            const bool done = context.StoreInPlace(slot(2), &stored, sizeof(stored));
+            Require(name, "store over it", (!load(slot(2), value) || (done && value == stored)) && !load(slot(2) + 4, other),
+                    "an early result was given after a store over it");
+          }
+          open();
+        }
+        if (opens.joinable()) opens.join();
+        finish();
+        if (checks || round + 1 != Rounds) {
+          Require(name, "the usual one", usual(2) == 101 + round && usual(3) == 0, "the usual result is wrong");
+        }
+      }
+      if (checks) {
+        Require(name, "comparison",
+                stats.early_compared.load() >= 2u * Rounds && stats.early_wrong.load() == 0 &&
+                    stats.early_checked_loads.load() >= Rounds && stats.early_wrong_loads.load() == 0 &&
+                    stats.early_later_ns.load() > 0 && stats.early_missed.load() == 0 &&
+                    stats.early_untouched.load() == stats.early_words.load() / 4u * 3u, // They write 0x80 of 0x200 bytes.
+                "early results were not compared, or differ");
+      }
+      {
+        // One that stores bytes leaves the rest of each word alone, which a load could not tell.
+        List list;
+        dispatch(list, bytes, 1, 7);
+        const auto before = refused(EarlyResults::Refusal::Output), made = stats.early_made.load();
+        submit(list);
+        Require(name, "stored bytes", refused(EarlyResults::Refusal::Output) == before + 1 && stats.early_made.load() == made,
+                "a dispatch that stores bytes ran early");
+        finish();
+      }
+      if (!checks) {
+        // The thread has the early result and stores new inputs while the usual dispatch is only recorded. That one
+        // must not see them, though the next upload could go ahead of it, and the dispatch after that upload has to.
+        const u32 mode = 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT;
+        const auto record = [&](CommandProcessor &processor, u32 to) {
+          auto &shaders = processor.GetShCtx();
+          for (const u32 index : {8u, to}) {
+            ShaderBufferResource buffer{};
+            buffer.UpdateAddress48(slot(index));
+            buffer.fields[2] = index == 8u ? static_cast<u32>(block) : 0x200u; // Too large for a copy in the stream.
+            buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                               (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+            for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr((index == 8u ? 0u : 4u) + i, buffer.fields[i]);
+          }
+          shaders.SetCsShader({.data_addr = adds, .num_thread_x = 32, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 32, .user_sgpr = 16});
+          processor.DispatchDirect(1, 1, 1, mode);
+        };
+        static_assert(block > BufferCache::CACHING_PAGESIZE);
+        const auto on_queue = [&](const auto &func) {
+          gpu.SendCommandSync([&] {
+            CommandProcessor processor(context, queue);
+            processor.BufferInit();
+            scheduler.BeginList(queue - 0x20u + 1u);
+            func(processor);
+            scheduler.Flush();
+            scheduler.BeginList(0);
+          });
+        };
+        store(slot(8), 300);
+        on_queue([&](CommandProcessor &processor) { record(processor, 2); }); // Uploads the input, and closes its pages.
+        finish();
+        (void)usual(2);
+        u32 value = 0;
+        bool early = false, parted = false;
+        on_queue([&](CommandProcessor &processor) {
+          record(processor, 2);
+          std::thread([&] {
+            early = load(slot(2), value);
+            store(slot(8), 400);
+          }).join();
+          record(processor, 5);
+          parted = scheduler.InLaterSection();
+        });
+        finish();
+        Require(name, "early result before its dispatch", early && value == 301, "found " + std::to_string(value));
+        Require(name, "input stored behind it", parted && usual(2) == 301 && usual(5) == 401,
+                "found " + std::to_string(usual(2)) + " and " + std::to_string(usual(5)));
+      }
+      {
+        // One whose input the card has still to write does not run early, and the thread gets the new bytes.
+        store(slot(4), 10);
+        List list;
+        dispatch(list, adds, 4, 1);
+        list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u}); // Else the two may overlap.
+        dispatch(list, adds, 1, 5);
+        const auto before = refused(EarlyResults::Refusal::Buffer);
+        close();
+        submit(list);
+        u32 value = 0;
+        const bool given = !checks && load(slot(5), value);
+        open();
+        finish();
+        Require(name, "unfinished buffer", refused(EarlyResults::Refusal::Buffer) == before + 1 && !given,
+                "a dispatch ran before what it reads was written");
+        value = usual(5);
+        Require(name, "after an unfinished buffer", value == 12, "found " + std::to_string(value));
+      }
+      {
+        // The same of a texture that is uploaded again in the same submission.
+        store(texture, 900);
+        List list;
+        dispatch(list, samples, 1, 6);
+        const auto before = refused(EarlyResults::Refusal::Image);
+        close();
+        submit(list);
+        u32 value = 0;
+        const bool given = !checks && load(slot(6), value);
+        open();
+        finish();
+        Require(name, "unfinished texture", refused(EarlyResults::Refusal::Image) == before + 1 && !given,
+                "a dispatch sampled a texture before its upload");
+        value = usual(6);
+        Require(name, "after an unfinished texture", value == 900, "found " + std::to_string(value));
+      }
+      gpu.SendCommandSync([&] {
+        context.UnmapMemory(base, size);
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      Require(name, "release",
+              LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                  LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+              "guest allocation release failed");
+    }
+    m_device.destroySemaphore(gate, nullptr);
+    ComputeRuns::s_lists_before = old_lists;
+    g_early_results = old_early;
+    graphics.async_compute = graphics.shares_images = false;
+    graphics.early_queue = nullptr;
     std::printf("[gpu]     %-32s ok\n", name);
   }

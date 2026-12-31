@@ -8,6 +8,7 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -103,6 +105,16 @@ inline bool EnvEnabledByDefault(const char* name) {
 	return value == nullptr || std::strcmp(value, "0") != 0;
 }
 
+// Instructions that the halves of a wave run in turn, in a loop of two rounds, see EmitHalfTurns.
+struct HalfTurns {
+	std::unordered_set<const IR::Inst*>               members;
+	std::map<std::pair<uint32_t, uint32_t>, uint32_t> taken; // Phis by the values of the halves.
+	std::vector<uint32_t>                             phis;  // Of the loop, as SPIR-V.
+	uint32_t                                          before     = 0; // Labels of the predecessors of the loop.
+	uint32_t                                          next       = 0;
+	uint32_t                                          first_lane = 0; // 0, then 32.
+};
+
 struct EmitterState {
 	EmitterState(IR::Program& program_, ShaderStageInputInfo input_info_, const Profile& profile_)
 	    : builder(program_.stage == ShaderType::Mesh ? 0x00010400u : 0x00010300u),
@@ -121,6 +133,7 @@ struct EmitterState {
 	ShaderStageInputInfo                             input_info;
 	const Profile&                                      profile;
 	bool                                            workgroup_visibility = false; // See SeesOnlyOwnWorkgroup.
+	IR::WaveBarriers                                wave_barriers; // Those the guest does without.
 	const bool drop_volatile   = EnvEnabledByDefault("KYTY_COHERENT_NO_VOLATILE");
 	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
 	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
@@ -148,6 +161,11 @@ struct EmitterState {
 
 	uint32_t                                         lane_count              = 1;
 	uint32_t                                         lane_half               = 0;
+	HalfTurns*                                       half_turns              = nullptr;
+	size_t                                           half_turns_least        = 0; // Instructions, 0 for none.
+	// Each half of a wave is a subgroup, and lanes take values from each other. A group of one row makes sure
+	// that the lanes of a subgroup follow each other as in the guest's wave.
+	bool                                             linear_halves           = false;
 	std::array<BufferDefinition, 4>                  storage_buffers {};
 	std::vector<uint32_t>                           memory_byte_offsets;
 	std::vector<uint32_t>                           memory_byte_sizes;
@@ -180,6 +198,8 @@ struct EmitterState {
 	uint32_t                                         mesh_walk_table         = 0;
 	uint32_t                                         mesh_walk_capacity      = 0; // Triangles.
 	uint32_t                                         mesh_walk_lanes         = 0; // Invocations per group.
+	// What follows from a ThreadPiece: equal in the lanes of a thread, not in the threads of a wave.
+	std::unordered_set<const IR::Inst*>              thread_values;
 	std::vector<PageBase>                            page_bases;
 	std::unordered_map<const IR::Inst*, uint32_t>    page_base_of_load;
 	// Bases by the instruction whose emission they come before (first) or after (second).
@@ -372,6 +392,10 @@ uint32_t MrtOutputType(EmitterState& state, uint32_t index);
 uint32_t ConstantU32(EmitterState& state, uint32_t value);
 
 uint32_t EmitSubgroupLocalInvocationId(EmitterState& state);
+// In a loop over the halves, the value of the round's half: a phi of what both had before the loop.
+uint32_t TakeInTurns(EmitterState& state, uint32_t type, uint32_t low, uint32_t high);
+// 0 or 32 with both halves of a wave in one thread.
+uint32_t FirstLaneOfHalf(EmitterState& state);
 
 [[noreturn]] void ExitDescriptorBindingFailure(const EmitterState&       state,
                                                IR::DescriptorBindingKind kind, uint32_t resource,
@@ -389,7 +413,10 @@ uint32_t ImageViewSizeType(EmitterState& state, ImageDimension dimension);
 uint32_t ImageDescriptorPointer(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                                 uint32_t array_index = 0);
 
+// Equal in all lanes, but with a ThreadPiece only in those of one thread.
 bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int depth = 0);
+// Whether threads may select different descriptors with the key.
+bool IsNonUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value);
 
 uint32_t LoadImageDescriptor(EmitterState& state, uint32_t resource, uint32_t mip = 0,
                              uint32_t array_index = 0, bool non_uniform = true);
@@ -570,6 +597,7 @@ uint32_t EmitAtomicOperation(ValueEmitContext& ctx, const IR::Inst& inst, uint32
                              uint32_t scope);
 
 void EmitAtomicMemoryBarrier(EmitterState& state, IR::ResourceKind kind);
+void EmitWaveBarrier(EmitterState& state);
 // Whether the barrier after this atomic can order anything: with no access to memory behind it on any
 // path, there is nothing that it could keep in order.
 bool AtomicNeedsBarrier(const ValueEmitContext& ctx, const IR::Inst& inst);

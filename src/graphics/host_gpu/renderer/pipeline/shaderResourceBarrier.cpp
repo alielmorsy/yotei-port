@@ -78,7 +78,7 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 	EXIT_IF(resources.buffers.size() != program.info.buffers.size());
 	// Address writes reach memory outside the bound buffer descriptors.
 	bool has_writes = program.has_address_writes;
-	for (uint32_t i = 0; i < program.info.buffers.size(); i++) {
+	for (uint32_t i = 0; !has_writes && i < program.info.buffers.size(); i++) {
 		if (!program.info.buffers[i].written) {
 			continue;
 		}
@@ -87,7 +87,7 @@ bool HasShaderBufferWrites(const ShaderStageRuntime& runtime) {
 		std::memcpy(descriptor.fields, value.dwords.data(), sizeof(descriptor.fields));
 		// A zero stride means byte addressing. For either addressing mode a nonzero record
 		// count is exactly the condition for a nonempty descriptor range.
-		has_writes |= descriptor.Base48() != 0 && descriptor.NumRecords() != 0;
+		has_writes = descriptor.Base48() != 0 && descriptor.NumRecords() != 0;
 	}
 	return has_writes;
 }

@@ -15,7 +15,10 @@
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/cache/transferSubmits.h"
+#include "graphics/host_gpu/renderer/cache/transferStats.h"
+#include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
+#include "graphics/host_gpu/renderer/cache/uploadQueue.h"
 
 #include <array>
 #include <atomic>
@@ -23,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -93,12 +97,16 @@ public:
 	// The range is no longer mapped. Leaves none of its pages closed.
 	void                   ForgetClosedPages(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// Performance log only: resolves a 1-in-16 read probe on a page published by HotPageCopy.
+	// Returns true if the page was probed and is not GPU-dirty (so a read fault can retry at once).
+	[[nodiscard]] bool     ResolveHotReadProbe(uint64_t vaddr, bool is_read) noexcept;
 	// Fetches where FindBuffer looks first.
 	void                   FetchLookup(uint64_t vaddr) const noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 		_mm_prefetch(reinterpret_cast<const char*>(&m_page_lookups[(vaddr >> CACHING_PAGEBITS) % PAGE_LOOKUPS]),
 		             _MM_HINT_T0);
 #endif
+		m_memory_tracker.FetchCpuState(vaddr);
 	}
 	// Between guest GPU packets: starts copies of the pages host threads keep waiting for, once
 	// the work that writes them is finished, and publishes the copies that landed.
@@ -127,6 +135,13 @@ public:
 	// Any thread: what FindBuffer would find without a search, or nothing. It holds while PageTableChanges
 	// stays the one read before the call.
 	[[nodiscard]] BufferId PeekBuffer(uint64_t vaddr, uint64_t size) noexcept;
+	// Any thread: where a range lies that a draw only reads, if ObtainBuffer would have nothing to do for it but
+	// find the buffer: it was used in this frame, and no page of the range waits for an upload. Not for texels.
+	// Holds as long as that of PeekBuffer, also if the guest stores to the pages meanwhile: what the draw has to
+	// see was stored before its packet was read.
+	[[nodiscard]] bool PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset);
+	// Any thread.
+	[[nodiscard]] vk::Buffer NullHandle() const noexcept { return m_null_handle; }
 	// GPU thread, to check that: the buffer around the address by the table itself.
 	[[nodiscard]] BufferId OwnerOf(uint64_t vaddr) const {
 		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
@@ -144,6 +159,17 @@ public:
 	// Opens a hot closed CPU-dirty page directly without taking a fault; false if GPU-dirty.
 	[[nodiscard]] bool     TryOpenPageForWrites(uint64_t page);
 	[[nodiscard]] Buffer&  GetBuffer(BufferId id) { return m_slot_buffers[id]; }
+	[[nodiscard]] const Buffer* TryGetBuffer(BufferId id) const { return m_slot_buffers.try_get(id); }
+	// The same bytes in a new buffer, as when one grows. Between passes. The old one goes when the card is done.
+	BufferId               RemakeBuffer(BufferId id);
+	// Whether a readback still copies out of it on another queue.
+	[[nodiscard]] bool     IsBeingRead(const Buffer& buffer) const {
+		return std::ranges::any_of(m_guest_transfers, [&](const GuestTransfer& transfer) {
+			return transfer.busy && transfer.source == &buffer;
+		});
+	}
+	// No area has loaded for a second or more.
+	[[nodiscard]] bool     IsQuiet() const noexcept { return m_gc_tick - m_busy_tick >= 60; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// Finds the buffer of memory that shaders read by address, and keeps it from the collector as
 	// long as all such buffers that nothing else uses stay below a limit.
@@ -246,6 +272,9 @@ public:
 	bool               StampGpuWrites() {
 		return (!m_unstamped_writes.Empty() || !m_repeated_writes.empty()) && LogGpuWrites();
 	}
+	// GPU thread: whether the current tick holds a stamped write of a compute queue to a buffer that the guest's
+	// processor has waited for.
+	[[nodiscard]] bool WroteForProcessor() const noexcept { return m_processor_tick == CurrentTick(); }
 	// Any thread: stores bytes in guest memory without waiting for the GPU-written bytes around
 	// them. False, with nothing stored, if older bytes could still land on top of them.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size);
@@ -264,7 +293,7 @@ public:
 		}
 	}
 	// Forgets stores to memory that is going away.
-	void               DropHostStores(uint64_t vaddr, uint64_t size) { m_host_stores.Drop(vaddr, size); }
+	void               DropHostStores(uint64_t vaddr, uint64_t size);
 
 private:
 	friend struct BufferCacheTestAccess;
@@ -334,7 +363,7 @@ private:
 	// The noted lookup of a registered buffer that holds the range, or null.
 	[[nodiscard]] const PageLookup* FindPageLookup(uint64_t vaddr, uint64_t size) const;
 	// tick: of the collector, if the buffer was touched for it, else Untouched.
-	void NoteLookup(uint64_t page, uint64_t end, BufferId id, uint64_t tick) noexcept;
+	void NoteLookup(uint64_t page, const Buffer& buffer, BufferId id, uint64_t tick) noexcept;
 	[[nodiscard]] uint64_t CurrentTick() const;
 	// Hot pages last written before this tick can be copied. Nobody waits for them yet, so a copy
 	// that would have to wait for the GPU itself is not worth a place in the queue.
@@ -361,7 +390,7 @@ private:
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
-	                  uint64_t total_size);
+	                  uint64_t total_size, PerfDiag::UploadFor use);
 	[[nodiscard]] bool SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uint64_t size);
 	// Synchronous and transfer downloads publish before returning; asynchronous callers wait
 	// before reuse. A transfer download needs the range's writes submitted by write_tick.
@@ -398,12 +427,22 @@ private:
 	bool                   LogGpuWrites();
 	// Whether a command recorded since the last submission writes any of the bytes.
 	[[nodiscard]] bool     WrittenInBuffer(uint64_t vaddr, uint64_t size);
-	// Puts the copies ahead of what is recorded (KYTY_FRONT_COPIES), or returns false.
+	// The same for the commands since the section began.
+	[[nodiscard]] bool     WrittenInSection(uint64_t vaddr, uint64_t size);
+	void                   NoteSectionWrite(uint64_t vaddr, uint64_t size);
+	// Whether one of the pages has opened to stores since the section began, see UploadFirst.
+	[[nodiscard]] bool     StoredInSection(uint64_t vaddr, uint64_t size);
+	// With m_bda_sync_mutex, before the pages of the range open to stores.
+	void                   NoteStorePages(uint64_t vaddr, uint64_t size);
+	void                   NoteSectionStore(uint64_t vaddr, uint64_t size);
+	void                   BeginSection();
+	// Puts the copies ahead of what the section holds (KYTY_FRONT_COPIES), or returns false.
 	[[nodiscard]] bool     UploadFirst(const Buffer& source, std::span<const BufferUpload> uploads,
 	                                   std::span<const vk::BufferCopy> copies);
 	// Whether the shader words can be copied ahead of what is recorded, as nothing in it writes them.
 	// Sets ordered if the copy has to follow an upload there.
 	[[nodiscard]] bool     CopiesWordsFirst(std::span<const std::pair<uint32_t, uint64_t>> words, bool& ordered);
+	[[nodiscard]] bool     CanBeginSectionFor(std::span<const std::pair<uint32_t, uint64_t>> words) const;
 	// For the check mode: the bytes a command of this buffer reads.
 	void                   NoteBoundBytes(uint64_t vaddr, uint64_t size);
 	void                   CheckBoundBytes(uint64_t vaddr, uint64_t size);
@@ -431,16 +470,29 @@ private:
 		uint64_t                    compute_tick = 0; // Also those of PendingComputeTick, or 0.
 		uint64_t                    submit  = 0; // Its number at SubmitsFor(finished), or 0: made.
 		bool                        finished = false; // They were finished when it was submitted.
+		bool                        from_hot_pages = false; // Started by StartHotCopies.
+		bool                        joined         = false; // A waiting thread joined before publish.
+		std::vector<uint64_t>       hot_pages;              // Requested hot pages, for PerfDiag.
 		std::vector<std::pair<uint64_t, uint64_t>> ranges; // GPU-written [begin, end).
 	};
+	struct WriteBacks { // Of one collection.
+		GuestTransfer* batch = nullptr;
+		uint32_t       count = 0;
+		uint64_t       bytes = 0;
+	};
+	void StartWriteBacks(const Buffer& buffer, WriteBacks& started);
 	// What another thread waits for before it runs ReadMemoryOnGpuThread again.
 	struct GuestWait {
 		uint64_t       tick     = 0;
 		GuestTransfer* transfer = nullptr;
 		bool           unwritten = false; // The transfer itself waits for the GPU's writes.
+		bool           recorded  = false; // Which were not even submitted.
+		uint64_t       writer    = 0;     // Diagnostics: the shader.
 	};
 	// Whether ReadMemoryOnGpuThread can run for a waiting thread in the middle of a packet.
 	[[nodiscard]] bool CanReadInsidePacket(uint64_t vaddr, uint64_t size);
+	// Any thread: bytes that EarlyResults may have are not those of its dispatch any more.
+	void               ForgetEarlyResults(uint64_t vaddr, uint64_t size);
 	// A transfer in progress that will publish the page, or null.
 	[[nodiscard]] GuestTransfer* FindGuestTransfer(uint64_t page);
 	// GPU thread part of ReadMemory; returns true once done. With `wait`, sets it and returns
@@ -508,9 +560,17 @@ private:
 	uint64_t                                          m_writes_near_fills  = 0;
 	uint64_t                                          m_unfinished_reads   = 0;
 	uint64_t                                          m_wrong_known_writes = 0;
-	// Of tick m_front_tick: what was uploaded in place, and what the copies ahead of it write and read.
-	uint64_t                                          m_front_tick = 0;
+	// Of a section (CommandScheduler::BeginSection) of tick m_front_tick: what was uploaded in place, and
+	// what the copies ahead of it write and read.
+	uint64_t                                          m_front_tick = 0, m_front_section = 0;
 	RangeSet                                          m_in_place, m_front_writes, m_front_reads;
+	// What the GPU writes in the section, if it is not the first of its submission, and in the draw or dispatch
+	// that is being prepared, which can still get into the next section.
+	RangeSet                                          m_section_writes;
+	std::vector<std::pair<uint64_t, uint64_t>>        m_work_writes;     // Address and size.
+	uint64_t                                          m_work_number = 0; // CommandScheduler::WorkCount.
+	// The first of the words last copied in place, and the tick.
+	std::pair<uint64_t, uint64_t>                     m_words_in_place;
 	struct BoundBytes {
 		uint64_t             address = 0;
 		std::vector<uint8_t> bytes;
@@ -519,6 +579,8 @@ private:
 	uint64_t                                          m_front_wrong = 0;
 	void                                              EnterFrontTick();
 	HostStores                                        m_host_stores;
+	std::vector<vk::BufferCopy>                       m_host_store_copies;
+	std::vector<BufferUpload>                         m_host_store_uploads;
 	void (*m_before_host_store_hook)(uint64_t) = nullptr; // For tests.
 	GpuWriteTicks                                     m_write_ticks;
 	uint64_t                                          m_stores_window = UINT64_MAX; // Last copied in.
@@ -537,27 +599,54 @@ private:
 	uint32_t                                          m_hot_polls = 0;
 	// Pages whose unfinished writes made the GPU thread wait.
 	RangeSet                                          m_awaited_pages;
+	// Pages that another thread has waited for while the card still had to write them. GPU thread.
+	RangeSet                                          m_processor_pages;
+	bool                                              m_wrote_for_processor = false; // Since the last stamp.
+	uint64_t                                          m_processor_tick      = 0; // Of the last such write.
 	uint64_t                                          m_upload_position = 0; // At the last GC.
+	uint64_t                                          m_stream_position = 0; // Likewise.
 	// Memory behind each BDA_BACKING_SIZE of a sparse page table; empty if it is not sparse.
 	std::vector<VmaAllocation>                        m_bda_backing;
 	vk::Fence                                         m_bda_bind_fence = nullptr;
 	// One per TileManager::ColorClearSlots key slot.
 	std::array<RangeSet, 8>                           m_checked_color_metadata;
 	RangeSet                                          m_any_checked_color_metadata; // Of them all.
+	void ArmHotReadProbe(uint64_t page) noexcept;
+	void DisarmHotReadProbes(uint64_t vaddr, uint64_t size, bool count_unread) noexcept;
+	void DisarmAllHotReadProbes() noexcept;
+
+	PageManager&                                      m_page_manager;
 	MemoryTracker                                     m_memory_tracker;
 	std::atomic<uint64_t>                             m_upload_seq {0};
 	std::mutex                                        m_bda_sync_mutex;
 	RangeSet                                          m_bda_sync;
 	RangeSet                                          m_faulted_pages; // Not yet closed again.
+	RangeSet                                          m_section_stores; // See StoredInSection.
+	uint64_t                                          m_stores_section = 0; // Their SectionCount.
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	std::unique_ptr<StreamBuffer>                     m_device_buffer;
 	// After the staging buffer it writes to. Null with KYTY_UPLOAD_JOBS=0.
 	std::unique_ptr<UploadJobs>                       m_upload_jobs;
+	std::unique_ptr<UploadQueue>                      m_upload_queue; // After the jobs. Null with uploadQueue 0.
+	std::unique_ptr<UploadCheck>                      m_upload_check; // KYTY_UPLOAD_JOBS=2.
+	uint64_t                                          m_upload_check_printed = 0; // At this m_gc_tick.
+	TransferStats                                     m_transfer_stats;
+	uint64_t                                          m_transfer_stats_printed = 0;
+	std::mutex                                        m_hot_probe_mutex;
+	std::set<uint64_t>                                m_hot_probed;
+	std::atomic<uint32_t>                             m_hot_probe_count {0};
 	std::array<StreamCopy, 1u << STREAM_COPY_BITS>    m_stream_copies {};
 	std::vector<PageLookup>                           m_page_lookups =
 	    std::vector<PageLookup>(PAGE_LOOKUPS);
+	// Of the buffer in the same slot, for PeekReadable: other threads must not look at m_slot_buffers, which grows.
+	struct PageBuffer {
+		VkBuffer handle = nullptr;
+		uint64_t begin  = 0;
+	};
+	std::vector<PageBuffer>                           m_page_buffers = std::vector<PageBuffer>(PAGE_LOOKUPS);
+	vk::Buffer                                        m_null_handle;
 	// ObtainBuffer's reads of this frame, for diagnostics: by a noted lookup, without one, and those of them
 	// whose slot another page used in this frame.
 	uint64_t                                          m_lookups_used  = 0;
@@ -573,6 +662,10 @@ private:
 	uint64_t m_critical_gc_memory = 2ull * 1024 * 1024 * 1024;
 	uint64_t m_max_address_read_bytes = 256ull * 1024 * 1024;
 	uint64_t m_gc_tick            = 0;
+	uint64_t m_next_write_back    = 0; // The first m_gc_tick that may copy out of GPU-written buffers again.
+	uint64_t m_write_backs        = 0; // Diagnostics.
+	uint32_t m_large_join_lines   = 0;
+	uint64_t m_busy_tick          = 0; // The last m_gc_tick with large uploads.
 	std::vector<GuestTransfer*> m_polled_readbacks; // Of PollReadback, not yet finished.
 	struct ParticleCount {
 		ParticleCounts::Slot*    slot = nullptr;

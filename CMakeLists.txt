@@ -57,6 +57,12 @@ option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
 set(KYTY_DEBUG_VALID_BUILD OFF CACHE STRING "ON: an emulator for users that always logs to a file, runs Vulkan validation and explains a lost device. PRETEND: the same, and after 60 s it says that the device is lost, to test its report without harm")
 set_property(CACHE KYTY_DEBUG_VALID_BUILD PROPERTY STRINGS OFF ON PRETEND)
 
+set(KYTY_GPU_BACKEND "LEGACY" CACHE STRING "GPU renderer backend: LEGACY or V2")
+set_property(CACHE KYTY_GPU_BACKEND PROPERTY STRINGS LEGACY V2)
+if(NOT KYTY_GPU_BACKEND STREQUAL "LEGACY" AND NOT KYTY_GPU_BACKEND STREQUAL "V2")
+	message(FATAL_ERROR "KYTY_GPU_BACKEND must be LEGACY or V2")
+endif()
+
 set(KYTY_BUILD_ORIGIN "Source" CACHE STRING "Build provenance shown in diagnostics")
 set_property(CACHE KYTY_BUILD_ORIGIN PROPERTY STRINGS Source Official Fork)
 if(NOT KYTY_BUILD_ORIGIN STREQUAL "Source" AND NOT KYTY_BUILD_ORIGIN STREQUAL "Official" AND
@@ -373,6 +379,7 @@ set(gpu_tiler_shader_names
 	demote_d16
 	color_transform
 	color_clear
+	htile
 )
 file(GLOB gpu_tiler_shader_includes CONFIGURE_DEPENDS "${gpu_tiler_shader_dir}/gpu_tiler_*.inc")
 foreach(shader_name IN LISTS gpu_tiler_shader_names)
@@ -439,7 +446,9 @@ add_gpu_blit_shader(gpu_hudless gpu_hudless.comp)
 add_gpu_blit_shader(gpu_upscale_guard gpu_upscale_guard.comp)
 add_gpu_blit_shader(gpu_pass_probe gpu_pass_probe.comp)
 add_gpu_blit_shader(gpu_pass_probe_volume gpu_pass_probe.comp -DVOLUME=1)
+add_gpu_blit_shader(gpu_pass_probe_data gpu_pass_probe_data.comp)
 add_gpu_blit_shader(gpu_thread_counts gpu_thread_counts.comp)
+add_gpu_blit_shader(gpu_query_results gpu_query_results.comp)
 add_gpu_blit_shader(gpu_card_burn gpu_card_burn.comp)
 add_gpu_blit_shader(gpu_lane_order gpu_lane_order.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
@@ -452,6 +461,11 @@ list(APPEND kyty_emulator_src
 	"${KYTY_SOURCE_DIR}/emulator.h"
 	"${KYTY_SOURCE_DIR}/emulator.cpp"
 )
+# The half of the V2 adapter that sees the emulator; the other half is in kyty_gpu_v2.
+if(KYTY_GPU_BACKEND STREQUAL "V2")
+	list(APPEND kyty_emulator_src "${KYTY_SOURCE_DIR}/graphics/gpu_v2/adapter/gpuV2Adapter.cpp"
+		"${KYTY_SOURCE_DIR}/graphics/gpu_v2/adapter/gpuV2Allocator.cpp")
+endif()
 list(REMOVE_DUPLICATES kyty_emulator_src)
 
 if (KYTY_CLANG_CL)
@@ -469,6 +483,10 @@ add_library(kyty_spatial_audio STATIC ${spatial_renderer_src})
 target_link_libraries(kyty_spatial_audio PRIVATE common OpenAL::OpenAL)
 
 set(kyty_emulator_link_libraries common Vulkan::Headers SPIRV-Tools-static SDL3::SDL3-static kyty_spatial_audio imgui xxhash FFmpeg::ffmpeg fmt::fmt nlohmann_json::nlohmann_json LibAtrac9 kyty_git_version Zydis::Zydis xbyak::xbyak opus OpenXR::openxr_loader libzstd_static)
+
+if(KYTY_GPU_BACKEND STREQUAL "V2")
+	list(APPEND kyty_emulator_link_libraries kyty_gpu_v2)
+endif()
 
 # Linux system libraries.
 if(LINUX)
@@ -568,6 +586,19 @@ add_executable(chunk_stitcher_tests EXCLUDE_FROM_ALL
 target_link_libraries(chunk_stitcher_tests common Vulkan::Headers)
 target_include_directories(chunk_stitcher_tests PRIVATE ${inc_headers})
 
+add_executable(draw_pipe_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/DrawPipeTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/drawPipe.cpp"
+)
+target_link_libraries(draw_pipe_tests common)
+target_include_directories(draw_pipe_tests PRIVATE ${inc_headers})
+
+add_executable(gap_booking_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GapBookingTests.cpp"
+)
+target_link_libraries(gap_booking_tests common kyty_test_gtest)
+target_include_directories(gap_booking_tests PRIVATE ${inc_headers})
+
 add_executable(archive_file_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ArchiveFileTests.cpp"
 )
@@ -653,7 +684,7 @@ add_executable(resource_materialization_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ResourceMaterialization.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/SrtWalker.cpp"
 )
-target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak)
+target_link_libraries(resource_materialization_tests fmt::fmt xbyak::xbyak common)
 target_include_directories(resource_materialization_tests PRIVATE ${inc_headers})
 
 add_executable(resource_tracking_tests EXCLUDE_FROM_ALL
@@ -681,13 +712,15 @@ target_include_directories(movrel_pruning_tests PRIVATE ${inc_headers})
 
 add_executable(wave_halves_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/WaveHalvesTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/guest_gpu/gpu_format.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Block.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Program.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Type.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Value.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/WaveHalves.cpp"
 )
-target_link_libraries(wave_halves_tests common kyty_test_gtest)
+target_link_libraries(wave_halves_tests common kyty_test_gtest xbyak::xbyak)
 target_include_directories(wave_halves_tests PRIVATE ${inc_headers})
 
 add_executable(active_value_forwarding_tests EXCLUDE_FROM_ALL
@@ -905,6 +938,9 @@ target_link_libraries(virtual_memory_allocation_tests kyty_test_gtest)
 add_kyty_full_emulator_test(net_resolver_tests "${KYTY_TESTS_DIR}/NetResolverTests.cpp")
 target_link_libraries(net_resolver_tests kyty_test_gtest)
 
+add_kyty_full_emulator_test(store_site_tests "${KYTY_TESTS_DIR}/StoreSiteTests.cpp")
+target_link_libraries(store_site_tests kyty_test_gtest)
+
 add_kyty_full_emulator_test(agc_tests "${KYTY_TESTS_DIR}/AgcTests.cpp")
 target_link_libraries(agc_tests kyty_test_gtest)
 
@@ -962,6 +998,45 @@ add_executable(gpu_blit_shader_tests EXCLUDE_FROM_ALL
 target_link_libraries(gpu_blit_shader_tests kyty_test_gtest Vulkan::Headers)
 target_include_directories(gpu_blit_shader_tests PRIVATE ${inc_headers})
 
+# The V2 renderer stands alone: it links nothing of the emulator and loads Vulkan at run time.
+set(gpu_v2_dir "${KYTY_SOURCE_DIR}/graphics/gpu_v2")
+file(GLOB kyty_gpu_v2_src CONFIGURE_DEPENDS
+	"${gpu_v2_dir}/public/*.cpp"
+	"${gpu_v2_dir}/pipe/*.cpp"
+	"${gpu_v2_dir}/device/*.cpp"
+	"${gpu_v2_dir}/allocator/*.cpp"
+	"${gpu_v2_dir}/telemetry/*.cpp"
+	"${gpu_v2_dir}/memory/*.cpp"
+	"${gpu_v2_dir}/trace/*.cpp"
+	"${gpu_v2_dir}/vmem/*.cpp"
+	"${gpu_v2_dir}/exec/*.cpp"
+)
+add_library(kyty_gpu_v2 STATIC EXCLUDE_FROM_ALL ${kyty_gpu_v2_src})
+if(KYTY_GPU_BACKEND STREQUAL "V2")
+	target_sources(kyty_gpu_v2 PRIVATE "${gpu_v2_dir}/adapter/gpuV2AdapterImpl.cpp")
+	add_kyty_full_emulator_test(gpu_v2_adapter_tests "${KYTY_TESTS_DIR}/GpuV2AdapterTests.cpp")
+	target_link_libraries(gpu_v2_adapter_tests kyty_test_gtest)
+endif()
+target_link_libraries(kyty_gpu_v2 PUBLIC Vulkan::Headers fmt::fmt)
+target_include_directories(kyty_gpu_v2 PUBLIC ${KYTY_SOURCE_DIR})
+if(KYTY_CLANG_CL)
+	target_compile_options(kyty_gpu_v2 PRIVATE /EHs-c-)
+else()
+	target_compile_options(kyty_gpu_v2 PRIVATE -fno-exceptions)
+endif()
+
+# Globs, so each target appears by itself once its file is there.
+file(GLOB kyty_gpu_v2_tests_src CONFIGURE_DEPENDS "${KYTY_TESTS_DIR}/GpuV2Tests.cpp")
+if(kyty_gpu_v2_tests_src)
+	add_executable(kyty_gpu_v2_tests EXCLUDE_FROM_ALL ${kyty_gpu_v2_tests_src})
+	target_link_libraries(kyty_gpu_v2_tests kyty_gpu_v2 kyty_test_gtest Vulkan::Headers)
+endif()
+file(GLOB kyty_gpu_v2_demo_src CONFIGURE_DEPENDS "${gpu_v2_dir}/demo/main.cpp")
+if(kyty_gpu_v2_demo_src)
+	add_executable(kyty_gpu_v2_demo EXCLUDE_FROM_ALL ${kyty_gpu_v2_demo_src})
+	target_link_libraries(kyty_gpu_v2_demo kyty_gpu_v2 Vulkan::Headers fmt::fmt)
+endif()
+
 # These tests use exceptions.
 if(NOT KYTY_CLANG_CL)
 	foreach(kyty_exception_test scalar_provenance_tests resource_tracking_tests
@@ -989,6 +1064,8 @@ if(BUILD_TESTING)
 	add_test(NAME memory_tracker COMMAND $<TARGET_FILE:memory_tracker_tests>)
 	add_test(NAME page_manager COMMAND $<TARGET_FILE:page_manager_tests>)
 	add_test(NAME chunk_stitcher COMMAND $<TARGET_FILE:chunk_stitcher_tests>)
+	add_test(NAME draw_pipe COMMAND $<TARGET_FILE:draw_pipe_tests>)
+	add_test(NAME gap_booking COMMAND $<TARGET_FILE:gap_booking_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -1127,6 +1204,8 @@ if(BUILD_TESTING)
 		memory_tracker_tests
 		page_manager_tests
 		chunk_stitcher_tests
+		draw_pipe_tests
+		gap_booking_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests

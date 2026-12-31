@@ -4,9 +4,11 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/config.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/blockMover.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/cache/samplerCache.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
@@ -16,10 +18,17 @@
 #include "graphics/host_gpu/renderer/pipeline/descriptorHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/imageHeap.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
+#include "graphics/host_gpu/renderer/queryResults.h"
 #include "graphics/host_gpu/renderer/rayTracing.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
 #include "kernel/eventQueue.h"
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Adapter.h"
+#endif
+
+#include <array>
+#include <chrono>
 #include <memory>
 #include <shared_mutex>
 #include <stop_token>
@@ -34,6 +43,51 @@ namespace Libs::Graphics {
 class DrawRuns;
 class GuestGpu;
 struct RenderContextTestAccess;
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// Times the CPU stages of one in N draws and dispatches: each Lap counts the time since the one before for
+// its stage. The sums of one operation are one sample each, recorded at its end however it ends.
+class V2StageLaps {
+public:
+	V2StageLaps(Kyty::GpuV2::GpuV2Adapter* adapter, uint64_t op)
+	    : m_adapter(adapter != nullptr && adapter->ShouldSampleCpu(op) ? adapter : nullptr) {
+		if (m_adapter != nullptr) [[unlikely]] {
+			m_since = std::chrono::steady_clock::now();
+		}
+	}
+	~V2StageLaps() {
+		if (m_adapter != nullptr) [[unlikely]] {
+			for (uint32_t stage = 0; stage < m_ns.size(); stage++) {
+				if (m_ns[stage] != 0) {
+					m_adapter->RecordCpuStageNs(stage, m_ns[stage]);
+				}
+			}
+		}
+	}
+	KYTY_CLASS_NO_COPY(V2StageLaps);
+	// stage: see GpuV2Adapter::RecordCpuStageNs.
+	void Lap(uint32_t stage) {
+		if (m_adapter != nullptr) [[unlikely]] {
+			const auto now = std::chrono::steady_clock::now();
+			m_ns[stage] += static_cast<uint64_t>(std::chrono::nanoseconds(now - m_since).count());
+			m_since = now;
+		}
+	}
+	// Leaves out the time since the last Lap.
+	void Skip() {
+		if (m_adapter != nullptr) [[unlikely]] {
+			m_since = std::chrono::steady_clock::now();
+		}
+	}
+
+private:
+	Kyty::GpuV2::GpuV2Adapter*            m_adapter;
+	std::chrono::steady_clock::time_point m_since;
+	std::array<uint64_t, 6>               m_ns {};
+};
+#endif
+
+class EarlyResults;
 
 class RenderContext {
 public:
@@ -65,16 +119,36 @@ public:
 	const PageManager&  GetPageManager() const { return m_page_manager; }
 	PageManager&        GetPageManager() { return m_page_manager; }
 	ResolveCache&       GetResolveCache() { return m_resolve_cache; }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	BlockMover&         GetBlockMover() { return m_block_mover; }
+#endif
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
+	[[nodiscard]] EarlyResults* GetEarlyResults() const noexcept { return m_early_results.get(); }
 	// Null without threads for it, or when nothing reads the tables ahead.
 	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
+	// If enabled, it answers all queries and GetOcclusionQueries gets none.
+	QueryResults&       GetQueryResults() { return m_query_results; }
+	// Whether a guest query counts the samples of a draw.
+	[[nodiscard]] bool  QueryOpen() const { return m_query_results.Open() || m_occlusion_queries.Open(); }
+	// GPU thread, before the guest can see that the card ran the dumps of queries.
+	void                PublishQueries() {
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::OcclusionQuery);
+		m_occlusion_queries.Publish();
+	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Null if it could not start, and after its shutdown.
+	[[nodiscard]] Kyty::GpuV2::GpuV2Adapter* GetV2Adapter() const noexcept { return m_v2_adapter.get(); }
+#endif
 	RayTracing*         GetRayTracing() { return m_ray_tracing.get(); } // With ray queries only.
 
 	[[nodiscard]] bool HandleFault(PageFaultAccess access, uint64_t fault_vaddr) noexcept;
 	// Whether the store at pc that faulted here can go ahead without the GPU-written bytes on its
 	// page.
 	[[nodiscard]] bool CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept;
+	// For a store at pc that has not faulted yet but will: does what its fault would do, without the exception. False
+	// if the fault would leave the page closed. Any thread of the game, outside the emulator's own code.
+	[[nodiscard]] bool OpenForStore(uint64_t pc, uint64_t vaddr) noexcept;
 	// Performs such a store. False, with nothing stored, if the fault must be handled instead.
 	[[nodiscard]] bool StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept;
 	// Direct host-mediated writes (LibC memcpy/memmove/memset and Agc packet builders) through
@@ -109,7 +183,17 @@ public:
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
-	void               RunGarbageCollector();
+	// At the guest's frame boundary, before the frame's last submission.
+	void               EndFrame();
+	// After it: counts and prints the statistics.
+	void               FinishFrame();
+	// Once per frame, between two lists: ages the caches and lets old resources go.
+	void               Evict();
+	void               RunGarbageCollector() {
+		EndFrame();
+		Evict();
+		FinishFrame();
+	}
 	void               PrintTrims() const {
 		if (m_memory_map) {
 			m_memory_map->PrintTrims();
@@ -133,11 +217,20 @@ private:
 	bool   WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store = false);
 	size_t TryDirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte, bool is_fill,
 	                           uint64_t size, LibKernel::Memory::GuestWriteSource source) noexcept;
+	template <size_t StageBytes> // At least the size, or a page.
+	size_t DirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte, bool is_fill,
+	                        uint64_t size, LibKernel::Memory::GuestWriteSource source) noexcept;
 
 	GraphicContext&           m_graphics;
 	Common::Mutex             m_mutex;
 	RenderExecutor            m_render_executor;
 	CommandScheduler          m_command_scheduler;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Right after the scheduler: it asks for it, and members after this one may record.
+	std::unique_ptr<Kyty::GpuV2::GpuV2Adapter> m_v2_adapter;
+#endif
+	// Null without gpuBackend.earlyResults or a second compute queue. Made once the caches exist, which look here.
+	std::unique_ptr<EarlyResults> m_early_results;
 	DescriptorHeap            m_descriptor_heap;
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;
@@ -145,8 +238,12 @@ private:
 	ResolveCache              m_resolve_cache;
 	TextureCache              m_texture_cache;
 	ImageHeap                 m_image_heap;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	BlockMover                m_block_mover {*this};
+#endif
 	PipelineCache             m_pipeline_cache; // Warm-up needs the image heap's descriptor layout.
 	OcclusionQueries          m_occlusion_queries;
+	QueryResults              m_query_results;
 	std::unique_ptr<DrawRuns> m_draw_runs; // While there is a GPU thread.
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;

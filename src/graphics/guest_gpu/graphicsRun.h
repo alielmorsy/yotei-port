@@ -7,10 +7,12 @@
 #include "common/uniqueFunction.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/frameChain.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -22,6 +24,7 @@
 
 namespace Libs::Graphics {
 
+class DrawPipe;
 class RenderContext;
 
 class GuestGpu final {
@@ -55,7 +58,9 @@ public:
 	// Wait for guest command processing, including all compute queues and the signals held back for them
 	// (not native GPU completion).
 	void              WaitForIdle();
-	[[nodiscard]] int GetFrameNum() const;
+	[[nodiscard]] int  GetFrameNum() const;
+	[[nodiscard]] bool HasDrawPipe() const noexcept { return m_draw_pipe != nullptr; }
+	void               PrintDrawPipe(std::FILE* out, double seconds, uint64_t frames);
 
 	[[nodiscard]] static bool IsGpuThread() noexcept;
 
@@ -74,6 +79,9 @@ private:
 		std::span<const uint32_t> commands;
 		Pm4Execution              execution;
 		bool                      blocked         = false;
+		// Diagnostics: since when nothing but its turn is missing, as far as that was seen.
+		std::chrono::steady_clock::time_point ready_since {};
+		FrameChain                            chain;
 		// The store it is stopped before until dispatches on the card's compute queue are done, if any, and
 		// whether that one goes ahead since another queue waits for it.
 		GuestRange                stopped_store;
@@ -97,7 +105,7 @@ private:
 	bool              ReleaseStoppedStore(uint64_t address, uint64_t size); // Under m_queue_mutex.
 	// GPU thread, with nothing to run, under m_queue_mutex, which it leaves for a while. For
 	// KYTY_ASYNC_ORDER_LABELS=2: stores all held labels, unless a list of the queue that made them is left,
-	// which the guest may reuse once it has its label.
+	// which the guest may reuse once it has its label. One stopped before a store goes on with that instead.
 	bool              ReleaseIdleLabels();
 	void              WatchQueues() { // Under m_queue_mutex.
 		m_watch_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(5);
@@ -106,6 +114,14 @@ private:
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
+	void              Evict(); // GPU thread, between lists. See m_evict_due.
+	[[nodiscard]] bool HasPendingCommands() const noexcept {
+		return m_pending_commands.load(std::memory_order_acquire) != 0;
+	}
+	static void       OnDrawPipeStart(void* data);
+	static void       OnDrawPipeStop(void* data);
+	static void       RunDrawPipePacket(void* data, const uint8_t* packet, uint32_t size);
+	void              ExecuteDrawPipePacket(const uint8_t* packet, uint32_t size);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 
@@ -127,6 +143,9 @@ private:
 	bool                                           m_accepting           = true;
 	bool                                           m_stopping            = false;
 	bool                                           m_shutdown_complete   = false;
+	// Under m_queue_mutex: the caches are to be aged for the last frame. The GPU thread does it once it has no
+	// list, or before the next time is due.
+	bool                                           m_evict_due           = false;
 	bool                                           m_pending_flush       = false;
 	uint32_t                                       m_pending_flush_queue = 0;
 	uint64_t                                       m_pending_flush_tick  = 0;
@@ -134,6 +153,12 @@ private:
 
 	std::unique_ptr<CommandProcessor>                                m_gfx_cp;
 	std::array<std::unique_ptr<CommandProcessor>, ComputeQueueCount> m_compute_cp;
+
+	// Stage A -> Stage B draw/dispatch pipeline (null when KYTY_DRAW_PIPE=0).
+	std::unique_ptr<DrawPipe> m_draw_pipe;
+	HW::Context               m_pipe_ctx;
+	HW::UserConfig            m_pipe_ucfg;
+	HW::Shader                m_pipe_sh;
 
 	std::atomic_int m_done_num = 0;
 	std::jthread    m_thread;

@@ -146,6 +146,15 @@ const bool g_narrow_image_stages = [] {
 
 } // namespace
 
+bool Image::IsSettled() const {
+	return backing.image != nullptr && backing.shared && backing.subresource_states.empty() &&
+	       backing.state.layout == ReadLayout() && m_scheduler.IsGraphicsDone(m_moved_tick);
+}
+
+void Image::NoteUse() noexcept {
+	m_used_before = std::exchange(m_used_section, m_scheduler.SectionCount());
+}
+
 Image::Barriers Image::GetBarriers(vk::ImageLayout                      destination_layout,
                                    vk::AccessFlags2                     destination_access,
                                    vk::PipelineStageFlags2              destination_stage,
@@ -158,6 +167,7 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	if (backing.image == nullptr) {
 		return {};
 	}
+	NoteUse();
 	if (range && info.IsVolume()) {
 		range->base_layer  = 0;
 		range->layer_count = 1;
@@ -176,6 +186,14 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 	    range && (range->base_level != 0 || range->level_count != info.resources.levels ||
 	              range->base_layer != 0 || range->layer_count != info.resources.layers);
 	const bool has_subresource_states = !subresource_states.empty();
+	// A dispatch that samples what another stored needs none either if the layout stays: see by_dispatch. The
+	// state remains that of the store, for the draws and copies after it.
+	const auto sampled_as_stored = [&](const VulkanImageState& from) {
+		return by_dispatch && from.by_dispatch && destination_layout == vk::ImageLayout::eGeneral &&
+		       from.layout == vk::ImageLayout::eGeneral &&
+		       destination_access == vk::AccessFlagBits2::eShaderRead &&
+		       static_cast<bool>(from.access_mask & vk::AccessFlagBits2::eShaderWrite);
+	};
 
 	Barriers barriers;
 	if (partial || has_subresource_states) {
@@ -187,11 +205,16 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		const uint32_t level_count = partial ? range->level_count : info.resources.levels;
 		const uint32_t base_layer  = partial ? range->base_layer : 0;
 		const uint32_t layer_count = partial ? range->layer_count : info.resources.layers;
+		bool stays_stored = false;
 		for (uint32_t level = base_level; level < base_level + level_count; level++) {
 			for (uint32_t layer = base_layer; layer < base_layer + layer_count; layer++) {
 				const auto index = level * info.resources.layers + layer;
 				EXIT_IF(index >= subresource_states.size());
 				auto& subresource_state = subresource_states[index];
+				if (sampled_as_stored(subresource_state)) {
+					stays_stored = true;
+					continue;
+				}
 
 				constexpr auto write_access = vk::AccessFlagBits2::eTransferWrite |
 				                              vk::AccessFlagBits2::eShaderWrite |
@@ -222,10 +245,13 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 			}
 		}
 
-		if (!partial) {
+		if (!partial && !stays_stored) {
 			subresource_states.clear();
 		}
 	} else {
+		if (sampled_as_stored(state)) {
+			return {};
+		}
 		constexpr auto write_access   = vk::AccessFlagBits2::eTransferWrite |
 		                                vk::AccessFlagBits2::eShaderWrite |
 		                                vk::AccessFlagBits2::eMemoryWrite;
@@ -264,6 +290,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		}
 		HeapChanged();
 	}
+	if (!barriers.empty()) {
+		m_moved_tick = m_scheduler.CurrentTick();
+	}
 	state = {destination_stage, destination_access, destination_layout, by_dispatch};
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		if (!barriers.empty()) {
@@ -298,9 +327,8 @@ void Image::Transit(vk::ImageLayout destination_layout, vk::AccessFlags2 destina
 	dependency.imageMemoryBarrierCount = static_cast<uint32_t>(barriers.size());
 	dependency.pImageMemoryBarriers    = barriers.data();
 	command_buffer.pipelineBarrier2(dependency);
-	if (m_scheduler.Current().ComputePending()) {
-		PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
-	}
+	PerfDiag::NoteImageBarrier(m_scheduler.Current().ComputePending(),
+	                           command_buffer == m_scheduler.Current().Native() && CouldGoFirst());
 	if (GpuTimer::TimesGroups()) [[unlikely]] {
 		GpuTimer::NoteImageBarrier();
 		GpuTimer::Describe(std::format(" transit:{:x}:{}>{}", info.data.address,
@@ -554,6 +582,66 @@ void Image::Resolve(Image& source, const ImageSubresourceRange& source_range,
 		command.resolveImage(source.backing.image, vk::ImageLayout::eTransferSrcOptimal,
 		                     backing.image, vk::ImageLayout::eTransferDstOptimal, region);
 	}
+}
+
+VulkanImage Image::MakeTwin() {
+	VulkanImage         twin;
+	vk::ImageCreateInfo create {};
+	create.usage         = backing.usage;
+	create.flags         = backing.flags;
+	create.imageType     = backing.image_type;
+	create.extent        = backing.extent;
+	create.mipLevels     = backing.mip_levels;
+	create.arrayLayers   = backing.layers;
+	create.format        = backing.format;
+	create.tiling        = vk::ImageTiling::eOptimal;
+	create.initialLayout = vk::ImageLayout::eUndefined;
+	create.samples       = vulkan_sample_count(backing.samples);
+	if (backing.shared) [[unlikely]] {
+		create.sharingMode           = vk::SharingMode::eConcurrent;
+		create.queueFamilyIndexCount = static_cast<uint32_t>(m_graphics.image_families.size());
+		create.pQueueFamilyIndices   = m_graphics.image_families.data();
+	}
+	if (backing.image == nullptr || !m_graphics.CreateImage(create, twin, info.IsBlock())) {
+		return {};
+	}
+	return twin;
+}
+
+std::pair<VulkanImage, std::vector<vk::ImageView>> Image::MoveTo(VulkanImage&& twin) {
+	m_scheduler.EndRendering();
+	// One that nothing was ever written to has nothing to copy.
+	const bool filled =
+	    !backing.subresource_states.empty() || backing.state.layout != vk::ImageLayout::eUndefined;
+	if (filled) {
+		Transit(vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead, {},
+		        m_scheduler.Current().Handle());
+	}
+	auto                       old = std::exchange(backing, std::move(twin));
+	std::vector<vk::ImageView> old_views;
+	for (const auto& cached: std::exchange(views, {})) {
+		old_views.push_back(cached.view);
+	}
+	SetVulkanObjectNameF(m_graphics.device, backing.image, "Kyty.Image[guest=0x{:016x} size=0x{:x} moved]",
+	                     info.data.address, info.data.size);
+	if (filled) {
+		std::vector<vk::ImageCopy> copies(old.mip_levels);
+		for (uint32_t level = 0; level < old.mip_levels; ++level) {
+			auto& copy          = copies[level];
+			copy.srcSubresource = {ImageAspectMask(old.format), level, 0, old.layers};
+			copy.dstSubresource = copy.srcSubresource;
+			copy.extent         = vk::Extent3D {std::max(old.extent.width >> level, 1u),
+			                                    std::max(old.extent.height >> level, 1u),
+			                                    std::max(old.extent.depth >> level, 1u)};
+		}
+		Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+		        m_scheduler.Current().Handle());
+		GpuTimer::Note(GpuTimer::ImageCopy);
+		m_scheduler.Current().Handle().copyImage(old.image, vk::ImageLayout::eTransferSrcOptimal, backing.image,
+		                                         vk::ImageLayout::eTransferDstOptimal,
+		                                         static_cast<uint32_t>(copies.size()), copies.data());
+	}
+	return {std::move(old), std::move(old_views)};
 }
 
 uint32_t Image::CopyRows(uint64_t row_size, uint32_t rows, uint64_t capacity) noexcept {
@@ -882,7 +970,7 @@ Prospero::BufferFormat RenderTargetTransferFormat(uint32_t bytes_per_element) {
 } // namespace ImageOps
 
 Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& image_info,
-             VulkanImage native)
+             VulkanImage native, bool shared)
     : info(image_info),
       stencil_subresources {0, image_info.resources.levels, 0, image_info.resources.layers},
       m_graphics(graphics), m_scheduler(scheduler) {
@@ -905,6 +993,11 @@ Image::Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageI
 	create.tiling        = vk::ImageTiling::eOptimal;
 	create.initialLayout = vk::ImageLayout::eUndefined;
 	create.samples       = vulkan_sample_count(info.samples);
+	if (shared) [[unlikely]] {
+		create.sharingMode           = vk::SharingMode::eConcurrent;
+		create.queueFamilyIndexCount = static_cast<uint32_t>(graphics.image_families.size());
+		create.pQueueFamilyIndices   = graphics.image_families.data();
+	}
 
 	vk::ImageFormatProperties properties {};
 	if (!ImageOps::GetProperties(graphics, info, create.usage, create.flags, properties)) {

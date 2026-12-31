@@ -60,6 +60,12 @@ constexpr uint32_t ListedNodesPc(uint64_t shader_hash) {
 	}
 }
 
+// Where the pixel shader of smoke chooses between four reads of the fog volume and one. Pixels whose coverage,
+// in v26, is zero multiply the result by it, so one is enough for them.
+constexpr uint32_t FogReadsPc(uint64_t shader_hash) {
+	return shader_hash == 0x556a66a552ba5339ull ? 4684 : UINT32_MAX;
+}
+
 // Past the end of every buffer of nodes, also times their 64 bytes. It reads as a node without children,
 // for which the shaders only store one word at the same index, and that is dropped.
 constexpr uint32_t UnlistedNode = 0x00ffffff;

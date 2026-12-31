@@ -99,10 +99,10 @@ void CheckDrawState(VulkanHarness &vulkan) {
   shaders.SetPsShaderResource2({.user_sgpr = 4});
 
   // The pipeline.
-  const auto pipeline = [&](vk::PrimitiveTopology topology) {
+  const auto pipeline = [&](vk::PrimitiveTopology topology, bool same_registers = false) {
     DrawRenderState state{.topology = topology};
     cache.GetGraphicsPrograms(scheduler.Current(), state);
-    return cache.GetGraphicsPipeline(scheduler.Current(), state, {}).Wait();
+    return cache.GetGraphicsPipeline(scheduler.Current(), state, {}, same_registers).Wait();
   };
   const auto list = pipeline(vk::PrimitiveTopology::eTriangleList);
   Require(name, "pipeline",
@@ -110,6 +110,14 @@ void CheckDrawState(VulkanHarness &vulkan) {
               pipeline(vk::PrimitiveTopology::eTriangleStrip) != list &&
               pipeline(vk::PrimitiveTopology::eTriangleList) == list,
           "a draw got the pipeline of another state");
+  // With the registers of the last draw only the rest is compared, and all of that.
+  auto &kept = PerfDiag::GetStats().pipelines_kept;
+  const auto kept_before = kept.load();
+  Require(name, "kept pipeline",
+          pipeline(vk::PrimitiveTopology::eTriangleList, true) == list && kept == kept_before + 1 &&
+              pipeline(vk::PrimitiveTopology::eTriangleStrip, true) != list && kept == kept_before + 1 &&
+              pipeline(vk::PrimitiveTopology::eTriangleList, true) == list && kept == kept_before + 1,
+          "a draw kept the pipeline of another topology, or did not keep its own");
 
   // The pixel stage.
   struct Stage {

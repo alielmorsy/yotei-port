@@ -3,16 +3,27 @@
 #include "graphics/host_gpu/dispatchFast.h"
 
 #include "common/assert.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#endif
 #include "common/emitterCount.h"
 #include "common/logging/log.h"
 #include "common/longFrames.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 #include "common/particleCounts.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/drawPipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
+#include "graphics/host_gpu/renderer/earlyResults.h"
+#include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -24,6 +35,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 
 namespace Libs::Graphics {
 
@@ -36,14 +48,38 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	                                          m_buffer_cache, m_resolve_cache),
       m_image_heap(*this, m_page_manager),
       m_pipeline_cache(graphics, &m_image_heap, shader_store, run_warmup, shader_list),
-      m_occlusion_queries(graphics, m_command_scheduler) {
+      m_occlusion_queries(graphics, m_command_scheduler),
+      m_query_results(graphics, m_command_scheduler, m_buffer_cache) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
 	if (graphics.ray_query_enabled) {
 		m_ray_tracing = std::make_unique<RayTracing>(*this);
 	}
+	if (graphics.early_queue != nullptr && g_early_results != 0) {
+		m_early_results = std::make_unique<EarlyResults>(*this, g_early_results == 2);
+		m_command_scheduler.SetEarlyResults(m_early_results.get());
+	}
 	if (LibKernel::Memory::g_memory_map_seconds != 0 || LibKernel::Memory::g_trims_textures) {
 		m_memory_map = std::make_unique<MemoryMap>(graphics, m_texture_cache, m_page_manager);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto        v2 = std::make_unique<Kyty::GpuV2::GpuV2Adapter>();
+	std::string error;
+	const auto  host_ticks = [this](uint64_t& gfx_done, uint64_t& compute_done) {
+		auto& master = m_command_scheduler.GetMasterSemaphore();
+		master.Refresh();
+		gfx_done     = master.KnownGraphicsTick();
+		compute_done = master.KnownComputeTick();
+	};
+	// GpuTimer times and names the work of the card.
+	auto config               = Config::GetGpuBackendConfig();
+	config.gpu_profile_groups = config.gpu_debug_labels = false;
+	if (v2->Initialize(graphics, config, &error, host_ticks)) {
+		v2->LogStartupBanner();
+		m_v2_adapter = std::move(v2);
+	} else {
+		std::fprintf(stderr, "GPU: backend V2 did not start: %s\n", error.c_str());
+	}
+#endif
 }
 
 void RenderContext::WarmUpShaders(std::stop_token stop) {
@@ -71,12 +107,18 @@ RenderContext::~RenderContext() {
 		DrawStats::Shutdown();
 	}
 	m_command_scheduler.Shutdown();
+	m_command_scheduler.SetEarlyResults(nullptr);
+	m_early_results.reset();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	m_v2_adapter.reset(); // The card is idle now.
+#endif
 }
 
 void RenderContext::InitializeGpu(VideoOut::VideoOutDriver* video_out) {
 	EXIT_IF(m_gpu != nullptr);
 	m_video_out = video_out;
-	if (const auto threads = DrawThreads(); threads != 0 && m_pipeline_cache.GetReadAhead() != nullptr) {
+	if (const auto threads = DrawThreads();
+	    threads != 0 && !DrawPipe::Wanted() && m_pipeline_cache.GetReadAhead() != nullptr) {
 		m_draw_runs = std::make_unique<DrawRuns>(*this, threads);
 	}
 	m_page_manager.StartLateCloses();
@@ -124,14 +166,29 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	if (PerfDiag::g_enabled &&
+	    m_buffer_cache.ResolveHotReadProbe(fault_vaddr, access == PageFaultAccess::Read) &&
+	    access == PageFaultAccess::Read) {
+		return true;
+	}
+	if (m_texture_cache.ServeLazyReadbacks(fault_vaddr, fault_size) && access != PageFaultAccess::Write &&
+	    !m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size)) {
+		return true;
+	}
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size, access == PageFaultAccess::Write)) {
 		return true;
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (access == PageFaultAccess::Write && m_v2_adapter != nullptr) {
+		m_v2_adapter->OnCpuWrite(fault_vaddr, fault_size);
+	}
+#endif
 	if (WaitLog::g_touch) [[unlikely]] {
 		// Only the faulting byte is known.
 		WaitLog::Touch(access == PageFaultAccess::Write, fault_vaddr, nullptr).Done(fault_size);
 	}
+	const LockCallScope call(access == PageFaultAccess::Write ? LockCall::WriteFault : LockCall::Readback);
 	if (access == PageFaultAccess::Write) {
 		m_buffer_cache.HandleWriteFault(fault_vaddr);
 		m_texture_cache.InvalidateMemory(fault_vaddr, fault_size);
@@ -152,10 +209,14 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 }
 
 static bool StoresInPlace() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool enabled = Config::GetGpuBackendConfig().vmem_store_in_place;
+#else
 	static const bool enabled = [] {
 		const char* value = std::getenv("KYTY_STORE_IN_PLACE");
 		return value == nullptr || value[0] != '0';
 	}();
+#endif
 	return enabled;
 }
 
@@ -197,6 +258,15 @@ bool RenderContext::CanStoreInPlace(uint64_t pc, uint64_t fault_vaddr) noexcept 
 	return false;
 }
 
+bool RenderContext::OpenForStore(uint64_t pc, uint64_t vaddr) noexcept {
+	if (m_gpu == nullptr || CommandScheduler::InDeferredOperation() || GuestGpu::IsGpuThread() || WaitLog::g_touch ||
+	    !IsMapped(vaddr, 1) || m_buffer_cache.IsRegionGpuModified(vaddr, 1)) {
+		return false;
+	}
+	// With pc, so that one that finds its page closed again and again is seen here and in its faults alike.
+	return !CanStoreInPlace(pc, vaddr) && HandleFault(PageFaultAccess::Write, vaddr);
+}
+
 LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
                                                              uint64_t& end) noexcept {
 	using enum LibKernel::Memory::LoopStore;
@@ -220,7 +290,8 @@ LibKernel::Memory::LoopStore RenderContext::PrepareLoopStore(uint64_t  vaddr,
 		}
 	}
 	if (last <= vaddr || !IsMapped(vaddr, last - vaddr) ||
-	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0) {
+	    m_texture_cache.WriteBackTick(vaddr, last - vaddr) != 0 ||
+	    m_texture_cache.HasLazyReadback(page, last - page)) {
 		return None;
 	}
 	// Draws can close open pages again before the loop goes on, as RepeatedFaults describes.
@@ -263,6 +334,13 @@ bool RenderContext::FindsRepeatedFaults() noexcept {
 
 bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size) noexcept {
 	using enum MemoryTracker::StorePastResult;
+	const LockCallScope call(LockCall::StoreInPlace);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// A store that fails here is reported again by the fault path; the mirror only counts ranges.
+	if (m_v2_adapter != nullptr) {
+		m_v2_adapter->OnCpuWrite(vaddr, size);
+	}
+#endif
 	if (WaitLog::g_touch && !WaitLog::t_touching[1]) [[unlikely]] {
 		const WaitLog::Touch touch(true, vaddr, data);
 		const bool           done = StoreInPlace(vaddr, data, size);
@@ -302,14 +380,39 @@ bool RenderContext::StoreInPlace(uint64_t vaddr, const void* data, uint64_t size
 	return true;
 }
 
+namespace {
+struct HotPageCount {
+	uint64_t page  = 0;
+	uint32_t count = 0;
+};
+constexpr size_t                                HotSlots = 8;
+thread_local std::array<HotPageCount, HotSlots> t_hot_pages {};
+} // namespace
+
 size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte,
                                           bool is_fill, uint64_t size,
                                           LibKernel::Memory::GuestWriteSource source) noexcept {
+	// The game's own stores come here on whatever stack they run, so without 4 KB for a stage.
+	constexpr size_t Small = 64;
+	return size <= Small ? DirectGuestWrite<Small>(vaddr, data, fill_byte, is_fill, size, source)
+	                     : DirectGuestWrite<TRACKER_PAGE_SIZE>(vaddr, data, fill_byte, is_fill, size, source);
+}
+
+template <size_t StageBytes>
+[[gnu::noinline]] size_t RenderContext::DirectGuestWrite(uint64_t vaddr, const void* data, uint8_t fill_byte,
+                                                         bool is_fill, uint64_t size,
+                                                         LibKernel::Memory::GuestWriteSource source) noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const int mode =
+	    Config::GetGpuBackendConfig().vmem_fast_writes ? std::max(1, LibKernel::Memory::FastWritesMode()) : 0;
+#else
 	const int mode = LibKernel::Memory::FastWritesMode();
+#endif
 	if (mode == 0 || m_gpu == nullptr || CommandScheduler::InDeferredOperation() ||
 	    GuestGpu::IsGpuThread() || size == 0) [[unlikely]] {
 		return 0;
 	}
+	const LockCallScope call(LockCall::FastStore);
 	auto& stats = PerfDiag::GetStats();
 	const auto lands = [this](uint64_t address, uint64_t bytes) {
 		return m_texture_cache.WriteBackTick(address, bytes) != 0 ||
@@ -326,7 +429,7 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 	if (WaitLog::g_touch && !WaitLog::t_touching[1]) [[unlikely]] {
 		const uint32_t       fill = fill_byte * 0x01010101u;
 		const WaitLog::Touch touch(true, vaddr, is_fill ? &fill : data);
-		const auto           done = TryDirectGuestWrite(vaddr, data, fill_byte, is_fill, size, source);
+		const auto           done = DirectGuestWrite<StageBytes>(vaddr, data, fill_byte, is_fill, size, source);
 		touch.Done(done);
 		// The source is read here too. Closed to loads, it faults and is logged there.
 		const auto from = reinterpret_cast<uint64_t>(data);
@@ -349,14 +452,12 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 	const auto              tail_n =
 	    size > head_n ? std::min<uint64_t>(size - head_n, tail_expected.size()) : 0u;
 	const auto              tail_a = end - tail_n;
-	alignas(16) uint8_t     stage[TRACKER_PAGE_SIZE];
-	struct HotPageCount {
-		uint64_t page  = 0;
-		uint32_t count = 0;
-	};
-	constexpr size_t                            HotSlots      = 8;
-	constexpr uint32_t                          OpenThreshold = 16;
-	thread_local std::array<HotPageCount, HotSlots> hot_pages {};
+	alignas(16) uint8_t     stage[StageBytes];
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const uint32_t OpenThreshold = Config::GetGpuBackendConfig().vmem_open_after_writes;
+#else
+	constexpr uint32_t OpenThreshold = 16;
+#endif
 	const auto finish_chunk_fallback = [&](uint64_t dst_addr, uint64_t bytes, uint64_t chunk_end) {
 		stats.fast_writes_fallback.fetch_add(1, std::memory_order_relaxed);
 		(void)WaitWriteBacks(dst_addr, bytes, true);
@@ -424,6 +525,8 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 				any_gpu_dirty = true;
 				stats.fast_writes_gpu.fetch_add(1, std::memory_order_relaxed);
 			} else {
+				// Who watches the page from now on reads its bytes after this store.
+				std::atomic_thread_fence(std::memory_order_seq_cst);
 				if (note == MemoryTracker::StorePastResult::MarkedDirty ||
 				    m_page_manager.MaxWriteWatchers(cur, run_size) > 1 ||
 				    m_texture_cache.MayOverlapMetaFills(cur, run_size)) {
@@ -431,7 +534,7 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 					m_image_heap.InvalidateMemory(cur, run_size);
 					stats.fast_writes_invalidated.fetch_add(1, std::memory_order_relaxed);
 				}
-				auto& slot = hot_pages[(page >> 12u) & (HotSlots - 1u)];
+				auto& slot = t_hot_pages[(page >> 12u) & (HotSlots - 1u)];
 				if (slot.page != page) {
 					slot = {page, 1u};
 				} else if (++slot.count >= OpenThreshold) {
@@ -443,6 +546,9 @@ size_t RenderContext::TryDirectGuestWrite(uint64_t vaddr, const void* data, uint
 						m_image_heap.InvalidateMemory(cur, run_size);
 						stats.fast_writes_invalidated.fetch_add(1, std::memory_order_relaxed);
 						stats.fast_writes_opened.fetch_add(1, std::memory_order_relaxed);
+						if (Common::LongFrames::IsWatched(Common::LongFrames::Who::Game)) {
+							stats.game_opened.fetch_add(1, std::memory_order_relaxed);
+						}
 					}
 				}
 				stats.fast_writes_ro.fetch_add(1, std::memory_order_relaxed);
@@ -554,10 +660,14 @@ size_t RenderContext::TryFillGuest(uint64_t vaddr, uint8_t value, uint64_t size,
 }
 
 static int LoadInPlaceMode() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const int mode = Config::GetGpuBackendConfig().vmem_load_in_place ? 1 : 0;
+#else
 	static const int mode = [] {
 		const char* value = std::getenv("KYTY_LOAD_IN_PLACE");
 		return value == nullptr ? 1 : std::atoi(value);
 	}();
+#endif
 	return mode;
 }
 
@@ -608,19 +718,38 @@ bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexc
 		return done;
 	}
 	const int mode = LoadInPlaceMode();
-	if (mode == 0 || size == 0 || size > MaxLoadInPlace || !m_buffer_cache.LoadInPlace(vaddr, data, size)) {
+	if (mode == 0 || size == 0 || size > MaxLoadInPlace) {
 		return false;
 	}
+	const auto wait = [&](std::array<uint8_t, MaxLoadInPlace>& after) {
+		return HandleFault(PageFaultAccess::Read, vaddr) &&
+		       (Common::AlignDown(vaddr + size - 1, TRACKER_PAGE_SIZE) ==
+		            Common::AlignDown(vaddr, TRACKER_PAGE_SIZE) ||
+		        HandleFault(PageFaultAccess::Read, vaddr + size - 1)) &&
+		       LibKernel::Memory::TryReadBacking(vaddr, after.data(), size);
+	};
+	const bool in_memory = m_buffer_cache.LoadInPlace(vaddr, data, size);
+	if (!in_memory) {
+		if (m_early_results == nullptr || !m_early_results->Load(vaddr, data, size)) [[likely]] {
+			return false;
+		}
+		if (m_early_results->Checks()) [[unlikely]] {
+			const auto                          early = std::chrono::steady_clock::now();
+			std::array<uint8_t, MaxLoadInPlace> after {};
+			if (!wait(after)) {
+				return false;
+			}
+			const auto later = std::chrono::nanoseconds(std::chrono::steady_clock::now() - early);
+			EarlyResults::NoteCheck(std::memcmp(data, after.data(), size) == 0, static_cast<uint64_t>(later.count()));
+			std::memcpy(data, after.data(), size);
+		}
+	}
 	auto& stats = PerfDiag::GetStats();
-	if (mode == 2) [[unlikely]] {
+	if (mode == 2 && in_memory) [[unlikely]] {
 		std::array<uint8_t, MaxLoadInPlace> before {};
 		std::array<uint8_t, MaxLoadInPlace> after {};
 		std::memcpy(before.data(), data, size);
-		if (!HandleFault(PageFaultAccess::Read, vaddr) ||
-		    (Common::AlignDown(vaddr + size - 1, TRACKER_PAGE_SIZE) !=
-		         Common::AlignDown(vaddr, TRACKER_PAGE_SIZE) &&
-		     !HandleFault(PageFaultAccess::Read, vaddr + size - 1)) ||
-		    !LibKernel::Memory::TryReadBacking(vaddr, after.data(), size)) {
+		if (!wait(after)) {
 			return false;
 		}
 		stats.host_load_checks.fetch_add(1, std::memory_order_relaxed);
@@ -641,7 +770,7 @@ bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexc
 		}
 		std::memcpy(data, after.data(), size);
 	}
-	stats.host_loads.fetch_add(1, std::memory_order_relaxed);
+	stats.host_loads.fetch_add(in_memory ? 1 : 0, std::memory_order_relaxed);
 	constexpr uint32_t                  MaxLoads = 512;
 	constexpr std::chrono::milliseconds Window {16};
 	constexpr std::chrono::seconds      Rest {2};
@@ -674,6 +803,13 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store) {
 	if (tick == 0) {
 		return false;
 	}
+	const Common::LongFrames::PausePart      pause_fault(Common::LongFrames::Part::WriteFault);
+	std::optional<Common::LongFrames::Scope> reading;
+	if (!GuestGpu::IsGpuThread()) {
+		reading.emplace(Common::LongFrames::Part::Readback);
+	}
+	PerfDiag::ReadWait timed {vaddr, !GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation()};
+	timed.Waits(PerfDiag::ReadWait::Image, 0);
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.
 	PerfDiag::ScopedWaitReasonIfUnknown scope(PerfDiag::WaitReason::WriteBackWait);
 	std::optional<WaitLog::Wait> log;
@@ -704,10 +840,12 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size, bool store) {
 bool RenderContext::InvalidateMemory(uint64_t vaddr, uint64_t size) {
 	// Host I/O into the range, even one running past its mapping, would fail on its inaccessible
 	// pages, and a later write-back would overwrite it.
+	(void)m_texture_cache.ServeLazyReadbacks(vaddr, size);
 	(void)WaitWriteBacks(vaddr, size, true);
 	if (!IsMapped(vaddr, size)) {
 		return false;
 	}
+	const LockCallScope call(LockCall::HostWrite);
 	m_buffer_cache.InvalidateMemory(vaddr, size);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
@@ -766,6 +904,11 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 		m_mapped_ranges.Add(vaddr, size);
 		m_buffer_cache.QueueBdaSync(vaddr, size);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (m_v2_adapter != nullptr) {
+		m_v2_adapter->OnMapMemory(vaddr, size);
+	}
+#endif
 	// The idea is that of 9094e7ec7a by TheBlenDed (AnyPS5).
 	if (m_texture_cache.IsRegionRegistered(vaddr, size)) {
 		const auto map = [this, vaddr, size] { m_texture_cache.MapMemory(vaddr, size); };
@@ -795,7 +938,10 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 			return value == nullptr || value[0] != '0';
 		}();
 		if (m_command_scheduler.Active()) {
-			m_occlusion_queries.Publish(vaddr, size);
+			{
+				const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::OcclusionQuery);
+				m_occlusion_queries.Publish(vaddr, size);
+			}
 			if (fast) [[likely]] {
 				m_texture_cache.WaitImageDownloads(vaddr, size);
 				// What the guest stores once it maps the range anew must not be uploaded ahead of the work
@@ -813,6 +959,11 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		m_buffer_cache.ForgetAddressReads(vaddr, size);
 		m_texture_cache.UnmapMemory(vaddr, size);
 		m_image_heap.UnmapMemory(vaddr, size);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		if (m_v2_adapter != nullptr) {
+			m_v2_adapter->OnUnmapMemory(vaddr, size);
+		}
+#endif
 		{
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Subtract(vaddr, size);
@@ -835,28 +986,50 @@ void RenderContext::PrepareBda() {
 		Log::WriteToConsoleAndLog("GPU: using buffer device address (BDA) shader memory access.\n");
 		return true;
 	}();
-	std::shared_lock lock(m_mapped_ranges_mutex);
+	const CommandTimes::Scope timed(CommandTimes::Part::PageTable);
+	std::shared_lock          lock(m_mapped_ranges_mutex);
 	m_buffer_cache.SynchronizeBda(m_mapped_ranges);
 	m_fault_process_pending = true;
 }
 
-void RenderContext::RunGarbageCollector() {
+void RenderContext::EndFrame() {
 	PerfDiag::GetStats().gc_calls.fetch_add(1, std::memory_order_relaxed);
 	m_render_executor.EndFrame();
 	m_command_scheduler.EndTrialFrame();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (m_v2_adapter != nullptr) {
+		m_v2_adapter->BeginFrame(PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed));
+	}
+#endif
 	// In every frame, also beside the compute queue: until a page is reported, all shaders that read it by
 	// address get zeros.
 	if (m_fault_process_pending) {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	}
-	{
-		const Common::LongFrames::RunningScope evicting(Common::LongFrames::Part::Eviction);
-		m_image_heap.RunGarbageCollector();
-		m_texture_cache.ProcessDownloadImages();
-		m_texture_cache.RunGarbageCollector();
-		m_buffer_cache.RunGarbageCollector();
-	}
+	m_texture_cache.ProcessDownloadImages();
+	// Not when the caches are aged: two of those can follow each other without a draw in between, and every
+	// table would count as unused for a frame.
+	m_image_heap.RunGarbageCollector();
+	m_texture_cache.NextFrame();
+	m_graphics.NoteFrame();
+}
+
+void RenderContext::Evict() {
+	const CommandTimes::Scope              timed(CommandTimes::Part::Evict);
+	const auto                             start = std::chrono::steady_clock::now();
+	const Common::LongFrames::RunningScope evicting(Common::LongFrames::Part::Eviction);
+	m_texture_cache.Evict();
+	m_buffer_cache.RunGarbageCollector();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	m_block_mover.Run();
+#endif
+	PerfDiag::GetStats().evict_ns.fetch_add(
+	    static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - start).count()),
+	    std::memory_order_relaxed);
+}
+
+void RenderContext::FinishFrame() {
 	if (m_ray_tracing) {
 		m_ray_tracing->RunGarbageCollector();
 	}
@@ -878,7 +1051,8 @@ void RenderContext::RunGarbageCollector() {
 		ParticleCounts::EndFrame();
 	}
 	if (PerfDiag::g_enabled && PerfDiag::TakePrintInterval(diag_sec)) {
-		FILE* const out = stderr;
+		const CommandTimes::Scope timed(CommandTimes::Part::Log);
+		FILE* const out = PerfLog::BeginPage();
 		m_page_manager.PrintLateCloses(out, PerfDiag::GetStats().gc_calls.load());
 		if (EmitterCount::Enabled()) [[unlikely]] {
 			EmitterCount::Print(out);
@@ -889,10 +1063,30 @@ void RenderContext::RunGarbageCollector() {
 		if (m_draw_runs) m_draw_runs->CollectCounts();
 		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);
 		m_command_scheduler.GetGpuTimer().Print(out, diag_sec, diag_frames);
+		CommandTimes::Print(out, static_cast<double>(diag_frames));
+		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
+		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
+		             Common::LongFrames::TakeGameParts().c_str());
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		const bool sample_rip = Config::GetGpuBackendConfig().sample_game_thread;
+#else
+		const bool sample_rip = false;
+#endif
+		std::fputs(Common::LongFrames::TakeGameSample(sample_rip).c_str(), out);
+		std::fputs(Common::LongFrames::TakeFrameTimes().c_str(), out);
+		DispatchRepeats::PrintCosts(out, static_cast<double>(diag_frames));
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		if (m_v2_adapter != nullptr) {
+			m_v2_adapter->PrintReport(out, diag_frames);
+		}
+#endif
 		if (g_submit_in_pass == 3) [[unlikely]] {
 			m_command_scheduler.GetTrial().Print(out);
 		}
 		CommandRecorder::Print(out, diag_sec, diag_frames);
+		if (m_gpu != nullptr && m_gpu->HasDrawPipe()) {
+			m_gpu->PrintDrawPipe(out, diag_sec, diag_frames);
+		}
 		PerfDiag::PrintWaitAndDownloadStats(out, diag_sec);
 		if (Common::GuestPause::Automatic()) {
 			LeaveOut::Print(out, m_render_executor.GetLeaveOutStats());
@@ -924,11 +1118,27 @@ void RenderContext::RunGarbageCollector() {
 		             "and swapchain %.1f MB\n",
 		             heaps[0].blocks / (1024.0 * 1024.0), hidden / (1024.0 * 1024.0),
 		             driver / (1024.0 * 1024.0));
+		if (const auto windows = Common::LongFrames::QueryVideoMemory(); windows.on_card != 0) {
+			uint64_t host = 0;
+			for (uint32_t i = 0; i < heap_count; ++i) {
+				host += heaps[i].device_local ? 0 : heaps[i].usage;
+			}
+			std::fprintf(out,
+			             "  VIDEO_MEMORY by Windows: %.1f MB on the card, %.1f MB in system memory, of which "
+			             "Vulkan counts %.1f MB as on the card\n",
+			             windows.on_card / (1024.0 * 1024.0), windows.in_system / (1024.0 * 1024.0),
+			             (windows.in_system - std::min(windows.in_system, host)) / (1024.0 * 1024.0));
+		}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		Kyty::GpuV2::PrintHoles(m_graphics.allocator, out);
+		m_block_mover.DumpDiagStats(out);
+#endif
+		g_fault_sites.Print(out, diag_sec);
 		m_texture_cache.DumpDiagStats(out, diag_sec);
 		m_buffer_cache.DumpDiagStats(out);
 		m_image_heap.DumpDiagStats(out);
 		if (auto* ahead = m_pipeline_cache.GetReadAhead()) ahead->DumpDiagStats(out, diag_sec);
-		std::fflush(out);
+		PerfLog::EndPage(out);
 	}
 }
 

@@ -61,6 +61,10 @@ public:
 	[[nodiscard]] static constexpr uint64_t BackgroundBytes(uint64_t words) noexcept {
 		return std::min(Bytes(words), uint64_t {2} << 30u);
 	}
+	// What those that run may take.
+	[[nodiscard]] static uint64_t BytesInBackground() noexcept {
+		return s_background.load(std::memory_order_relaxed);
+	}
 	// While such a compile runs.
 	class InBackground final {
 	public:

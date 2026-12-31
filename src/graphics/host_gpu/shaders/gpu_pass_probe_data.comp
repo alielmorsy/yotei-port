@@ -1,0 +1,41 @@
+#version 450
+
+// Looks through a whole buffer for KYTY_PASS_PROBE, see passProbe.cpp. Uses the record of gpu_pass_probe.comp:
+// [0] of its lists is for the dwords as floats, [1] for them as integers, and nans and infs are as there.
+layout(local_size_x = 256) in;
+layout(std430, binding = 1) buffer Record {
+	uint nans;
+	uint infs;
+	uint finite[4]; // [1]: Those that are not 0.
+	uint low[4];    // The key of the smallest value, inverted, or the smallest integer, inverted.
+	uint high[4];
+	uint skipped;   // Set before: dwords before the range, as a binding begins at a multiple of the alignment.
+} record;
+layout(std430, binding = 2) readonly buffer Source { uint words[]; } source;
+
+const uint INFINITY = 0x7f800000u;
+const uint SIGN = 0x80000000u;
+
+void main() {
+	uint at = gl_GlobalInvocationID.x;
+	if (at < record.skipped || at >= source.words.length()) {
+		return;
+	}
+	uint bits = source.words[at];
+	uint size = bits & ~SIGN;
+	if (size < INFINITY) {
+		uint key = (bits & SIGN) != 0 ? ~bits : bits | SIGN;
+		atomicAdd(record.finite[0], 1);
+		atomicMax(record.low[0], ~key);
+		atomicMax(record.high[0], key);
+	} else if (size == INFINITY) {
+		atomicAdd(record.infs, 1);
+	} else {
+		atomicAdd(record.nans, 1);
+	}
+	if (bits != 0) {
+		atomicAdd(record.finite[1], 1);
+	}
+	atomicMax(record.low[1], ~bits);
+	atomicMax(record.high[1], bits);
+}

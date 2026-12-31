@@ -2,15 +2,24 @@
 
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
+#include "graphics/host_gpu/renderer/gpuTimer.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/shader/shader.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <format>
 #include <functional>
 #include <iterator>
+#include <map>
+#include <mutex>
+#include <string>
+#include <string_view>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 #include <xxhash.h>
 
@@ -29,6 +38,11 @@ constexpr uint32_t TimedInterval = 17;
 constexpr double   LongestNs     = 250'000; // Beyond, the thread waited or was off its core.
 constexpr size_t   Parts         = static_cast<size_t>(Part::Count);
 using Clock                      = std::chrono::steady_clock;
+constexpr std::array<const char*, Parts - 1u> PartNames {
+    "run",     "thread",     "requests", "submit",   "finished", "tables", "images",
+    "buffers", "page table", "writes",   "barriers", "commands", "rest"};
+static_assert(static_cast<size_t>(Part::Own) == PartNames.size());
+constexpr double SlowNs = 300'000;
 
 struct Earlier {
 	uint64_t               key     = 0;
@@ -41,6 +55,33 @@ struct Earlier {
 struct ShaderCounts {
 	uint64_t hash = 0;
 	Counts   counts;
+};
+
+// Of one shader, by whether another thread had prepared the dispatch.
+struct Cost {
+	std::array<uint32_t, 2>                    times {};
+	std::array<std::array<uint64_t, Parts>, 2> ticks {};
+
+	void Add(const Cost& other) {
+		for (size_t way = 0; way < times.size(); ++way) {
+			times[way] += other.times[way];
+			for (size_t i = 0; i < Parts; ++i) ticks[way][i] += other.ticks[way][i];
+		}
+	}
+	[[nodiscard]] uint32_t Times() const { return times[0] + times[1]; }
+	[[nodiscard]] uint64_t Of(Part part) const {
+		return ticks[0][static_cast<size_t>(part)] + ticks[1][static_cast<size_t>(part)];
+	}
+	// Without what COMMAND_THREAD counts elsewhere.
+	[[nodiscard]] uint64_t Sum(size_t way) const {
+		uint64_t sum = 0;
+		for (size_t i = 0; i < Parts; ++i) {
+			const auto part = static_cast<Part>(i);
+			if (part != Part::Thread && part != Part::Requests && part != Part::PageTable) sum += ticks[way][i];
+		}
+		return sum;
+	}
+	[[nodiscard]] uint64_t Sum() const { return Sum(0) + Sum(1); }
 };
 
 struct State {
@@ -57,6 +98,8 @@ struct State {
 	std::array<uint64_t, Parts>                              ticks {};
 	uint64_t                                                 marks = 0;
 	uint32_t                                                 timed = 0, too_long = 0, calls = 0;
+	std::unordered_map<uint64_t, Cost>                       costs; // While slow ones are logged.
+	std::map<std::pair<std::string_view, uint64_t>, Cost>    misses; // Those not prepared, by reason and shader.
 	uint64_t                                                 first_ticks = Common::LongFrames::Detail::Ticks();
 	Clock::time_point                                        first_time  = Clock::now();
 };
@@ -70,6 +113,85 @@ double NsPerTick(const State& state) {
 	const auto ticks = Common::LongFrames::Detail::Ticks() - state.first_ticks;
 	const auto ns    = std::chrono::duration<double, std::nano>(Clock::now() - state.first_time).count();
 	return ticks != 0 ? ns / static_cast<double>(ticks) : 0.0;
+}
+
+std::atomic<uint32_t> g_slow_lines {0};
+
+// Some lines for each name and shader, so that a frequent one does not crowd out a rare one. Of the others the
+// next span tells how many there were and how long they took: "SLOW left out: name shader times us | ...".
+void WriteSlow(const char* name, uint64_t shader, double ns, std::string line) {
+	constexpr uint32_t LinesPerSpan = 16;
+	constexpr auto     Span         = std::chrono::seconds(2);
+	struct Left {
+		uint32_t lines = 0;
+		double   ns    = 0;
+	};
+	static std::mutex                                             mutex;
+	static Clock::time_point                                      since {};
+	static std::map<std::pair<std::string_view, uint64_t>, Left> all; // The names are literals.
+	const std::lock_guard                                         lock(mutex);
+	if (const auto now = Clock::now(); now - since > Span) {
+		std::string text;
+		for (const auto& [key, left]: all) {
+			if (left.lines > LinesPerSpan) {
+				text += std::format("{} {} {:x} {} {:.0f}", text.empty() ? "SLOW left out:" : " |", key.first,
+				                    key.second, left.lines - LinesPerSpan, left.ns / 1e3);
+			}
+		}
+		if (!text.empty()) {
+			PerfLog::WriteLater([text = text + '\n'] { return text; });
+		}
+		all.clear();
+		since = now;
+	}
+	auto& left = all[{name, shader}];
+	if (++left.lines > LinesPerSpan) {
+		left.ns += ns;
+		return;
+	}
+	g_slow_lines.fetch_add(1, std::memory_order_relaxed);
+	PerfLog::WriteLater([line = std::move(line)] { return line; });
+}
+
+// Whether to look at so many ticks closely: no clock runs below 1 GHz, and where there is none they are ns.
+bool MayBeSlow(uint64_t ticks) {
+	return static_cast<double>(ticks) >= SlowNs;
+}
+
+// GPU thread.
+void LogSlow(const Timer& timer) {
+	constexpr double ShownNs = 30'000;
+	static uint64_t  last_shader = 0, last_end = 0;
+	static uint32_t  place = 0;
+	if (timer.shader != 0) {
+		place       = timer.shader == last_shader ? place + 1u : 1u;
+		last_shader = timer.shader;
+	}
+	// Before the first of its kind anything can lie, also a wait for the game.
+	const auto between = timer.shader != 0 && place > 1 && timer.begun > last_end ? timer.begun - last_end : 0;
+	last_end           = timer.since;
+	const auto part    = std::ranges::max_element(timer.ticks);
+	const auto longest = std::max(between, *part);
+	if (!MayBeSlow(longest)) [[likely]] {
+		return;
+	}
+	const auto scale = NsPerTick(GetState());
+	if (static_cast<double>(longest) * scale < SlowNs) {
+		return;
+	}
+	auto       line = std::format("SLOW_DISPATCH tick {} shader {:x} no. {} in a row, us:", timer.tick, timer.shader, place);
+	const auto add  = [&](const char* name, uint64_t ticks) {
+		if (const auto ns = static_cast<double>(ticks) * scale; ns >= ShownNs) {
+			line += std::format(" {} {:.0f}", name, ns / 1e3);
+		}
+	};
+	constexpr const char* Between = "since the last one";
+	add(Between, between);
+	for (size_t i = 0; i < PartNames.size(); ++i) add(PartNames[i], timer.ticks[i]);
+	const auto index = static_cast<size_t>(part - timer.ticks.begin());
+	WriteSlow(between > *part ? Between : index < PartNames.size() ? PartNames[index] : "own", timer.shader,
+	          static_cast<double>(longest) * scale, line + '\n');
+	last_end = Common::LongFrames::Detail::Ticks();
 }
 
 template <typename T>
@@ -154,6 +276,12 @@ void PrintCounts(std::FILE* out, const Counts& counts, double frames) {
 
 } // namespace
 
+const char* Name(NotNoted why) noexcept {
+	constexpr std::array<const char*, static_cast<size_t>(NotNoted::Count)> names {
+	    "off or counts from memory", "program not known", "waits for GPU words", "skipped or calls"};
+	return names[static_cast<size_t>(why)];
+}
+
 void CountNotNoted(NotNoted why) {
 	GetState().not_noted[static_cast<size_t>(why)]++;
 }
@@ -227,11 +355,106 @@ Counts Take() {
 	return std::exchange(state.total, {});
 }
 
+bool LogsSlow() noexcept {
+	return GpuTimer::Setting() == GpuTimer::Mode::Groups;
+}
+
+void PrintCosts(std::FILE* out, double frames) {
+	constexpr size_t MaxCosts = 24;
+	auto&            state    = GetState();
+	if (state.costs.empty()) {
+		return;
+	}
+	Cost                                             all;
+	std::vector<std::pair<uint64_t, const Cost*>> top;
+	for (const auto& [shader, cost]: state.costs) {
+		all.Add(cost);
+		top.emplace_back(shader, &cost);
+	}
+	std::ranges::sort(top, std::greater {}, [](const auto& entry) { return entry.second->Sum(); });
+	top.resize(std::min(top.size(), MaxCosts));
+	const auto us    = NsPerTick(state) / 1e3;
+	const auto each  = [&](uint64_t ticks, uint32_t times) { return static_cast<double>(ticks) * us / std::max(times, 1u); };
+	const auto parts = [&](const Cost& cost) {
+		for (size_t i = 0; i < PartNames.size(); ++i) {
+			const auto one = each(cost.Of(static_cast<Part>(i)), cost.Times());
+			if (one >= 0.05) std::fprintf(out, " %s %.2f", PartNames[i], one);
+		}
+		std::fprintf(out, "\n");
+	};
+	const auto per_frame = [&](uint64_t ticks) { return static_cast<double>(ticks) * us / 1e3 / std::max(frames, 1.0); };
+	std::fprintf(out,
+	             "  DISPATCH_COSTS per frame, without waits, requests and the page table: %.2f ms | prepared ahead %.1f "
+	             "at %.2f us, by the GPU thread %.1f at %.2f us | us each:",
+	             per_frame(all.Sum()), all.times[1] / std::max(frames, 1.0), each(all.Sum(1), all.times[1]),
+	             all.times[0] / std::max(frames, 1.0), each(all.Sum(0), all.times[0]));
+	parts(all);
+	for (const auto& [shader, cost]: top) {
+		std::fprintf(out, "    0x%016llx %.3f ms, %.1f at %.2f us, %.0f%% ahead | us each:",
+		             static_cast<unsigned long long>(shader), per_frame(cost->Sum()),
+		             cost->Times() / std::max(frames, 1.0), each(cost->Sum(), cost->Times()),
+		             100.0 * cost->times[1] / std::max(cost->Times(), 1u));
+		parts(*cost);
+	}
+	state.costs.clear();
+	std::fprintf(out, "    not prepared ahead, times and ms per frame, with the dearest shaders:");
+	for (auto next = state.misses.begin(); next != state.misses.end();) {
+		const auto                                    why = next->first.first;
+		Cost                                          sum;
+		std::vector<std::pair<uint64_t, const Cost*>> shaders;
+		for (; next != state.misses.end() && next->first.first == why; ++next) {
+			sum.Add(next->second);
+			shaders.emplace_back(next->first.second, &next->second);
+		}
+		std::ranges::sort(shaders, std::greater {}, [](const auto& entry) { return entry.second->Sum(); });
+		std::fprintf(out, " [%s %.1f, %.2f:", why.data(), sum.Times() / std::max(frames, 1.0), per_frame(sum.Sum()));
+		for (size_t i = 0; i < std::min<size_t>(shaders.size(), 5); ++i) {
+			std::fprintf(out, " %016llx x%.1f %.2f", static_cast<unsigned long long>(shaders[i].first),
+			             shaders[i].second->Times() / std::max(frames, 1.0), per_frame(shaders[i].second->Sum()));
+		}
+		std::fprintf(out, "]");
+	}
+	std::fprintf(out, "\n");
+	state.misses.clear();
+}
+
+uint32_t MissesOf(const char* why, uint64_t shader) {
+	const auto& misses = GetState().misses;
+	const auto  found  = misses.find({why, shader});
+	return found == misses.end() ? 0u : found->second.Times();
+}
+
+std::pair<uint32_t, uint32_t> CostsOf(uint64_t shader) {
+	const auto& costs = GetState().costs;
+	const auto  found = costs.find(shader);
+	return found == costs.end() ? std::pair {0u, 0u} : std::pair {found->second.Times(), found->second.times[1]};
+}
+
+uint32_t SlowLines() noexcept {
+	return g_slow_lines.load(std::memory_order_relaxed);
+}
+
+void SlowScope::End() const noexcept {
+	const auto ticks = Common::LongFrames::Detail::Ticks() - m_start;
+	if (!MayBeSlow(ticks)) [[likely]] {
+		return;
+	}
+	if (const auto ns = static_cast<double>(ticks) * NsPerTick(GetState()); ns >= SlowNs) {
+		WriteSlow(m_name, 0, ns, std::format("SLOW tick {} {}, us: {:.0f}\n", m_tick, m_name, ns / 1e3));
+	}
+}
+
 bool TimedDispatch::Begin() noexcept {
-	if (g_timer.on || ++GetState().calls % TimedInterval != 0) {
+	if (g_timer.on) {
 		return false;
 	}
-	g_timer = {.on = true, .since = Common::LongFrames::Detail::Ticks()};
+	auto&      state  = GetState(); // Also begins to count the ticks for NsPerTick.
+	const bool counts = g_enabled && ++state.calls % TimedInterval == 0;
+	if (!counts && !LogsSlow()) {
+		return false;
+	}
+	const auto now = Common::LongFrames::Detail::Ticks();
+	g_timer        = {.on = true, .counts = counts, .begun = now, .since = now};
 	return true;
 }
 
@@ -239,7 +462,19 @@ void TimedDispatch::End() noexcept {
 	Enter(Part::Run);
 	auto& timer = g_timer;
 	timer.on    = false;
-	if (!timer.noted) {
+	if (LogsSlow()) {
+		auto&        cost = GetState().costs[timer.shader];
+		const size_t way  = timer.prepared ? 1 : 0;
+		cost.times[way]++;
+		for (size_t i = 0; i < Parts; ++i) cost.ticks[way][i] += timer.ticks[i];
+		if (way == 0 && timer.why != nullptr) {
+			auto& miss = GetState().misses[{timer.why, timer.shader}];
+			miss.times[0]++;
+			for (size_t i = 0; i < Parts; ++i) miss.ticks[0][i] += timer.ticks[i];
+		}
+		LogSlow(timer);
+	}
+	if (!timer.counts || !timer.noted) {
 		return; // Skipped, or it goes on when words were read back.
 	}
 	auto&    state = GetState();
@@ -258,10 +493,8 @@ void Print(std::FILE* out) {
 	auto&      state  = GetState();
 	const auto frames = static_cast<double>(std::max(std::exchange(state.frames, 0u), 1u));
 	std::fprintf(out, "  DISPATCH_REPEATS per frame, not noted:");
-	constexpr std::array<const char*, static_cast<size_t>(NotNoted::Count)> reasons {
-	    "off or counts from memory", "program not known", "waits for GPU words", "skipped or calls"};
-	for (size_t i = 0; i < reasons.size(); ++i) {
-		std::fprintf(out, "%s %s %.1f", i == 0 ? "" : " |", reasons[i],
+	for (size_t i = 0; i < state.not_noted.size(); ++i) {
+		std::fprintf(out, "%s %s %.1f", i == 0 ? "" : " |", Name(static_cast<NotNoted>(i)),
 		             std::exchange(state.not_noted[i], 0) / frames);
 	}
 	std::fprintf(out, " | earlier ones without a place %.1f\n    all ", std::exchange(state.lost, 0u) / frames);
@@ -290,15 +523,12 @@ void Print(std::FILE* out) {
 	const auto ns    = [&, scale = NsPerTick(state) / timed](Part part) {
 		return static_cast<double>(state.ticks[static_cast<size_t>(part)]) * scale;
 	};
-	constexpr std::array<const char*, Parts - 1u> names {"run",      "tables",   "images",  "buffers",
-	                                                     "writes",   "barriers", "commands", "rest"};
-	static_assert(static_cast<size_t>(Part::Own) == names.size());
 	std::fprintf(out, "  DISPATCH_TIMES in ns each, of %u timed (%u longer than %.0f us left out):", state.timed,
 	             state.too_long, LongestNs / 1e3);
 	double sum = 0;
-	for (size_t i = 0; i < names.size(); ++i) {
+	for (size_t i = 0; i < PartNames.size(); ++i) {
 		const auto time = ns(static_cast<Part>(i));
-		std::fprintf(out, " %s %.0f |", names[i], time);
+		std::fprintf(out, " %s %.0f |", PartNames[i], time);
 		sum += time;
 	}
 	std::fprintf(out,

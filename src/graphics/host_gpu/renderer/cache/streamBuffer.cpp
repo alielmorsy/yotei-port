@@ -1,8 +1,13 @@
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 #include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/dispatchFast.h"
@@ -73,10 +78,11 @@ void FillBufferCreateInfo(vk::BufferCreateInfo& buffer_info, const GraphicContex
 	uint32_t family_count = 1;
 	// Readbacks copy game buffers into download memory on the transfer queue.
 	if (graphics.transfer_queue != nullptr &&
-	    (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download)) {
+	    (usage == MemoryUsage::DeviceLocal || usage == MemoryUsage::Download ||
+	     (usage == MemoryUsage::Upload && g_upload_queue != 0))) {
 		families[family_count++] = graphics.transfer_queue_family;
 	}
-	// Uploads are copied on the graphics queue only.
+	// Uploads are copied on the graphics queue, and with gpuBackend.uploadQueue also on the transfer queue.
 	if (graphics.async_compute && usage != MemoryUsage::Upload) {
 		families[family_count++] = graphics.compute_queue_family;
 	}
@@ -155,10 +161,26 @@ void Buffer::InitNormal(vk::BufferUsageFlags flags) {
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	m_on_card  = (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(m_size)};
 	}
+}
+
+VkDeviceMemory Buffer::Memory() const {
+	if (m_allocation == nullptr) {
+		return VK_NULL_HANDLE;
+	}
+	VmaAllocationInfo info {};
+	vmaGetAllocationInfo(m_graphics->allocator, m_allocation, &info);
+	return info.deviceMemory;
+}
+
+void Buffer::NoteBlockUser([[maybe_unused]] uint32_t id) const {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	Kyty::GpuV2::SetBlockUser(m_graphics->allocator, m_allocation, Kyty::GpuV2::BlockUser::Buffer, id);
+#endif
 }
 
 bool Buffer::TryInitHostImported(vk::BufferUsageFlags flags, void* host_pointer) {
@@ -282,7 +304,8 @@ bool Buffer::TryInitHostImported(vk::BufferUsageFlags flags, void* host_pointer)
 	}
 	m_coherent = bool(mem_props.memoryTypes[memory_type].propertyFlags &
 	                  vk::MemoryPropertyFlagBits::eHostCoherent);
-	in_place = true;
+	m_on_card = false;
+	in_place  = true;
 	return true;
 }
 
@@ -362,6 +385,8 @@ void Buffer::CopyFrom(CommandBuffer& command, const Buffer& source, uint64_t sou
 	    destination_offset < source_offset + size) {
 		EXIT("Buffer: overlapping self-copy\n");
 	}
+	Common::DebugCounters::Add(
+	    Common::DebugCounters::CopyCounter(false, source.IsOnCard(), IsOnCard()), size);
 	command.EndRendering();
 	const auto native = g_one_barrier ? command.SyncAll(PerfDiag::ComputeBarrier::Command)
 	                                  : command.Handle();

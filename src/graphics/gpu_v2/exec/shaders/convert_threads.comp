@@ -1,0 +1,21 @@
+#version 450
+// Turns three thread counts into the group counts of an indirect dispatch: ceil(threads / local).
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Groups { uint groups[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Threads { uint threads[]; };
+layout(push_constant) uniform Push {
+	uint dst_index;
+	uint src_index;
+	uint local_x;
+	uint local_y;
+	uint local_z;
+} pc;
+// Not (count + local - 1) / local, which overflows.
+uint GroupCount(uint count, uint local) {
+	return count / local + (count % local != 0u ? 1u : 0u);
+}
+void main() {
+	groups[pc.dst_index]      = GroupCount(threads[pc.src_index], pc.local_x);
+	groups[pc.dst_index + 1u] = GroupCount(threads[pc.src_index + 1u], pc.local_y);
+	groups[pc.dst_index + 2u] = GroupCount(threads[pc.src_index + 2u], pc.local_z);
+}

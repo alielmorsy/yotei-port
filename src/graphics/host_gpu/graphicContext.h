@@ -80,6 +80,13 @@ struct GraphicContext {
 	bool                               has_dedicated_compute_queue = false;
 	// Whether the renderer submits to it, see KYTY_ASYNC_COMPUTE.
 	bool                               async_compute               = false;
+	// The compute family's second queue, for EarlyResults, or null. With shares_images textures belong to the two
+	// families of image_families, so that it can sample them. Not what begins as a target or as storage, which the
+	// card may compress less then.
+	vk::Queue                          early_queue                 = nullptr;
+	Common::Mutex                      early_queue_mutex;
+	bool                               shares_images               = false;
+	std::array<uint32_t, 2>            image_families {};
 	// A copy-only family's queue for buffer readbacks, or null.
 	uint32_t                           transfer_queue_family = static_cast<uint32_t>(-1);
 	vk::Queue                          transfer_queue        = nullptr;
@@ -166,6 +173,10 @@ struct GraphicContext {
 	}
 
 	[[nodiscard]] bool CreateAllocator();
+	// For DLSS and FSR in place of Vulkan's own: what they allocate gets the priority of all other memory on the
+	// card. Else Windows moves it out first when the card is full, and DLSS took 8 ms a frame instead of 1.5.
+	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL UpscalerInstanceProcAddr(VkInstance instance, const char* name);
+	static VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL UpscalerDeviceProcAddr(VkDevice device, const char* name);
 	void               DestroyAllocator();
 	void               LogMemoryBudget() const;
 	[[nodiscard]] bool CanReportMemoryUsage() const noexcept { return memory_budget_ext_enabled; }
@@ -175,10 +186,14 @@ struct GraphicContext {
 	[[nodiscard]] uint64_t GetCacheMemoryUsage() const;
 	// Whether the process holds more of the card than Windows grants it, those blocks included.
 	[[nodiscard]] bool     IsCardFull() const;
+	// Whether the thread that frees has video memory left to give back, which new memory can wait for.
+	[[nodiscard]] bool     IsFreeing() const noexcept { return m_freeing_device_bytes != 0; }
 	// Whether copies of finished writes may not wait behind others (KYTY_READY_TRANSFER_QUEUE=0: off).
 	[[nodiscard]] static bool     FinishedCopiesFirst();
 	[[nodiscard]] static uint32_t TransferQueueCount(vk::PhysicalDevice device, uint32_t family);
 	[[nodiscard]] uint64_t GetTotalMemoryBudget() const;
+	// The game has ended a frame. While they come, no unused block leaves by itself.
+	void NoteFrame() noexcept;
 	// Bytes of host-heap blocks the host cannot map. NVIDIA charges them to the device heap.
 	[[nodiscard]] uint64_t GetHiddenHostBlocks() const noexcept { return m_hidden_host_blocks; }
 	// The first copy-only queue family, or -1. KYTY_TRANSFER_READBACK=0 hides it.
@@ -215,6 +230,7 @@ struct GraphicContext {
 		uint32_t textures     = 0;
 		uint32_t other_type   = 0;
 		uint32_t others       = 0;
+		uint32_t little        = 0; // As much memory as so many, in blocks of gpuBackend.deviceBlockMb.
 
 		bool operator==(const LastBlocks&) const = default;
 	};
@@ -340,6 +356,7 @@ private:
 	std::vector<std::pair<VmaPool, uint32_t>> m_blocks; // A pool with one block each, and its memory type.
 	size_t                                    m_first_blocks = 0; // Made ahead. They stay while there is room.
 	std::chrono::steady_clock::time_point     m_last_trim;        // Free thread.
+	std::atomic<std::chrono::steady_clock::rep> m_last_frame {0};
 
 	std::mutex                  m_free_mutex;
 	std::condition_variable_any m_free_added;
@@ -378,6 +395,7 @@ struct VulkanImage {
 	std::vector<VulkanImageState> subresource_states;
 	VmaAllocation                allocation = nullptr;
 	bool                         own_memory = false; // Not a part of a shared block.
+	bool                         shared     = false; // See GraphicContext::shares_images.
 	uint64_t                     texture_device_bytes = 0; // Counted against the textures' share.
 	uint64_t                     bind = 0; // Of its memory, in GraphicContext::texture_binds, or 0.
 };

@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -272,7 +273,8 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 			       image.backing.extent.height == extent.height;
 		};
 		const auto resource = [&](const TextureBinding& binding, bool write) {
-			const auto& image  = cache.GetImage(binding.image_id);
+			auto& image = cache.GetImage(binding.image_id);
+			image.stays = true; // See BlockStay::Upscaler.
 			const auto& view   = binding.desc.view_info;
 			const auto  extent = binding.desc.info.MipExtent(view.base_level);
 			// Upscalers take a depth image in its backing format and depth aspect.
@@ -448,6 +450,7 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		              ImageSubresourceRange {view.base_level, 1, view.base_layer, 1},
 		              buffer.Handle());
 		const bool depth = image.info.IsDepth();
+		image.stays      = true; // See BlockStay::Upscaler.
 		resources[i]     = {
 		        .image  = static_cast<VkImage>(image.backing.image),
 		        .format = static_cast<VkFormat>(depth ? image.backing.format : view.format),
@@ -470,7 +473,19 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
 	const auto hash = pixel.module->info.shader_hash;
 	if (hash != HUDLESS_TONE_MAPPING && hash != HUDLESS_TONE_MAPPING_2_002 &&
-	    hash != HUDLESS_LAST_PASS) [[likely]] {
+	    hash != HUDLESS_LAST_PASS && hash != Fsr3::CAMERA_MOTION) [[likely]] {
+		return;
+	}
+	if (hash == Fsr3::CAMERA_MOTION) {
+		// Of a whole clear to NaN nothing may be left for the game's own passes, whose histories keep it.
+		if (g_image_fills != 0 && m_targets.color_count != 0 && m_targets.colors[0].image_id) {
+			auto& image = m_context.GetTextureCache().GetImage(m_targets.colors[0].image_id);
+			const UpscaleGuard::Input motion {&image, {.format = image.info.pixel_format},
+			                                  UpscaleGuard::Motion, image.info.extent.width,
+			                                  image.info.extent.height};
+			const float any_length[2] {};
+			m_upscale_guard.Check(m_context.GetCommandScheduler(), {&motion, 1}, any_length, 1, 1, m_frame);
+		}
 		return;
 	}
 	auto* generator = GetFrameGenerator();
@@ -482,6 +497,15 @@ void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
 	} else if (m_targets.color_count != 0 && m_targets.colors[0].image_id) {
 		generator->CopyPicture(m_context.GetCommandScheduler(),
 		                       m_context.GetTextureCache().GetImage(m_targets.colors[0].image_id));
+	}
+}
+
+void RenderExecutor::KeepClearedInputs(const ShaderStageRuntime& stage) {
+	const auto& images = stage.module->info.info.images;
+	for (size_t i = 0; i < images.size(); ++i) {
+		if (images[i].numeric_class == Prospero::TextureNumericClass::Uint && !images[i].written) {
+			(void)ResolveTexture(images[i], stage.resources->images[i]);
+		}
 	}
 }
 
@@ -512,6 +536,7 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 				    [[unlikely]] {
 					m_upscale_guard.Note(UpscaleGuard::PreExposure, m_frame, 1, 0, 0);
 				}
+				Common::LongFrames::OnScene(constants.delta_time * 1000.0);
 				std::copy_n(image(0), 8, request.depth);
 				std::copy_n(image(1), 8, request.motion);
 				std::copy_n(image(3), 8, request.input);
@@ -528,6 +553,16 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 		case Fsr3::SHADING_CHANGE:
 		case Fsr3::PREPARE_REACTIVITY:
 		case Fsr3::LUMA_INSTABILITY: break;
+		case Fsr3::PREPARE_REACTIVITY_2_002:
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+			if (!Config::GetGpuBackendConfig().skip_unread_passes) {
+				return false;
+			}
+#endif
+			if (m_fsr3_request && m_fsr3_replaced) {
+				KeepClearedInputs(input.stage);
+			}
+			break;
 		case Fsr3::ACCUMULATE:
 		case Fsr3::ACCUMULATE_2_002: {
 			auto request = std::exchange(m_fsr3_request, std::nullopt);

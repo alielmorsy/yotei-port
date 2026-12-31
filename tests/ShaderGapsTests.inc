@@ -40,10 +40,9 @@ struct ListedRegisters {
 };
 
 // Translated as PipelineCache::RebuildModule does it, but for the default profile: no gap depends on it.
-ShaderGaps FindListedGaps(const PipelineCacheTestAccess::ModuleInputs &inputs) {
-  constexpr std::array<u32, 40> user_data{};
-  auto gaps = GapSet(ShaderGap::Registers, ShaderGap::NotAnalysed);
-  if (inputs.code.empty() || inputs.user_data_count > user_data.size()) return gaps;
+std::optional<ShaderRecompiler::CompileOptions> ListedOptions(const PipelineCacheTestAccess::ModuleInputs &inputs) {
+  static constexpr std::array<u32, 40> user_data{};
+  if (inputs.code.empty() || inputs.user_data_count > user_data.size()) return {};
   ShaderRecompiler::CompileOptions options{.stage = inputs.stage,
                                            .shader_hash = inputs.hash,
                                            .dump_ir = false,
@@ -61,6 +60,14 @@ ShaderGaps FindListedGaps(const PipelineCacheTestAccess::ModuleInputs &inputs) {
     options.user_data_base = mesh || inputs.stage == ShaderType::TessellationControl ? 0 : 8;
     options.input_info.vertex = &inputs.vertex;
   }
+  return options;
+}
+
+ShaderGaps FindListedGaps(const PipelineCacheTestAccess::ModuleInputs &inputs) {
+  auto gaps = GapSet(ShaderGap::Registers, ShaderGap::NotAnalysed);
+  const auto listed = ListedOptions(inputs);
+  if (!listed) return gaps;
+  const auto &options = *listed;
   (void)Common::FailedCheck([&] {
     const auto source = ShaderRecompiler::PrepareShaderSource(inputs.code, options);
     if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
@@ -111,9 +118,8 @@ std::optional<std::vector<u32>> ReadListedInputs(std::span<const uint8_t> record
   return registers;
 }
 
-// Prints which guest shaders of a shader list are full, and what the others lack. Only reads the file.
-// False if a shader that counts as full has more than one version.
-bool ReportShaderGaps(const char *path) {
+// Calls each with the inputs and registers of every module in a shader list, which is only read.
+bool ForEachListed(const char *path, const auto &each) {
   std::ifstream file(path, std::ios::binary);
   if (!file) {
     std::printf("cannot read %s\n", path);
@@ -125,8 +131,6 @@ bool ReportShaderGaps(const char *path) {
     uint64_t checksum;
   };
   constexpr uint8_t module_inputs = 3; // Record::ModuleInputs
-  using Shader = std::map<std::vector<u32>, ListedRegisters>; // By registers.
-  std::map<std::pair<ShaderType, uint64_t>, Shader> shaders;
   size_t modules = 0, skipped = 0;
   std::vector<uint8_t> raw;
   auto records = std::span(bytes);
@@ -149,13 +153,58 @@ bool ReportShaderGaps(const char *path) {
       skipped++;
       continue;
     }
-    auto &listed = shaders[{inputs.stage, inputs.hash}][*registers];
-    listed.variants[ShaderRecompiler::IR::HashSpecialization(inputs.specialization)].insert(
-        uint64_t{inputs.push_data.begin} << 32u | inputs.push_data.end);
-    listed.inputs = std::move(inputs);
+    each(std::move(inputs), *registers);
   }
   std::printf("%s: %zu records of modules, %zu not readable, %zu damaged bytes at the end\n", path, modules, skipped,
               records.size());
+  return true;
+}
+
+// Prints what keeps compute shaders of a shader list from running the halves of their waves apart: of one
+// shader for each of its variants, or for hash 0 how many shaders each reason keeps.
+bool ReportWholeWaves(const char *path, uint64_t hash) {
+  std::vector<PipelineCacheTestAccess::ModuleInputs> modules;
+  std::set<uint64_t> seen;
+  if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &) {
+        if (inputs.stage != ShaderType::Compute || inputs.compute.wave_size != 64u) return;
+        if (hash != 0 ? inputs.hash != hash : !seen.insert(inputs.hash).second) return;
+        modules.push_back(std::move(inputs));
+      })) return false;
+  std::vector<std::string> reasons(modules.size(), "not compiled");
+  Common::ParallelFor(modules.size(), [&](size_t i) {
+    const auto options = ListedOptions(modules[i]);
+    if (!options) return;
+    (void)Common::FailedCheck([&] {
+      auto source = ShaderRecompiler::PrepareShaderSource(modules[i].code, *options);
+      if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) return;
+      const auto compiled = ShaderRecompiler::CompileProgram(
+          ShaderRecompiler::TranslateProgram(source.decoded, *options), *options, modules[i].specialization,
+          modules[i].push_data);
+      reasons[i] = ShaderRecompiler::Spirv::WhyWholeWaves(compiled.program, &modules[i].compute);
+      if (reasons[i].empty()) reasons[i] = "none, they run apart";
+    });
+  });
+  std::map<std::string, size_t> counts;
+  for (size_t i = 0; i < modules.size(); ++i) {
+    // The place in the code differs for each shader.
+    const auto &reason = reasons[i];
+    counts[hash != 0 || !reason.starts_with("guest code") ? reason : reason.substr(reason.find(": ") + 2)]++;
+  }
+  for (const auto &[reason, count] : counts) std::printf("  %4zu %s\n", count, reason.c_str());
+  return !modules.empty();
+}
+
+// Prints which guest shaders of a shader list are full, and what the others lack. Only reads the file.
+// False if a shader that counts as full has more than one version.
+bool ReportShaderGaps(const char *path) {
+  using Shader = std::map<std::vector<u32>, ListedRegisters>; // By registers.
+  std::map<std::pair<ShaderType, uint64_t>, Shader> shaders;
+  if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &registers) {
+        auto &listed = shaders[{inputs.stage, inputs.hash}][registers];
+        listed.variants[ShaderRecompiler::IR::HashSpecialization(inputs.specialization)].insert(
+            uint64_t{inputs.push_data.begin} << 32u | inputs.push_data.end);
+        listed.inputs = std::move(inputs);
+      })) return false;
 
   std::vector<ListedRegisters *> all;
   for (auto &[key, shader] : shaders)
@@ -235,4 +284,84 @@ bool ReportShaderGaps(const char *path) {
   for (const auto &row : std::span(rows).first(std::min<size_t>(rows.size(), 20)))
     std::printf("  %s\n", describe(row).c_str());
   return violations == 0;
+}
+
+// Translates the modules of a shader list for an NVIDIA card of 32 lanes, checks the SPIR-V, and writes
+// a line for each to <folder>/modules.txt: stage, hash, id, words, instructions, blocks, and whether it is
+// valid. Also writes the SPIR-V of the hashes that follow. Reads the list only, runs nothing on the card.
+// `half_turns` is the setting of that name. `whole` gives an upper bound: threads of 64 lanes, without halves.
+bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, const std::set<uint64_t> &hashes,
+                      uint32_t half_turns, bool whole) {
+  static constexpr ShaderProfile Base{.maintenance8 = true, .native_float_min_max = true,
+                                      .device_clock_period_ps = 1000000u, .robust_buffer_access = true,
+                                      .flushes_f32_denorms = true, .native_f16 = true, .ray_query = true,
+                                      .vulkan_memory_model = true};
+  const auto profile = Base;
+  ShaderRecompiler::Spirv::g_half_turns = half_turns;
+  // As in the game.
+  if (half_turns == ShaderRecompiler::Spirv::HalfTurnsLeast)
+    ShaderRecompiler::Spirv::g_half_turns_words = ShaderRecompiler::Spirv::HalfTurnsWords;
+  ShaderRecompiler::IR::g_threads_reconverge = true;
+  std::vector<PipelineCacheTestAccess::ModuleInputs> modules;
+  if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &) {
+        if (!hashes.empty() && !hashes.contains(inputs.hash)) return;
+        if (whole && inputs.stage == ShaderType::Compute) inputs.compute.host_subgroup_size = 64u;
+        modules.push_back(std::move(inputs));
+      })) return false;
+  std::filesystem::create_directories(folder);
+  std::vector<std::string> lines(modules.size());
+  std::atomic_size_t failed = 0, invalid = 0;
+  // Which ones were in work if the run ends early: begun ones without an end.
+  std::mutex progress_mutex;
+  std::ofstream progress(folder / "progress.txt");
+  const auto note = [&](const char *what, size_t i) {
+    const std::scoped_lock lock(progress_mutex);
+    progress << fmt::format("{} {} {:016x} {:016x}", what, i, modules[i].hash, modules[i].id) << std::endl;
+  };
+  Common::ParallelFor(modules.size(), [&](size_t i) {
+    const auto &inputs = modules[i];
+    note("begin", i);
+    const auto name = fmt::format("{} {:016x} {:016x}", ShaderRecompiler::StageName(inputs.stage), inputs.hash, inputs.id);
+    auto options = ListedOptions(inputs);
+    if (!options) return;
+    options->profile = &profile;
+    const auto failure = Common::FailedCheck([&] {
+      auto source = ShaderRecompiler::PrepareShaderSource(inputs.code, *options);
+      if (source.unsupported_call_pc != UINT32_MAX || !source.calls.empty()) {
+        lines[i] = name + " calls code of the game";
+        return;
+      }
+      const auto spirv = ShaderRecompiler::CompileProgram(ShaderRecompiler::TranslateProgram(source.decoded, *options),
+                                                          *options, inputs.specialization, inputs.push_data).spirv;
+      size_t instructions = 0, blocks = 0;
+      for (size_t at = 5; at < spirv.size(); at += spirv[at] >> spv::WordCountShift) {
+        instructions++;
+        blocks += (spirv[at] & spv::OpCodeMask) == spv::OpLabel;
+      }
+      spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+      std::string message;
+      tools.SetMessageConsumer([&](spv_message_level_t, const char *, const spv_position_t &, const char *text) {
+        if (message.empty()) message = text;
+      });
+      spvtools::ValidatorOptions rules;
+      rules.SetScalarBlockLayout(true);
+      rules.SetAllowOffsetTextureOperand(profile.maintenance8);
+      const bool valid = tools.Validate(spirv.data(), spirv.size(), rules);
+      if (!valid) invalid++;
+      lines[i] = fmt::format("{} {} {} {} {}", name, spirv.size(), instructions, blocks, valid ? "ok" : message);
+      if (!hashes.empty()) {
+        std::ofstream(folder / fmt::format("{:016x}_{:016x}.spv", inputs.hash, inputs.id), std::ios::binary)
+            .write(reinterpret_cast<const char *>(spirv.data()), static_cast<std::streamsize>(spirv.size() * sizeof(u32)));
+      }
+    });
+    if (failure) {
+      failed++;
+      lines[i] = fmt::format("{} failed {}:{} {}", name, failure->file, failure->line, failure->text);
+    }
+    note("end", i);
+  });
+  std::ofstream text(folder / "modules.txt");
+  for (const auto &line : lines) text << line << '\n';
+  std::printf("%zu modules, %zu failed, %zu not valid\n", modules.size(), failed.load(), invalid.load());
+  return failed == 0 && invalid == 0;
 }

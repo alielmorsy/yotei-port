@@ -1,11 +1,19 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_DISPATCHFAST_H_
 
+#include "common/config.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#endif
+
 #include <cstdint>
 #include <cstdlib>
-#include <vector>
 
 namespace Libs::Graphics {
+
+// The pixel shader of smoke in Ghost of Yotei, whose draws tell the size of the particles (CardClock).
+// FogReadsPc in Translate.h knows it too.
+inline constexpr uint64_t SmokePixelShader = 0x556a66a552ba5339ull;
 
 // The short ways of dispatches. KYTY_DISPATCH_FAST=0 at start takes the long ones instead.
 inline const bool g_dispatch_fast = [] {
@@ -154,10 +162,25 @@ inline int g_image_fills = [] {
 // contents only they hold until the card is full, and one that another use of its address replaces stays
 // for the next turn. 2 also checks and counts what is wrong. 0 and unset collect and free them as other
 // images. Not constant for the tests.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// From gpuBackend.keep_render_targets, like g_async_compute below.
+struct KeepTargetsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().keep_render_targets);
+	}
+	KeepTargetsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline KeepTargetsSetting g_keep_targets;
+#else
 inline int g_keep_targets = [] {
 	const char* value = std::getenv("KYTY_KEEP_TARGETS");
 	return value == nullptr ? 0 : std::atoi(value);
 }();
+#endif
 
 // Skip the pre-copy SyncAll barrier in CopyWordsToStream when the command buffer is already synced
 // and no pending compute dispatch writes any of the source words. KYTY_SKIP_WORD_SYNC=0 restores
@@ -190,13 +213,150 @@ inline int g_submit_in_pass = [] {
 	return value == nullptr ? 0 : std::atoi(value);
 }();
 
-// Dispatches of the shaders below that the guest sends to its async compute queues run on a compute queue
-// of the card, beside graphics work, with KYTY_ASYNC_COMPUTE=1. 0 and unset leave everything on the
-// graphics queue. Read when the device is created. Neither is constant for the tests.
+// See submit_between_passes in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct SubmitBetweenPassesSetting {
+	int forced = -1;
+	operator bool() const {
+		return forced >= 0 ? forced != 0 : Config::GetGpuBackendConfig().submit_between_passes;
+	}
+	SubmitBetweenPassesSetting& operator=(bool value) {
+		forced = value ? 1 : 0;
+		return *this;
+	}
+};
+inline SubmitBetweenPassesSetting g_submit_between_passes;
+#else
+inline bool g_submit_between_passes = false;
+#endif
+
+// The draw threads also finish the buffers that a draw or dispatch only reads (BufferCache::PeekReadable), so that
+// the GPU thread just takes them. 2 lets it find them itself as well and counts the ones that differ.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// From gpuBackend.finish_buffers, like g_async_compute below.
+struct FinishBuffersSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().finish_buffers);
+	}
+	FinishBuffersSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline FinishBuffersSetting g_finish_buffers;
+#else
+inline int g_finish_buffers = 0;
+#endif
+
+// See runs_past_waits in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct RunsPastWaitsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().runs_past_waits);
+	}
+	RunsPastWaitsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline RunsPastWaitsSetting g_runs_past_waits;
+#else
+inline int g_runs_past_waits = 0;
+#endif
+
+// See processor_lists_first in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct ProcessorListsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().processor_lists_first);
+	}
+	ProcessorListsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline ProcessorListsSetting g_processor_lists;
+#else
+inline int g_processor_lists = 3;
+#endif
+
+// See upload_queue in gpu_v2/public/config.h. Tests may assign it before they create a renderer.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct UploadQueueSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().upload_queue);
+	}
+	UploadQueueSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline UploadQueueSetting g_upload_queue;
+#else
+inline int g_upload_queue = 0;
+#endif
+
+// See early_results in gpu_v2/public/config.h. Read when the device and a renderer are created. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct EarlyResultsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().early_results);
+	}
+	EarlyResultsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline EarlyResultsSetting g_early_results;
+#else
+inline int g_early_results = 0;
+#endif
+
+// See signal_sections in gpu_v2/public/config.h. Tests may assign it.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct SignalSectionsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().signal_sections);
+	}
+	SignalSectionsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline SignalSectionsSetting g_signal_sections;
+#else
+inline int g_signal_sections = 0;
+#endif
+
+// Lists that the guest sends to its async compute queues run on a compute queue of the card, beside graphics
+// work, with KYTY_ASYNC_COMPUTE=1, if ComputeRuns takes them. 0 and unset leave everything on the graphics
+// queue. Read when the device is created. Not constant for the tests.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// From gpuBackend.async_compute, read when used: the config is loaded after static initialization. Tests
+// may assign it.
+struct AsyncComputeSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().async_compute);
+	}
+	AsyncComputeSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline AsyncComputeSetting g_async_compute;
+#else
 inline int g_async_compute = [] {
 	const char* value = std::getenv("KYTY_ASYNC_COMPUTE");
 	return value == nullptr ? 0 : std::atoi(value);
 }();
+#endif
 
 // Once every guest queue is stopped and one of them waits for a label held for the compute queue, or for the
 // store before which a list is stopped after a CS_PARTIAL_FLUSH, have the graphics queue wait for those
@@ -208,9 +368,10 @@ inline int g_async_early_labels = [] {
 }();
 
 // For held labels that the guest needs only for the order of work. KYTY_ASYNC_ORDER_LABELS=1: a list that waits
-// for its own one gets a barrier on the compute queue instead of a stop. 2 and unset: also, once the command
-// processor has nothing to run, the graphics queue waits for the dispatches and the guest gets the held labels
-// at once. 0 does neither. Not constant for the tests.
+// for its own one gets a barrier on the compute queue instead of a stop, and its short stores of the command
+// processor are held like labels. 2 and unset: also, once the command processor has nothing to run, the graphics
+// queue waits for the dispatches and the guest gets the held labels at once. 0 does neither. Not constant for
+// the tests.
 inline int g_async_order_labels = [] {
 	const char* value = std::getenv("KYTY_ASYNC_ORDER_LABELS");
 	return value == nullptr ? 2 : std::atoi(value);
@@ -222,13 +383,6 @@ inline bool g_skip_empty_submits = [] {
 	const char* value = std::getenv("KYTY_SKIP_EMPTY_SUBMITS");
 	return value == nullptr || value[0] != '0';
 }();
-
-// The cloth of Ghost of Yotei: a list of its own per frame, of about 7 ms on one of the card's 48 cores.
-// Those of 1.512, then those of 02.002.000 in the same order.
-inline std::vector<uint64_t> g_async_compute_shaders {0x1e2d63c83d26e17cull, 0x41e54626019036bdull,
-                                                      0x45901a54018384eaull, 0x666c48a90778606cull,
-                                                      0xfa1d388fee13854bull, 0x954024f4f04f71f9ull,
-                                                      0x6540d35b864ba0a8ull, 0x9343b120cf56a68cull};
 
 } // namespace Libs::Graphics
 

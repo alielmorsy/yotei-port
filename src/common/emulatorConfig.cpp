@@ -4,6 +4,7 @@
 #include "common/debugCounters.h"
 
 #include <algorithm>
+#include <bit>
 #include <memory>
 
 namespace Config {
@@ -21,6 +22,33 @@ void Shutdown() {
 	g_config.reset();
 }
 
+static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
+	gpu.device_block_mb   = std::clamp(gpu.device_block_mb, 4u, 64u);
+	gpu.pipe_capacity_mb  = std::bit_ceil(std::clamp(gpu.pipe_capacity_mb, 1u, 1024u));
+	gpu.pipe_spin_us      = std::min(gpu.pipe_spin_us, 10000u);
+	gpu.image_heap_slots  = std::clamp(gpu.image_heap_slots, 64u, 65536u);
+	gpu.vmem_protect_max_gap_pages = std::min(gpu.vmem_protect_max_gap_pages, 1024u);
+	gpu.vmem_open_after_writes     = std::clamp(gpu.vmem_open_after_writes, 2u, 65536u);
+	gpu.store_runs        = std::min(gpu.store_runs, 2u);
+	gpu.store_sites       = std::min(gpu.store_sites, 3u);
+	gpu.store_site_limit  = std::clamp(gpu.store_site_limit, 1u, 4096u);
+	gpu.buffer_reserve_percent = std::min(gpu.buffer_reserve_percent, 100u);
+	gpu.buffer_growth          = std::min(gpu.buffer_growth, 1u);
+	gpu.kept_textures_mb  = std::min(gpu.kept_textures_mb, 4096u);
+	gpu.move_blocks       = std::min(gpu.move_blocks, 2u);
+	gpu.old_target_frames = std::min(gpu.old_target_frames, 80u);
+	gpu.draw_batch        = std::clamp(gpu.draw_batch, 1u, 8u);
+	gpu.draw_worth_waking = std::clamp(gpu.draw_worth_waking, 1u, 16u);
+	gpu.draw_priority     = std::min(gpu.draw_priority, 2u);
+	gpu.texture_priority  = std::min(gpu.texture_priority, 100u);
+	gpu.finish_buffers    = std::min(gpu.finish_buffers, 2u);
+	gpu.runs_past_waits   = std::min(gpu.runs_past_waits, 2u);
+	gpu.upload_queue      = std::min(gpu.upload_queue, 2u);
+	gpu.early_results     = std::min(gpu.early_results, 2u);
+	gpu.processor_lists_first = std::min(gpu.processor_lists_first, 3u);
+	gpu.fault_window_kb   = std::min(gpu.fault_window_kb, 256u);
+}
+
 void Load(const ConfigOptions& cfg) {
 	EXIT_IF(g_config == nullptr);
 	EXIT_IF(cfg.user_name.empty() || cfg.user_name.size() > MAX_USER_NAME_LENGTH);
@@ -29,6 +57,7 @@ void Load(const ConfigOptions& cfg) {
 	EXIT_IF(cfg.keyboard_player > static_cast<uint32_t>(MAX_PLAYERS));
 
 	*g_config = cfg;
+	ClampGpuBackend(g_config->gpu_backend);
 #ifdef KYTY_DEBUG_VALID_BUILD
 	// Users start this build through a launcher that may pass "Silent".
 	g_config->printf_direction = LogDirection::File;
@@ -179,6 +208,10 @@ bool GuestTscEnabled() {
 	return g_config->guest_tsc_enabled;
 }
 
+bool FlipsWhenReadyEnabled() {
+	return g_config->flips_when_ready;
+}
+
 uint32_t GetVblankFrequency() {
 	return std::clamp(g_config->vblank_frequency, 30u, 360u);
 }
@@ -209,6 +242,14 @@ bool ShaderCacheEnabled() {
 
 bool ShaderListEnabled() {
 	return g_config->shader_list_enabled;
+}
+
+uint32_t OtherShaderListsSeconds() {
+	return g_config->other_shader_lists_seconds;
+}
+
+bool OtherShaderListsBackground() {
+	return g_config->other_shader_lists_background;
 }
 
 bool BackgroundShadersEnabled() {
@@ -303,6 +344,10 @@ bool RelaxedShaderFloatEnabled() {
 	return g_config->relaxed_shader_float;
 }
 
+bool HalvesInTurnEnabled() {
+	return g_config->halves_in_turn;
+}
+
 bool NativeRtEnabled() {
 	return g_config->native_rt;
 }
@@ -336,6 +381,12 @@ bool RedZoneProtectionEnabled() {
 	return g_config->red_zone_protection_enabled;
 }
 #endif
+
+const Kyty::GpuV2::GpuV2Config& GetGpuBackendConfig() {
+	// Tests of single modules run without a config.
+	static const Kyty::GpuV2::GpuV2Config k_default {};
+	return g_config != nullptr ? g_config->gpu_backend : k_default;
+}
 
 const Keymap& GetKeymap() {
 	return g_config->keymap;

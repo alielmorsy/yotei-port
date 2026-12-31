@@ -262,6 +262,14 @@ bool ReadShaderGuestMemory(void*, uint64_t address, std::span<uint32_t> values) 
 	return Libs::LibKernel::Memory::TryReadBufferBacking(address, values.data(), values.size_bytes());
 }
 
+using ReadbackRun = PerfDiag::WriteHistory::ReadbackRun;
+
+void CountReadbackRun(uint64_t shader, uint32_t ReadbackRun::* what) {
+	if (PerfDiag::g_enabled) {
+		PerfDiag::GetWriteHistory().readback_runs[shader].*what += 1u;
+	}
+}
+
 // The host itself reads the flattened words that hold global memory and TLAS addresses.
 void ReadHostSrtWords(const ShaderRecompiler::IR::CompiledShaderInfo& program,
                       ShaderRecompiler::IR::ResourceSnapshot&         resources) {
@@ -804,6 +812,14 @@ void PipelineCache::LogRefusedShader(uint64_t address) {
 	Log::WriteToConsoleAndLog(text);
 }
 
+void PipelineCache::Program::NoteLateRead() {
+	const auto now  = std::chrono::steady_clock::now();
+	late_reads      = now - last_late_read < std::chrono::seconds(1) ? late_reads + 1u : 1u;
+	last_late_read  = now;
+	needs_readbacks = true;
+	clean_windows   = 0;
+}
+
 bool PipelineCache::Program::SharesModules() const {
 	// Every way to a module goes through FitsPushData or compares the whole window, so one that serves
 	// another variant has its push data where a new one would have it.
@@ -942,7 +958,8 @@ ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	return &module;
 }
 
-std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs) const {
+std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs,
+                                                                         uint32_t half_turns) const {
 	using ShaderRecompiler::IR::PushData;
 	// Compilation reads only the count of user data.
 	constexpr decltype(ShaderParams::user_data) user_data {};
@@ -995,6 +1012,7 @@ std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleI
 		default: return {};
 	}
 	options.shader_hash     = inputs.hash;
+	options.half_turns      = half_turns;
 	options.user_data       = std::span(user_data).first(inputs.user_data_count);
 	options.back_code       = inputs.back_code;
 	options.dump_ir         = Config::GetShaderLogDirection() != Config::LogDirection::Silent;
@@ -1176,6 +1194,8 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 					    cached.specialization);
 					if (!missing->empty()) {
 						waited = true;
+						cached.NoteLateRead();
+						CountReadbackRun(params.hash, &ReadbackRun::late);
 						return;
 					}
 					materialized &= g_dispatch_fast;
@@ -1187,7 +1207,12 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 				module       = cached.FindModule<false>(
 				    runtime, push_data, m_readers,
 				    materialized ? std::optional {hash} : std::nullopt);
-				cached.needs_readbacks |= needed;
+				if (needed) [[unlikely]] {
+					cached.NoteLateRead();
+					if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+						CountReadbackRun(params.hash, &ReadbackRun::late);
+					}
+				}
 				if (std::is_same_v<InputInfo, ShaderComputeInputInfo> && missing == nullptr &&
 				    cached.needs_readbacks) [[unlikely]] {
 					PerfDiag::GetStats().readbacks_unprepared.fetch_add(1, std::memory_order_relaxed);
@@ -1371,14 +1396,18 @@ PipelineCache::PipelineCache(GraphicContext&                         graphics,
 
 void PipelineCache::RunWarmUp(std::stop_token stop) {
 	// It drops entries.
+	DropOthers(); // Its threads look at the renewal.
 	m_renewal.reset();
 	FinishBuilds();
 	m_last_pixel    = {};
 	m_recent_programs.fill({});
-	m_last_pipeline = nullptr;
+	m_recent_pipelines.fill(nullptr);
 	WarmUp(m_shader_store_path, stop);
 	if (!stop.stop_requested() && Config::BackgroundShadersEnabled()) {
 		StartRenewal();
+	}
+	if (!stop.stop_requested()) {
+		StartOthers();
 	}
 	m_stored.clear();
 	m_list_bytes = {};
@@ -1389,6 +1418,7 @@ PipelineCache::~PipelineCache() {
 	m_read_ahead.reset();
 	m_compile_pool.reset();
 	Save();
+	DropOthers();
 	m_renewal.reset();
 	for (const auto& pipeline: m_graphics_pipelines | std::views::values) DestroyPipeline(pipeline);
 	for (const auto& pipeline: m_compute_pipelines | std::views::values) DestroyPipeline(pipeline);
@@ -1518,11 +1548,14 @@ void PipelineCache::NoteDriverCacheSaved(uint64_t size) {
 
 bool PipelineCache::IsDriverCacheFull() const {
 	constexpr uint64_t Reserve = uint64_t {256} << 20u; // For what the game itself adds.
-	size_t             size    = 0;
-	return m_driver_cache != nullptr && m_driver_cache_limit != 0 &&
-	       m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) ==
-	           vk::Result::eSuccess &&
-	       size + Reserve >= m_driver_cache_limit;
+	return m_driver_cache_limit != 0 && HoldsDriverCache(m_driver_cache_limit - std::min(m_driver_cache_limit, Reserve));
+}
+
+bool PipelineCache::HoldsDriverCache(uint64_t bytes) const {
+	size_t size = 0;
+	return m_driver_cache != nullptr &&
+	       m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) == vk::Result::eSuccess &&
+	       size >= bytes;
 }
 
 bool PipelineCache::IsCompilingLive() {
@@ -1540,12 +1573,15 @@ void PipelineCache::CheckpointDriverCache(bool baked) {
 	if (baked || now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
+		m_next_others_save       = now + OtherWork::SaveInterval;
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
-		m_store.Post([this, baked] {
+		m_store.Post([this, baked, others = std::exchange(m_others_unsaved, {})] {
 			Common::LongFrames::Watch(Common::LongFrames::Who::Store);
 			const Common::LongFrames::Scope saving(Common::LongFrames::Part::Save);
 			// Ahead of the file, the mark would outlive a crash that the pipelines do not.
-			if (WriteDriverCache() && baked) NoteBaked();
+			if (!WriteDriverCache()) return;
+			NoteOthersSaved(others);
+			if (baked) NoteBaked();
 		});
 	}
 }
@@ -1566,6 +1602,9 @@ void PipelineCache::LoadStats::Note(const Load& load) {
 
 void PipelineCache::Save() {
 	FinishBuilds();
+	if (m_others != nullptr) {
+		m_others->stop.request_stop(); // Nobody waits for the driver here either.
+	}
 	if (const auto loads = m_load_stats.loads.exchange(0), misses = m_load_stats.misses.exchange(0);
 	    loads + misses != 0) {
 		const auto ms      = [](uint64_t ns) { return static_cast<double>(ns) / 1e6; };
@@ -1608,6 +1647,7 @@ void PipelineCache::Save() {
 	if (m_driver_cache_dirty || (renewed && m_driver_cache != nullptr)) {
 		m_driver_cache_dirty = false;
 		written              = WriteDriverCache();
+		if (written) NoteOthersSaved(m_others_unsaved);
 	}
 	if (m_renewal != nullptr) {
 		if (written) {
@@ -2043,6 +2083,7 @@ bool PipelineCache::FindGraphicsPrograms(const DrawRegisters&         registers,
 		return false;
 	}
 	tables.shader_map    = ShaderMapVersion();
+	tables.mappings      = LibKernel::Memory::MappingEpoch();
 	state.mrt_mask       = 0;
 	state.vertex_info[0] = {};
 	state.ps_input_info  = {};
@@ -2078,7 +2119,13 @@ void PipelineCache::CountOutdated(const DrawTables& tables, const DrawTables::St
 		return;
 	}
 	auto why = PerfDiag::RunMiss::Words;
-	if (tables.shader_map != ShaderMapVersion() || stage.read.mappings != LibKernel::Memory::MappingEpoch()) {
+	if (tables.shader_map != ShaderMapVersion()) {
+		why = PerfDiag::RunMiss::Shaders;
+	} else if (const auto keeps = [&](const auto& range) {
+		           return LibKernel::Memory::KeepsMapping(stage.read.mappings, range.address,
+		                                                  uint64_t {range.count} * 4u);
+	           };
+	           !std::ranges::all_of(stage.read.held, keeps) || !std::ranges::all_of(stage.read.open, keeps)) {
 		why = PerfDiag::RunMiss::Mapping;
 	} else if (!std::ranges::all_of(stage.read.held, [](const auto& range) {
 		           return LibKernel::Memory::HasPageStamp(range.address, range.stamp);
@@ -2088,8 +2135,15 @@ void PipelineCache::CountOutdated(const DrawTables& tables, const DrawTables::St
 	PerfDiag::RecordRunMiss(dispatch, why);
 }
 
+bool PipelineCache::DrawTables::MapChanged() const {
+	const auto now     = LibKernel::Memory::MappingEpoch();
+	const bool changed = now != mappings || now % 2u != 0;
+	PerfDiag::GetStats().runs_past_mapping.fetch_add(changed ? 1u : 0u, std::memory_order_relaxed);
+	return changed;
+}
+
 bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
-                                           const DrawRenderState& state) {
+                                           DrawRenderState& state) {
 	// The vertex stage first, as in GetGraphicsPrograms: an image heap takes its size from the first stage.
 	if (!FinishStage(tables, tables.vertex)) [[unlikely]] {
 		CountOutdated(tables, tables.vertex, false);
@@ -2099,7 +2153,15 @@ bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTab
 		CountOutdated(tables, tables.pixel, false);
 		return false;
 	}
-	if (g_worker_reads == 2) [[unlikely]] {
+	if (tables.MapChanged()) [[unlikely]] {
+		state.vertex_ranges  = nullptr;
+		state.vertex_buffers = nullptr;
+		for (auto* stage: {&state.vertex_info[0].stage, &state.ps_input_info.stage}) {
+			stage->buffer_ranges = nullptr;
+			stage->ahead         = nullptr;
+		}
+	}
+	if (g_worker_reads == 2 || tables.checked) [[unlikely]] {
 		DrawRenderState again {.topology                 = state.topology,
 		                       .primitive_restart_enable = state.primitive_restart_enable,
 		                       .indirect_offsets         = state.indirect_offsets,
@@ -2186,6 +2248,7 @@ bool PipelineCache::FindComputeProgram(const HW::ComputeShaderInfo& regs,
                                        DrawTables& tables, ShaderComputeInputInfo& input_info) {
 	auto& stage                   = tables.vertex;
 	tables.shader_map             = ShaderMapVersion();
+	tables.mappings               = LibKernel::Memory::MappingEpoch();
 	input_info.host_subgroup_size = ComputeSubgroupSize(m_graphics);
 	const auto params             = PrepareProgram(regs, input_info);
 	input_info.lds_storage        = ComputeLdsInStorage(m_graphics, input_info);
@@ -2198,13 +2261,17 @@ bool PipelineCache::FindComputeProgram(const HW::ComputeShaderInfo& regs,
 }
 
 bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, DrawTables& tables,
-                                         const ShaderComputeInputInfo& input_info) {
+                                         ShaderComputeInputInfo& input_info) {
 	auto& stage = tables.vertex;
 	if (!FinishStage(tables, stage)) [[unlikely]] {
 		CountOutdated(tables, stage, true);
 		return false;
 	}
-	if (g_dispatch_runs == 2) [[unlikely]] {
+	if (tables.MapChanged()) [[unlikely]] {
+		input_info.stage.buffer_ranges = nullptr;
+		input_info.stage.ahead         = nullptr;
+	}
+	if (g_dispatch_runs == 2 || tables.checked) [[unlikely]] {
 		auto again = input_info;
 		if ((GetComputeProgram(regs, again) == nullptr ||
 		     !SameStage(stage.module, stage.resources, again.stage)) &&
@@ -2217,6 +2284,13 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 	}
 	EXIT_NOT_IMPLEMENTED(input_info.async_compute && stage.module->info.info.reads_queue_id);
 	ShaderRecompiler::IR::SetLastWalk(*stage.plan);
+	if (PerfDiag::g_enabled) {
+		// Noting it has made the entry, if it ever waited.
+		auto& runs = PerfDiag::GetWriteHistory().readback_runs;
+		if (const auto run = runs.find(stage.plan->shader_hash); run != runs.end()) {
+			run->second.prepared++;
+		}
+	}
 	return true;
 }
 
@@ -2236,12 +2310,26 @@ bool PipelineCache::CanNoteDispatch(const HW::ComputeShaderInfo& regs, uint8_t t
 }
 
 void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t window, uint64_t work) {
-	auto* const entry = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
+	// Two reads can be late at once, as a large table is read in two parts.
+	constexpr uint32_t FewLateReads = 2, CleanWindows = 16;
+	// Its words are written right before each use. Noting it was measured to be slower.
+	constexpr uint64_t NeverClean = 0x3e9ec76bb9964bffull;
+	auto* const        entry      = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
 	if (entry == nullptr || !entry->second.needs_readbacks) [[likely]] {
+		if (entry != nullptr && entry->second.clean_windows != 0) {
+			CountReadbackRun(entry->first.hash, &ReadbackRun::others);
+		}
 		return; // The count of work tells that it was in between.
 	}
-	auto&      program = entry->second;
-	const bool first   = std::exchange(program.readable_window, window) != window;
+	auto& program = entry->second;
+	CountReadbackRun(entry->first.hash, &ReadbackRun::held);
+	const bool first = std::exchange(program.readable_window, window) != window;
+	// The first dispatch of the window ends the count of the one before, which may have waited later on.
+	if (g_note_readbacks == 0 && first && entry->first.hash != NeverClean &&
+	    ++program.clean_windows > (program.late_reads <= FewLateReads ? 1u : CleanWindows)) {
+		program.needs_readbacks = false;
+		return;
+	}
 	if (first && program.sits_out != 0) [[unlikely]] {
 		program.sits_out--;
 	}
@@ -2253,7 +2341,10 @@ void PipelineCache::DispatchDone(const HW::ComputeShaderInfo& regs, uint64_t win
 }
 
 void PipelineCache::DispatchNoted(const HW::ComputeShaderInfo& regs) {
-	const auto& program = m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program->second;
+	const auto& [key, program] = *m_recent_programs[RecentProgramSlot(regs.cs_regs.data_addr)].program;
+	if (program.needs_readbacks || program.clean_windows != 0) [[unlikely]] {
+		CountReadbackRun(key.hash, &ReadbackRun::noted);
+	}
 	if (m_readable.program == &program) {
 		m_readable.noted++;
 	} else {
@@ -2586,9 +2677,32 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	return module;
 }
 
+static PipelineVertexInputState VertexInputOf(const ShaderVertexInputInfo& info) {
+	EXIT_IF(info.buffers_num < 0 || info.buffers_num > ShaderVertexInputInfo::RES_MAX ||
+	        info.resources_num < 0 || info.resources_num > ShaderVertexInputInfo::RES_MAX);
+	PipelineVertexInputState input;
+	input.binding_count   = static_cast<uint8_t>(info.buffers_num);
+	input.attribute_count = static_cast<uint8_t>(info.resources_num);
+	for (int binding = 0; binding < info.buffers_num; binding++) {
+		const auto& buffer      = info.buffers[binding];
+		input.bindings[binding] = {.stride = buffer.stride, .instance = buffer.fetch_index != 0};
+	}
+	for (int attribute = 0; attribute < info.resources_num; attribute++) {
+		const auto binding = info.resources_dst[attribute].buffer_index;
+		EXIT_IF(binding < 0 || binding >= info.buffers_num);
+		input.attributes[attribute] = {
+		    .offset  = static_cast<uint32_t>(info.resources[attribute].Base48() - info.buffers[binding].addr),
+		    .binding = static_cast<uint8_t>(binding),
+		    .format  = info.resources[attribute].RawFormat(),
+		};
+	}
+	return input;
+}
+
 PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
                                                             const DrawRenderState& state,
-                                                            const DrawTargets&     targets) {
+                                                            const DrawTargets&     targets,
+                                                            bool                   same_registers) {
 	const auto* colors        = targets.colors;
 	const auto& depth         = targets.depth;
 	const auto  vertex_info   = state.VertexStages();
@@ -2608,16 +2722,35 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	const bool mesh        = stages[0]->info.stage == ShaderType::Mesh;
 	const auto color_count = targets.color_count;
 
+	KeySource source {.topology                 = state.topology,
+	                  .primitive                = command.GetUserConfig().GetPrimType(),
+	                  .control_points           = tessellation ? vs_input_info.tess.input_control_points : 0u,
+	                  .primitive_restart_enable = state.primitive_restart_enable,
+	                  .sample_shading           = ps_active && ps_input_info.ps_sample_shading,
+	                  .alpha_source             = ps_active ? ps_input_info.alpha_blend_source
+	                                                        : ShaderAlphaBlendSource::None};
+	for (uint32_t i = 0; i < stages.size(); i++) {
+		if (stages[i] != nullptr) {
+			source.stage_ids[i] = stages[i]->id;
+		}
+	}
+	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
+		StoreBuilt();
+	}
+	const auto vertex_input = mesh ? PipelineVertexInputState {} : VertexInputOf(vs_input_info);
+	if (auto* last = m_recent_pipelines[0]; same_registers && last != nullptr && source == m_key_source &&
+	                                        std::memcmp(&last->first.vertex_input, &vertex_input,
+	                                                    sizeof(vertex_input)) == 0) {
+		PerfDiag::GetStats().pipelines_kept.fetch_add(1, std::memory_order_relaxed);
+		return last->second;
+	}
+	m_key_source = source;
+
 	auto&             ctx = command.GetRegisters();
 
 	const HW::ModeControl& mc = ctx.GetModeControl();
 
-	GraphicsPipelineKey key {};
-	for (uint32_t i = 0; i < stages.size(); i++) {
-		if (stages[i] != nullptr) {
-			key.stage_ids[i] = stages[i]->id;
-		}
-	}
+	GraphicsPipelineKey key {.stage_ids = source.stage_ids, .vertex_input = vertex_input};
 	auto&    static_params      = key.static_params;
 	auto&    rendering          = key.rendering;
 	uint32_t attachment_samples = 0;
@@ -2747,42 +2880,25 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		static_params.patch_control_points = 3;
 	}
 
-	if (!mesh) {
-		EXIT_IF(vs_input_info.buffers_num < 0 ||
-		        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX ||
-		        vs_input_info.resources_num < 0 ||
-		        vs_input_info.resources_num > ShaderVertexInputInfo::RES_MAX);
-		key.vertex_input.binding_count   = static_cast<uint8_t>(vs_input_info.buffers_num);
-		key.vertex_input.attribute_count = static_cast<uint8_t>(vs_input_info.resources_num);
-		for (int binding = 0; binding < vs_input_info.buffers_num; binding++) {
-			const auto& buffer = vs_input_info.buffers[binding];
-			key.vertex_input.bindings[binding] = {.stride   = buffer.stride,
-			                                      .instance = buffer.fetch_index != 0};
-		}
-		for (int attribute = 0; attribute < vs_input_info.resources_num; attribute++) {
-			const auto binding = vs_input_info.resources_dst[attribute].buffer_index;
-			EXIT_IF(binding < 0 || binding >= vs_input_info.buffers_num);
-			key.vertex_input.attributes[attribute] = {
-			    .offset = static_cast<uint32_t>(vs_input_info.resources[attribute].Base48() -
-			                                    vs_input_info.buffers[binding].addr),
-			    .binding = static_cast<uint8_t>(binding),
-			    .format  = vs_input_info.resources[attribute].RawFormat(),
-			};
-		}
-	}
-
 	if (m_names_motion_target) {
 		key.NameMotionTarget();
 	}
-	if (m_any_built.load(std::memory_order_relaxed)) [[unlikely]] {
-		StoreBuilt();
-	}
-	if (m_last_pipeline != nullptr && m_last_pipeline->first == key) {
-		return m_last_pipeline->second;
+	for (size_t i = 0; i < m_recent_pipelines.size(); ++i) {
+		auto* entry = m_recent_pipelines[i];
+		if (entry != nullptr && entry->first == key) {
+			for (size_t j = i; j > 0; --j) {
+				m_recent_pipelines[j] = m_recent_pipelines[j - 1];
+			}
+			m_recent_pipelines[0] = entry;
+			return entry->second;
+		}
 	}
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
-	m_last_pipeline       = &*iter;
+	for (size_t j = m_recent_pipelines.size() - 1; j > 0; --j) {
+		m_recent_pipelines[j] = m_recent_pipelines[j - 1];
+	}
+	m_recent_pipelines[0] = &*iter;
 	if (!pipeline.used) [[unlikely]] {
 		NoteUse(pipeline, GraphicsPipelineKeyHash {}(key));
 	}
@@ -2800,7 +2916,11 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 		}
 	}
 
-	BuildPipeline(pipeline, &iter->first, stages, m_on_demand && m_known_graphics.contains(key));
+	const bool known = m_known_graphics.contains(key);
+	if (known) {
+		ListPipeline(key); // It may have come from a list of others.
+	}
+	BuildPipeline(pipeline, &iter->first, stages, m_on_demand && known);
 	return pipeline;
 }
 
@@ -2955,6 +3075,7 @@ void PipelineCache::CompilePipeline(Pipeline& pipeline, const GraphicsPipelineKe
 			stages->Load();
 			(void)CreatePipeline(pipeline, key, stages->Get(), false);
 		}
+		LogSlowCompile(stages->Get(), start, "the game");
 		{
 			std::scoped_lock lock(m_built_mutex);
 			m_built.push_back(missed ? nullptr : key);
@@ -2997,6 +3118,7 @@ void PipelineCache::StoreBuilt() {
 	if (!built.empty()) {
 		CheckpointDriverCache();
 	}
+	TakeOthers();
 }
 
 void PipelineCache::FinishBuilds() {

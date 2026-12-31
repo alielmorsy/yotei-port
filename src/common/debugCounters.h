@@ -25,7 +25,7 @@ enum class Counter {
 	ShaderCompileNs,
 	PipelinesCreated,
 	PipelineCreateNs,
-	// Caches.
+	// Caches. Uploads and downloads cross between system memory and the card.
 	TextureUploadBytes,
 	TextureDownloadBytes,
 	TextureEvictions,
@@ -34,6 +34,7 @@ enum class Counter {
 	ColorMetadataChecks, // GPU clear-key checks of DCC/CMASK metadata.
 	BufferUploadBytes,
 	BufferDownloadBytes,
+	CardCopyBytes, // From one place on the card to another.
 	BufferEvictions,
 	// Presentation.
 	FlipsRequested,
@@ -94,6 +95,18 @@ inline void NotePeak(Peak peak, uint64_t value) noexcept {
 	while (previous < value &&
 	       !highest.compare_exchange_weak(previous, value, std::memory_order_relaxed)) {
 	}
+}
+
+// Counts a copy by where its two ends are. What was uploaded into a buffer on the card counted then, so
+// loading an image from that buffer is no second upload.
+[[nodiscard]] constexpr Counter CopyCounter(bool image, bool from_card, bool to_card) noexcept {
+	if (!from_card) {
+		return image ? Counter::TextureUploadBytes : Counter::BufferUploadBytes;
+	}
+	if (!to_card) {
+		return image ? Counter::TextureDownloadBytes : Counter::BufferDownloadBytes;
+	}
+	return Counter::CardCopyBytes;
 }
 
 class ScopedTimer final {

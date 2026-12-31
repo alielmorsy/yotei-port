@@ -283,6 +283,16 @@
         guard.NoteMotionChecked(checked, 7);
         Require(name, "motion checked once", guard.TakeMotionChecked(checked, 7) &&
             !guard.TakeMotionChecked(checked, 7), "it was not taken as checked exactly once");
+        // With a scale of 0 any length is good, as right after the game filled in the camera's motion.
+        write_linear(motion, std::array<u32, 8>{0x7e007e00, 0x7bff4000, 0x00007c00, 0xc2000000});
+        auto filled = resolve(motion);
+        (void)cache.FindTexture(filled.image_id, filled.desc);
+        const UpscaleGuard::Input any{&cache.GetImage(filled.image_id), {.format = filled.desc.view_info.format},
+                                      UpscaleGuard::Motion, 4, 2};
+        const float any_length[2] = {};
+        guard.Check(scheduler, {&any, 1}, any_length, 1, 1, 7);
+        Require(name, "motion of any length", ReadCachedTexel(name, context, filled.image_id, {}, {4, 2, 1}) ==
+            std::vector<u32>{0, 0x7bff4000, 0, 0xc2000000, 0, 0, 0, 0}, "a bad vector stayed or a good one changed");
         g_upscale_guard = 2;
         guard.NoteMotionChecked(checked, 7);
         Require(name, "counting checks again", !guard.TakeMotionChecked(checked, 7), "it was skipped");

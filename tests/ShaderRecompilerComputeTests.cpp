@@ -39,7 +39,9 @@
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
+#include "graphics/host_gpu/renderer/earlyResults.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -52,7 +54,11 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -67,10 +73,13 @@
 #include "graphics/shader/recompiler/backend/spirv/SpirvBuilder.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/frontend/translate/Translate.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
+#include "graphics/shader/recompiler/ir/passes/ActiveValueForwarding.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -226,6 +235,7 @@ struct BufferCacheTestAccess {
                                              uint64_t critical) {
     cache.m_trigger_gc_memory = trigger;
     cache.m_critical_gc_memory = critical;
+    cache.m_next_write_back = 0;
   }
 
   static void SetAddressReadLimit(BufferCache &cache, uint64_t bytes) {
@@ -480,6 +490,7 @@ struct ImageHeapTestAccess {
   static void Fill(ImageHeap &heap) { heap.m_capacity = static_cast<uint32_t>(heap.m_elements.size() + 1u); }
   static uint32_t Capacity(const ImageHeap &heap) { return heap.m_capacity; }
   static size_t MemoryCount(const ImageHeap &heap) { return heap.m_memories.size(); }
+  static uint32_t IdleFrames(const ImageHeap &heap, size_t memory) { return heap.m_memories.at(memory)->idle; }
   static const auto &Views(const ImageHeap &heap) { return heap.m_memories.at(0)->views; }
   static const auto &Element(const ImageHeap &heap, uint32_t entry) {
     return heap.m_elements[entry & ((1u << ShaderRecompiler::IR::ImageHeapKindShift) - 1u)];
@@ -499,6 +510,38 @@ struct ImageHeapTestAccess {
     return heap.m_memories.back()->dirty_pages.back() != 0u;
   }
 };
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct BlockMoverTestAccess {
+  // As a step does, with the comparison. between: after the move and before that.
+  static bool MoveImage(BlockMover &mover, ImageId id, const std::function<void()> &between = {}) {
+    if (!between) {
+      return mover.Move(static_cast<uint64_t>(Kyty::GpuV2::BlockUser::Image) << 32u | id.index, true) != VK_NULL_HANDLE;
+    }
+    auto &textures = mover.m_context.GetTextureCache();
+    auto moved = textures.MoveImage(id);
+    if (!moved) return false;
+    between();
+    mover.Compare(moved->before, textures.GetUntouched(id));
+    mover.m_context.GetCommandScheduler().DeferOperation(
+        [&graphics = mover.m_context.GetGraphics(), old = std::move(*moved)]() mutable {
+          if (!old.views.empty()) graphics.DeleteViews(std::move(old.views));
+          graphics.DeleteImage(old.before);
+        });
+    return true;
+  }
+  static BlockStay WhyStays(TextureCache &cache, ImageId id) { return cache.WhyStays(id, VK_NULL_HANDLE); }
+  // Without the pause between two blocks, and whether the card is full or not.
+  static void Step(BlockMover &mover) {
+    mover.m_next_choice = {};
+    mover.Step(true);
+  }
+  static void Stop(BlockMover &mover) { mover.Stop(); }
+  static uint64_t Compared(const BlockMover &mover) { return mover.m_checks->compared; }
+  static uint64_t Spoiled(const BlockMover &mover) { return mover.m_checks->spoiled; }
+  static uint64_t Wrong(const BlockMover &mover) { return mover.m_checks->wrong; }
+};
+#endif
 
 struct TextureCacheTestAccess {
   static_assert(std::same_as<decltype(TextureCache::m_slot_images),
@@ -575,9 +618,18 @@ struct TextureCacheTestAccess {
 
   static void SetMaxKeptBytes(TextureCache &cache, uint64_t bytes) {
     cache.m_max_kept_bytes = bytes;
+    cache.m_most_kept_bytes = cache.m_kept_raised = 0;
   }
 
   static uint64_t KeptBytes(const TextureCache &cache) { return cache.m_kept_bytes; }
+
+  // While the blocks have room nothing is freed; without, what lacks goes bit by bit, and never more than most.
+  static constexpr uint64_t MiB = 1ull << 20u;
+  static_assert(TextureCache::RaisedKeptLimit(256 * MiB, 900 * MiB, 1024 * MiB) == 772 * MiB);
+  static_assert(TextureCache::RaisedKeptLimit(772 * MiB, 384 * MiB, 1024 * MiB) == 772 * MiB);
+  static_assert(TextureCache::RaisedKeptLimit(772 * MiB, 184 * MiB, 1024 * MiB) == 722 * MiB);
+  static_assert(TextureCache::RaisedKeptLimit(900 * MiB, 900 * MiB, 1024 * MiB) == 1024 * MiB);
+  static_assert(TextureCache::RaisedKeptLimit(10 * MiB, 0, 1024 * MiB) == 0);
 
   static VulkanImage TakeIdleTexture(TextureCache &cache, const ImageInfo &info) {
     std::lock_guard lock(cache.m_lock);
@@ -649,6 +701,22 @@ struct TextureCacheTestAccess {
     return cache.m_slot_images.try_get(id);
   }
 
+  // Changes between color and depth that did not need the old contents.
+  static uint64_t UnneededDepthCopies(const TextureCache &cache) { return cache.m_depth_copies[0]; }
+
+  static uint64_t HtileWrites(const TextureCache &cache) { return cache.m_htile_writes; }
+
+  static void SetGeneralLayouts(TextureCache &cache, bool enabled) { cache.m_general_layouts = enabled; }
+
+  static void SetCheckFills(TextureCache &cache, bool enabled) { cache.m_check_fills = enabled; }
+
+  static void SetCheckTiled(TextureCache &cache, bool enabled) { cache.m_check_tiled = enabled; }
+
+  // Images of BC blocks: tiled together, and of these compared with the way one by one and wrong.
+  static std::array<uint64_t, 3> TiledTogether(const TextureCache &cache) {
+    return {cache.m_tiled_together, cache.m_tiled_checked, cache.m_tiled_wrong};
+  }
+
   static bool PendingDownload(const TextureCache &cache, ImageId id) {
     return cache.m_download_images.contains(id);
   }
@@ -671,6 +739,15 @@ struct TextureCacheTestAccess {
 
   static void SetLinearReadback(TextureCache &cache, bool enabled) {
     cache.m_readback_linear_images = enabled;
+    cache.m_lazy_linear_readback = false; // On by default in V2; its own test turns it on after this.
+  }
+
+  static void SetLazyLinearReadback(TextureCache &cache, bool enabled) {
+    cache.m_lazy_linear_readback = enabled;
+  }
+
+  static void SetPromptReadback(TextureCache &cache, bool enabled) {
+    cache.m_prompt_image_readback = enabled;
   }
 
   static void SetStorageReadback(TextureCache &cache, bool enabled) {
@@ -755,7 +832,7 @@ struct RenderExecutorTestAccess {
   // Makes these the targets of the last draw.
   static void RememberTargets(RenderExecutor &executor, const HW::Context &registers,
                               const RenderColorInfo &color, const RenderDepthInfo &depth) {
-    executor.RememberTargets(registers, 1u);
+    executor.RememberTargets(registers, 1u, true);
     executor.m_targets.colors[0] = color;
     executor.m_targets.color_count = 1;
     executor.m_targets.depth = depth;
@@ -777,6 +854,10 @@ struct RenderExecutorTestAccess {
       const ShaderComputeInputInfo &input, CommandBuffer &command,
       uint32_t x, uint32_t y, uint32_t z, uint32_t mode) {
     return executor.TryConsumeComputeFill(input, command, x, y, z, mode);
+  }
+
+  static void KeepClearedInputs(RenderExecutor &executor, const ShaderStageRuntime &stage) {
+    executor.KeepClearedInputs(stage);
   }
 
   static size_t KnownRefusals(const RenderExecutor &executor) { return executor.m_known_refusals.size(); }
@@ -1078,6 +1159,79 @@ struct PipelineCacheTestAccess {
     return rebuilt.has_value();
   }
 
+  // From the shader lists of other players: how many shaders and pipelines the cache took over.
+  static uint32_t OthersBuilt(const PipelineCache &cache) { return cache.m_others_built; }
+  // The same once the background work is done.
+  static uint32_t WaitForOthers(PipelineCache &cache, std::chrono::seconds limit, uint32_t enough) {
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (cache.m_others != nullptr && std::chrono::steady_clock::now() < deadline) {
+      {
+        const std::scoped_lock lock(cache.m_others->mutex);
+        if ((cache.m_others->running == 0 && cache.m_others->background == 0) || cache.m_others->built >= enough) break;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    cache.StoreBuilt();
+    return cache.m_others_built;
+  }
+
+  static uint32_t OthersTogether(const PipelineCache &cache) {
+    return cache.m_others != nullptr ? cache.m_others->most : 0;
+  }
+  static void SetOthersCacheLimit(PipelineCache &cache, uint64_t bytes) { cache.m_others_cache_limit = bytes; }
+  static std::vector<GraphicsPipelineKey> KnownPipelines(const PipelineCache &cache) {
+    return {cache.m_known_graphics.begin(), cache.m_known_graphics.end()};
+  }
+
+  // Lists each graphics pipeline there is with states and stages that make none.
+  static void ListBadPipelines(PipelineCache &cache) {
+    const auto list = [&](GraphicsPipelineKey key, const auto &change) {
+      change(key);
+      cache.ListPipeline(key);
+    };
+    for (const auto &key : cache.m_known_graphics) {
+      list(key, [](auto &bad) { bad.rendering.color_count = 99; });
+      list(key, [](auto &bad) { bad.rendering.color_formats[0] = static_cast<vk::Format>(0x7fffffff); });
+      list(key, [](auto &bad) { bad.stage_ids[0] = 77; });
+      list(key, [](auto &bad) { std::swap(bad.stage_ids[0], bad.stage_ids[3]); });
+      list(key, [](auto &bad) { bad.static_params.samples = 64; });
+      list(key, [](auto &bad) { bad.static_params.samples = 3; });
+      list(key, [](auto &bad) { bad.static_params.patch_control_points = 3; });
+      list(key, [](auto &bad) { bad.static_params.topology = vk::PrimitiveTopology::ePatchList; });
+      list(key, [](auto &bad) {
+        bad.static_params.topology = vk::PrimitiveTopology::ePatchList;
+        bad.static_params.patch_control_points = 1000;
+      });
+      list(key, [](auto &bad) { std::memset(&bad.static_params.blend_enable[0], 2, 1); });
+      list(key, [](auto &bad) {
+        bad.vertex_input.binding_count = 1;
+        bad.vertex_input.bindings[0].stride = 0x40000000;
+      });
+      list(key, [](auto &bad) {
+        bad.vertex_input.binding_count = bad.vertex_input.attribute_count = 1;
+        bad.vertex_input.attributes[0].offset = 0x40000000;
+      });
+      list(key, [](auto &bad) { bad.vertex_input.attribute_count = 1; }); // Of a binding that there is not.
+    }
+  }
+
+  // Lists a compute shader under a hash.
+  static void ListCompute(PipelineCache &cache, const std::vector<uint32_t> &code, uint64_t hash,
+                          uint32_t stride = 0) {
+    PipelineCache::ModuleInputs inputs;
+    inputs.id = hash + stride;
+    inputs.stage = ShaderType::Compute;
+    inputs.hash = hash;
+    inputs.user_data_count = 4;
+    inputs.code = code;
+    inputs.resource_counts = {1, 0, 0};
+    inputs.specialization.buffers.resize(1);
+    inputs.compute.threads_num[0] = inputs.compute.threads_num[1] = inputs.compute.threads_num[2] = 1;
+    inputs.compute.host_subgroup_size = cache.m_graphics.SupportsComputeWave64() ? 64 : 32;
+    inputs.specialization.buffers[0].packed_stride = stride;
+    cache.ListInputs(inputs);
+  }
+
   static void StoreLayout(PipelineCache &cache, uint64_t key,
                           const ShaderTessellationInputInfo &layout) {
     cache.StoreLayout(key, layout);
@@ -1164,7 +1318,7 @@ struct PipelineCacheTestAccess {
 
   // The pipeline of the last draw.
   static PipelineCache::Pipeline &LastPipeline(PipelineCache &cache) {
-    return cache.m_last_pipeline->second;
+    return cache.m_recent_pipelines[0]->second;
   }
 
   struct OnDemand {
@@ -2789,6 +2943,9 @@ public:
     return properties.vendorID == 0x1002u;
   }
 
+  // Whether threads that part in a loop are sure to go on together after it.
+  [[nodiscard]] bool MaximalReconvergence() const { return m_maximal_reconvergence; }
+
   VulkanHarness(const VulkanHarness &) = delete;
   VulkanHarness &operator=(const VulkanHarness &) = delete;
 
@@ -2829,6 +2986,7 @@ public:
   [[nodiscard]] bool RasterizationSupported() const {
     return m_rasterization_supported;
   }
+  [[nodiscard]] bool CountsSamplesExactly() const { return m_counts_samples_exactly; }
   void SkipRasterizationCases(u32 count) { m_skipped_cases += count; }
   [[nodiscard]] u32 SkippedCaseCount() const { return m_skipped_cases; }
   [[nodiscard]] GraphicContext &RuntimeContext() {
@@ -2920,6 +3078,12 @@ public:
       return bytes;
     };
     graphics.WaitForFrees();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    // Up to 32 MiB shares slabs, what is larger has a block of its own that stays for the next.
+    constexpr bool own_blocks = true;
+#else
+    constexpr bool own_blocks = false;
+#endif
     // Those with memory of their own. The others follow below.
     graphics.texture_blocks = false;
     std::array<VulkanImage, 5> images;
@@ -2937,13 +3101,13 @@ public:
               graphics.CreateImage(create, images[3], true);
     Require(name, "large images",
             created && memory(images[0]) == memory(images[1]) &&
-                memory(images[2]) != memory(images[3]) && memory(images[2]) != memory(images[0]) &&
-                blocks() >= before + (2u << 20u),
+                (own_blocks || (memory(images[2]) != memory(images[3]) && memory(images[2]) != memory(images[0]) &&
+                                blocks() >= before + (2u << 20u))),
             "large images share memory, or small ones do not");
     graphics.DeleteImage(images[2]);
     graphics.DeleteImage(images[3]);
     graphics.WaitForFrees();
-    Require(name, "large image retirement", blocks() == before,
+    Require(name, "large image retirement", own_blocks || blocks() == before,
             "deleted large images kept their memory");
     // Together three of 64 MiB are more than may wait to be freed. While the first cannot be freed, as
     // its bind is not done, the thread that deletes them has to wait.
@@ -2968,7 +3132,7 @@ public:
               "vkSignalSemaphore");
     deleted.get();
     graphics.WaitForFrees();
-    Require(name, "huge image retirement", blocks() == before,
+    Require(name, "huge image retirement", own_blocks || blocks() == before,
             "deleted huge images kept their memory");
     create.extent = {1024, 1024, 1};
     // Near the device's limit of memory objects, large images share blocks too.
@@ -2983,6 +3147,7 @@ public:
     graphics.DeleteImage(images[3]);
     graphics.DeleteImage(images[0]);
     graphics.DeleteImage(images[1]);
+    graphics.WaitForFrees(); // Another thread frees them, and what is in use is counted below.
     // Textures in blocks: one that leaves gives its place to the next, and the driver hears of neither.
     graphics.texture_blocks = true;
     created = graphics.CreateImage(create, images[0], true) &&
@@ -2990,15 +3155,21 @@ public:
     const auto shared = memory(images[1]);
     Require(name, "texture block", created && memory(images[0]) == shared && memory(images[2]) == shared,
             "large textures do not share a block of memory");
-    const auto [used, held] = graphics.GetTextureBlocks();
+    // Textures on the card share the slabs of everything else in V2.
+    const auto in_blocks = [&] { return own_blocks ? graphics.GetBlocks() : graphics.GetTextureBlocks(); };
+    const auto [used, held] = in_blocks();
     graphics.DeleteImage(images[1]);
     graphics.WaitForFrees();
-    const auto left = graphics.GetTextureBlocks();
+    const auto left = in_blocks();
     created = graphics.CreateImage(create, images[1], true);
     Require(name, "place in a texture block",
             created && memory(images[1]) == shared && left.first < used && left.second == held &&
-                graphics.GetTextureBlocks() == std::pair{used, held},
-            "a texture did not get the place of one that left");
+                in_blocks() == std::pair{used, held},
+            "a texture did not get the place of one that left: in use " + std::to_string(used) + ", " +
+                std::to_string(left.first) + ", " + std::to_string(in_blocks().first) + ", blocks " +
+                std::to_string(held) + ", " + std::to_string(left.second) + ", " +
+                std::to_string(in_blocks().second) + ", same block " +
+                std::to_string(memory(images[1]) == shared));
     for (size_t i = 0; i < 3; ++i) graphics.DeleteImage(images[i]);
     // Buffers in blocks that stay when all of them are gone, but not in any number.
     std::vector<std::pair<VkBuffer, VmaAllocation>> buffers;
@@ -3029,7 +3200,8 @@ public:
       const bool filled = fill(10, GraphicContext::MemoryBlockSize / 2);
       const auto most = graphics.GetBlocks().second;
       empty();
-      for (int i = 0; i < 100 && graphics.GetBlocks().second >= most; ++i) { // One leaves at a time, then a pause.
+      // One leaves at a time, and in V2 only after it was empty for 5 s.
+      for (int i = 0; i < 1000 && graphics.GetBlocks().second >= most; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         (void)fill(1, 64u << 10u);
         empty();
@@ -3723,7 +3895,21 @@ public:
     Require(name, "too little work", scheduler.CurrentTick() == tick, "submitted too early");
     scheduler.CountWork();
     Require(name, "outside of a pass", scheduler.CurrentTick() == tick + 1, "did not submit");
-    // A card that still works gets nothing early, or one submission with KYTY_SUBMIT_AHEAD=1.
+    // Before a long pass a little work is enough.
+    const auto before_pass = [&](uint32_t work, uint32_t following) {
+      const auto from = scheduler.CurrentTick();
+      for (uint32_t i = 0; i < work; ++i) scheduler.CountWork();
+      scheduler.CountWork(following);
+      return scheduler.CurrentTick() != from;
+    };
+    scheduler.Finish();
+    Require(name, "long pass", before_pass(4, 32), "the work before it was not submitted");
+    scheduler.Finish();
+    Require(name, "short pass", !before_pass(4, 31), "submitted for a short pass");
+    scheduler.Finish();
+    Require(name, "nothing to submit", !before_pass(3, 100), "submitted hardly any work");
+    // A card that still works gets one submission early, or none with KYTY_SUBMIT_AHEAD=0. That before a long
+    // pass comes also then, but not behind two others.
     scheduler.Finish();
     vk::Semaphore gate;
     vk::SemaphoreTypeCreateInfo type{.semaphoreType = vk::SemaphoreType::eTimeline};
@@ -3737,14 +3923,18 @@ public:
     scheduler.Current().BeginRendering(pass);
     for (uint32_t draw = 0; draw < 100; ++draw) scheduler.CountWork();
     const bool waited = scheduler.CurrentTick() == held_tick;
+    scheduler.Current().EndRendering();
+    const bool third = before_pass(4, 32);
+    const bool fourth = before_pass(4, 32);
     const vk::SemaphoreSignalInfo open{.semaphore = gate, .value = 1};
     RequireVk(name, "open gate", m_runtime_context.device.signalSemaphore(&open), "signalSemaphore");
     scheduler.Finish();
     m_runtime_context.device.destroySemaphore(gate, nullptr);
     const char *ahead = std::getenv("KYTY_SUBMIT_AHEAD");
-    const bool submits = ahead != nullptr && ahead[0] == '1';
+    const bool submits = ahead == nullptr || ahead[0] != '0';
     g_submit_in_pass = saved;
     Require(name, "busy card", waited != submits, "wrong submissions while the card had work");
+    Require(name, "long pass on a busy card", third != submits && !fourth, "not one submission ahead");
     scheduler.Shutdown();
     std::printf("[host]    %-32s ok\n", name);
   }
@@ -3790,6 +3980,542 @@ public:
     Require(name, "left out", trial.LeftOut() == 2, "a second with a pause was counted");
     Require(name, "whole passes", shows(trial.Whole(), 50, 30, 2, 80), "wrong sums");
     Require(name, "cut passes", shows(trial.Cut(), 40, 35, 3, 90), "wrong sums");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The sums of GpuTimer, over two frames, with 100 ticks to the millisecond.
+  void CheckGpuProfile() {
+    constexpr const char *name = "GpuProfile";
+    using Use = GpuProfile::Use;
+    constexpr auto graphics = GpuProfile::Queue::Graphics, compute = GpuProfile::Queue::Compute;
+    GpuProfile profile;
+    Require(name, "empty", profile.Empty(), "has shaders");
+    const std::array mixed{Use{0xa, 1, 8}, Use{0xb, 1, 4}, Use{0xa, 2, 9}};
+    profile.AddGroup(graphics, true, mixed, 800);
+    profile.AddGroup(graphics, true, std::array{Use{0xa, 1, 8}}, 100);
+    profile.AddGroup(graphics, false, std::array{Use{0xc, 10, 1}}, 400);
+    profile.AddGroup(compute, true, std::array{Use{0xa, 1, 8}}, 300);
+    profile.AddBetween(graphics, GpuTimer::BufferCopy | GpuTimer::Clear, 50);
+    profile.AddBetween(graphics, 0, 20);
+    profile.AddBetween(graphics, GpuTimer::RayTracing, 0);
+    profile.AddPatches(0xc, {1792, 1008}, {.triangles = 40, .drawn = 30, .pixels = 500, .patches = 10, .vertices = 60});
+    profile.AddPatches(0xc, {1792, 1008}, {.triangles = 4, .drawn = 2, .pixels = 100, .patches = 2, .vertices = 20});
+    profile.AddPatches(0xd, {1792, 1008}, {.pixels = 400}, 100);
+    profile.AddPatches(0xd, {1792, 1008}, {.pixels = 600}); // Within a query of the guest.
+    profile.AddPatches(0xd, {896, 504}, {.pixels = 80}, 60);
+    profile.AddBusy(1370, 300, 100);
+    profile.AddFrames(1, 1.5);
+    profile.AddFrames(1, 2.5);
+    const auto text = profile.Text(0.01);
+    const auto shows = [&](const char *part) {
+      Require(name, "text", text.find(part) != std::string::npos, part + ("\n" + text));
+    };
+    shows("GPU_BUSY ms/frame over 2 frames in 4.0 s: graphics 6.85 (6.35 of it alone), compute 1.50 (1.00 alone), "
+          "side by side 0.50\n");
+    shows("GPU_SPLIT graphics queue, per frame: draws 2.00 ms, 5.0 in 0.5 groups | dispatches 4.50 ms, 2.5 in 1.0 "
+          "groups | between them 0.35 ms\n");
+    shows("GPU_SPLIT compute queue, per frame: draws 0.00 ms, 0.0 in 0.0 groups | dispatches 1.50 ms, 0.5 in 0.5 "
+          "groups | between them 0.00 ms\n");
+    shows("between:    0.25 buffer copies + clears\n");
+    shows("between:    0.10 barriers only\n");
+    shows("0x000000000000000a:    2.50 ms/frame, groups of its own   0.50, with others   4.00 | graphics queue, 2.0 "
+          "dispatches in 1.0 groups\n");
+    shows("0x000000000000000b:    2.00 ms/frame, groups of its own   0.00, with others   4.00 | graphics queue, 0.5 "
+          "dispatches in 0.5 groups\n");
+    shows("0x000000000000000c:    2.00 ms/frame, groups of its own   2.00, with others   0.00 | graphics queue, 5.0 "
+          "draws in 0.5 groups\n");
+    shows("0x000000000000000a:    1.50 ms/frame, groups of its own   1.50, with others   0.00 | compute queue, 0.5 "
+          "dispatches in 0.5 groups\n");
+    shows("0x000000000000000c, 1792x1008: 1.0 draws, 6 patches, 40 evaluated vertices, 22 triangles, 16 of them after clipping, "
+          "300 pixel shader runs\n");
+    shows("500 pixel shader runs, 25.0 % of them wrote\n");
+    shows("0x000000000000000d, 896x504: 0.5 draws, 0 patches, 0 evaluated vertices, 0 triangles, 0 of them after "
+          "clipping, 40 pixel shader runs, 75.0 % of them wrote\n");
+    shows("0x000000000000000d: from one draw to the next its size changed 0.25 times per second\n");
+    Require(name, "one size", text.find("0x000000000000000c: from") == std::string::npos, text);
+    Require(name, "no patches", GpuProfile{}.Text(0.01).find("GPU_PATCHES") == std::string::npos, "has patches");
+    GpuProfile loads;
+    const GpuProfile::TargetLoad load{.vertex_shader = 0xe, .address = 0x5000, .size = {8, 4}, .fault = {}};
+    loads.AddTargetLoad(0xf, load, 32);
+    loads.AddTargetLoad(0xf, load, 30);
+    loads.AddTargetLoad(0xf, load, {}); // Within a query of the guest.
+    loads.AddFrames(2, 1.0);
+    const auto listed = loads.Text(0.01);
+    Require(name, "target loads",
+            listed.find("pixel shader 0x000000000000000f, vertex shader 0x000000000000000e, image 0x5000 8x4: 1.50 "
+                        "per frame, proven; 2 counted, texels left 2 at most, 2 in all\n") != std::string::npos,
+            listed);
+    const TargetWrite all{.one_shape = true, .corners_known = true, .written = 0x7u, .channels = 3u};
+    Require(name, "writes all", all.WhyNotAll() == nullptr, "a full write is refused");
+    const auto refused = [&](auto change) {
+      auto write = all;
+      change(write);
+      return write.WhyNotAll() != nullptr;
+    };
+    Require(name, "may leave texels",
+            refused([](TargetWrite &write) { write.one_shape = false; }) &&
+                refused([](TargetWrite &write) { write.tested = true; }) &&
+                refused([](TargetWrite &write) { write.discards = true; }) &&
+                refused([](TargetWrite &write) { write.blends = true; }) &&
+                refused([](TargetWrite &write) { write.reads_target = true; }) &&
+                refused([](TargetWrite &write) { write.corners_known = false; }) &&
+                refused([](TargetWrite &write) { write.written = 0x5u; }) &&
+                refused([](TargetWrite &write) { write.subresources = 6u; }) &&
+                refused([](TargetWrite &write) { write.samples = 4u; }),
+            "a draw counts as a full write though it may leave texels");
+    Require(name, "nothing recorded", text.find("ray tracing") == std::string::npos, text);
+    const auto shorter = profile.Text(0.01, 1);
+    Require(name, "not listed",
+            shorter.find("GPU_PROFILE of 4 shaders, 5.50 ms/frame in those not listed") != std::string::npos &&
+                shorter.find("0x000000000000000b") == std::string::npos,
+            shorter);
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The GPU thread's time by parts: every moment belongs to one, and the steps of a draw to that draw.
+  void CheckCommandTimes() {
+    constexpr const char *name = "CommandTimes";
+    using namespace CommandTimes;
+    auto *const last = t_times;
+    Times times;
+    Watch(&times);
+    const auto pass = [](uint64_t ticks) {
+      const auto from = Common::LongFrames::Detail::Ticks();
+      while (Common::LongFrames::Detail::Ticks() - from < ticks) {}
+    };
+    const auto of = [&](Part part) { return times.ticks[static_cast<size_t>(part)]; };
+    constexpr uint64_t Some = 200000;
+    {
+      const Scope list(Part::List);
+      pass(Some);
+      EnterDraw();
+      pass(Some);
+      Lap(Step::Tables);
+      {
+        const Scope submit(Part::Submit);
+        pass(5 * Some);
+      }
+      Lap(Step::Emit);
+      EndSteps();
+      EnterDraw(); // Its steps are not timed.
+      PreparesItself();
+      pass(Some);
+      Lap(Step::State);
+      EndSteps();
+      for (uint32_t i = 2; i < Times::StepInterval; ++i) EnterDraw();
+      Require(name, "not timed", !TimesSteps(), "a draw too many");
+      EnterDraw();
+      PreparesItself();
+      pass(Some);
+      Lap(Step::State);
+      NoteSame(true, true, true, false, false);
+      EndSteps();
+    }
+    // One round of packets in a few is timed, without what has a part of its own.
+    constexpr uint32_t Rounds = 2 * Times::PacketInterval;
+    {
+      const Scope packets(Part::Packets);
+      for (uint32_t i = 0; i < Rounds; ++i) {
+        EnterPacket(BeforePacket);
+        EnterPacket(0x2d);
+        pass(Some / 10);
+        const Scope draw(Part::Submit);
+        pass(Some);
+      }
+      EnterPacket(BeforePacket);
+    }
+    const auto &kind = times.kinds[0x2d];
+    Require(name, "packets", kind.count == Rounds && kind.timed == 2 && kind.ticks >= 2 * (Some / 10) &&
+                                 times.kinds[BeforePacket].count == Rounds + 1 &&
+                                 times.kinds[BeforePacket].timed == 3 &&
+                                 kind.ticks + times.kinds[BeforePacket].ticks <= of(Part::Packets), "wrong");
+    (void)Enter(Part::Packets);
+    uint64_t sum = 0;
+    for (const auto ticks : times.ticks) sum += ticks;
+    Require(name, "sum", sum == times.since - times.first_ticks, "a moment belongs to no part or to two");
+    Require(name, "parts", of(Part::List) >= Some && of(Part::Draw) >= Some &&
+                               of(Part::Submit) >= 5 * Some && of(Part::OwnDraw) >= Some &&
+                               times.begun[static_cast<size_t>(Part::Draw)] == Times::StepInterval - 1 &&
+                               times.begun[static_cast<size_t>(Part::OwnDraw)] == 2, "wrong");
+    const auto step = [&](size_t own, Step which) { return times.steps[own][static_cast<size_t>(which)]; };
+    // The submission is none of the draw's steps.
+    Require(name, "steps", times.stepped[0] == 1 && step(0, Step::Tables) >= Some && step(0, Step::State) == 0 &&
+                               step(0, Step::Tables) + step(0, Step::Emit) <= of(Part::Draw), "wrong");
+    Require(name, "own steps", times.stepped[1] == 1 && step(1, Step::State) >= Some && step(1, Step::Tables) == 0 &&
+                                   step(1, Step::State) <= of(Part::OwnDraw), "wrong");
+    Require(name, "same", times.compared[0] == 0 && times.compared[1] == 1 &&
+                              times.same[1][static_cast<size_t>(Same::Buffers)] == 1 &&
+                              times.same[1][static_cast<size_t>(Same::Tables)] == 0, "wrong");
+    {
+      // Draws that no thread prepared are not compared, and a stage counts as a whole only if all of it is the same.
+      const auto draw = std::make_unique<NotedDraw>(), before = std::make_unique<NotedDraw>();
+      times.compared = {};
+      times.same     = {};
+      DrawRuns::CountSame(*draw, *before);
+      draw->ready = before->ready = true;
+      draw->tables.vertex.resources.flattened_srt = {1, 2};
+      before->tables.vertex.resources.flattened_srt = {1, 3};
+      DrawRuns::CountSame(*draw, *before);
+      before->tables.vertex.resources.flattened_srt = {1, 2};
+      DrawRuns::CountSame(*draw, *before);
+      Require(name, "neighbours", times.compared == std::array<uint32_t, 2>{2, 0} &&
+                                      times.same[0] == std::array<uint32_t, 4>{2, 2, 1, 1}, "wrong");
+    }
+    Watch(last);
+    (void)Enter(Part::Draw); // Nothing may happen without a watch.
+    EnterPacket(BeforePacket);
+    Require(name, "no watch", !TimesSteps(), "times without a watch");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The game's rule for the size of its particles (0x124ad80), fed by CardClock: which sizes it draws.
+  void CheckParticleSizes() {
+    constexpr const char *name = "ParticleSizes";
+    constexpr double ms = 1e5;
+    // The particles need `full` ms at full size and a quarter at each step, the other work `rest`. The card is done
+    // with a frame after the next one is read, or only after the game has read its times. Returns the frames per
+    // size, and in `last` the steps in the second half.
+    uint64_t now = 1000000000, worked = 0;
+    const auto run = [&](CardClock &clock, double budget, double full, double rest, bool late, uint32_t &steps,
+                         int level = 0, bool smoke = true) {
+      constexpr uint32_t frames = 200;
+      std::unordered_map<uint64_t, uint64_t> memory;
+      std::vector<std::vector<std::pair<uint64_t, uint64_t>>> marks;
+      std::array<uint32_t, 3> sizes{};
+      int since = 1;
+      steps = 0;
+      for (uint32_t frame = 0; frame < frames; ++frame) {
+        const uint64_t whole = 0x1000u + frame % 2u * 0x40u, pass = whole + 0x100u;
+        if (frame >= 4 && since++ > 0) {
+          const auto time = [&](uint64_t at) { return static_cast<double>(memory.at(at + 32) - memory.at(at)) * 0.0006; };
+          const auto left = 1000.0 * budget - time(whole), needed = time(pass);
+          const int step = level <= 1 && 50.0 * budget > left && needed >= 100.0 * budget           ? 1
+                           : level >= 1 && std::max(20.0 * budget, left * 0.25) > needed ? -1
+                                                                                          : 0;
+          if (step != 0) {
+            level += step;
+            since = 0;
+            steps += frame >= frames / 2 ? 1 : 0;
+          }
+        }
+        sizes[level] += frame >= frames / 2 ? 1 : 0;
+        auto &open = marks.emplace_back();
+        const auto stamp = [&](uint64_t address, double work) {
+          uint64_t number = 0;
+          memory[address] = clock.Stamp(address, now += 1000, number, true, level);
+          open.emplace_back(number, worked += static_cast<uint64_t>(work * ms));
+        };
+        // The scatter of the load, a little different in each frame.
+        const auto scatter = 1.0 + 0.03 * std::sin(frame * 2.4);
+        // As in the game: shadows, the scene, its depth at the smaller sizes, the smoke, a shadow map before the
+        // pass ends, and at the end the whole screen. The first frames are smaller, and one has no smoke: that
+        // must not shift the sizes for good.
+        constexpr uint64_t other = 0x1234;
+        stamp(whole, 1.0);
+        for (const CardClock::Size size : {CardClock::Size{4096, 4096}, {1792, 1008}, {896, 504}, {448, 252}}) {
+          clock.NoteDraw(other, size);
+        }
+        stamp(pass, rest * scatter);
+        const auto drawn = static_cast<float>(1u << level);
+        if (smoke && frame != 80) {
+          clock.NoteDraw(SmokePixelShader, frame < 3 ? CardClock::Size{1280, 720}
+                                                     : CardClock::Size{1792.0f / drawn, 1008.0f / drawn});
+        }
+        clock.NoteDraw(other, {1024, 1024});
+        stamp(pass + 32, full * scatter / (1u << (2 * level)));
+        clock.NoteDraw(other, {3840, 2160});
+        stamp(whole + 32, 1.0);
+        clock.EndFrame();
+        now += static_cast<uint64_t>(45.0 * ms);
+        if (const auto done = late ? frame - 2 : frame - 1; done < marks.size()) {
+          for (const auto &[number, work] : marks[done]) clock.Measured(number, work);
+          for (const auto &[address, stored, value] : clock.TakeCorrections(now)) {
+            Require(name, "still there", memory.at(address) == stored, "corrected something else");
+            memory[address] = value;
+          }
+        }
+      }
+      return sizes;
+    };
+    static_assert(CardClock::LowestLevel == 1, "the sizes below are those of half size as the lowest");
+    using Sizes = std::array<uint32_t, 3>;
+    uint32_t steps = 0;
+    for (const double budget : {2.0, 1.5, 1.0}) {
+      for (const bool late : {false, true}) {
+        CardClock clock;
+        const auto sizes = run(clock, budget, 14.0, 30.0, late, steps);
+        Require(name, "heavy smoke", sizes == Sizes{0, 100, 0} && steps == 0,
+                fmt::format("budget {}, late {}: {} {} {}", budget, late, sizes[0], sizes[1], sizes[2]));
+        // The same clock, as the smoke thins out and there is room again.
+        const auto light = run(clock, budget, 1.0, 5.0, late, steps, 1);
+        Require(name, "light smoke", light == Sizes{100, 0, 0} && steps == 0,
+                fmt::format("budget {}, late {}: {} {} {}", budget, late, light[0], light[1], light[2]));
+      }
+    }
+    {
+      // At half size a quarter of what is left is more than the 1.1 ms, but full size leaves too little.
+      CardClock clock;
+      (void)run(clock, 2.0, 4.4, 25.5, false, steps);
+      const auto sizes = run(clock, 2.0, 4.4, 25.5, false, steps, 1);
+      Require(name, "between two sizes", sizes == Sizes{0, 100, 0} && steps == 0,
+              fmt::format("{} {} {}, {} steps", sizes[0], sizes[1], sizes[2], steps));
+    }
+    CardClock clock;
+    Require(name, "room", run(clock, 2.0, 5.0, 18.0, false, steps) == Sizes{100, 0, 0}, "smaller without need");
+    (void)run(clock, 2.0, 14.0, 30.0, false, steps);
+    const auto text = clock.Text(400, true);
+    Require(name, "text", text.find("particles at full size, last 1792x1008") != std::string::npos &&
+                              text.find("particles at half size, last 896x504") != std::string::npos &&
+                              text.find("none to go up 0 | budget 33.3") != std::string::npos &&
+                              text.find("400 passes, without smoke and so with true times 2 | size compared with the "
+                                        "game's own 398, another one 0 | full size taken as 1792 wide") !=
+                                  std::string::npos,
+            text);
+    {
+      // Without smoke all times are the true ones, so the game's rule decides alone. It leaves nothing behind.
+      CardClock without;
+      Require(name, "no smoke", run(without, 2.0, 14.0, 30.0, false, steps, 0, false) == Sizes{0, 0, 100} && steps == 0,
+              "a time was changed");
+      const auto lines = without.Text(200, true);
+      Require(name, "text without smoke",
+              lines.find("particles at") == std::string::npos &&
+                  lines.find("200 passes, without smoke and so with true times 200") != std::string::npos,
+              lines);
+      Require(name, "smoke again", run(without, 2.0, 14.0, 30.0, false, steps) == Sizes{0, 100, 0} && steps == 0,
+              "still at another size");
+    }
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The guest's time stamps: frames of a begin, a pass between two stamps and an end, whose slots take turns.
+  void CheckCardClock() {
+    constexpr const char *name = "CardClock";
+    CardClock clock;
+    std::unordered_map<uint64_t, uint64_t> memory;
+    std::vector<std::pair<uint64_t, uint64_t>> marks; // Number, work of the card.
+    uint64_t newest = 0, worked = 0;
+    const auto stamp = [&](uint64_t address, uint64_t now, uint64_t work) {
+      uint64_t number = 0;
+      const auto value = clock.Stamp(address, now, number);
+      Require(name, "order", value >= newest && value <= now, "a stamp ran backwards or ahead of the clock");
+      memory[address] = newest = value;
+      marks.emplace_back(number, worked += work);
+    };
+    const auto card_done = [&](uint64_t now) {
+      for (const auto &[number, work] : std::exchange(marks, {})) clock.Measured(number, work);
+      const auto corrections = clock.TakeCorrections(now);
+      for (const auto &[address, stored, value] : corrections) {
+        Require(name, "still there", memory.at(address) == stored && value <= now, "corrected something else");
+        memory[address] = value;
+        newest = std::max(newest, value);
+      }
+      return corrections.size();
+    };
+    const auto slot = [](uint32_t frame, uint32_t index) { return 0x1000u + frame % 2u * 0x40u + index * 0x100u; };
+    const auto between = [&](uint64_t from, uint64_t to) { return memory.at(to) - memory.at(from); };
+    // Recorded within 30 ticks, while the card works 10, `pass` and 10.
+    const auto frame = [&](uint32_t number, uint64_t now, uint64_t pass, bool has_pass = true) {
+      stamp(slot(number, 0), now, 5);
+      if (has_pass) {
+        stamp(slot(number, 1), now + 10, 10);
+        stamp(slot(number, 1) + 32, now + 20, pass);
+      }
+      stamp(slot(number, 0) + 32, now + 30, 10);
+      clock.EndFrame();
+    };
+    frame(0, 10000, 400);
+    Require(name, "first frame", between(slot(0, 1), slot(0, 1) + 32) == 10, "not the time of recording it");
+    Require(name, "corrected", card_done(11000) == 2 && between(slot(0, 1), slot(0, 1) + 32) == 400 &&
+                                   between(slot(0, 0), slot(0, 0) + 32) == 420, "not the card's times");
+    frame(1, 12000, 400);
+    Require(name, "other slot", card_done(13000) == 2 && between(slot(1, 1), slot(1, 1) + 32) == 400, "wrong");
+    // The slot is known now, and the frame's end comes out at the clock.
+    frame(2, 14000, 100);
+    Require(name, "at once", between(slot(2, 1), slot(2, 1) + 32) == 400 && newest == 14000, "not the last time");
+    // Frame 4 takes over the slots of frame 2 before the card is done with that.
+    frame(3, 16000, 100);
+    frame(4, 18000, 100);
+    const auto in_use = memory.at(slot(4, 0));
+    (void)card_done(19000);
+    Require(name, "late", between(slot(4, 1), slot(4, 1) + 32) == 100 && between(slot(3, 1), slot(3, 1) + 32) == 100 &&
+                              memory.at(slot(4, 0)) == in_use, "wrong times after three frames at once");
+    // Without the pass, then with it again: its last time still counts, and the order holds.
+    frame(5, 20000, 0, false);
+    Require(name, "skipped pass", card_done(21000) == 1 && between(slot(5, 0), slot(5, 0) + 32) == 10, "wrong");
+    frame(6, 22000, 300);
+    Require(name, "pass is back", between(slot(6, 1), slot(6, 1) + 32) == 100, "forgot its time");
+    Require(name, "and corrected", card_done(23000) == 2 && between(slot(6, 1), slot(6, 1) + 32) == 300, "wrong");
+    // The clock stands still, as in a loading pause, and the card never gets to one of the stamps.
+    stamp(slot(7, 0), 23000, 0);
+    marks.clear();
+    stamp(slot(7, 0) + 32, 23000, 50);
+    clock.EndFrame();
+    (void)card_done(23000);
+    frame(8, 23000, 300);
+    frame(9, 23030, 5000); // Longer than what has passed.
+    (void)card_done(23060);
+    Require(name, "standing clock", memory.at(slot(9, 0) + 32) <= 23060, "ran ahead");
+    // A frame that takes longer than the one before, read right before the next: none of the two is cut short.
+    frame(10, 30000, 300);
+    (void)card_done(31000);
+    frame(11, 32000, 2000);
+    frame(12, 32050, 300);
+    (void)card_done(35000);
+    Require(name, "long frame", between(slot(11, 1), slot(11, 1) + 32) == 2000 &&
+                                    between(slot(11, 0), slot(11, 0) + 32) == 2020 &&
+                                    between(slot(12, 1), slot(12, 1) + 32) == 300 &&
+                                    between(slot(12, 0), slot(12, 0) + 32) == 320 &&
+                                    memory.at(slot(12, 0)) >= memory.at(slot(11, 0) + 32),
+            "a frame was cut short by the next one, or ran into it");
+    const auto text = clock.Text(10, true);
+    Require(name, "text", text.find("CARD_CLOCK given to the game: stamps per frame 4.8") != std::string::npos &&
+                              text.find("0x0000001100") != std::string::npos, text);
+    CheckParticleSizes();
+    // The card's work: a compute list between two stamps, one across a stamp, and one that a submission begins in.
+    GraphicsWork graphics(false), all(true);
+    for (auto *both : {&graphics, &all}) {
+      both->Begin(0, false);
+      (void)both->Reach(10);
+      both->Change(30, true);
+      both->Change(70, false);
+    }
+    Require(name, "counted lists", graphics.Reach(80) == 40 && all.Reach(80) == 80 && graphics.TakeLists() == 40 &&
+                                       all.TakeLists() == 40, "wrong");
+    GraphicsWork work(false);
+    work.Begin(100, false);
+    Require(name, "first stamp", work.Reach(110) == 10, "wrong");
+    work.Change(130, true);
+    work.Change(180, false);
+    Require(name, "list between stamps", work.Reach(200) == 50, "a compute list was counted");
+    work.Change(210, true);
+    Require(name, "list across a stamp", work.Reach(240) == 60, "the first part of a compute list was counted");
+    (void)work.Reach(260);
+    work.Begin(1000, true); // The card had nothing to do in between.
+    work.Change(1040, false);
+    Require(name, "next submission", work.Reach(1050) == 70 && work.Reach(1045) == 70, "wrong");
+    Require(name, "time of lists", work.TakeLists() == 140 && work.TakeLists() == 0, "wrong sum");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // The same with the card and the packets of a graphics queue.
+  void CheckGuestStamps(bool given) {
+    constexpr const char *name = "GuestStamps";
+    constexpr uint64_t base = 0x0000000207b00000ull, size = 0x10000;
+    EnsureRuntimeContext();
+    const auto old = std::exchange(GpuTimer::TrueTimes(), given);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetBufferCache();
+      auto &scheduler = context.GetCommandScheduler();
+      const auto word = [](uint64_t address) {
+        uint64_t value = 0;
+        LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+        return value;
+      };
+      const auto release = [&](uint32_t data_sel, uint64_t address) {
+        processor.ReleaseMem(data_sel, 0, reinterpret_cast<void *>(address), 1, 0, false);
+      };
+      uint64_t last = 0, corrected = 0;
+      for (uint32_t frame = 0; frame < 4; ++frame) {
+        release(3, base);
+        for (uint32_t i = 0; i < 100; ++i) cache.FillBuffer(0, cache.GetGdsBuffer()->Size(), i, true);
+        release(3, base + 32);
+        const auto begin = word(base), at_once = word(base + 32) - begin;
+        Require(name, "order", begin >= last && begin + at_once <= Sync::ReadReferenceClock(), "wrong order");
+        Require(name, "last time", frame == 0 || !given || at_once == corrected,
+                std::to_string(at_once) + " instead of " + std::to_string(corrected));
+        context.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.Flush(); // Reads what is done.
+        release(2, base + 0x2000);
+        corrected = word(base + 32) - word(base);
+        Require(name, "kept", given || corrected == at_once, "a stamp changed with the switch off");
+        Require(name, "label", word(base + 0x2000) == 1, "a label is missing");
+        last = word(base + 32);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      Require(name, "measured", corrected != 0, "the card took no time");
+      // Ten times as much work of a compute list, between the stamps or across the second one. It counts or not,
+      // see CardClock::CountsComputeLists.
+      const auto fills = [&](uint32_t queue, uint32_t count) {
+        scheduler.BeginList(queue);
+        for (uint32_t i = 0; i < count; ++i) cache.FillBuffer(0, cache.GetGdsBuffer()->Size(), i, true);
+        scheduler.BeginList(0);
+      };
+      for (const bool across : {false, true}) {
+        release(3, base);
+        fills(0, 100);
+        fills(3, across ? 500 : 1000);
+        release(3, base + 32);
+        fills(3, across ? 500 : 0);
+        context.RunGarbageCollector();
+        scheduler.Finish();
+        scheduler.Flush();
+        release(2, base + 0x2000);
+        const auto time = word(base + 32) - word(base);
+        Require(name, across ? "list across a stamp" : "list between stamps",
+                !given || (CardClock::CountsComputeLists ? time > 2 * corrected : time < 4 * corrected),
+                "a compute list was counted wrong: " + std::to_string(time) + " after " + std::to_string(corrected));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      scheduler.GetGpuTimer().Print(stdout, 1.0, 4);
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    GpuTimer::TrueTimes() = old;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Which lists of the guest's compute queues move, by what the lists before them held.
+  void CheckComputeRuns() {
+    constexpr const char *name = "ComputeRuns";
+    using Stay = ComputeRuns::Stay;
+    ComputeRuns runs;
+    auto &counts = PerfDiag::GetStats().compute_lists;
+    const auto counted = [&](Stay stay) { return counts[static_cast<size_t>(stay)].exchange(0); };
+    for (auto &count : counts) count = 0;
+    // Returns how many of a list's dispatches moved.
+    const auto list = [&](uint32_t queue, uint32_t dispatches, Stay stay = Stay::None, uint32_t at = 0) {
+      uint32_t moved = 0;
+      for (uint32_t i = 0; i < dispatches; ++i) moved += runs.Moves(queue, i == at ? stay : Stay::None) ? 1 : 0;
+      runs.EndList(queue);
+      return moved;
+    };
+    const auto before = ComputeRuns::s_lists_before, least = ComputeRuns::s_least_dispatches;
+    for (uint32_t i = 0; i < before; ++i) {
+      Require(name, "short lists", list(1, least - 1) == 0 && list(2, least - 1) == 0, "a short list counted");
+      Require(name, "first lists", list(1, least) == 0, "moved before its queue was known");
+    }
+    Require(name, "known queue", list(1, least) == least && list(1, 1) == 1, "did not move");
+    Require(name, "other queue", list(2, least) == 0, "took over what another queue sent");
+    Require(name, "counts", counted(Stay::None) == 2 && counted(Stay::Unproven) == 3 * before + 1, "wrong");
+    // Another queue's dispatches in the way say nothing about this one.
+    Require(name, "in the way", list(1, 4, Stay::OtherQueue, 1) == 1 && list(1, 4) == 4, "wrong lists moved");
+    // One image: the rest of the list stays, and the queue begins anew.
+    Require(name, "mixed list", list(1, 6, Stay::Images, 2) == 2 && list(1, least) == 0, "wrong dispatches moved");
+    Require(name, "reasons", counted(Stay::Images) == 1 && counted(Stay::OtherQueue) == 1, "wrong");
+    runs.EndList(1);
+    runs.EndList(7);
+    Require(name, "empty lists", counted(Stay::None) == 1 && counted(Stay::Unproven) == 1, "were counted");
     std::printf("[host]    %-32s ok\n", name);
   }
 
@@ -4288,6 +5014,21 @@ public:
       TextureCacheTestAccess::DeleteImage(cache, overlap);
       Require(name, "one of two gone", !resolve_cache.Reuse(id, among_two.second) &&
           find(rgba).first == id, "a lookup was kept after an image at the range went away");
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+      // A layer of a larger image is found in it as long as the images there stay.
+      const auto array = [&](uint64_t offset, uint32_t layers) {
+        return MakeLinearDesc(base + offset, 0x4000 * layers, vk::Format::eR8G8B8A8Unorm,
+                              Prospero::BufferFormat::k8_8_8_8UNorm, Prospero::ImageType::kColor2D,
+                              {64, 64, 1}, layers, 4, 1);
+      };
+      const auto container = find(array(0xe0000, 2)).first;
+      const auto in_container = find(array(0xe4000, 1));
+      Require(name, "layer of an image", in_container.first == container && in_container.second.epoch &&
+          resolve_cache.Reuse(container, in_container.second), "a lookup of one layer was not kept");
+      TextureCacheTestAccess::DeleteImage(cache, container);
+      Require(name, "layer of an image gone", !resolve_cache.Reuse(container, in_container.second),
+          "a lookup of one layer was kept without its image");
+#endif
 
       // Textures: the T# and the module.
       ShaderModule module;
@@ -4437,6 +5178,52 @@ public:
         Require(name, "ahead of an image", bind() == Used{false, true},
                 "a lookup ahead was used though an image was registered since");
         TextureCacheTestAccess::DeleteImage(cache, later_image);
+        // That image lay beside the texture, so the kept entry is of before, and no thread would take it.
+        auto current = bindings.images[0];
+        current.desc.stamp = resolve_cache.Stamp(current.desc.info, 1, image);
+        resolve_cache.SetTexture(resource, value, current);
+        // Changes that the image does not depend on leave the lookup as it is, more than one as well.
+        const auto image_range = cache.GetImage(image).info.data;
+        const auto changed_before = resolve_cache.counts.ahead_changed;
+        for (uint32_t i = 0; i < 2; ++i) {
+          look();
+          resolve_cache.NoteClears();
+          resolve_cache.Invalidate({image_range.address + 0x4000000, 0x1000});
+          Require(name, "ahead of changes elsewhere", bind() == Used{true, true} && found.images[0].image_view == view,
+                  "a lookup ahead was thrown away for a change of something else");
+        }
+        // The slot of the draw thread itself, asked for again after such a change.
+        resolve_cache.NoteClears();
+        const auto resolved = stats.textures_resolved.load() + stats.textures_kept.load();
+        executor.PrepareBindings(ahead_runtime, found);
+        Require(name, "again after a change elsewhere",
+                found.images_resolve_epoch == resolve_cache.Epoch() &&
+                    stats.textures_resolved + stats.textures_kept == resolved,
+                "the images of a stage were looked up again for a change of something else");
+        look();
+        resolve_cache.Invalidate({image_range.End() - 1, 1});
+        Require(name, "ahead of a change of the image", bind() == Used{false, true} &&
+                    resolve_cache.counts.ahead_changed == changed_before + 1,
+                "a lookup ahead was used though the images over its range changed");
+        // Without its finest level, an image holds only until the GPU writes to it, which no epoch tells.
+        {
+          auto lacking = bindings.images[0];
+          auto &native = cache.GetImage(image);
+          native.backing.first_level = 1;
+          lacking.desc.stamp = resolve_cache.Stamp(lacking.desc.info, 1, image);
+          resolve_cache.SetTexture(resource, value, lacking);
+          look();
+          const bool holds = &executor.BindingsOf(ahead_runtime, own) == &found && found.images_partial;
+          native.MarkGpuModified();
+          const bool written = &executor.BindingsOf(ahead_runtime, own) == &own;
+          native.ClearGpuModified();
+          native.gpu_written = false;
+          native.backing.first_level = 0;
+          lacking.desc.stamp = resolve_cache.Stamp(lacking.desc.info, 1, image);
+          resolve_cache.SetTexture(resource, value, lacking);
+          Require(name, "ahead without the finest level", holds && written,
+                  "an image without its finest level was not used ahead, or still was after a GPU write");
+        }
         look();
         (void)buffers.ObtainBuffer(base + 0xc0000, whole_buffer, false);
         Require(name, "ahead of a buffer", !bind().second,
@@ -5211,6 +5998,179 @@ public:
     Require(name, "coalesces", ticks_on < ticks_off,
             "coalescing did not reduce submit count");
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // KYTY_LAZY_LINEAR_READBACK: pages of `base` up to `base` + 0x3000. The images begin and end inside
+  // their pages, as the masks of PPSA26344 do.
+  static void CheckLazyLinearReadback(RenderContext &resources, uint64_t base,
+                                      const std::array<float, 4> &texel) {
+    constexpr const char *name = "LazyLinearReadback";
+    constexpr std::array<uint32_t, 4> beside{0x22222222u, 0x33333333u,
+                                             0x44444444u, 0x55555555u};
+    const auto written = std::bit_cast<std::array<uint32_t, 4>>(texel);
+    auto &cache = resources.GetTextureCache();
+    auto &scheduler = resources.GetCommandScheduler();
+    auto &gpu = resources.GetGpu();
+    const auto write_image = [&](uint64_t address, uint32_t height = 8, float add = 0,
+                                 uint64_t *label = nullptr, uint32_t queue = 0) {
+      ImageId id{};
+      gpu.SendCommandSync([&] {
+        const auto before = scheduler.GuestQueue();
+        if (label != nullptr) scheduler.BeginList(queue);
+        auto desc = MakeLinearDesc(address, 0, vk::Format::eR32G32B32A32Sfloat,
+                                   Prospero::BufferFormat::k32_32_32_32Float,
+                                   Prospero::ImageType::kColor2D,
+                                   {8, height, 1}, 1, 16, 1);
+        desc.type = TextureCache::BindingType::Storage;
+        desc.info.tile_mode = Prospero::TileMode::kLinear;
+        desc.info.pitch = 0;
+        desc.info.UpdateSize();
+        desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+        id = cache.FindImage(desc);
+        (void)cache.FindTexture(id, desc);
+        TextureCacheTestAccess::ClearImage(
+            cache, scheduler.Current(), id,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+            vk::ClearValue{vk::ClearColorValue{std::array{texel[0] + add, texel[1], texel[2], texel[3]}}});
+        if (label != nullptr) {
+          const auto to = reinterpret_cast<uint64_t>(label);
+          const std::array<uint32_t, 8> packet{
+              KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | (5u << 8u), 2u << 29u, static_cast<uint32_t>(to),
+              static_cast<uint32_t>(to >> 32u), 1, 0, 0};
+          CommandProcessor processor(resources, queue != 0 ? 0x20 : 0);
+          processor.BufferInit();
+          Pm4Execution execution;
+          Require(name, "label", processor.Process(execution, packet) == Pm4ProcessResult::Complete && *label == 1,
+                  "the label did not come at once");
+          scheduler.BeginList(before);
+        }
+      });
+      return id;
+    };
+    // A guest access whose fault is never settled runs for ever.
+    const auto ends = [](std::function<void()> access) {
+      auto done = std::make_shared<std::binary_semaphore>(0);
+      std::thread([done, access = std::move(access)] {
+        access();
+        done->release();
+      }).detach();
+      return done->try_acquire_for(std::chrono::seconds(10));
+    };
+    const auto read = [](uint64_t address) {
+      std::array<uint32_t, 4> data{};
+      std::memcpy(data.data(), reinterpret_cast<const void *>(address),
+                  sizeof(data));
+      return data;
+    };
+    const auto closed = [](uint64_t address) {
+      return LibKernel::Memory::PageWatchState(address, 4) ==
+             LibKernel::Memory::WatchKind::Access;
+    };
+    const auto queued = [&](ImageId id) {
+      return TextureCacheTestAccess::PendingDownload(cache, id);
+    };
+    static std::array<uint32_t, 4> got;
+    std::memset(reinterpret_cast<void *>(base), 0x11, 0x3000);
+    for (uint64_t page = base; page < base + 0x3000; page += 0x1000) {
+      std::memcpy(reinterpret_cast<void *>(page + 0xc80), beside.data(),
+                  sizeof(beside));
+    }
+    gpu.SendCommandSync([&] {
+      TextureCacheTestAccess::SetLinearReadback(cache, true);
+      TextureCacheTestAccess::SetLazyLinearReadback(cache, true);
+    });
+
+    // A load beside the image, in its page.
+    const uint64_t first = base + 0x400;
+    const auto first_id = write_image(first);
+    Require(name, "armed", closed(first) && !queued(first_id),
+            "an image nobody read was queued, or its pages stayed open");
+    Require(name, "load beside an image",
+            ends([=] { got = read(base + 0xc80); }) && got == beside,
+            "a load beside the image, in its page, never ended or was wrong");
+    Require(name, "load of an image",
+            ends([=] { got = read(first); }) && got == written && !closed(first),
+            "a load of the image did not see what the GPU wrote");
+    // The CPU reads this one, so from now on it is copied back without a wait.
+    const auto rewritten = write_image(first);
+    Require(name, "rewrite of a read image", queued(rewritten) && !closed(first),
+            "an image that the CPU reads was closed again");
+
+    // Ghost of Yotei moves the last frame's depth to the new camera on a compute queue and tests boxes against
+    // it as soon as the label comes. Without a prompt copy it finds the image of an earlier frame.
+    for (const bool prompt : {false, true}) {
+      gpu.SendCommandSync([&] {
+        cache.ProcessDownloadImages();
+        scheduler.Flush();
+        TextureCacheTestAccess::SetPromptReadback(cache, prompt);
+      });
+      scheduler.DrainPriorityOperations();
+      const auto old = read(first);
+      const float add = prompt ? 2.0f : 1.0f;
+      auto fresh = written;
+      fresh[0] = std::bit_cast<uint32_t>(texel[0] + add);
+      static uint64_t label;
+      label = 0;
+      const auto told = write_image(first, 8, add, &label, 1);
+      Require(name, "read after a label", ends([=] { got = read(first); }) && old != fresh &&
+                  got == (prompt ? fresh : old),
+              prompt ? "the CPU saw an old image after the label" : "the image came although it is not copied yet");
+      Require(name, "copies for a label", queued(told) == !prompt && !closed(first),
+              "an image was copied twice, or its pages stayed closed");
+      // Those of the graphics queue have time until the frame ends.
+      label = 0;
+      const auto drawn = write_image(first, 8, add + 4, &label);
+      Require(name, "label of the graphics queue", queued(drawn) && !closed(first),
+              "a label of the graphics queue had an image copied");
+    }
+    gpu.SendCommandSync([&] {
+      cache.ProcessDownloadImages();
+      scheduler.Flush();
+    });
+    scheduler.DrainPriorityOperations();
+
+    // A store beside an image keeps the image's bytes, also with a buffer that the GPU wrote in the page.
+    const uint64_t second = base + 0x1400;
+    (void)write_image(second);
+    gpu.SendCommandSync([&] {
+      (void)resources.GetBufferCache().ObtainBuffer(base + 0x1d00, 4, true, false);
+    });
+    Require(name, "store beside an image", ends([=] {
+              std::memcpy(reinterpret_cast<void *>(base + 0x1100), beside.data(),
+                          sizeof(beside));
+              got = read(second);
+            }) && got == written && read(base + 0x1100) == beside,
+            "a store beside the image never ended, or bytes were lost");
+    Require(name, "load of a buffer beside an image",
+            ends([=] { got = read(base + 0x1d00); }),
+            "a load of GPU-written buffer bytes beside the image never ended");
+
+    // A label written once the card is done must not wait for the card.
+    // The image spans two pages: a store beside one within a page makes it load again instead.
+    const uint64_t third = base + 0x1f00;
+    const auto third_id = write_image(third, 16);
+    gpu.SendCommandSync([&] {
+      scheduler.DeferPriorityOperation([&resources, base] {
+        resources.StoreOwn(base + 0x2f80, &got, 4);
+      });
+      scheduler.Flush();
+    });
+    Require(name, "label beside an image",
+            ends([&scheduler] { scheduler.DrainPriorityOperations(); }) &&
+                !closed(third),
+            "a label beside the image never landed");
+    gpu.SendCommandSync([&] {
+      cache.ProcessDownloadImages();
+      scheduler.Flush();
+    });
+    scheduler.DrainPriorityOperations();
+    Require(name, "image beside a label",
+            !queued(third_id) && read(third) == written,
+            "an image was not copied back after a label opened its page");
+    gpu.SendCommandSync([&] {
+      TextureCacheTestAccess::SetLazyLinearReadback(cache, false);
+      TextureCacheTestAccess::SetLinearReadback(cache, false);
+    });
   }
 
   void CheckGpuCommandLane() {
@@ -6656,6 +7616,7 @@ public:
       gpu.SendCommandSync([&] {
         TextureCacheTestAccess::SetStorageReadback(texture_cache, false);
       });
+      CheckLazyLinearReadback(resources, fault_base + 0x35000, texel);
       LibKernel::Memory::InstallGpuResources(nullptr);
       Require("GpuCommandLane", "linear readback at the suspend point",
               unsubmitted && suspended == written,
@@ -6977,6 +7938,20 @@ public:
         Require(name, "dirty allocation", allocation.first != nullptr,
                 "dirty-GC buffer allocation failed");
       };
+      // What the card wrote is copied without a wait and freed in a later collection. No collection submits.
+      const auto Collect = [&](uint64_t address, uint64_t size) {
+        cache.StampGpuWrites();
+        scheduler.Finish();
+        const auto submissions = scheduler.CurrentTick();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (cache.IsRegionRegistered(address, size) &&
+               std::chrono::steady_clock::now() < deadline) {
+          cache.RunGarbageCollector();
+          cache.PublishHotCopies();
+        }
+        return !cache.IsRegionRegistered(address, size) &&
+               (m_transfer_queue == nullptr || scheduler.CurrentTick() == submissions);
+      };
       const auto ReadNativeValue =
           [&](const Libs::Graphics::Buffer &buffer, uint64_t offset) {
         auto readback =
@@ -7196,6 +8171,72 @@ public:
               "stream growth lost GPU-written contents from a merged owner");
         }
       }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+      // A large buffer gets room, so that little steps do not make it anew each time.
+      for (const bool forward : {true, false}) {
+        const char *grow_name = forward ? "LargeBufferForward" : "LargeBufferBackward";
+        constexpr uint64_t large_size = 16ull << 20u, step_size = 512ull << 10u;
+        const uint64_t large_begin = base + (forward ? 0x10000000 : 0x18000000);
+        const uint64_t large_end = large_begin + large_size;
+        // Small ones right beside it, which must not take the room, and one that is too large for it.
+        constexpr uint32_t small_count = 8;
+        constexpr uint64_t small_step = 256ull << 10u, big_size = 8ull << 20u;
+        const auto small_at = [&](uint32_t i) {
+          return forward ? large_end + i * small_step : large_begin - stream_page - i * small_step;
+        };
+        std::array<BufferId, small_count> little{};
+        for (uint32_t i = 0; i < small_count; ++i) little[i] = cache.FindBuffer(small_at(i), stream_page);
+        constexpr uint32_t small_value = 0x2b94d0c6u;
+        cache.GetBuffer(little[3]).Fill(0, sizeof(small_value), small_value); // By the card.
+        const uint64_t beside = forward ? large_end + 7 * step_size
+                                        : large_begin - 7 * step_size - big_size;
+        const auto neighbour = cache.FindBuffer(beside, big_size);
+        auto large = cache.FindBuffer(large_begin, large_size);
+        constexpr uint32_t large_value = 0x51c3a7e9u;
+        cache.GetBuffer(large).Fill(0, sizeof(large_value), large_value); // No guest memory lies there.
+        uint32_t made = 0;
+        uint64_t requested_begin = large_begin, requested_end = large_end;
+        const auto first_tick = scheduler.CurrentTick();
+        for (uint32_t step = 0; step < 24; ++step) {
+          const auto address = forward ? requested_end - 4 : requested_begin - step_size;
+          const auto found = cache.FindBuffer(address, step_size + 4);
+          if (forward) {
+            requested_end += step_size;
+          } else {
+            requested_begin -= step_size;
+          }
+          made += found == large ? 0 : 1;
+          large = found;
+          const auto &owner = cache.GetBuffer(large);
+          Require(grow_name, "covers the requests",
+                  owner.CpuAddress() <= requested_begin &&
+                      owner.CpuAddress() + owner.Size() >= requested_end,
+                  "a grown buffer does not hold all that was asked for");
+          Require(grow_name, "neighbour",
+                  step != 0 || (!cache.GetBuffer(neighbour).is_deleted &&
+                                (forward ? owner.CpuAddress() + owner.Size() == beside
+                                         : owner.CpuAddress() == beside + big_size)),
+                  "the room does not end at the next buffer that is too large for it");
+          if (step == 0) {
+            Require(grow_name, "little neighbours",
+                    std::ranges::all_of(little, [&](BufferId id) { return cache.GetBuffer(id).is_deleted; }) &&
+                        BufferCacheTestAccess::PageOwner(cache, small_at(small_count - 1)) == large,
+                    "little buffers beside it were not taken in");
+            Require(grow_name, "no wait", scheduler.CurrentTick() == first_tick,
+                    "taking them in submitted or waited");
+            Require(grow_name, "their contents",
+                    ReadNativeValue(owner, owner.Offset(small_at(3))) == small_value,
+                    "what the card wrote to a little neighbour is lost");
+          }
+        }
+        Require(grow_name, "few copies", made <= 3,
+                "a large buffer was made anew for nearly every step");
+        const auto &owner = cache.GetBuffer(large);
+        Require(grow_name, "contents",
+                ReadNativeValue(owner, owner.Offset(large_begin)) == large_value,
+                "growing lost GPU-written contents");
+      }
+#endif
 
       resources.UnmapMemory(index_begin, index_span);
       resources.UnmapMemory(base + recycled_offset, index_page);
@@ -7498,26 +8539,41 @@ public:
       std::binary_semaphore older_publication_entered{0};
       std::binary_semaphore release_older_publication{0};
       std::atomic<bool> gc_returned{false};
+      std::atomic<bool> gc_waited{false};
       scheduler.DeferPriorityOperation([&] {
         older_publication_entered.release();
         release_older_publication.acquire();
         Libs::LibKernel::Memory::WriteBacking(
             base + first_offset, &first_stale, sizeof(first_stale));
       });
+      cache.StampGpuWrites();
+      scheduler.Flush();
+      scheduler.GetMasterSemaphore().WaitFinished(older_publication_tick);
       std::jthread release_publication([&] {
         older_publication_entered.acquire();
         const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(100);
+                              std::chrono::seconds(2);
         while (!gc_returned.load() &&
                std::chrono::steady_clock::now() < deadline) {
           std::this_thread::yield();
         }
+        gc_waited = !gc_returned.load();
         release_older_publication.release();
       });
+      const auto collected_tick = scheduler.CurrentTick();
       cache.RunGarbageCollector();
+      const bool kept_for_copy =
+          cache.IsRegionRegistered(base + first_offset, sizeof(first_value)) &&
+          cache.IsRegionGpuModified(base + first_offset, sizeof(first_value));
       gc_returned = true;
       release_publication.join();
+      Require(name, "critical GC without a wait",
+              m_transfer_queue == nullptr ||
+                  (!gc_waited && kept_for_copy &&
+                   scheduler.CurrentTick() == collected_tick),
+              "critical GC submitted, waited, or freed a buffer before its copy");
       scheduler.WaitPriorityOperations(older_publication_tick);
+      (void)Collect(base, allocation_size);
 
       uint32_t first_backing = 0;
       uint32_t second_backing = 0;
@@ -7541,6 +8597,49 @@ public:
                   scheduler.CurrentTick() > gc_submission_tick,
               "critical GC did not publish exact ranges before clearing "
               "Buffer ownership");
+
+      if (m_transfer_queue != nullptr) {
+        // One written again and one read while their copies run: both stay, and only the second is clean.
+        constexpr uint64_t again = base + 0x30100, used = base + 0x38100;
+        const auto Backing = [&](uint64_t address) {
+          uint32_t value = 0;
+          Libs::LibKernel::Memory::TryReadBacking(address, &value, sizeof(value));
+          return value;
+        };
+        BufferCacheTestAccess::SetGarbageCollectionThresholds(
+            cache, std::numeric_limits<uint64_t>::max(),
+            std::numeric_limits<uint64_t>::max());
+        for (const auto address : {again, used}) {
+          Libs::LibKernel::Memory::WriteBacking(address, &first_stale, sizeof(first_stale));
+          MarkGpuWrite(address, sizeof(first_value));
+          cache.FillBuffer(address, sizeof(first_value), first_value, false);
+        }
+        for (uint32_t tick = 0; tick < 160; tick++) cache.RunGarbageCollector();
+        cache.StampGpuWrites();
+        scheduler.Finish();
+        BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
+        const auto copies_tick = scheduler.CurrentTick();
+        cache.RunGarbageCollector();
+        Require(name, "copies started",
+                BufferCacheTestAccess::BusyTransfers(cache).size() == 2 &&
+                    scheduler.CurrentTick() == copies_tick,
+                "critical GC did not start a copy of each GPU-written buffer, or submitted");
+        MarkGpuWrite(again, sizeof(second_value));
+        cache.FillBuffer(again, sizeof(second_value), second_value, false);
+        (void)cache.ObtainBuffer(used, sizeof(first_value), false);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!BufferCacheTestAccess::BusyTransfers(cache).empty() &&
+               std::chrono::steady_clock::now() < deadline)
+          cache.PublishHotCopies();
+        for (uint32_t tick = 0; tick < 16; tick++) cache.RunGarbageCollector();
+        Require(name, "used again meanwhile",
+                cache.IsRegionRegistered(again, 4) && cache.IsRegionRegistered(used, 4) &&
+                    cache.HasGpuDirtyBytes(again, 4) && Backing(again) == first_stale &&
+                    !cache.HasGpuDirtyBytes(used, 4) && Backing(used) == first_value,
+                "a buffer used again was freed, or an old copy replaced a newer write");
+        cache.ReadMemory(again, sizeof(second_value));
+        Require(name, "newer write", Backing(again) == second_value, "the newer write was lost");
+      }
 
       constexpr uint64_t starvation_offset = 0x100000;
       constexpr uint64_t starvation_stride = 2 * BufferCache::CACHING_PAGESIZE;
@@ -7585,7 +8684,8 @@ public:
       BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
       const auto starvation_retired =
           BufferCacheTestAccess::PageOwner(cache, base + starvation_offset);
-      cache.RunGarbageCollector();
+      (void)Collect(base + starvation_offset, starvation_count * starvation_stride);
+      scheduler.Finish();
       Require(name, "critical-GC starvation cleanup",
               !cache.IsRegionRegistered(base + starvation_offset,
                                         sizeof(starvation_value)) &&
@@ -7595,7 +8695,7 @@ public:
                       sizeof(starvation_value)) &&
                   !BufferCacheTestAccess::IsBufferAllocated(
                       cache, starvation_retired),
-              "critical GC did not immediately free the skipped dirty owners");
+              "critical GC did not free the skipped dirty owners");
 
       constexpr uint64_t lookup_only_offset = 0x218000;
       constexpr uint64_t obtained_offset = 0x220000;
@@ -7719,17 +8819,10 @@ public:
                 large_allocation.first != nullptr,
                 "failed to allocate the large dirty native buffer");
         cache.FillBuffer(base + large_offset, large_size, large_value, false);
-        const auto large_submission_tick = scheduler.CurrentTick();
-        for (uint32_t tick = 0; tick <= 160; tick++) {
-          cache.RunGarbageCollector();
-        }
-        // The capacity-sized case can wrap the ring; the oversized case must
-        // keep its separate staging allocation alive through publication.
+        const bool large_collected = Collect(base + large_offset, large_size);
         Require(name, "large synchronized retirement",
-                !cache.IsRegionRegistered(base + large_offset, large_size) &&
-                    scheduler.CurrentTick() > large_submission_tick &&
-                    scheduler.CurrentTick() <= large_submission_tick + 2,
-                "large dirty Buffer exceeded the GC synchronization budget");
+                large_collected,
+                "large dirty Buffer stayed, or its collection submitted");
         uint32_t large_before_completion = 0;
         Libs::LibKernel::Memory::TryReadBacking(base + large_offset,
                                                 &large_before_completion,
@@ -7781,9 +8874,8 @@ public:
                        grouped_first_value, false);
       cache.FillBuffer(base + grouped_second_offset, grouped_owner_size,
                        grouped_second_value, false);
-      for (uint32_t tick = 0; tick <= 160; tick++) {
-        cache.RunGarbageCollector();
-      }
+      (void)Collect(base + grouped_first_offset, grouped_owner_size);
+      (void)Collect(base + grouped_second_offset, grouped_owner_size);
       Require(name, "per-owner fixed-ring retirement",
               !cache.IsRegionRegistered(base + grouped_first_offset,
                                         grouped_owner_size) &&
@@ -7882,15 +8974,9 @@ public:
                   BufferCacheTestAccess::PageOwner(
                       cache, base + sparse_offset + sparse_owner_stride),
               "sparse GC fixtures merged into one source owner");
-      const auto sparse_gc_tick = scheduler.CurrentTick();
-      for (uint32_t tick = 0; tick <= 160; ++tick) {
-        cache.RunGarbageCollector();
-      }
+      const bool sparse_collected = Collect(base + sparse_offset, sparse_owner_stride + 16);
       Require(name, "sparse multi-owner GC submission",
-              scheduler.CurrentTick() == sparse_gc_tick + 1 &&
-                  !cache.IsRegionRegistered(base + sparse_offset,
-                                             sparse_owner_stride + 16),
-              "sparse GC owners did not share one completion drain");
+              sparse_collected, "sparse GC owners stayed, or their collection submitted");
       CheckSparseOwner(0);
       CheckSparseOwner(1);
 
@@ -7911,9 +8997,7 @@ public:
                                sizeof(disjoint_value), true, false);
       cache.FillBuffer(base + disjoint_dirty_offset, sizeof(disjoint_value),
                        disjoint_value, false);
-      for (uint32_t tick = 0; tick <= 160; tick++) {
-        cache.RunGarbageCollector();
-      }
+      (void)Collect(base + disjoint_owner_offset, disjoint_owner_size);
       Require(name, "disjoint synchronized retirement",
               !cache.IsRegionRegistered(base + disjoint_owner_offset,
                                         disjoint_owner_size),
@@ -7973,9 +9057,7 @@ public:
                                sizeof(reacquire_value), true, false);
       cache.FillBuffer(base + reacquire_dirty_offset, sizeof(reacquire_value),
                        reacquire_value, false);
-      for (uint32_t tick = 0; tick <= 160; tick++) {
-        cache.RunGarbageCollector();
-      }
+      (void)Collect(base + reacquire_owner_offset, reacquire_owner_size);
       Require(name, "reacquire synchronized retirement",
               !cache.IsRegionRegistered(base + reacquire_owner_offset,
                                         reacquire_owner_size),
@@ -8225,6 +9307,33 @@ public:
       Require(name, "late read layout",
               image.backing.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal,
               "commit missed a resident image that left the read layout after discovery");
+      scheduler.Finish();
+      heap.BeginDraw();
+      // One that keeps the layout and only gets another access, as a depth image both tested and sampled,
+      // is away from then on. So leaving the layout later needs no second note.
+      Require(name, "other access", acquire(sampled), "the view was declined");
+      heap.Rebind(executor);
+      image.binding.is_target = true; // So that this draw does not take it back.
+      image.Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eColorAttachmentRead, {},
+                    scheduler.Current().Handle());
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      image.binding = {};
+      Require(name, "kept access",
+              image.backing.state.access_mask == vk::AccessFlagBits2::eColorAttachmentRead,
+              "commit took back an image that the draw has as its target");
+      scheduler.Finish();
+      heap.BeginDraw();
+      Require(name, "after another access", acquire(sampled), "the view was declined");
+      heap.Rebind(executor);
+      const auto noted = queued();
+      image.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, {},
+                    scheduler.Current().Handle());
+      Require(name, "one note", queued() == noted, "an image that was away left the read state again");
+      heap.Commit(scheduler.Current(), vk::PipelineBindPoint::eCompute, layout);
+      Require(name, "read after another access",
+              image.backing.state.layout == vk::ImageLayout::eShaderReadOnlyOptimal &&
+                  image.backing.state.access_mask == vk::AccessFlagBits2::eShaderRead,
+              "commit missed a resident image that left the read layout from another access");
       scheduler.Finish();
       heap.BeginDraw();
 
@@ -8697,6 +9806,20 @@ public:
       context.RunGarbageCollector();
       Require(name, "acquired frame", ImageHeapTestAccess::MemoryCount(heap) == 2u,
               "a table left at the suspend point of a frame that acquired it");
+      // The caches are aged at any time of the next frame, also twice without a draw in between.
+      for (uint32_t frame = 0; frame < 3u; ++frame) {
+        draw();
+        Require(name, "tables of every frame",
+                acquire(sampled, idle_table) && heap.Acquire(small_request, view),
+                "a table of every frame was declined");
+        context.EndFrame();
+        context.Evict();
+        context.Evict();
+        Require(name, "two evictions in a row",
+                ImageHeapTestAccess::MemoryCount(heap) == 2u && ImageHeapTestAccess::IdleFrames(heap, 0u) == 0u &&
+                    ImageHeapTestAccess::IdleFrames(heap, 1u) == 0u,
+                "tables that every frame uses count as idle after two evictions without a draw between");
+      }
       draw();
       context.RunGarbageCollector();
       Require(name, "idle frame", ImageHeapTestAccess::MemoryCount(heap) == 2u,
@@ -9088,11 +10211,11 @@ public:
         expect("B: clear slice 1, bind both", depth.id, Drawn, 0);
         expect("B: clear slice 1, bind both", depth.id, Cleared, 1);
       }
-      { // 2: cleared while the memory still holds a color image.
-        const auto h = htile(1);
-        auto depth = make_desc(base + next, h, 1);
+      // A depth surface that is not used yet, whose memory still holds a color image with Old.
+      const auto over_color = [&](uint64_t meta, uint32_t layers) {
+        Surface surface{make_desc(base + next, meta, layers), {}};
         next += 0x100;
-        auto color = depth;
+        auto color = surface.desc;
         color.type = BindingType::RenderTarget;
         color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
         color.info.metadata = {};
@@ -9103,11 +10226,67 @@ public:
         vk::ClearValue old{};
         old.color.float32 = std::array{Old, 0.0f, 0.0f, 0.0f};
         TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), color_id,
-                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, old);
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, layers}, old);
+        return surface;
+      };
+      auto unneeded = TextureCacheTestAccess::UnneededDepthCopies(cache);
+      const auto expect_unneeded = [&](const char *order, uint64_t count) {
+        const auto now = TextureCacheTestAccess::UnneededDepthCopies(cache);
+        if (now - unneeded != count) {
+          std::printf("[order]   %s: %llu copies not needed, expected %llu\n", order,
+                      static_cast<unsigned long long>(now - unneeded),
+                      static_cast<unsigned long long>(count));
+          failures++;
+        }
+        unneeded = now;
+      };
+      { // 2: cleared while the memory still holds a color image.
+        const auto h = htile(1);
+        auto surface = over_color(h, 1);
         compute_fill(h, slice);
-        Surface surface{depth, {}};
         bind(surface);
         expect("C: clear, depth image replaces color, bind", surface.id, Cleared);
+        expect_unneeded("C: clear, depth image replaces color, bind", 1);
+      }
+      { // 2: the same without a clear, and with one that the HTile lost again.
+        auto surface = over_color(htile(1), 1);
+        bind(surface);
+        expect("C: depth image replaces color, bind", surface.id, Old);
+        const auto h = htile(1);
+        auto expanded = over_color(h, 1);
+        compute_fill(h, slice);
+        compute_fill(h, slice, true);
+        bind(expanded);
+        expect("C: clear, expand, depth image replaces color, bind", expanded.id, Old);
+        expect_unneeded("C: depth image replaces color, bind", 0);
+      }
+      { // 2: one of two layers is cleared, then both, of which only one is bound.
+        const auto h = htile(2);
+        auto half = over_color(h, 2);
+        compute_fill(h, slice);
+        bind(half);
+        expect("C: clear 1 of 2, depth image replaces color", half.id, Cleared, 0);
+        expect("C: clear 1 of 2, depth image replaces color", half.id, Old, 1);
+        expect_unneeded("C: clear 1 of 2, depth image replaces color", 0);
+        const auto h2 = htile(2);
+        auto both = over_color(h2, 2);
+        compute_fill(h2, 2 * slice);
+        bind(both, 1, 1);
+        expect("C: clear 2, depth image replaces color, bind 1", both.id, Cleared, 1);
+        expect("C: clear 2, bind 1, sample 0", sample(both), Cleared, 0);
+        expect_unneeded("C: clear 2, depth image replaces color, bind 1", 1);
+      }
+      { // 2: the first draw to the depth image is left out.
+        const auto h = htile(1);
+        auto surface = over_color(h, 1);
+        compute_fill(h, slice);
+        surface.id = cache.FindImage(surface.desc);
+        expect_unneeded("C: clear, depth image replaces color, no bind", 1);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+        expect("C: clear, depth image replaces color, no bind", surface.id, 0.0f);
+#endif
+        bind(surface);
+        expect("C: clear, draw left out, bind", surface.id, Cleared);
       }
       { // 2: the same, with the fill left to the GPU because an image covers the HTile.
         const auto h = htile(1);
@@ -9545,8 +10724,16 @@ public:
     Require(name, "pages left", reported, "the pages past the records were not reported later");
     // Nothing touches what shaders read by address, so its age must not evict it.
     const auto [unread, unread_offset] = cache.ObtainBuffer(base + pages * page, page, true);
+    cache.StampGpuWrites();
+    scheduler.Finish();
     BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
     for (u32 tick = 0; tick < 400; tick++) cache.RunGarbageCollector();
+    // What the card wrote goes once its copy has landed.
+    for (const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+         BufferCacheTestAccess::PageOwner(cache, base + pages * page) && std::chrono::steady_clock::now() < until;) {
+      cache.PublishHotCopies();
+      cache.RunGarbageCollector();
+    }
     bool kept = unread != nullptr && unread_offset % page == 0;
     for (u32 i = 0; i < pages; i++) {
       kept &= static_cast<bool>(BufferCacheTestAccess::PageOwner(cache, base + i * page));
@@ -10320,6 +11507,36 @@ public:
               "FAST_WRITES check mode did not run or reported mismatches");
     }
 
+    // The game's own stores run it on their stack: a small one must not bring a page's stage along.
+    struct Stack {
+      [[gnu::noinline]] static size_t Used(bool paint) {
+        volatile uint8_t area[0x10000];
+        if (paint) {
+          for (auto &byte : area) byte = 0xa5;
+          return 0;
+        }
+        size_t untouched = 0;
+        while (untouched < sizeof(area) && area[untouched] == 0xa5) ++untouched;
+        return sizeof(area) - untouched;
+      }
+    };
+    const std::vector<uint8_t> page_bytes(TRACKER_PAGE_SIZE, 0x5au);
+    const auto stack_used = [&](uint64_t bytes) {
+      size_t used = 0;
+      for (int i = 0; i < 2; ++i) { // The first one may set things up.
+        (void)Stack::Used(true);
+        const auto done = context.TryStoreGuest(base, page_bytes.data(), bytes,
+                                                LibKernel::Memory::GuestWriteSource::Libc);
+        used = Stack::Used(false);
+        Require(name, "store for its stack", done == bytes, "direct store failed");
+      }
+      return used;
+    };
+    const auto small_stack = stack_used(32), page_stack = stack_used(TRACKER_PAGE_SIZE);
+    std::printf("[gpu]     stack of a direct store: %zu bytes, of a page %zu\n", small_stack, page_stack);
+    Require(name, "small stack", small_stack + 2048 < page_stack,
+            "a small direct store needs as much stack as a page");
+
     context.GetGpu().SendCommandSync([&] {
       context.UnmapMemory(big_base, big_alloc);
       context.UnmapMemory(shared_base, shared_size);
@@ -10802,11 +12019,34 @@ public:
   }
 
   void CheckBdaPageTableUploads() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    EnsureRuntimeContext();
+    for (const uint32_t growth : {0u, 1u}) { // The room of large buffers is the same with both.
+      for (const uint32_t percent : {0u, 25u}) {
+        Config::ConfigOptions options{.printf_direction = Config::LogDirection::Silent};
+        options.gpu_backend.buffer_reserve_percent = percent;
+        options.gpu_backend.buffer_growth = growth;
+        Config::Load(options);
+        CheckBdaPageTableUploads(percent);
+      }
+    }
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+#else
+    CheckBdaPageTableUploads(0);
+#endif
+  }
+
+  // reserve: gpuBackend.bufferReservePercent. The table has to name the owner of its room as well, and of small
+  // buffers taken into that.
+  void CheckBdaPageTableUploads(uint32_t reserve) {
     constexpr const char *name = "BdaPageTableUploads";
     constexpr uintptr_t base = 0x0000000207b00000ull;
     constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
     constexpr std::array<uint64_t, 3> page_counts{2, 521, 525};
-    constexpr uint64_t result_entries = page_counts[0] + page_counts[1] + page_counts[2];
+    constexpr uint64_t beside = 20, untouched = 4; // Pages.
+    // Only the last one replaces a buffer of 8 MB or more, of 521 pages.
+    const uint64_t room = 521 * page / 100 * reserve / page;
+    const uint64_t result_entries = page_counts[0] + page_counts[1] + page_counts[2] + room + 3 * untouched;
     EnsureRuntimeContext();
     RenderContext context(m_runtime_context);
     auto &scheduler = context.GetCommandScheduler();
@@ -10817,6 +12057,8 @@ public:
     auto &cache = context.GetBufferCache();
     // A small real ring exercises chunking and waits for same-command-buffer reuse.
     BufferCacheTestAccess::SetUnusedStagingBufferSize(cache, 4096);
+    // This part of the table gets its memory, and zeros, with the first buffer. Before the fills below.
+    (void)cache.FindBuffer(base + 4096 * page, page);
     auto &table = *cache.GetBdaPageTableBuffer();
     const auto table_offset = BufferCache::PageIndex(base) * sizeof(vk::DeviceAddress);
     auto readback = CreateHostBuffer(name, result_entries * sizeof(vk::DeviceAddress),
@@ -10826,19 +12068,27 @@ public:
     for (const auto pages : page_counts) {
       // The destination has a preceding GPU write and, after the first iteration,
       // a preceding read. Registration must preserve both ordering requirements.
-      table.Fill(table_offset, pages * sizeof(vk::DeviceAddress), 0xa5a5a5a5u);
+      const auto wanted = pages + (pages == page_counts.back() ? room : 0);
+      const auto entries = wanted + untouched;
+      if (room != 0 && pages == page_counts.back()) {
+        (void)cache.FindBuffer(base + (pages + beside) * page, page);
+      }
+      table.Fill(table_offset, entries * sizeof(vk::DeviceAddress), 0xa5a5a5a5u);
       const auto previous_tick = scheduler.CurrentTick();
       const auto id = cache.FindBuffer(base, pages * page);
       const auto &buffer = cache.GetBuffer(id);
       const auto destination_offset = expected.size() * sizeof(vk::DeviceAddress);
-      for (uint64_t index = 0; index < pages; ++index) {
-        expected.push_back(buffer.BufferDeviceAddress() + index * page);
+      for (uint64_t index = 0; index < entries; ++index) {
+        expected.push_back(index < wanted ? buffer.BufferDeviceAddress() + index * page : 0xa5a5a5a5a5a5a5a5ull);
+        Require(name, "owner", BufferCacheTestAccess::PageOwner(cache, base + index * page) ==
+                                   (index < wanted ? id : BufferId{}),
+                "a page of the buffer or its room has another owner, or one behind it has this one");
       }
       const vk::BufferCopy copy{table_offset, destination_offset,
-                                pages * sizeof(vk::DeviceAddress)};
+                                entries * sizeof(vk::DeviceAddress)};
       scheduler.Current().Handle().copyBuffer(table.Handle(), readback.buffer, 1, &copy);
       Require(name, "chunked registration",
-              buffer.CpuAddress() == base && buffer.Size() == pages * page &&
+              buffer.CpuAddress() == base && buffer.Size() == wanted * page &&
                   (pages == page_counts.front() || scheduler.CurrentTick() > previous_tick),
               "BDA registration failed to replace its owner or wait for staging-ring reuse");
     }
@@ -10856,9 +12106,393 @@ public:
     for (size_t index = 0; index < expected.size(); ++index) {
       const auto actual = uint64_t{words[index * 2]} | (uint64_t{words[index * 2 + 1]} << 32);
       Require(name, "GPU page-table snapshot", actual == expected[index],
-              "staged BDA updates were stale, overwritten before their read, or incompletely flushed");
+              "staged BDA updates were stale, overwritten before their read, or incompletely flushed: entry " +
+                  std::to_string(index) + " of " + std::to_string(expected.size()) + " is " + Hex(static_cast<u32>(actual >> 32u)) + ":" + Hex(static_cast<u32>(actual)) +
+                  ", not " + Hex(static_cast<u32>(expected[index] >> 32u)) + ":" + Hex(static_cast<u32>(expected[index])) + ", with a reserve of " + std::to_string(reserve));
     }
     DestroyBuffer(&readback);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // gpuBackend.bufferGrowth: 24 steps of growth across several arenas, an unmapped boundary, a
+  // card-written neighbour (untouched by speculative reserve, then preserved on direct overlap),
+  // a read-by-address buffer, and a clean swallowed neighbour ordered against UploadFirst.
+  void CheckBufferGrowth() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    constexpr const char *name = "BufferGrowth";
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t arena_span = 4 * 1024 * 1024; // 4 MiB mapped per arena.
+    constexpr uint64_t gap_span = 2 * 1024 * 1024;   // 2 MiB unmapped gap after arena 0.
+    constexpr uint64_t base0 = 0x0000000209000000ull;
+    constexpr uint64_t base1 = base0 + arena_span + gap_span;
+    constexpr uint64_t base2 = base1 + arena_span;
+    constexpr uint64_t total_direct = 3 * arena_span;
+    EnsureRuntimeContext();
+
+    int64_t direct = -1;
+    Require(name, "allocate",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), total_direct, 0x10000, 0, &direct) == 0,
+            "buffer growth allocation failed");
+    const std::array<uint64_t, 3> bases{base0, base1, base2};
+    for (size_t i = 0; i < bases.size(); ++i) {
+      void *mapped = reinterpret_cast<void *>(bases[i]);
+      Require(name, "map",
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, arena_span, 0x33, 0x10,
+                                                       direct + static_cast<int64_t>(i * arena_span), 0x10000) == 0 &&
+                  mapped == reinterpret_cast<void *>(bases[i]),
+              "buffer growth mapping failed");
+      std::memset(mapped, 0, arena_span);
+    }
+
+    const auto run_mode = [&](uint32_t mode) {
+      Config::ConfigOptions options{.printf_direction = Config::LogDirection::Silent};
+      options.gpu_backend.buffer_growth = mode;
+      Config::Load(options);
+
+      uint64_t joins_delta = 0;
+      uint64_t reserves_delta = 0;
+      uint64_t capped_delta = 0;
+      uint64_t clean_delta = 0;
+
+      RenderContext context(m_runtime_context);
+      context.InitializeGpu(nullptr);
+      LibKernel::Memory::InstallGpuResources(&context);
+      context.GetGpu().SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        for (const auto b : bases) {
+          context.MapMemory(b, arena_span);
+        }
+        auto &cache = context.GetBufferCache();
+        auto &scheduler = context.GetCommandScheduler();
+        auto &stats = PerfDiag::GetStats();
+        constexpr auto never = std::numeric_limits<uint64_t>::max();
+        BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, never, never);
+
+        const auto read_word = [&](const Libs::Graphics::Buffer &buffer, uint64_t offset) {
+          auto readback = CreateHostBuffer(name, sizeof(u32), vk::BufferUsageFlagBits::eTransferDst, {0});
+          scheduler.EndRendering();
+          const auto command = scheduler.Current().Handle();
+          const vk::MemoryBarrier before{.srcAccessMask = vk::AccessFlagBits::eMemoryWrite,
+                                         .dstAccessMask = vk::AccessFlagBits::eTransferRead};
+          command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                  vk::PipelineStageFlagBits::eTransfer, {}, 1, &before, 0, nullptr, 0, nullptr);
+          const vk::BufferCopy copy{offset, 0, sizeof(u32)};
+          command.copyBuffer(buffer.Handle(), readback.buffer, 1, &copy);
+          const vk::MemoryBarrier after{.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+          command.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 1,
+                                  &after, 0, nullptr, 0, nullptr);
+          scheduler.Finish();
+          const auto value = ReadBuffer(name, readback, 1)[0];
+          DestroyBuffer(&readback);
+          return value;
+        };
+        const auto write_guest = [&](uint64_t addr, u32 value) {
+          Require(name, "guest write", context.InvalidateMemory(addr, sizeof(value)), "page not mapped");
+          std::memcpy(reinterpret_cast<void *>(addr), &value, sizeof(value));
+        };
+
+        const auto joins_before = stats.buffer_joins.load(std::memory_order_relaxed);
+        const auto reserves_before = stats.buffer_growth_reserves.load(std::memory_order_relaxed);
+        const auto capped_before = stats.buffer_growth_capped.load(std::memory_order_relaxed);
+        const auto clean_before = stats.buffer_clean_merges.load(std::memory_order_relaxed);
+
+        // Arena 0: 24 steps of 64 KiB growth starting at 256 KiB (reaches 1792 KiB), plus read-by-address mark.
+        constexpr uint64_t step_bytes = 4 * page; // 64 KiB
+        constexpr uint64_t start_bytes = 16 * page; // 256 KiB
+        write_guest(base0, 0x11110000u);
+        (void)cache.ObtainBuffer(base0, start_bytes, false);
+        cache.KeepForAddressReads(base0, start_bytes);
+        for (u32 step = 1; step <= 24; ++step) {
+          const uint64_t cur_bytes = start_bytes + uint64_t{step} * step_bytes;
+          const uint64_t slot = base0 + cur_bytes - sizeof(u32);
+          write_guest(slot, 0x11110000u + step);
+          const auto [buf, off] = cache.ObtainBuffer(base0, cur_bytes, false);
+          Require(name, "arena0 read_by_address", buf->read_by_address,
+                  "read_by_address was lost across growth");
+          Require(name, "arena0 page owner", BufferCacheTestAccess::PageOwner(cache, slot) == cache.OwnerOf(base0),
+                  "page table owner mismatch after growth");
+          if (step == 1 || step == 12 || step == 24) {
+            Require(name, "arena0 bytes", read_word(*buf, off + cur_bytes - sizeof(u32)) == 0x11110000u + step &&
+                                              read_word(*buf, off) == 0x11110000u,
+                    "arena0 bytes corrupted after growth");
+          }
+        }
+
+        // Arena 0 tail against the unmapped gap: speculative reserve must stop at base0 + arena_span.
+        if (mode != 0) {
+          const uint64_t near_end = base0 + arena_span - 24 * page; // 384 KiB before unmapped gap
+          write_guest(near_end, 0x22220001u);
+          (void)cache.ObtainBuffer(near_end, 16 * page, false); // 256 KiB
+          write_guest(near_end + 18 * page, 0x22220002u);
+          const auto [buf, off] = cache.ObtainBuffer(near_end, 20 * page, false);
+          Require(name, "unmapped clamp",
+                  buf->CpuAddress() + buf->Size() <= base0 + arena_span &&
+                      !BufferCacheTestAccess::PageOwner(cache, base0 + arena_span),
+                  "speculative growth crossed into unmapped memory");
+          Require(name, "unmapped tail bytes", read_word(*buf, off + 18 * page) == 0x22220002u,
+                  "arena0 tail bytes wrong");
+        }
+
+        // Arena 1: 24 steps of 64 KiB growth from 64 KiB (reaches 1.56 MiB) + clean neighbour in path.
+        write_guest(base1 + 20 * page, 0x33330099u);
+        (void)cache.ObtainBuffer(base1 + 20 * page, 2 * page, false); // Clean neighbour ahead of growth. One page would come from the stream ring.
+        for (u32 step = 1; step <= 24; ++step) {
+          const uint64_t cur_bytes = uint64_t{step} * step_bytes;
+          if (cur_bytes != 20 * page + page) {
+            write_guest(base1 + cur_bytes - sizeof(u32), 0x33330000u + step);
+          }
+          (void)cache.ObtainBuffer(base1, cur_bytes, false);
+        }
+        const auto [grown1, grown1_off] = cache.ObtainBuffer(base1, 24 * step_bytes, false);
+        Require(name, "arena1 neighbour bytes", read_word(*grown1, grown1_off + 20 * page) == 0x33330099u,
+                "a clean neighbour lost its bytes");
+        // Verify UploadFirst ordering after a clean neighbour was merged: write new bytes and read in same submit.
+        scheduler.Finish();
+        const uint64_t clean_base = base2 + 2 * 1024 * 1024; // Behind all that arenas 1 and 2 grow to.
+        const uint64_t clean_nb = clean_base + 24 * page;
+        write_guest(clean_nb, 0x44440001u);
+        (void)cache.ObtainBuffer(clean_nb, 2 * page, false);
+        write_guest(clean_base, 0x44440000u);
+        (void)cache.ObtainBuffer(clean_base, 16 * page, false);
+        scheduler.Finish();
+        const auto [merged_buf, merged_off] = cache.ObtainBuffer(clean_base, 20 * page, false);
+        write_guest(clean_nb, 0x44440002u);
+        const auto [after_buf, after_off] = cache.ObtainBuffer(clean_nb, 2 * page, false);
+        Require(name, "clean merge upload order",
+                read_word(*after_buf, after_off) == 0x44440002u && merged_off == 0 &&
+                    (mode == 0 || after_buf == merged_buf),
+                "UploadFirst overwrote newly uploaded bytes on a clean merged neighbour");
+
+        // Arena 2: card-written neighbour sitting inside the speculative reserve window.
+        const uint64_t gpu_nb = base2 + 24 * page; // 384 KiB from base2 (inside 256+256 KiB reserve).
+        const auto [gpu_buf, gpu_off] = cache.ObtainBuffer(gpu_nb, page, true);
+        gpu_buf->Fill(gpu_off, sizeof(u32), 0x55551234u);
+        cache.StampGpuWrites();
+        write_guest(base2, 0x55550001u);
+        (void)cache.ObtainBuffer(base2, 16 * page, false); // 256 KiB
+        const auto [grown2, grown2_off] = cache.ObtainBuffer(base2, 20 * page, false); // Grows right toward gpu_nb.
+        if (mode != 0) {
+          Require(name, "gpu neighbour kept separate",
+                  grown2->CpuAddress() + grown2->Size() <= gpu_nb &&
+                      cache.OwnerOf(base2) != cache.OwnerOf(gpu_nb),
+                  "speculative reserve swallowed a card-written neighbour");
+        }
+        Require(name, "gpu neighbour intact before direct join",
+                cache.HasGpuDirtyBytes(gpu_nb, sizeof(u32)) &&
+                    read_word(cache.GetBuffer(cache.OwnerOf(gpu_nb)),
+                              cache.GetBuffer(cache.OwnerOf(gpu_nb)).Offset(gpu_nb)) == 0x55551234u,
+                "card-written neighbour lost bytes before direct join");
+        // Now explicitly overlap the card-written neighbour and verify GPU bytes survive both on GPU and readback.
+        const auto [joined2, joined2_off] = cache.ObtainBuffer(base2, 26 * page, false);
+        Require(name, "gpu neighbour bytes after direct join",
+                cache.HasGpuDirtyBytes(gpu_nb, sizeof(u32)) &&
+                    read_word(*joined2, joined2_off + (gpu_nb - base2)) == 0x55551234u &&
+                    read_word(*joined2, joined2_off) == 0x55550001u,
+                "card-written neighbour lost bytes after direct join");
+        cache.ReadMemory(gpu_nb, sizeof(u32));
+        u32 readback_word = 0;
+        LibKernel::Memory::TryReadBacking(gpu_nb, &readback_word, sizeof(readback_word));
+        Require(name, "gpu neighbour readback", readback_word == 0x55551234u,
+                "ReadMemory of card-written neighbour returned wrong bytes after join");
+
+        joins_delta = stats.buffer_joins.load(std::memory_order_relaxed) - joins_before;
+        reserves_delta = stats.buffer_growth_reserves.load(std::memory_order_relaxed) - reserves_before;
+        capped_delta = stats.buffer_growth_capped.load(std::memory_order_relaxed) - capped_before;
+        clean_delta = stats.buffer_clean_merges.load(std::memory_order_relaxed) - clean_before;
+
+        for (const auto b : bases) {
+          context.UnmapMemory(b, arena_span);
+        }
+        scheduler.Finish();
+      });
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      return std::array<uint64_t, 4>{joins_delta, reserves_delta, capped_delta, clean_delta};
+    };
+
+    const auto old_counts = run_mode(0);
+    const auto new_counts = run_mode(1);
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+
+    for (const auto b : bases) {
+      Require(name, "unmap", LibKernel::Memory::KernelMunmap(b, arena_span) == 0, "unmap failed");
+    }
+    Require(name, "release", LibKernel::Memory::KernelReleaseDirectMemory(direct, total_direct) == 0, "release failed");
+    Require(name, "fewer joins", new_counts[0] < old_counts[0] / 2,
+            "geometric growth did not cut joins enough: " + std::to_string(new_counts[0]) + " vs " +
+                std::to_string(old_counts[0]));
+    Require(name, "growth counters", new_counts[1] > 0 && new_counts[2] > 0 && new_counts[3] > 0,
+            "growth stats were not counted");
+    std::printf("[gpu]     %-32s ok (joins %llu -> %llu)\n", name,
+                static_cast<unsigned long long>(old_counts[0]), static_cast<unsigned long long>(new_counts[0]));
+#endif
+  }
+
+  // A shader reads the HTile of a depth image that was drawn to: the words must hold the depths of each tile,
+  // as the PS5's depth hardware leaves them there, and be made again only after a draw or a clear.
+  void CheckHtileWords() {
+    constexpr const char *name = "HtileWords";
+    constexpr uint64_t base = 0x0000000208100000ull;
+    constexpr uint64_t size = 0x800000, output = base + 0x440000;
+    constexpr u32 width = 1100, height = 516; // Four blocks of HTile, and tiles cut by both borders.
+    // word[i] of s[4..7] = word[i] of s[0..3], for i = group * 64 + thread, as the game copies its HTile.
+    std::vector<u32> code{0xd7460004u, 0x04010c08u, // v4 = (s8 << 6) + v0
+                          EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(1, 0, 4), 0xbf8c3f70u,
+                          EncodeMubuf0(0x1c, 0, true, false), EncodeMubuf1(1, 1, 4)};
+    AppendEnd(&code);
+    ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+                      {.type = Prospero::ShaderBinaryType::kCs,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    // The bits of the place of a word in its block of 32 KiB, from bit 2 on, by the bits of its x and y.
+    const auto place = [](u32 x, u32 y) {
+      const auto X = [x](u32 bit) { return x >> bit & 1u; };
+      const auto Y = [y](u32 bit) { return y >> bit & 1u; };
+      const u32 bits[] = {X(3), Y(4), X(6), Y(6), X(7), Y(7), Y(3) ^ X(3), Y(4) ^ X(4), Y(5) ^ X(6),
+                          Y(6) ^ X(5), X(8), Y(8), X(9)};
+      u32 word = (x / 1024u + (width + 1023u) / 1024u * (y / 512u)) * 0x2000u;
+      for (u32 i = 0; i < std::size(bits); ++i) word += bits[i] << i;
+      return word;
+    };
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    constexpr u32 untouched = 0x12345670u;
+    std::fill_n(reinterpret_cast<u32 *>(base + 0x580000), 0x8000 / sizeof(u32), untouched);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto surface = [&](uint64_t address, uint64_t stencil_at, uint64_t htile_at, u32 w, u32 h,
+                               bool stencil_state) {
+        TileSizeAlign stencil{}, htile{}, depth{};
+        Require(name, "sizes", TileGetDepthSize(w, h, Prospero::DepthFormat::kZ32F,
+                    Prospero::StencilFormat::k8UInt, true, stencil, htile, depth, 0),
+                "the depth surface has no size");
+        auto desc = MakeLinearDesc(address, 0, vk::Format::eD32SfloatS8Uint,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {w, h, 1}, 1, 4, 1);
+        desc.type = BindingType::DepthTarget;
+        desc.info.tile_mode = Prospero::TileMode::kDepth;
+        desc.info.pitch = TileGetRenderTargetPitch(w, 4, 0);
+        desc.info.UpdateSize();
+        desc.info.stencil = {stencil_at, stencil.size};
+        desc.info.metadata.range = {htile_at, htile.size};
+        desc.info.metadata.kind = ImageMetadataKind::Htile;
+        desc.info.metadata.clear_word = std::bit_cast<u32>(0.25f);
+        desc.info.metadata.stencil_compressed = stencil_state;
+        desc.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        return desc;
+      };
+      std::vector<float> texels(width * height);
+      // Binds the image as a draw does, and puts the texels of the rectangle into it.
+      const auto draw = [&](TextureCache::ImageDesc desc, u32 x, u32 y, u32 w, u32 h) {
+        const auto id = cache.FindImage(desc);
+        (void)cache.FindDepthTarget(id, desc);
+        (void)cache.TakeMetaClears(id, desc);
+        auto source = std::make_shared<Libs::Graphics::Buffer>(context.GetGraphics(), scheduler, MemoryUsage::Upload, 0,
+            vk::BufferUsageFlagBits::eTransferSrc, texels.size() * sizeof(float));
+        std::memcpy(source->Mapped().data(), texels.data(), texels.size() * sizeof(float));
+        source->Flush(0, source->Size());
+        const vk::BufferImageCopy copy{(uint64_t{y} * width + x) * sizeof(float), width, height,
+            {vk::ImageAspectFlagBits::eDepth, 0, 0, 1},
+            {static_cast<int32_t>(x), static_cast<int32_t>(y), 0}, {w, h, 1}};
+        cache.GetImage(id).Upload({&copy, 1}, source->Handle(), 0, source->Size());
+        scheduler.DeferOperation([source] {});
+        return id;
+      };
+      const auto read = [&](GuestRange htile) {
+        const u32 words = static_cast<u32>(htile.size / sizeof(u32));
+        u32 sgpr = 0;
+        for (const auto address : {htile.address, output}) {
+          for (const u32 field : {static_cast<u32>(address), static_cast<u32>(address >> 32u) | 4u << 16u, words,
+                                  DstSel(4, 5, 6, 7) | static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u})
+            shaders.SetCsUserSgpr(sgpr++, field);
+        }
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true});
+        processor.DispatchDirect(words / 64u, 1, 1, 0x41u);
+        std::vector<u32> result(words);
+        context.GetBufferCache().ReadMemory(output, htile.size);
+        LibKernel::Memory::TryReadBacking(output, result.data(), htile.size);
+        return result;
+      };
+      const auto matches = [&](const std::vector<u32> &words) {
+        for (u32 y = 0; y < height; y += 8)
+          for (u32 x = 0; x < width; x += 8) {
+            float low = 1.0f, high = 0.0f;
+            for (u32 v = y; v < std::min(y + 8, height); ++v)
+              for (u32 u = x; u < std::min(x + 8, width); ++u) {
+                low = std::min(low, texels[v * width + u]);
+                high = std::max(high, texels[v * width + u]);
+              }
+            const auto bits = [](float value) { return std::min(static_cast<u32>(value * 16384.0f), 16383u); };
+            if (words[place(x, y)] != (bits(high) << 18u | bits(low) << 4u | 0xfu)) return false;
+          }
+        return true;
+      };
+
+      const auto depth = surface(base, base + 0x300000, base + 0x400000, width, height, false);
+      const auto htile = depth.info.metadata.range;
+      Require(name, "htile size", htile.size == 0x20000, "the HTile of the test has another size");
+      for (u32 i = 0; i < texels.size(); ++i)
+        texels[i] = static_cast<float>((i * 2654435761u) >> 8u) / 16777215.0f; // From 0 to 1.
+      const auto id = draw(depth, 0, 0, width, height);
+      Require(name, "drawn", matches(read(htile)), "HTile does not hold the depths of a drawn image");
+      const auto writes = TextureCacheTestAccess::HtileWrites(cache);
+      Require(name, "once", matches(read(htile)) && TextureCacheTestAccess::HtileWrites(cache) == writes,
+              "HTile was written again though nothing was drawn");
+      // Over the corner where four blocks of HTile meet.
+      for (u32 y = 509; y < 514; ++y)
+        for (u32 x = 1020; x < 1060; ++x) texels[y * width + x] = 0.5f;
+      Require(name, "same image", draw(depth, 1020, 509, 40, 5) == id, "a second draw took another image");
+      Require(name, "partly drawn", matches(read(htile)), "HTile does not hold what a second draw changed");
+      // The CPU sees the words too, and none of them looks like a clear.
+      std::vector<u32> seen(htile.size / sizeof(u32));
+      context.GetBufferCache().ReadMemory(htile.address, htile.size);
+      LibKernel::Memory::TryReadBacking(htile.address, seen.data(), htile.size);
+      Require(name, "read by the CPU", matches(seen), "the CPU reads other words than a shader");
+      // A clear that no draw used is in the image and the words before the shader reads them.
+      Require(name, "clear", cache.NoteMetaFill(htile.address, htile.size, 0, false),
+              "a clear after the words were written was not noticed");
+      std::ranges::fill(texels, 0.25f);
+      Require(name, "cleared", matches(read(htile)) && !cache.IsMetaCleared(htile.address, 0) &&
+                  ReadCachedTexel(name, context, id, {}, {1, 1, 1}).front() == std::bit_cast<u32>(0.25f),
+              "HTile read after a clear does not hold the clear value, or the image was not cleared");
+      Require(name, "clear again", cache.NoteMetaFill(htile.address, htile.size, 0, false) &&
+                  cache.IsMetaCleared(htile.address, 0),
+              "a later clear was not noticed");
+      // With stencil state the words have another layout, which nothing here makes.
+      const auto stencil = surface(base + 0x500000, base + 0x560000, base + 0x580000, 128, 128, true);
+      (void)draw(stencil, 0, 0, 128, 128);
+      Require(name, "stencil state", std::ranges::all_of(read(stencil.info.metadata.range),
+                  [](u32 word) { return word == untouched; }),
+              "HTile with stencil state was overwritten");
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -11672,6 +13306,21 @@ public:
       listed(stored, 7);
       Require(name, "store before a window", first_word(2) == 41 && first_word(7) == 42,
               "a CPU store was uploaded too early or missed");
+      // A submission that CountWork makes on its own does not end a window.
+      {
+        auto &scheduler = context.GetCommandScheduler();
+        scheduler.Finish();
+        flush();
+        listed(stored, 2);
+        const auto tick = scheduler.CurrentTick(), window = scheduler.BdaTick();
+        const auto before = reused.load();
+        for (u32 work = 0; work < 100 && scheduler.CurrentTick() == tick; ++work) scheduler.CountWork();
+        Require(name, "early submission", scheduler.BdaTick() == window, "it ended the window");
+        listed(1, 3);
+        Require(name, "window after an early submission",
+                reused.load() == before + (g_keep_bda_window != 2 || scheduler.CurrentTick() == tick ? 1 : 0),
+                "the dispatch after it looked for uploads again");
+      }
       // A command between dispatches of one window changes nothing about that.
       auto &late = PerfDiag::GetStats().compute_bda_late;
       const auto late_before = late.load();
@@ -11925,12 +13574,12 @@ public:
       const auto label = base + 30 * block;
       packets(std::array<u32, 5>{KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, static_cast<u32>(label),
                                  static_cast<u32>(label >> 32u), 1u});
-      const auto after = gained(stats.uploads_after_signal, [&] {
+      const auto after = gained(stats.front_sections, [&] {
         input(1) = 50;
         dispatch(1, 15);
       });
       const auto older = output(14), newer = output(15);
-      Require(name, "after a label", after != 0 && older == 41 && newer == 51,
+      Require(name, "after a label", after == 1 && older == 41 && newer == 51,
               "a dispatch before a label saw bytes stored after it: " + std::to_string(older) + ", " +
                   std::to_string(newer));
       // The next command buffer begins anew.
@@ -11988,10 +13637,22 @@ public:
               "a copy of a word uploaded ahead ended the group of dispatches");
       Require(name, "written word", copy(2, 12) == 0 && !scheduler.Current().ComputePending(),
               "a word was copied before the dispatch that writes it");
+      // The same word again, unwritten since: from here on its copies go ahead of a section and part nothing.
+      const auto sections = scheduler.SectionCount();
+      Require(name, "word again", copy(3, 12) == 1 && scheduler.SectionCount() == sections + 1,
+              "a second copy of the same word began no section");
+      dispatch(1, 13);
+      Require(name, "word in the section", copy(4, 12) == 1 && scheduler.Current().ComputePending() &&
+                                               scheduler.SectionCount() == sections + 1,
+              "a third copy of the same word parted the dispatches");
+      input(5) = 60;
+      dispatch(5, 12);
+      Require(name, "word written in the section", copy(5, 12) == 0,
+              "a word was copied ahead of the dispatch of its section that writes it");
       scheduler.Finish();
-      std::array<u32, 3> copied{};
+      std::array<u32, 6> copied{};
       std::memcpy(copied.data(), words, sizeof(copied));
-      Require(name, "copied words", copied == std::array{7u, 33u, 51u},
+      Require(name, "copied words", copied == std::array{7u, 33u, 51u, 51u, 51u, 61u},
               "wrong words: " + std::to_string(copied[0]) + ", " + std::to_string(copied[1]) + ", " +
                   std::to_string(copied[2]));
 
@@ -12314,6 +13975,35 @@ public:
         cache.ReadMemory(base + 0x71000, 4);
         Require(name, "page between hot pages, read", read(0x71000) == 2100, "a write was lost");
       });
+    }
+
+    {
+      // A table the GPU thread itself had to read in two frames is copied ahead from then on, with the pages
+      // that came along with the first one.
+      constexpr uint64_t table = base + 0x74000, bytes = 0x3000, last = 0x74000 + bytes - 4;
+      for (u32 frame = 0; frame < 4; ++frame) {
+        on_gpu([&] {
+          (void)cache.ObtainBuffer(table, bytes, true);
+          cache.FillBuffer(table, bytes, 4000 + frame, false);
+          cache.StampGpuWrites();
+          scheduler.Finish();
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+          while (frame >= 2 && cache.HasGpuDirtyBytes(base + last, 4) &&
+                 std::chrono::steady_clock::now() < deadline) {
+            cache.CopyHotPages();
+            cache.PublishHotCopies();
+          }
+          Require(name, "table copied ahead", cache.HasGpuDirtyBytes(base + last, 4) == (frame < 2),
+                  "the last page of a table was not copied from the third frame on");
+          {
+            PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ReadbackSrt);
+            cache.ReadMemory(table, 4);
+          }
+          Require(name, "table value", read(0x74000) == 4000 + frame && read(last) == 4000 + frame,
+                  "a table copied ahead was stale");
+          cache.RunGarbageCollector();
+        });
+      }
     }
 
     // A thread that joins a polled copy also finishes it. The slot's next transfer is not a polled one.
@@ -13781,6 +15471,7 @@ public:
       Require(name, "raw D16 8_8 texture bytes",
               ReadBuffer(name, raw_d16_rg8_readback, 1)[0] == 0x40004000u,
               "D16 sampled as 8_8 UNORM lost the depth bytes");
+      DestroyBuffer(&raw_d16_rg8_readback);
 
       constexpr uint64_t layered_raw_d16_offset = raw_d16_offset + 0x1000;
       constexpr std::array<uint16_t, 12> layered_raw_d16_values{
@@ -17388,27 +19079,44 @@ public:
     const auto block = [&](ImageId id, uint32_t layer, uint32_t level) {
       return ReadCachedTexel(name, context, id, {}, {4, 4, 1}, layer, level).front();
     };
+    const auto use_texels = [&](uint64_t address, uint32_t side, BindingType type) {
+      auto raw = MakeLinearDesc(address, 0, vk::Format::eR32G32B32A32Uint,
+          Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D,
+          {side, side, 1}, 1, 16, 1);
+      raw.type = type;
+      raw.info.tile_mode = array.info.tile_mode;
+      raw.info.UpdateSize();
+      raw.view_info.usage = type == BindingType::Storage ? vk::ImageUsageFlagBits::eStorage
+                                                         : vk::ImageUsageFlagBits::eSampled;
+      const auto id = cache.FindImage(raw);
+      (void)cache.FindTexture(id, raw);
+      return id;
+    };
+    // As a shader binds the raw image of one level to write to it.
+    const auto use_raw = [&](uint32_t face, uint32_t level) {
+      return use_texels(address_of(face, level), 64u >> level, BindingType::Storage);
+    };
     ImageId array_id{};
     uint64_t created = 0;
     uint32_t guest_value = UINT32_MAX, buffer_value = UINT32_MAX;
     for (uint32_t round = 0; round < rounds; ++round) {
+      const auto loaded = PerfDiag::GetStats().texture_upload_bytes.load();
       for (uint32_t face = 0; face < faces; ++face) {
         for (uint32_t level = 0; level < levels; ++level) {
-          auto raw = MakeLinearDesc(address_of(face, level), 0, vk::Format::eR32G32B32A32Uint,
-              Prospero::BufferFormat::k32_32_32_32UInt, Prospero::ImageType::kColor2D,
-              {64u >> level, 64u >> level, 1}, 1, 16, 1);
-          raw.type = BindingType::Storage;
-          raw.info.tile_mode = array.info.tile_mode;
-          raw.info.UpdateSize();
-          raw.view_info.usage = vk::ImageUsageFlagBits::eStorage;
-          const auto id = cache.FindImage(raw);
-          (void)cache.FindTexture(id, raw);
+          const auto id = use_raw(face, level);
           vk::ClearValue clear{};
           std::fill_n(clear.color.uint32.data(), 4, value_of(round, face, level));
           TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
         }
       }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+      Require(name, "block alias raw images", round == 0 ||
+                  PerfDiag::GetStats().texture_upload_bytes.load() == loaded,
+              "a raw image was loaded again with the bytes it held");
+#else
+      (void)loaded;
+#endif
       if (round == 2) {
         // The guest streams one layer while the GPU owns others.
         guest_value = 0x5a5a1234u;
@@ -17453,6 +19161,145 @@ public:
             *reinterpret_cast<volatile u32 *>(memory + address_of(1, 0) - base) ==
                 value_of(rounds - 1, 1, 0),
             "a guest read missed what the raw image wrote");
+
+    // Every texel differs, and the tiled bytes are compared with those of the way one by one.
+    const auto word_of = [](uint32_t face, uint32_t level, size_t word) {
+      return static_cast<u32>((face << 28) | (level << 24) | word) * 0x9e3779b1u;
+    };
+    TextureCacheTestAccess::SetCheckTiled(cache, true);
+    const auto before = TextureCacheTestAccess::TiledTogether(cache);
+    for (uint32_t face = 0; face < faces; ++face) {
+      for (uint32_t level = 0; level < levels; ++level) {
+        const auto side = 64u >> level;
+        std::vector<u32> words(size_t{side} * side * 4);
+        for (size_t i = 0; i < words.size(); ++i) words[i] = word_of(face, level, i);
+        auto texels = CreateHostBuffer(name, words.size() * sizeof(u32),
+                                       vk::BufferUsageFlagBits::eTransferSrc, words);
+        const auto id = use_raw(face, level);
+        vk::BufferImageCopy copy{};
+        copy.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+        copy.imageExtent = {side, side, 1};
+        cache.GetImage(id).Upload({&copy, 1}, texels.buffer, 0, texels.size);
+        scheduler.Finish();
+        DestroyBuffer(&texels);
+      }
+    }
+    Require(name, "block alias array", cache.FindImage(array) == array_id, "the BC array was replaced");
+    (void)cache.FindTexture(array_id, array);
+    for (uint32_t face = 0; face < faces; ++face) {
+      for (uint32_t level = 0; level < levels; ++level) {
+        const auto side = 64u >> level;
+        const auto blocks = ReadCachedTexel(name, context, array_id, {}, {side * 4, side * 4, 1}, face, level);
+        bool same = true;
+        for (size_t i = 0; i < size_t{side} * side * 4; ++i) same &= blocks[i] == word_of(face, level, i);
+        Require(name, "block alias every block", same, "the BC array has a block in the wrong place");
+      }
+    }
+    scheduler.Finish();
+    TextureCacheTestAccess::SetCheckTiled(cache, false);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    const auto after = TextureCacheTestAccess::TiledTogether(cache);
+    Require(name, "block alias tiled together",
+            after[0] - before[0] == faces * levels && after[1] - before[1] == faces * levels &&
+                after[2] == before[2],
+            "raw images were not tiled together, or not as one by one");
+#else
+    (void)before;
+#endif
+
+    // Raw images that were written back still take later writes to their memory.
+    constexpr uint32_t late_buffer = 0x7c7c0001u, late_guest = 0x7c7c0002u, late_address = 0x7c7c0003u;
+    const auto inside = address_of(1, 0) + 256;
+    const auto written = context.GetBufferCache().ObtainBuffer(inside, 16, true);
+    written.first->Fill(written.second, 16, late_buffer);
+    cache.InvalidateMemoryFromGPU(inside, 16);
+    for (uint32_t word = 0; word < 4; ++word) {
+      reinterpret_cast<volatile u32 *>(memory + address_of(2, 0) - base)[word] = late_guest;
+    }
+    // Beside GPU-written bytes that store waits until the command processor hands it on after a packet.
+    const auto next_packet = [&] {
+      context.GetBufferCache().EndDrawWindow();
+      context.GetBufferCache().ApplyHostStores();
+    };
+    next_packet();
+    // Nobody knows where a shader stores by address, only that it does.
+    const auto somewhere = context.GetBufferCache().ObtainBuffer(address_of(4, 0), 16, true);
+    somewhere.first->Fill(somewhere.second, 16, late_address);
+    cache.ForgetImageFills();
+    for (const auto &[face, value] : {std::pair{1u, late_buffer}, std::pair{2u, late_guest},
+                                      std::pair{4u, late_address}}) {
+      const auto texels = ReadCachedTexel(name, context, use_raw(face, 0), {}, {64, 64, 1});
+      Require(name, "block alias later writes", std::ranges::count(texels, value) == 4,
+              value == late_buffer  ? "a raw image kept its texels after a write to its buffer"
+              : value == late_guest ? "a raw image kept its texels after a store by the processor"
+                                    : "a raw image kept its texels after a store by address");
+    }
+    // It may also be the very draw that samples the BC array, whose stores come after the copy.
+    const auto beside = use_raw(4, 0);
+    (void)cache.FindImage(array);
+    (void)cache.FindTexture(array_id, array);
+    Require(name, "block alias stores by address", TextureCacheTestAccess::IsBufferModified(cache, beside),
+            "a raw image stayed valid beside a draw that stores by address");
+    next_packet();
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    // A smaller raw image over the first quarter of a published one: its 32x32 texels are the first 16 rows.
+    const auto large_at = address_of(3, 0);
+    const auto fill = [&](ImageId id, uint32_t value) {
+      vk::ClearValue clear{};
+      std::fill_n(clear.color.uint32.data(), 4, value);
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+    };
+    const auto shows = [&](ImageId id, vk::Extent3D extent, uint32_t layer, uint32_t first, uint32_t rest) {
+      constexpr size_t words = 64 * 64 * 4;
+      const auto texels = ReadCachedTexel(name, context, id, {}, extent, layer);
+      return std::all_of(texels.begin(), texels.begin() + words / 4, [&](u32 word) { return word == first; }) &&
+             std::all_of(texels.begin() + words / 4, texels.begin() + words,
+                         [&](u32 word) { return word == rest; });
+    };
+    const auto use_array = [&] {
+      Require(name, "block alias array", cache.FindImage(array) == array_id, "the BC array was replaced");
+      (void)cache.FindTexture(array_id, array);
+      return array_id;
+    };
+    for (const bool array_first : {false, true}) {
+      const uint32_t old = array_first ? 0x11110001u : 0x11110000u, now = old + 0x100u;
+      fill(use_texels(large_at, 64, BindingType::Storage), old);
+      (void)use_array(); // Publishes it.
+      fill(use_texels(large_at, 32, BindingType::Storage), now);
+      const auto read_array = [&] {
+        Require(name, "block alias second raw image", shows(use_array(), {256, 256, 1}, 3, now, old),
+                "the BC array missed a write through the smaller raw image");
+      };
+      if (array_first) read_array();
+      Require(name, "block alias second raw image",
+              shows(use_texels(large_at, 64, BindingType::Texture), {64, 64, 1}, 0, now, old),
+              "a published raw image missed a write through a smaller one");
+      if (!array_first) read_array();
+      // And back: the smaller one is published by now.
+      fill(use_texels(large_at, 64, BindingType::Storage), old + 0x200u);
+      const auto smaller = ReadCachedTexel(name, context, use_texels(large_at, 32, BindingType::Texture), {},
+                                         {32, 32, 1});
+      Require(name, "block alias second raw image",
+              std::ranges::all_of(smaller, [&](u32 word) { return word == old + 0x200u; }),
+              "the smaller raw image missed a write through the published one");
+    }
+    // Images of other texels do not tell, so the published one no longer counts as valid.
+    const auto large = use_texels(large_at, 64, BindingType::Storage);
+    (void)use_array();
+    Require(name, "block alias published", !TextureCacheTestAccess::IsBufferModified(cache, large),
+            "a published raw image would be loaded again");
+    auto unlike = MakeLinearDesc(large_at, 0, vk::Format::eR32G32Uint, Prospero::BufferFormat::k32_32UInt,
+        Prospero::ImageType::kColor2D, {32, 32, 1}, 1, 8, 1);
+    unlike.info.tile_mode = array.info.tile_mode;
+    unlike.info.UpdateSize();
+    (void)cache.FindImage(unlike);
+    Require(name, "block alias other texels", TextureCacheTestAccess::IsBufferModified(cache, large),
+            "a published raw image stayed valid beside an image that does not tell of its writes");
+#endif
+    // Without GPU-written bytes, what the next tests store here needs no packet to arrive.
+    context.GetBufferCache().ReadMemory(base, array.info.data.size);
   }
 
   // The same title writes its D32S8 scene depth as R32F storage and its stencil plane as R8_UINT
@@ -17680,6 +19527,147 @@ public:
     Require(name, "stencil planes at rest",
             read(a) == 0x33333333u && read(b) == 0x55555555u && read(c) == 0x66666666u,
             "moving one stencil plane changed another");
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    // A pass without a stencil test names a plane, but leaves all where they are.
+    draw(bind(c), 0x77);
+    write(a, 0x88);
+    auto unused = depth;
+    unused.info.stencil = a.info.data;
+    const auto depth_id = cache.FindImage(unused);
+    (void)cache.FindDepthTarget(depth_id, unused, false);
+    Require(name, "stencil plane not used", stencil_of(depth_id) == 0x77777777u && read(a) == 0x88888888u,
+            "a pass without a stencil test moved the stencil planes");
+    Require(name, "stencil plane used again",
+            stencil_of(bind(a)) == 0x88888888u && read(c) == 0x77777777u,
+            "a stencil plane was lost after a pass that did not use it");
+    // The same with a plane per layer: the one that stays also keeps its layer.
+    write(b, 0x12);
+    auto layers = depth;
+    layers.info.data = {base + 0x50000, 0};
+    layers.info.resources.layers = layers.view_info.layer_count = 2;
+    layers.info.UpdateSize();
+    layers.info.stencil = b.info.data;
+    layers.view_info.type = vk::ImageViewType::e2DArray;
+    const auto layers_id = cache.FindImage(layers);
+    const auto layer = [&](uint32_t index, const TextureCache::ImageDesc &plane) {
+      auto desc = depth;
+      desc.info.data = {base + 0x50000 + index * depth.info.data.size, depth.info.data.size};
+      desc.info.stencil = plane.info.data;
+      desc.view_info.base_layer = index;
+      return desc;
+    };
+    (void)cache.FindDepthTarget(layers_id, layer(0, b));
+    (void)cache.FindDepthTarget(layers_id, layer(1, c), false);
+    cache.MarkGpuWritten(layers_id);
+    Require(name, "layer of a plane that stays",
+            cache.GetImage(layers_id).info.stencil == b.info.data &&
+                cache.GetImage(layers_id).stencil_subresources.base_layer == 0 &&
+                read(b) == 0x12121212u && read(c) == 0x77777777u,
+            "a pass that did not use its stencil plane moved another one to its layer");
+    cache.LoadStencil(layers_id, layer(1, c));
+    draw(layers_id, 0x34); // Of layer 0 only.
+    Require(name, "layer of a loaded plane", read(c) == 0x77777777u,
+            "a plane loaded for a copy went to another layer than its own");
+    TextureCacheTestAccess::DeleteImage(cache, layers_id);
+#endif
+  }
+
+  // Ghost of Yotei keeps a color target in the memory of a stencil plane, with another tiling, and turns
+  // the depth into a color image in every frame. Each of the three stays the one image it is. With
+  // same_tiling the target lies as the plane does, but has four bytes per texel, and the plane is there first.
+  void CheckStencilBesideColor(RenderContext &context, uint8_t *memory, uint64_t base, bool same_tiling) {
+    constexpr const char *name = "ImageFlips";
+    constexpr uint64_t plane_offset = 0x20000;
+    auto &cache = context.GetTextureCache();
+    auto &scheduler = context.GetCommandScheduler();
+    std::memset(memory, 0, 0x40000);
+    auto target = MakeLinearDesc(base + plane_offset, 0, vk::Format::eR8Unorm,
+        Prospero::BufferFormat::k8UNorm, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 1, 1);
+    target.type = BindingType::RenderTarget;
+    target.info.tile_mode = Prospero::TileMode::kRenderTarget;
+    target.info.pitch = 0;
+    target.info.UpdateSize();
+    target.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+    auto plane = target;
+    plane.type = BindingType::Storage;
+    plane.info.pixel_format = plane.view_info.format = vk::Format::eR8Uint;
+    plane.info.guest_format = Prospero::BufferFormat::k8UInt;
+    plane.info.tile_mode = Prospero::TileMode::kDepth;
+    plane.info.pitch = 0;
+    plane.info.data.size = 0;
+    plane.info.UpdateSize();
+    plane.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+    if (same_tiling) {
+      target.info.pixel_format = target.view_info.format = vk::Format::eR8G8B8A8Unorm;
+      target.info.guest_format = Prospero::BufferFormat::k8_8_8_8UNorm;
+      target.info.bytes_per_block = 4;
+      target.info.tile_mode = Prospero::TileMode::kDepth;
+      target.info.pitch = 0;
+      target.info.data.size = 0;
+      target.info.UpdateSize();
+      auto first = plane;
+      (void)cache.FindImage(first);
+    }
+    Require(name, "same memory", target.info.data == plane.info.data,
+            "the color target and the stencil plane differ in size, so nothing is tested");
+    auto depth = MakeLinearDesc(base, 0, vk::Format::eD32SfloatS8Uint,
+        Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {128, 128, 1}, 1, 4, 1);
+    depth.type = BindingType::DepthTarget;
+    depth.info.tile_mode = Prospero::TileMode::kDepth;
+    depth.info.UpdateSize();
+    depth.info.stencil = plane.info.data;
+    depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil;
+    depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+    auto color = depth;
+    color.type = BindingType::Storage;
+    color.info.stencil = {};
+    color.info.pixel_format = color.view_info.format = vk::Format::eR32Sfloat;
+    color.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+    color.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+
+    ImageId target_id{};
+    size_t images = 0;
+    for (uint32_t round = 0; round < 20; ++round) {
+      auto desc = target;
+      const auto found = cache.FindImage(desc);
+      (void)cache.FindRenderTarget(found, desc);
+      Require(name, "color target beside a plane", round == 0 || found == target_id,
+              "the color target was made anew");
+      target_id = found;
+      vk::ClearValue clear{};
+      clear.color.float32 = std::array{1.0f, 1.0f, 1.0f, 1.0f};
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target_id,
+          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, clear);
+
+      desc = depth;
+      const auto depth_id = cache.FindImage(desc);
+      (void)cache.FindDepthTarget(depth_id, desc);
+      Require(name, "plane beside a color target",
+              TextureCacheTestAccess::Contains(cache, target_id) && !cache.GetImage(target_id).depth_id &&
+                  cache.GetImage(target_id).info.guest_format == target.info.guest_format,
+              "the depth target took a color target for its stencil plane");
+      clear = {};
+      clear.depthStencil.stencil = 0x10u + round;
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), depth_id,
+          {vk::ImageAspectFlagBits::eStencil, 0, 1, 0, 1}, clear);
+
+      desc = color;
+      const auto color_id = cache.FindImage(desc);
+      (void)cache.FindTexture(color_id, desc);
+      const auto now =
+          TextureCacheTestAccess::FindImages(cache, plane.info.data.address, plane.info.data.size).size();
+      Require(name, "images of a plane's memory", round == 0 || now == images,
+              "a frame left an image behind: " + std::to_string(now) + " after " + std::to_string(images));
+      images = now;
+      cache.RunGarbageCollector();
+    }
+    auto desc = plane;
+    const auto plane_id = cache.FindImage(desc);
+    (void)cache.FindTexture(plane_id, desc);
+    Require(name, "stencil beside a color target",
+            ReadCachedTexel(name, context, plane_id, {}, {4, 1, 1}).front() == 0x23232323u &&
+                ReadCachedTexel(name, context, target_id, {}, {4, 1, 1}).front() == 0xffffffffu,
+            "the plane or the color target lost its texels to the other");
   }
 
   // The previous draw's render pass stays open until something ends it, so every lookup that
@@ -17990,8 +19978,14 @@ public:
     graphics->PrepareTextures(path, {});
     constexpr auto Block = GraphicContext::MemoryBlockSize;
     const auto made = graphics->memories_made.load();
-    Require(name, "next run", made == 5 && graphics->GetTextureBlocks() == std::pair{uint64_t{0}, 2 * Block} &&
-                graphics->GetBlocks() == std::pair{uint64_t{0}, 3 * Block},
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    constexpr uint64_t texture_blocks = 0, other_blocks = 5; // All are the card's here.
+#else
+    constexpr uint64_t texture_blocks = 2, other_blocks = 3;
+#endif
+    Require(name, "next run",
+            made == 5 && graphics->GetTextureBlocks() == std::pair{uint64_t{0}, texture_blocks * Block} &&
+                graphics->GetBlocks() == std::pair{uint64_t{0}, other_blocks * Block},
             "the blocks of the last run were not made ahead: " + std::to_string(made));
     const vk::BufferCreateInfo info{.size = 2u << 20u, .usage = vk::BufferUsageFlagBits::eStorageBuffer};
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -18002,7 +19996,7 @@ public:
             "a buffer got new memory though blocks were made ahead");
     if (graphics->physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu &&
         !off("KYTY_CACHE_BUDGET_FIX")) {
-      const auto holes = 5 * Block - graphics->GetBlocks().first;
+      const auto holes = other_blocks * Block - graphics->GetBlocks().first;
       const auto all = graphics->GetDeviceMemoryUsage();
       Require(name, "holes", all >= holes && graphics->GetCacheMemoryUsage() <= all - holes,
               "unused parts of blocks count as used");
@@ -18010,12 +20004,93 @@ public:
     graphics->DeleteBuffer(buffer, allocation);
     graphics->WaitForFrees();
     Require(name, "kept blocks", graphics->IsCardFull() ||
-                graphics->GetBlocks() == std::pair{uint64_t{0}, 3 * Block},
+                graphics->GetBlocks() == std::pair{uint64_t{0}, other_blocks * Block},
             "blocks made ahead left with the last buffer");
     graphics->DestroyAllocator();
     std::filesystem::remove(path);
     std::printf("[host]    %-32s ok\n", name);
   }
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  // gpuBackend.vramBudgetMb bounds what the system offers, and 0 leaves it alone.
+  void CheckMemoryBudget() {
+    constexpr const char *name = "MemoryBudget";
+    constexpr uint32_t LimitMb = 512;
+    std::array<uint64_t, 2> budgets{};
+    for (const uint32_t mb : {0u, LimitMb}) {
+      Config::ConfigOptions options;
+      options.printf_direction = Config::LogDirection::Silent;
+      options.gpu_backend.vram_budget_mb = mb;
+      Config::Load(options);
+      GraphicContext graphics;
+      graphics.instance = m_instance;
+      graphics.physical_device = m_physical_device;
+      graphics.physical_device_properties = m_physical_device.getProperties();
+      graphics.physical_device_memory_properties = m_memory_properties;
+      graphics.device = m_device;
+      graphics.queue_family = m_queue_family;
+      graphics.queue = m_queue;
+      graphics.memory_budget_ext_enabled = m_memory_budget;
+      Require(name, "allocator", graphics.CreateAllocator(), "could not create an allocator");
+      std::array<GraphicContext::HeapUsage, VK_MAX_MEMORY_HEAPS> heaps{};
+      const auto count = graphics.GetHeapUsage(heaps);
+      for (uint32_t heap = 0; heap < count; ++heap) {
+        if (heaps[heap].device_local) {
+          auto &most = budgets[mb == 0 ? 0 : 1];
+          most = std::max(most, heaps[heap].budget);
+        }
+      }
+      graphics.DestroyAllocator();
+    }
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+    constexpr uint64_t Limit = uint64_t{LimitMb} << 20u;
+    // On a full card a large block without a user goes by itself, though nothing is freed after it.
+    if (m_memory_budget) {
+      Config::ConfigOptions options;
+      options.printf_direction = Config::LogDirection::Silent;
+      options.gpu_backend.vram_budget_mb = 1;
+      Config::Load(options);
+      GraphicContext graphics;
+      graphics.instance = m_instance;
+      graphics.physical_device = m_physical_device;
+      graphics.physical_device_properties = m_physical_device.getProperties();
+      graphics.physical_device_memory_properties = m_memory_properties;
+      graphics.device = m_device;
+      graphics.queue_family = m_queue_family;
+      graphics.queue = m_queue;
+      graphics.memory_budget_ext_enabled = true;
+      Require(name, "allocator", graphics.CreateAllocator(), "could not create an allocator");
+      const vk::BufferCreateInfo info{.size = 48u << 20u, .usage = vk::BufferUsageFlagBits::eStorageBuffer};
+      VmaAllocationCreateInfo where{};
+      where.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+      VkBuffer buffer = VK_NULL_HANDLE;
+      VmaAllocation allocation = nullptr;
+      const bool made = vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo *>(info), &where,
+                                        &buffer, &allocation, nullptr) == VK_SUCCESS;
+      Require(name, "large buffer", made && graphics.IsCardFull(), "no buffer, or the card is not full");
+      const auto blocks = graphics.GetBlocks().second;
+      graphics.NoteFrame();
+      graphics.DeleteBuffer(buffer, allocation);
+      graphics.WaitForFrees();
+      for (int i = 0; i < 80; ++i) { // Longer than it has to be unused.
+        graphics.NoteFrame();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      Require(name, "unused block between frames", graphics.GetBlocks().second == blocks,
+              "it left while the game made frames");
+      for (int i = 0; i < 500 && graphics.GetBlocks().second == blocks; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      Require(name, "unused block", graphics.GetBlocks().second < blocks, "it stayed on a full card");
+      graphics.DestroyAllocator();
+    }
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+    Require(name, "limit", budgets[0] <= Limit || budgets[1] == Limit,
+            "the budget is not the one of the config: " + std::to_string(budgets[1] >> 20u) + " of " +
+                std::to_string(budgets[0] >> 20u) + " MB");
+    std::printf("[host]    %-32s ok\n", name);
+  }
+#endif
 
   // A large image whose memory the guest gave to another stays for the next of its kind, at any address,
   // which starts as empty as with new memory.
@@ -18679,6 +20754,8 @@ public:
     CheckLinearDepthCopyReadback(context, memory + 0x380000, base + 0x380000);
     CheckFlipsInRenderPass(context, memory + 0x380000, base + 0x380000);
     CheckStencilPlaneMoves(context, memory + 0x200000, base + 0x200000);
+    CheckStencilBesideColor(context, memory + 0x280000, base + 0x280000, false);
+    CheckStencilBesideColor(context, memory + 0x2c0000, base + 0x2c0000, true);
     CheckFullCardTextures(context, memory + 0x380000, base + 0x380000);
     CheckScratchShrink(context);
     CheckKeptLargeImages(context, memory, base);
@@ -18829,6 +20906,108 @@ public:
       scheduler.Finish();
     });
     g_full_writer = game_shader;
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // With gpuBackend.generalLayouts an image that one shader stores and another samples, over and over, stays in
+  // one layout after some rounds. The texels are those of the usual way.
+  void CheckGeneralLayouts() {
+    constexpr const char *name = "GeneralLayouts";
+    constexpr uint64_t base = 0x0000000208100000ull;
+    constexpr uint64_t size = 0x100000, output = base + 0x40000, page = 0x1000;
+    constexpr u32 width = 64, height = 16, rounds = 6;
+    // image[x, y] = x + 64 * y + s8
+    std::vector<u32> store{
+        EncodeVop2(0x1a, 3, InlineU32(6), 1), EncodeVop2(0x25, 3, Vgpr(0), 3),
+        EncodeVop2(0x25, 3, 8, 3), EncodeMimg0(0x08, 1), EncodeMimg1(3, 0, 0)};
+    // Buffer s[8..11] at x + 64 * y = image[x, y]
+    std::vector<u32> sample{
+        EncodeMimg0(0x00, 1), EncodeMimg1(2, 0, 0), EncodeVop2(0x1a, 3, InlineU32(6), 1),
+        EncodeVop2(0x25, 3, Vgpr(0), 3), EncodeVop2(0x1a, 3, InlineU32(2), 3), EncodeMubuf0(0x1c),
+        EncodeMubuf1(2, 2, 3)};
+    for (auto *code : {&store, &sample}) {
+      AppendEnd(code);
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
+    }
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    void *mapped = reinterpret_cast<void *>(base);
+    int64_t direct = -1;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+            "guest allocation failed");
+    std::memset(mapped, 0, size);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      context.MapMemory(base, size);
+      auto &cache = context.GetTextureCache();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &shaders = processor.GetShCtx();
+      const auto dispatch = [&](const std::vector<u32> &code, uint64_t image, const std::array<u32, 4> &rest) {
+        const std::array<u32, 8> texture{
+            static_cast<u32>(image >> 8u),
+            static_cast<u32>(Prospero::BufferFormat::k32UInt) << 20u | ((width - 1u) & 3u) << 30u,
+            (width - 1u) >> 2u | (height - 1u) << 14u, 9u << 28u | DstSel(4, 0, 0, 1), 0, 0, 0, 0};
+        for (u32 i = 0; i < 8; ++i) shaders.SetCsUserSgpr(i, texture[i]);
+        for (u32 i = 0; i < 4; ++i) shaders.SetCsUserSgpr(8 + i, rest[i]);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+                             .num_thread_x = width, .num_thread_y = height, .num_thread_z = 1,
+                             .wave_size = 32, .user_sgpr = 12, .tidig_comp_cnt = 1});
+        processor.DispatchDirect(1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT);
+        context.GetBufferCache().EndDrawWindow(); // The guest waits for it, as the next one depends on it.
+      };
+      auto &stats = PerfDiag::GetStats();
+      for (const bool general : {false, true}) {
+        TextureCacheTestAccess::SetGeneralLayouts(cache, general);
+        const uint64_t image = base + (general ? 0x10000 : 0), results = output + (general ? 0x10000 : 0);
+        uint64_t barriers = 0;
+        for (u32 round = 0; round < rounds; ++round) {
+          if (round == rounds / 2) barriers = stats.compute_image_barriers.load();
+          dispatch(store, image, {round * 10000u, 0, 0, 0});
+          ShaderBufferResource target{};
+          target.UpdateAddress48(results + round * page);
+          target.fields[2] = width * height * 4u;
+          target.fields[3] = DstSel(4, 5, 6, 7) | static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u;
+          dispatch(sample, image, {target.fields[0], target.fields[1], target.fields[2], target.fields[3]});
+        }
+        barriers = stats.compute_image_barriers.load() - barriers;
+        auto desc = MakeLinearDesc(image, 0, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+        desc.info.UpdateSize();
+        const auto id = cache.FindImage(desc);
+        const auto layout = cache.GetImage(id).backing.state.layout;
+        Require(name, "layout", (layout == vk::ImageLayout::eGeneral) == general && (barriers == 0) == general,
+                general ? "an image that is stored and sampled in turn still changes its layout"
+                        : "the usual way has no layout changes, so the test shows nothing");
+        // For a copy, which is no dispatch, the last store still counts.
+        const auto last = ReadCachedTexel(name, context, id, {}, {width, height, 1});
+        for (u32 round = 0; round < rounds; ++round) {
+          std::vector<u32> read(width * height);
+          context.GetBufferCache().ReadMemory(results + round * page, read.size() * sizeof(u32));
+          LibKernel::Memory::TryReadBacking(results + round * page, read.data(), read.size() * sizeof(u32));
+          for (u32 i = 0; i < read.size(); ++i)
+            Require(name, "texels", read[i] == i + round * 10000u && last.at(i) == i + (rounds - 1) * 10000u,
+                    "a dispatch sampled the image as it was before the last store");
+        }
+      }
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    });
     LibKernel::Memory::InstallGpuResources(nullptr);
     context.ShutdownGpu();
     Require(name, "release",
@@ -19079,7 +21258,19 @@ public:
                       {.type = Prospero::ShaderBinaryType::kCs,
                        .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
     EnsureRuntimeContext();
+    const auto usual_mode = g_image_fills;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    Config::ConfigOptions options;
+    options.printf_direction = Config::LogDirection::Silent;
+    options.gpu_backend.image_fills = true;
+    Config::Load(options);
+    g_image_fills = 0;
+#endif
     RenderContext context(m_runtime_context);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    Require(name, "setting", g_image_fills == 3, "gpuBackend.imageFills changed nothing");
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+#endif
     context.InitializeGpu(nullptr);
     void *mapped = reinterpret_cast<void *>(base);
     int64_t direct = -1;
@@ -19092,7 +21283,6 @@ public:
     const auto words = std::span(static_cast<u32 *>(mapped), size / sizeof(u32));
     LibKernel::Memory::InstallGpuResources(&context);
     const auto game_shader = g_fill_shader;
-    const auto usual_mode = g_image_fills;
     context.GetGpu().SendCommandSync([&] {
       CommandProcessor processor(context, 0);
       processor.BufferInit();
@@ -19391,6 +21581,15 @@ public:
         loads("usual fill with NaN", rg(Tile::kRenderTarget), [&](const auto &filled) {
           fill(filled.info.data.address, filled.info.data.size, all(0x7e007e00u));
         });
+        // Where DCC has a texel in memory, the image holds what a load would have given.
+        const auto checked = stats.image_fills_checked.load(), wrong = stats.image_fills_wrong.load();
+        TextureCacheTestAccess::SetCheckFills(cache, true);
+        (void)run(mode, velocity, by_heads(0x7e007e00u, 0x8000u));
+        TextureCacheTestAccess::SetCheckFills(cache, false);
+        scheduler.Finish();
+        Require(name, "usual blocks checked", stats.image_fills_checked == checked + 1 &&
+                    stats.image_fills_wrong == wrong,
+                "the cleared motion vectors differ from the loaded ones");
       }
       // What a frame of the game spends on them, the dispatches included.
       for (const int mode : {0, 1, 0, 1}) {
@@ -19441,7 +21640,7 @@ public:
         put(desc);
       });
 
-      // The check mode finds memory that is not what was noted.
+      // The check mode finds images that are not what a load gives.
       const auto checked = stats.image_fills_checked.load(), wrong = stats.image_fills_wrong.load();
       (void)run(2, rg(Tile::kRenderTarget), whole);
       (void)run(2, rg_dcc, [&](const auto &desc) {
@@ -19458,6 +21657,49 @@ public:
       });
       scheduler.Finish();
       Require(name, "check", stats.image_fills_wrong == wrong + 1, "the check mode missed an error");
+      (void)run(2, rg_dcc, [&](const auto &desc) {
+        put(desc);
+        meta(desc.info.metadata.range, single);
+        Require(name, "note", cache.NoteImageFill(desc.info.data.address, desc.info.data.size, 0, 4),
+                "the fill was not noted");
+      });
+      scheduler.Finish();
+      Require(name, "check", stats.image_fills_wrong == wrong + 2, "the check mode missed an error of blocks");
+
+      // The game clears an input of an FSR3 pass that is left out. That stays a clear on the card if the pass
+      // still looks its input up, else this thread fills the guest's memory.
+      ShaderModule left_out;
+      left_out.info.stage = ShaderType::Compute;
+      auto &input = left_out.info.info.images.emplace_back();
+      input.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+      input.numeric_class = Prospero::TextureNumericClass::Uint;
+      input.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+      input.read = true;
+      for (const bool kept : {false, true}) {
+        constexpr u32 width = 256, height = 144, old = 0x5a5a5a5au;
+        constexpr uint64_t bytes = width * height * sizeof(u32);
+        const auto address = allocate(bytes);
+        std::memset(reinterpret_cast<void *>(address), 0x5a, bytes);
+        ShaderRecompiler::IR::ResourceSnapshot snapshot;
+        auto &words_of = snapshot.images.emplace_back();
+        words_of.dword_count = 8;
+        words_of.dwords[0] = static_cast<u32>(address >> 8u);
+        words_of.dwords[1] = static_cast<u32>(address >> 40u) | static_cast<u32>(Format::k32UInt) << 20u |
+                             ((width - 1u) & 3u) << 30u;
+        words_of.dwords[2] = (width - 1u) >> 2u | (height - 1u) << 14u;
+        words_of.dwords[3] = 9u << 28u | DstSel(4, 0, 0, 1);
+        if (kept) {
+          RenderExecutorTestAccess::KeepClearedInputs(context.GetRenderExecutor(), {&left_out, &snapshot});
+        }
+        const auto clears = stats.image_fills_consumed.load();
+        meta({address, bytes}, 0);
+        Require(name, "clear of an unread input", stats.image_fills_consumed == clears + (kept ? 1u : 0u),
+                "the clear went the wrong way");
+        u32 word = 0;
+        Require(name, "fill of an unread input",
+                LibKernel::Memory::TryReadBacking(address, &word, sizeof(word)) && word == (kept ? old : 0u),
+                kept ? "guest memory was filled" : "guest memory was not filled");
+      }
       context.UnmapMemory(base, size);
       scheduler.Finish();
     });
@@ -28034,6 +30276,7 @@ public:
       RenderDepthInfo rebound_depth{};
       rebound_depth.desc = depth;
       rebound_depth.image_id = depth_id;
+      rebound_depth.stencil_test_enable = true; // Without it the pass would leave the stencil plane alone.
       scheduler.Finish();
       Require(name, "promoted target mip contents",
               ReadBuffer(name, target_readback, 2) ==
@@ -28101,6 +30344,7 @@ public:
       RenderDepthInfo ordered_depth{};
       ordered_depth.desc = ordered_depth_desc;
       ordered_depth.image_id = ordered_depth_id;
+      ordered_depth.stencil_test_enable = true;
       RenderExecutorTestAccess::PrepareGraphicsBindings(
           executor, std::span<PreparedBindings *const>{}, std::span{&ordered_color, 1u});
       auto ordered_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
@@ -28481,6 +30725,74 @@ public:
         DestroyBuffer(&plane_readback);
         DestroyBuffer(&plane_upload);
         LibKernel::Memory::InstallGpuResources(nullptr);
+      }
+      // Draws that sample the memory of their depth target in a format no depth image has a view of: the texture
+      // takes the depth to a color image, and the target takes it back. The shader sees the depth from before.
+      {
+        constexpr uint64_t both_address = base + 0xa00000;
+        constexpr uint32_t half = 0x3f000000u; // 0.5f
+        auto own_depth = MakeLinearDesc(both_address, 0x4000, vk::Format::eD32Sfloat,
+            Prospero::BufferFormat::k32Float, Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+        own_depth.type = BindingType::DepthTarget;
+        own_depth.view_info.aspect = vk::ImageAspectFlagBits::eDepth;
+        own_depth.view_info.usage = vk::ImageUsageFlagBits::eDepthStencilAttachment;
+        const auto first_id = texture_cache.FindImage(own_depth);
+        (void)texture_cache.FindDepthTarget(first_id, own_depth);
+        vk::ClearValue half_clear{};
+        half_clear.depthStencil.depth = 0.5f;
+        TextureCacheTestAccess::ClearImage(texture_cache, scheduler.Current(), first_id,
+            {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, half_clear);
+
+        ShaderModule raw_module;
+        raw_module.info.stage = ShaderType::Pixel;
+        auto &raw_image = raw_module.info.info.images.emplace_back();
+        raw_image.resource_class = ShaderRecompiler::IR::ImageResourceClass::Sampled;
+        raw_image.numeric_class = Prospero::TextureNumericClass::Float;
+        raw_image.dimension = ShaderRecompiler::Decoder::ImageDimension::Dim2D;
+        raw_image.read = true;
+        ShaderRecompiler::IR::ResourceSnapshot raw_snapshot;
+        auto &raw_value = raw_snapshot.images.emplace_back();
+        raw_value.dword_count = 8;
+        raw_value.dwords = {static_cast<uint32_t>(both_address >> 8u),
+            static_cast<uint32_t>(both_address >> 40u) |
+                (static_cast<uint32_t>(Prospero::BufferFormat::k8_8_8_8UNorm) << 20u) | (63u & 3u) << 30u,
+            63u >> 2u | 63u << 14u,
+            DstSel(4, 5, 6, 7) | (static_cast<uint32_t>(Prospero::TileMode::kLinear) << 20u) |
+                (static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u),
+            0, 0x00700000u, 0, 0};
+        const ShaderStageRuntime raw_runtime{&raw_module, &raw_snapshot};
+        PreparedBindings raw_bindings;
+        for (uint32_t round = 0; round < 3; ++round) {
+          DrawTargets own_targets{};
+          auto &own_target = own_targets.depth;
+          own_target.desc = own_depth;
+          own_target.image_id = texture_cache.FindImage(own_target.desc);
+          RenderExecutorTestAccess::BindRenderTarget(executor, own_target.image_id);
+          executor.PrepareBindings(raw_runtime, raw_bindings);
+          const auto copy_id = raw_bindings.images[0].image_id;
+          Require(name, "own depth as color",
+                  copy_id && !texture_cache.GetImage(copy_id).info.IsDepth() &&
+                      !TextureCacheTestAccess::Contains(texture_cache, own_target.image_id),
+                  "the texture did not take the depth, so the test shows nothing");
+          std::array<PreparedBindings *, 1> raw_stages{&raw_bindings};
+          RenderExecutorTestAccess::PrepareGraphicsBindings(executor, raw_stages, own_targets);
+          const auto own_rendering = RenderExecutorTestAccess::AcquireRenderTargets(
+              executor, scheduler.Current(), own_targets.colors, 0, own_target, raw_stages);
+          Require(name, "own depth target",
+                  TextureCacheTestAccess::Contains(texture_cache, own_target.image_id) &&
+                      texture_cache.GetImage(own_target.image_id).info.IsDepth() &&
+                      own_rendering.depth_stencil_attachment.image_view != nullptr,
+                  "the draw has no depth target");
+          Require(name, "own depth texture",
+                  raw_bindings.images[0].image_id == copy_id && raw_bindings.images[0].image_view != nullptr &&
+                      !raw_bindings.images_cache_valid,
+                  "the draw lost its texture, or a later one would keep the replaced image");
+          Require(name, "own depth contents",
+                  ReadCachedTexel(name, context, copy_id, {5, 7, 0}) == std::vector<u32>{half} &&
+                      ReadCachedTexel(name, context, own_target.image_id, {5, 7, 0}) == std::vector<u32>{half},
+                  "the depth target or what the draw samples of it lost the depth from before the draw");
+          RenderExecutorTestAccess::ResetBindings(executor);
+        }
       }
       resources.UnmapMemory(base, allocation_size);
       scheduler.Finish();
@@ -33282,6 +35594,7 @@ public:
 #include "DispatchReplayGpuTests.inc"
 #include "GuestInputGpuTests.inc"
 #include "OptHeapTests.inc"
+#include "MovedBlocksGpuTests.inc"
 #include "HugeTextureGpuTests.inc"
 #include "ParticleCountGpuTests.inc"
 #include "UploadJobsGpuTests.inc"
@@ -33581,6 +35894,16 @@ private:
                                 available_features.multiDrawIndirect &&
                                 available_features.depthBounds &&
                                 available_features.fragmentStoresAndAtomics &&
+                                available_features.depthClamp &&
+                                available_features.independentBlend &&
+                                available_features.dualSrcBlend &&
+                                available_features.samplerAnisotropy &&
+                                available_features.depthBiasClamp &&
+                                available_features.shaderClipDistance &&
+                                available_features.shaderCullDistance &&
+                                available_features.largePoints &&
+                                available_features.multiViewport &&
+                                available_features.vertexPipelineStoresAndAtomics &&
                                 available_depth_clip.depthClipEnable &&
                                 available_clip_control.depthClipControl &&
                                 available_feedback_layout.attachmentFeedbackLoopLayout &&
@@ -33614,7 +35937,9 @@ private:
     }
     add_queues(m_queue_family, 1);
     add_queues(m_transfer_queue_family, transfer_queues);
-    add_queues(m_compute_queue_family, 1);
+    const u32 compute_queues =
+        m_compute_queue_family != UINT32_MAX ? std::min(queue_families[m_compute_queue_family].queueCount, 2u) : 0u;
+    add_queues(m_compute_queue_family, compute_queues);
 
     vk::DeviceCreateInfo device_info{};
     device_info.sType = vk::StructureType::eDeviceCreateInfo;
@@ -33626,6 +35951,7 @@ private:
     device_features12.shaderSharedInt64Atomics = true;
     device_features12.samplerFilterMinmax = true;
     device_features12.drawIndirectCount = true;
+    device_features12.hostQueryReset = available_features12.hostQueryReset;
     device_features12.vulkanMemoryModel = true;
     device_features12.vulkanMemoryModelDeviceScope = true;
     vk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR workgroup_layout{};
@@ -33741,6 +36067,19 @@ private:
     device_features.multiDrawIndirect = m_rasterization_supported;
     device_features.depthBounds = m_rasterization_supported;
     device_features.fragmentStoresAndAtomics = m_rasterization_supported;
+    // The renderer uses these too, so the emulator's device has them.
+    device_features.depthClamp = m_rasterization_supported;
+    device_features.independentBlend = m_rasterization_supported;
+    device_features.dualSrcBlend = m_rasterization_supported;
+    device_features.samplerAnisotropy = m_rasterization_supported;
+    device_features.depthBiasClamp = m_rasterization_supported;
+    device_features.shaderClipDistance = m_rasterization_supported;
+    device_features.shaderCullDistance = m_rasterization_supported;
+    device_features.largePoints = m_rasterization_supported;
+    device_features.multiViewport = m_rasterization_supported;
+    device_features.vertexPipelineStoresAndAtomics = m_rasterization_supported;
+    m_counts_samples_exactly = available_features.occlusionQueryPrecise;
+    device_features.occlusionQueryPrecise = m_counts_samples_exactly;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -33782,6 +36121,21 @@ private:
     if (m_depth_bias_control) {
       device_extensions.push_back(VK_EXT_DEPTH_BIAS_CONTROL_EXTENSION_NAME);
     }
+    vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR maximal_reconvergence{};
+    if (std::ranges::any_of(extensions, [](const auto &extension) {
+          return std::strcmp(extension.extensionName.data(),
+                             VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME) == 0;
+        })) {
+      vk::PhysicalDeviceFeatures2 query{};
+      query.pNext = &maximal_reconvergence;
+      m_physical_device.getFeatures2(&query);
+      m_maximal_reconvergence = maximal_reconvergence.shaderMaximalReconvergence;
+    }
+    if (m_maximal_reconvergence) {
+      device_extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
+      maximal_reconvergence.pNext = &ray_query;
+      device_info.pNext = &maximal_reconvergence;
+    }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
     device_info.ppEnabledExtensionNames = device_extensions.data();
@@ -33798,6 +36152,7 @@ private:
     }
     if (m_compute_queue_family != UINT32_MAX)
       m_device.getQueue(m_compute_queue_family, 0, &m_compute_queue);
+    if (compute_queues > 1) m_device.getQueue(m_compute_queue_family, 1, &m_early_queue);
 
     vk::CommandPoolCreateInfo pool_info{};
     pool_info.sType = vk::StructureType::eCommandPoolCreateInfo;
@@ -34118,10 +36473,13 @@ private:
   u32 m_transfer_queue_family = UINT32_MAX;
   u32 m_compute_queue_family = UINT32_MAX;
   vk::Queue m_compute_queue = nullptr;
+  vk::Queue m_early_queue = nullptr;
   vk::Queue m_transfer_queue = nullptr;
   vk::Queue m_ready_transfer_queue = nullptr;
   bool m_sparse_buffers = false;
   bool m_sparse_images = false;
+  bool m_counts_samples_exactly = false;
+  bool m_maximal_reconvergence = false;
   vk::PhysicalDeviceMemoryProperties m_memory_properties{};
   Buffer m_bda_pagetable_buffer;
   Buffer m_fault_buffer;
@@ -40714,7 +43072,7 @@ TestCase VectorReadlaneFromInactiveWrittenLane() {
   test.expected = {0x12345678u};
   test.opcodes = {O::S_MOV_B32, O::V_WRITELANE_B32,    O::V_READLANE_B32,
                   O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
-  test.forbidden_spirv = {"OpGroupNonUniformShuffle"};
+  test.forbidden_spirv = {"OpGroupNonUniformShuffle", "OpGroupNonUniformBroadcast"};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -40742,7 +43100,8 @@ TestCase VectorLaneWave32RuntimeSelectorWraps() {
   test.opcodes = {O::S_ADD_U32,      O::S_MOV_B32, O::V_WRITELANE_B32,
                   O::V_READLANE_B32, O::V_MOV_B32, O::BUFFER_STORE_DWORD,
                   O::S_ENDPGM};
-  test.required_spirv = {"OpGroupNonUniformShuffle"};
+  // V_READLANE names a constant lane; only V_WRITELANE has the runtime selector.
+  test.required_spirv = {"OpGroupNonUniformBroadcast "};
   test.compute_info.threads_num[0] = 4;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -40781,7 +43140,7 @@ TestCase VectorReadlaneSelectsTwoKeysWithinWave() {
                   O::V_CMP_EQ_U32, O::V_CNDMASK_B32,
                   O::BUFFER_STORE_DWORD, O::S_ENDPGM};
   test.decoded_counts = {{"V_READLANE_B32", 2}};
-  test.required_spirv = {"OpGroupNonUniformShuffle"};
+  test.required_spirv = {"OpGroupNonUniformBroadcast "};
   test.compute_info.threads_num[0] = 32;
   test.compute_info.threads_num[1] = 1;
   test.compute_info.threads_num[2] = 1;
@@ -46343,7 +48702,8 @@ TestCase RobustLoadsRunInEveryLane(u32 wave) {
   test.has_compute_info = true;
   test.profile = &RobustBufferProfile;
   // Vector loads branch to the checks per dword where the address wraps, but not around EXEC.
-  test.forbidden_spirv = {"OpPhi %uint"};
+  // Loops over the halves of a wave have phis of their own.
+  if (ShaderRecompiler::Spirv::g_half_turns == 0) test.forbidden_spirv = {"OpPhi %uint"};
   test.required_spirv = {"OpPhi %v4uint"};
   test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::S_MOV_B32, O::BUFFER_LOAD_DWORDX4,
                   O::BUFFER_LOAD_DWORD, O::BUFFER_LOAD_UBYTE, O::BUFFER_LOAD_USHORT,
@@ -47184,7 +49544,9 @@ void CheckSharedIndirectBufferLoads(VulkanHarness &vulkan) {
               "an indirect load profile was unused, missing or still emitted inline");
       for (const auto &[name, profile] : profiles)
         Require(test.name, name.c_str(), profile.uses != 0u && profile.definitions == 1u &&
-                    profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u) &&
+                    // Halves in turn share a call.
+                    (ShaderRecompiler::Spirv::g_half_turns != 0u ||
+                     profile.calls == profile.uses * (wave == 64u && vulkan.SubgroupSize() == 32u ? 2u : 1u)) &&
                     (name.ends_with("_formatted")
                          ? profile.reads >= profile.components
                          : profile.reads == (name.starts_with("load_indirect_buffer_32x")
@@ -47613,21 +49975,36 @@ void CheckGuestTreeShaders(VulkanHarness &vulkan) {
     RunCase(&vulkan, ListedNodesCase(hash));
 }
 
-// Every lane looks for its first triangle in two meshes, `walks` times, as the shaders of
-// PlacesMeshParticles do. With such a hash and four walks the triangles come from a table in shared
-// memory, with another number the loops stay; the words written must be those of the plain loop.
+// Shaders of MeshWalkCount, and how often each walks its mesh.
+constexpr std::array<std::pair<uint64_t, u32>, 8> MeshWalkShaders{{{0x9ef8d7490c3c2086, 4u},
+                                                                   {0x2c38c3b24c35f102, 4u},
+                                                                   {0xc5423e10d3225ce2, 4u},
+                                                                   {0x3c1ecbf1eaf43cf7, 4u},
+                                                                   {0xd7587a2c21acb403, 5u},
+                                                                   {0xfabe2a67e496929a, 5u},
+                                                                   {0x85345fc443c5178f, 4u},
+                                                                   {0xa893be6e5bb32506, 5u}}};
+
+// Every lane looks for its first triangle in two meshes, `walks` times, as the shaders above do. With
+// such a hash and its number of walks the triangles come from a table in shared memory, with another
+// number the loops stay; the words written must be those of the plain loop. lds: each lane also keeps a
+// word in 1 KiB of the guest's LDS, which leaves the table less room. pieces: the walks are the work of
+// a loop over pieces. If it is split only some threads would come to the barriers of a table.
 TestCase MeshWalkCase(uint64_t hash, u32 walks, u32 threads, u32 active, u32 triangles,
-                      bool thread_id) {
+                      bool thread_id, bool lds = false, bool pieces = false) {
   using O = ShaderOpcode;
   constexpr uint64_t GuestBase = 0x0000000110000000ull;
   constexpr u32 targets = 0x400u, vertex_base = 0xa000u, vertices = 512u, output = 0xc000u;
   constexpr std::array<u32, 2> index_base{0x4000u, 0x7000u};
   const std::array<u32, 2> counts{triangles, triangles / 2u + 1u};
   TestCase test;
-  const bool table = hash != 0u && walks == 4u;
+  const bool split = pieces && ShaderRecompiler::IR::g_threads_reconverge;
+  const bool table = !split &&
+      std::ranges::find(MeshWalkShaders, std::pair{hash, walks}) != MeshWalkShaders.end();
   test.name = table ? "MeshWalkTable" : "MeshWalkPlain";
   test.shader_hash = hash;
   (table ? test.required_spirv : test.forbidden_spirv) = {"mesh_walk_table"};
+  if (split) test.required_spirv = {"MaximallyReconvergesKHR"};
   test.initial.resize((output + 64u * 16u) / 4u);
   uint64_t random = 0x9e3779b97f4a7c15ull + triangles;
   const auto next = [&] {
@@ -47679,10 +50056,25 @@ TestCase MeshWalkCase(uint64_t hash, u32 walks, u32 threads, u32 active, u32 tri
   // The descriptors' place comes from memory, so only the shader knows the V#.
   code.insert(code.end(), {EncodeVop1(0x02, 20, Vgpr(30)), EncodeSMovB32(17, InlineU32(0))});
   for (const u32 reg : {11u, 12u, 13u, 14u}) AppendVMovU32(&code, reg, 0u);
-  code.insert(code.end(), {EncodeVopc(0xd4, InlineU32(active), 0), EncodeSop1(0x04, 30, 126)});
+  if (lds) code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 0, 20)});
+  code.push_back(EncodeVopc(0xd4, InlineU32(active), 0));
+  size_t round = 0, enter = 0;
+  if (pieces) {
+    code.insert(code.end(), {EncodeSMovB32(40, 20), EncodeVop2(0x1b, 31, InlineU32(3), 0),
+                             EncodeSop1(0x04, 42, 126)});
+    round = code.size();
+    code.push_back(EncodeSop1(0x14, 106, 42)); // s_ff1_i32_b64
+    AppendVop3(&code, 0x360, 107, Vgpr(31), 106);
+    code.insert(code.end(), {EncodeVopc(0xc2, 249, 31), EncodeVopcSdwa(107, 44, 1, 6, 6, 0, 0, 0, 0, 0, 0, 1),
+                             EncodeSop1(0x24, 46, 44)}); // s_and_saveexec_b64
+    enter = code.size();
+    code.push_back(EncodeSopp(0x08));
+  }
+  code.push_back(EncodeSop1(0x04, 30, 126));
   for (u32 walk = 0; walk < walks; ++walk) {
-  if (walk != 0u) // Back to the first mesh.
-    code.insert(code.end(), {EncodeVop1(0x02, 20, Vgpr(30)), EncodeSMovB32(17, InlineU32(0))});
+  if (walk != 0u || pieces) // Back to the first mesh.
+    code.insert(code.end(), {pieces ? EncodeSMovB32(20, 40) : EncodeVop1(0x02, 20, Vgpr(30)),
+                             EncodeSMovB32(17, InlineU32(0))});
   const auto outer = code.size();
   code.insert(code.end(), {EncodeSopc(0x0a, 17, InlineU32(2)), EncodeSopp(0x04), // s_cbranch_scc0
                            EncodeSmem0(0x0a, 8, 0), EncodeSmem1(520, 20), EncodeSmem0(0x0a, 12, 0),
@@ -47698,8 +50090,9 @@ TestCase MeshWalkCase(uint64_t hash, u32 walks, u32 threads, u32 active, u32 tri
     return static_cast<u32>(static_cast<int64_t>(to) - static_cast<int64_t>(from) - 1) & 0xffffu;
   };
   exit_if(0x08); // s_cbranch_execz
-  code.insert(code.end(), {EncodeSopc(0x0a, 18, 16), EncodeSop2(0x0b, 106, 126, InlineU32(0))});
-  exit_if(0x06); // s_cbranch_vccz
+  code.push_back(EncodeSopc(0x0a, 18, 16));
+  if (!pieces) code.push_back(EncodeSop2(0x0b, 106, 126, InlineU32(0)));
+  exit_if(pieces ? 0x04 : 0x06); // s_cbranch_scc0, s_cbranch_vccz
   code.push_back(EncodeSop2(0x26, 19, 18, InlineU32(3)));
   AppendVop3(&code, 0x125, 1, InlineU32(2), 19);
   code.push_back(EncodeVop1(0x01, 4, 19));
@@ -47724,6 +50117,17 @@ TestCase MeshWalkCase(uint64_t hash, u32 walks, u32 threads, u32 active, u32 tri
   code.push_back(EncodeSopp(0x02, branch_to(code.size(), outer)));
   code[outer + 1] |= branch_to(outer + 1, code.size());
   }
+  if (pieces) {
+    const auto left = [](size_t from, size_t to) {
+      return static_cast<u32>(static_cast<int64_t>(to) - static_cast<int64_t>(from) - 1) & 0xffffu;
+    };
+    code[enter] |= left(enter, code.size());
+    code.insert(code.end(), {EncodeSop2(0x15, 42, 42, 44), EncodeSop1(0x04, 126, 46)});
+    code.push_back(EncodeSopp(0x05, left(code.size(), round)));
+  }
+  if (lds) // Changes v14 if the word is not the lane's own.
+    code.insert(code.end(), {EncodeDs0(0x36), EncodeDs1(15, 0, 20),
+                             EncodeVop2(0x1d, 15, Vgpr(0), 15), EncodeVop2(0x1d, 14, Vgpr(15), 14)});
   code.insert(code.end(), {EncodeMubuf0(0x1eu), EncodeMubuf1(11, 12, 21)});
   AppendEnd(&code);
 
@@ -47752,23 +50156,467 @@ TestCase MeshWalkCase(uint64_t hash, u32 walks, u32 threads, u32 active, u32 tri
   test.has_compute_info = true;
   test.opcodes = {O::V_READFIRSTLANE_B32, O::S_BUFFER_LOAD_DWORDX4, O::BUFFER_LOAD_FORMAT_X,
                   O::BUFFER_LOAD_FORMAT_XY, O::S_ANDN2_B64, O::BUFFER_STORE_DWORDX4};
+  if (lds) {
+    test.compute_info.lds_size_dwords = 256u;
+    test.opcodes.insert(test.opcodes.end(), {O::DS_WRITE_B32, O::DS_READ_B32});
+  }
   return test;
 }
 
 void CheckMeshWalk(VulkanHarness &vulkan) {
-  // The table holds 1344 triangles: 32 KiB / 24 bytes in whole rounds of 32.
-  constexpr std::array<uint64_t, 4> hashes{0x9ef8d7490c3c2086, 0x2c38c3b24c35f102,
-                                           0xc5423e10d3225ce2, 0x3c1ecbf1eaf43cf7};
-  for (const auto hash : hashes)
-    for (const u32 walks : {1u, 3u, 5u})
-      RunCase(&vulkan, MeshWalkCase(hash, walks, 64u, 64u, 306u, false));
-  for (const uint64_t hash : {uint64_t {0}, hashes[0], hashes[1], hashes[2], hashes[3]})
+  const auto check = [&](uint64_t hash, u32 count) {
+    // The table holds 1344 triangles: 32 KiB / 24 bytes in whole rounds of 32.
     for (const u32 threads : {64u, 32u})
       for (const u32 active : {threads, 8u}) {
         for (const u32 triangles : {0u, 1u, 2u, 31u, 32u, 33u, 306u, 1343u, 1344u, 1345u, 2048u})
-          RunCase(&vulkan, MeshWalkCase(hash, 4u, threads, active, triangles, false));
-        RunCase(&vulkan, MeshWalkCase(hash, 4u, threads, active, 306u, true));
+          RunCase(&vulkan, MeshWalkCase(hash, count, threads, active, triangles, false));
+        RunCase(&vulkan, MeshWalkCase(hash, count, threads, active, 306u, true));
       }
+    // 1312 beside 1 KiB of LDS.
+    for (const u32 triangles : {0u, 306u, 1311u, 1312u, 1313u, 2048u})
+      RunCase(&vulkan, MeshWalkCase(hash, count, 64u, 64u, triangles, false, true));
+  };
+  check(0u, 4u);
+  for (const auto &[hash, count] : MeshWalkShaders) {
+    check(hash, count);
+    for (const u32 walks : {1u, 3u, 4u, 5u, 6u})
+      if (walks != count) RunCase(&vulkan, MeshWalkCase(hash, walks, 64u, 64u, 306u, false));
+  }
+}
+
+// The guest's scan for the least v12 of a wave leaves its last lane move in v0. Odd lanes then load both halves
+// of v0. In the listed shader nothing of the scan stays but the reduction; the words written are the same.
+TestCase OverwrittenHalvesCase(uint64_t hash, u32 active) {
+  using O = ShaderOpcode;
+  constexpr u32 halves = 0x800u, output = 0x1000u;
+  TestCase test;
+  const bool listed = ShaderRecompiler::IR::DropsOverwrittenHalves(hash);
+  test.name = listed ? "OverwrittenHalvesDropped" : "OverwrittenHalves";
+  test.shader_hash = hash;
+  (listed ? test.forbidden_spirv : test.required_spirv) = {"OpGroupNonUniformShuffle"};
+  test.initial.resize((output + 64u * 8u) / 4u);
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    test.initial[lane] = 1000u + (lane * 37u + 11u) % 64u;
+    test.initial[halves / 4u + lane] = lane * 0x01030507u + 0x8001ff02u;
+  }
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop1(0x01, 4, Vgpr(0)), EncodeVop2(0x1a, 3, InlineU32(2), 0),
+                           EncodeVop2(0x25, 5, 255, 3), halves, EncodeVop2(0x1a, 6, InlineU32(3), 0),
+                           EncodeVop2(0x25, 6, 255, 6), output});
+  AppendBufferLoadDword(&code, 12, 3);
+  code.insert(code.end(), {EncodeVopc(0xd4, InlineU32(active), 4),
+                           // As in 0xe7dd8b460772c0dd: s_orn2_saveexec_b64, v_cndmask_b32 v1 = -1 or v12, four
+                           // v_min_u32 with row shifts, v_permlanex16_b32 v0, v_min_u32, two v_readlane_b32.
+                           0xbeea287eu, 0x020218c1u, 0x260202fau, 0xff011101u, 0x260202fau, 0xff011201u,
+                           0x260202fau, 0xff011401u, 0x260202fau, 0xff011801u, 0xd7781000u, 0x03058301u,
+                           0x26020101u, 0xbefe046au, 0xd7600008u, 0x00013f01u, 0xd7600009u, 0x00017f01u,
+                           0x83850908u, // s_min_u32 s5
+                           EncodeVop1(0x01, 7, 5), EncodeMubuf0(0x1cu, 4u), EncodeMubuf1(7, 0, 6),
+                           EncodeVop2(0x1b, 8, InlineU32(1), 4), EncodeVopc(0xc5, InlineU32(0), 8),
+                           EncodeSop1(0x24, 20, 106), EncodeSopp(0x08, 6), // Past the loads and the store.
+                           EncodeMubuf0(0x24u), EncodeMubuf1(0, 0, 5), EncodeMubuf0(0x25u, 2u),
+                           EncodeMubuf1(0, 0, 5), EncodeMubuf0(0x1cu), EncodeMubuf1(0, 0, 6),
+                           EncodeSop1(0x04, 126, 20)});
+  AppendEnd(&code);
+  test.expected = test.initial;
+  const auto least = *std::min_element(test.initial.begin(), test.initial.begin() + active);
+  for (u32 lane = 0; lane < active; ++lane) {
+    auto *out = &test.expected[output / 4u + lane * 2u];
+    out[1] = least;
+    if ((lane & 1u) != 0u) out[0] = test.initial[halves / 4u + lane];
+  }
+  test.compute_info.threads_num[0] = 64u;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_PERMLANEX16_B32, O::V_MIN_U32, O::BUFFER_LOAD_SHORT_D16, O::BUFFER_LOAD_SHORT_D16_HI};
+  return test;
+}
+
+void CheckOverwrittenHalves(VulkanHarness &vulkan) {
+  for (const uint64_t hash : {uint64_t{0}, uint64_t{0xe7dd8b460772c0dd}})
+    for (const u32 active : {64u, 50u, 3u}) RunCase(&vulkan, OverwrittenHalvesCase(hash, active));
+}
+
+// The choice of the shader of FogReadsPc at its pc: lanes with v19 below 0.8 go on, but not those without
+// coverage in v26. With another hash they do, too.
+TestCase FogReadsCase(uint64_t hash) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 64u;
+  TestCase test;
+  const bool listed = ShaderRecompiler::Frontend::FogReadsPc(hash) != UINT32_MAX;
+  test.name = listed ? "FogReadsListed" : "FogReads";
+  test.shader_hash = hash;
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 19, 1);
+  AppendVMovU32(&code, 2, threads * 4u);
+  code.push_back(EncodeVop2(0x25, 1, Vgpr(1), 2));
+  AppendBufferLoadDword(&code, 26, 1);
+  AppendVMovU32(&code, 2, 1);
+  code.resize(4684u / 4u, EncodeSopp(0x00));
+  code.insert(code.end(), {0x7c2826ffu, 0x3f4ccccdu}); // v_cmpx_gt_f32 0.8, v19
+  AppendStoreVgprAtLaneDwordOffset(&code, 2, 0, threads * 2u);
+  AppendEnd(&code);
+  constexpr std::array fog{0.5f, 0.9f, 0.0f, 0.8f};
+  constexpr std::array coverage{0u, 0x80000000u, 0x3e800000u, 0x3f800000u, 0x7fc00000u}; // 0, -0, 0.25, 1, NaN
+  test.initial.assign(threads * 3u, 0u);
+  for (u32 lane = 0; lane < threads; ++lane) {
+    test.initial[lane] = std::bit_cast<u32>(fog[lane % fog.size()]);
+    test.initial[threads + lane] = coverage[lane % coverage.size()];
+  }
+  test.expected = test.initial;
+  for (u32 lane = 0; lane < threads; ++lane)
+    test.expected[threads * 2u + lane] =
+        lane % 2u == 0u && (!listed || lane % coverage.size() >= 2u) ? 1u : 0u;
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::BUFFER_LOAD_DWORD, O::V_MOV_B32, O::V_ADD_NC_U32, O::S_NOP,
+                  O::V_CMPX_GT_F32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+// Every lane stores a word in LDS and loads that of the next lane, without a barrier, as the console's
+// compiler leaves it when the group is one wave. In a larger group each lane loads its own.
+TestCase NeighbourWordCase(u32 threads, u32 wave) {
+  using O = ShaderOpcode;
+  TestCase test;
+  const bool one_wave = threads <= wave;
+  test.name = one_wave ? "NeighbourWordOneWave" : "OwnWordWaves";
+  (one_wave ? test.required_spirv : test.forbidden_spirv) = {"OpControlBarrier"};
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendVMovU32(&code, 2, 1000u);
+  code.insert(code.end(), {EncodeVop2(0x25, 2, Vgpr(0), 2), EncodeDs0(0x0d), EncodeDs1(0, 2, 1),
+                           EncodeVop2(0x25, 3, InlineU32(one_wave ? 1u : 0u), 0),
+                           EncodeVop2(0x1a, 3, InlineU32(2), 3), EncodeVop2(0x1b, 3, 255, 3),
+                           threads * 4u - 1u, EncodeDs0(0x36), EncodeDs1(4, 0, 3)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, 0u);
+  AppendEnd(&code);
+  test.initial.assign(threads, 0u);
+  test.expected.resize(threads);
+  for (u32 lane = 0; lane < threads; ++lane)
+    test.expected[lane] = 1000u + (one_wave ? (lane + 1u) % threads : lane);
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = wave;
+  test.compute_info.lds_size_dwords = threads;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::V_ADD_NC_U32, O::V_AND_B32, O::DS_WRITE_B32,
+                  O::DS_READ_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+// Lanes of a quad with a word below 32 go on (S_WQM). They take the word of the quad's first lane, and add
+// that of the lane 8 places on in their row of 16. Both stay in one half of the wave.
+TestCase QuadMovesCase() {
+  using O = ShaderOpcode;
+  constexpr u32 bound_control = 1u << 19u;
+  TestCase test;
+  test.name = "QuadMoves";
+  auto &code = test.code;
+  code.insert(code.end(), {EncodeVop2(0x1a, 2, InlineU32(3), 1), EncodeVop2(0x25, 2, Vgpr(0), 2),
+                           EncodeVop2(0x1a, 3, InlineU32(2), 2)});
+  AppendBufferLoadDword(&code, 4, 3);
+  code.insert(code.end(), {EncodeVopc(0xc4, InlineU32(32), 4), EncodeSop1(0x0a, 20, 106), // s_wqm_b64
+                           EncodeSop1(0x04, 126, 20),
+                           EncodeVop1(0x01, 5, 250), EncodeVop1Dpp(4, 0x00) | bound_control,
+                           EncodeVop2(0x25, 6, 250, 4), EncodeVop2Dpp(4, 0x128) | bound_control});
+  AppendStoreVgprAtLaneDwordOffset(&code, 5, 2, 64);
+  AppendStoreVgprAtLaneDwordOffset(&code, 6, 2, 128);
+  AppendEnd(&code);
+  test.initial.assign(192, 0u);
+  for (u32 lane = 0; lane < 64u; ++lane) // The quads 3, 9 and 12 are left out as a whole.
+    test.initial[lane] = lane / 4u == 3u || lane / 4u == 9u || lane / 4u == 12u ? 40u + lane : (lane * 37u + 11u) % 64u;
+  test.expected = test.initial;
+  const auto active = [&](u32 lane) {
+    const auto quad = test.initial.begin() + (lane & ~3u);
+    return std::any_of(quad, quad + 4, [](u32 word) { return word < 32u; });
+  };
+  for (u32 lane = 0; lane < 64u; ++lane) {
+    if (!active(lane)) continue;
+    test.expected[64u + lane] = test.initial[lane & ~3u];
+    test.expected[128u + lane] = test.initial[lane] + (active(lane ^ 8u) ? test.initial[lane ^ 8u] : 0u);
+  }
+  test.compute_info.threads_num[0] = test.compute_info.threads_num[1] = 8u;
+  test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 2;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_ADD_NC_U32, O::BUFFER_LOAD_DWORD, O::V_CMP_GT_U32, O::S_WQM_B64,
+                  O::S_MOV_B64, O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+// Lanes add to words of LDS that they load again, with or without a barrier between.
+TestCase AtomicFenceCase(bool barrier) {
+  using O = ShaderOpcode;
+  constexpr u32 threads = 128u;
+  TestCase test;
+  test.name = barrier ? "AtomicBeforeBarrier" : "AtomicBeforeLoad";
+  (barrier ? test.forbidden_spirv : test.required_spirv) = {"OpMemoryBarrier"};
+  auto &code = test.code;
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendVMovU32(&code, 2, 0);
+  code.insert(code.end(), {EncodeDs0(0x0d), EncodeDs1(0, 2, 1), EncodeSopp(0x0a),
+                           EncodeVop2(0x25, 2, InlineU32(5), 0), EncodeDs0(0x00), EncodeDs1(0, 2, 1),
+                           EncodeDs0(0x00), EncodeDs1(0, 2, 1), EncodeSopp(barrier ? 0x0a : 0x00),
+                           EncodeDs0(0x36), EncodeDs1(3, 0, 1)});
+  AppendStoreVgprAtLaneDwordOffset(&code, 3, 0, 0);
+  AppendEnd(&code);
+  test.initial.assign(threads, 0u);
+  test.expected.resize(threads);
+  for (u32 lane = 0; lane < threads; ++lane) test.expected[lane] = 2u * (lane + 5u);
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.compute_info.lds_size_dwords = threads;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_LSHLREV_B32, O::V_MOV_B32, O::DS_WRITE_B32, O::S_BARRIER, O::V_ADD_NC_U32,
+                  O::DS_ADD_U32, O::DS_READ_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (!barrier) test.opcodes.push_back(O::S_NOP);
+  return test;
+}
+
+void CheckHalvesAndFences(VulkanHarness &vulkan) {
+  const auto moves = QuadMovesCase();
+  RunCase(&vulkan, moves);
+  {
+    ScopedEnv on("KYTY_WAVE32_CS", "1");
+    std::string text;
+    Require(moves.name, "disassembly",
+            spvtools::SpirvTools(SPV_ENV_VULKAN_1_3).Disassemble(CompileCase(moves, 32u).spirv, &text),
+            "failed to disassemble SPIR-V");
+    Require(moves.name, "halves of a wave", CountText(text, "LocalSize 64 1 1") == 1, text);
+  }
+  for (const bool barrier : {false, true}) RunCase(&vulkan, AtomicFenceCase(barrier));
+}
+
+enum class PieceLoop { Plain, VectorLoop, UseAfter, Store, Atomic, LaneOperation, CountBeside };
+
+// Every round serves the lanes whose piece is that of the first lane left: it loads the V# and a count
+// of the piece and adds as many words to each lane. Behind the loop come operations between lanes.
+// VectorLoop: each lane also leaves a loop by itself. The others have in the loop, or behind it, what
+// SplitPieceLoops has to refuse. Only lanes with a bit of `lanes` run, if it is not 0.
+TestCase PieceLoopCase(PieceLoop kind, u32 pieces, u32 threads, u32 active, u32 lanes, bool split) {
+  using O = ShaderOpcode;
+  constexpr uint64_t GuestBase = 0x0000000110000000ull;
+  constexpr u32 infos = 0x400u, descriptors = 0x800u, values = 0x2000u, extra = 0x6000u, output = 0x6400u;
+  TestCase test;
+  test.name = split ? "PieceLoopSplit" : "PieceLoop";
+  test.shader_hash = 0x3cfd6dedf0856e00ull;
+  (split ? test.required_spirv : test.forbidden_spirv) = {"MaximallyReconvergesKHR"};
+  test.initial.resize((output + 64u * 16u) / 4u);
+  uint64_t random = 0x9e3779b97f4a7c15ull + pieces;
+  for (u32 word = 0; word < 64u * 64u; ++word) {
+    random = random * 6364136223846793005ull + 1442695040888963407ull;
+    test.initial[values / 4u + word] = static_cast<u32>(random >> 32u);
+  }
+  const auto runs = [&](u32 lane) { return lane < active && (lanes == 0u || (lane & lanes) != 0u); };
+  for (u32 lane = 0; lane < threads; ++lane)
+    // No memory is there for the piece of a lane that does not run.
+    test.initial[lane] = runs(lane) ? (lane * 5u + 3u) % pieces : 0x0ffffff0u;
+  const auto count = [](u32 piece) { return piece % 5u; };
+  const auto addend = [](u32 piece) { return piece * 16u + 3u; };
+  for (u32 piece = 0; piece < 64u; ++piece) {
+    const u32 info[] = {count(piece), addend(piece)};
+    std::ranges::copy(info, test.initial.begin() + infos / 4u + piece * 4u);
+    const u32 descriptor[] = {
+        static_cast<u32>(GuestBase + values + piece * 256u), (4u << 16u) | 1u, 64u,
+        (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | DstSel(4, 5, 6, 7)};
+    std::ranges::copy(descriptor, test.initial.begin() + descriptors / 4u + piece * 4u);
+  }
+
+  auto &code = test.code;
+  const auto branch_to = [](size_t from, size_t to) {
+    return static_cast<u32>(static_cast<int64_t>(to) - static_cast<int64_t>(from) - 1) & 0xffffu;
+  };
+  // v2 = piece, v3 = sum, v6 = addend of the piece, v12 and v13 = where the lane stores.
+  code.push_back(EncodeVop2(0x1a, 1, InlineU32(2), 0));
+  AppendBufferLoadDword(&code, 2, 1);
+  code.insert(code.end(), {EncodeVop2(0x25, 3, 255, 0), 0x1000u, EncodeVop2(0x1a, 12, InlineU32(4), 0),
+                           EncodeVop2(0x25, 12, 255, 12), output, EncodeVop2(0x25, 13, 255, 1), extra});
+  AppendVMovU32(&code, 6, 0x77u);
+  code.push_back(EncodeVopc(0xd4, InlineU32(active), 0));
+  if (lanes != 0u)
+    code.insert(code.end(), {EncodeVop2(0x1b, 14, InlineU32(lanes), 0), EncodeVopc(0xd5, InlineU32(0), 14)});
+  code.push_back(EncodeSop1(0x04, 20, 126));
+  const auto head = code.size();
+  code.push_back(EncodeSop1(0x14, 106, 20)); // s_ff1_i32_b64
+  AppendVop3(&code, 0x360, 107, Vgpr(2), 106);
+  code.insert(code.end(), {EncodeVopc(0xc2, 249, 2), EncodeVopcSdwa(107, 22, 1, 6, 6, 0, 0, 0, 0, 0, 0, 1),
+                           EncodeSop1(0x24, 24, 22)}); // s_and_saveexec_b64
+  if (kind == PieceLoop::CountBeside) { // To the key, which no lane needs.
+    code.push_back(EncodeSMovB32(30, InlineU32(0)));
+    const auto top = code.size();
+    code.insert(code.end(), {EncodeSop2(0x02, 30, 30, InlineU32(1)), EncodeSopc(0x0a, 30, 107)});
+    code.push_back(EncodeSopp(0x05, branch_to(code.size(), top)));
+  }
+  const auto enter = code.size();
+  code.insert(code.end(), {EncodeSopp(0x08), EncodeSop2(0x1e, 26, 107, InlineU32(4)),
+                           EncodeSmem0(0x09, 28, 0), EncodeSmem1(infos, 26), EncodeSmem0(0x0a, 8, 0),
+                           EncodeSmem1(descriptors, 26), EncodeSMovB32(30, InlineU32(0))});
+  const auto words = code.size();
+  code.insert(code.end(), {EncodeSopc(0x0a, 30, 28), EncodeSopp(0x04), // s_cbranch_scc0
+                           EncodeVop2(0x25, 5, 30, 0), EncodeVop2(0x1b, 5, InlineU32(63), 5),
+                           EncodeMubuf0(0x0c, 0, true, false), EncodeMubuf1(5, 2, 5),
+                           EncodeVop2(0x25, 3, Vgpr(5), 3), EncodeVop2(0x1d, 3, 29, 3),
+                           EncodeSop2(0x02, 30, 30, InlineU32(1))});
+  code.push_back(EncodeSopp(0x02, branch_to(code.size(), words)));
+  code[words + 1u] |= branch_to(words + 1u, code.size());
+  code.push_back(EncodeVop1(0x01, 6, 29));
+  if (kind == PieceLoop::VectorLoop) {
+    code.insert(code.end(), {EncodeSop1(0x04, 32, 126), EncodeVop1(0x01, 15, InlineU32(0)),
+                             EncodeVop2(0x1b, 16, InlineU32(3), 0), EncodeVop2(0x25, 16, 28, 16)});
+    const auto top = code.size();
+    code.insert(code.end(), {EncodeVopc(0xd4, Vgpr(16), 15), EncodeSopp(0x08),
+                             EncodeVop2(0x25, 3, Vgpr(15), 3), EncodeVop2(0x25, 15, InlineU32(1), 15)});
+    code.push_back(EncodeSopp(0x02, branch_to(code.size(), top)));
+    code[top + 1u] |= branch_to(top + 1u, code.size());
+    code.push_back(EncodeSop1(0x04, 126, 32));
+  }
+  if (kind == PieceLoop::Store)
+    code.insert(code.end(), {EncodeMubuf0(0x1cu), EncodeMubuf1(3, 0, 13)});
+  if (kind == PieceLoop::Atomic)
+    code.insert(code.end(), {EncodeVop1(0x01, 17, 29), EncodeMubuf0(0x32u), EncodeMubuf1(17, 0, 13)});
+  if (kind == PieceLoop::LaneOperation)
+    code.insert(code.end(), {EncodeVop1(0x02, 31, Vgpr(0)), EncodeVop1(0x01, 6, 31)});
+  code[enter] |= branch_to(enter, code.size());
+  code.insert(code.end(), {EncodeSop2(0x15, 20, 20, 22), EncodeSop1(0x04, 126, 24)});
+  code.push_back(EncodeSopp(0x05, branch_to(code.size(), head)));
+  if (kind == PieceLoop::UseAfter) code.push_back(EncodeVop1(0x01, 6, 29));
+  code.push_back(EncodeVop1(0x02, 33, Vgpr(3)));
+  AppendVop3(&code, 0x360, 34, Vgpr(3), InlineU32(threads - 1u));
+  code.insert(code.end(), {EncodeVop1(0x01, 8, Vgpr(3)), EncodeVop1(0x01, 9, Vgpr(6)),
+                           EncodeVop1(0x01, 10, 33), EncodeVop1(0x01, 11, 34), EncodeMubuf0(0x1eu),
+                           EncodeMubuf1(8, 0, 12)});
+  AppendEnd(&code);
+
+  test.expected = test.initial;
+  std::vector<u32> sums(threads);
+  std::vector<u32> order; // First lane of each piece, in the order of the rounds.
+  for (u32 lane = 0; lane < threads; ++lane) {
+    auto &sum = sums[lane] = lane + 0x1000u;
+    if (!runs(lane)) continue;
+    const auto piece = test.initial[lane];
+    if (std::ranges::none_of(order, [&](u32 first) { return test.initial[first] == piece; }))
+      order.push_back(lane);
+    for (u32 i = 0; i < count(piece); ++i)
+      sum = (sum + test.initial[values / 4u + piece * 64u + (lane + i) % 64u]) ^ addend(piece);
+    if (kind == PieceLoop::VectorLoop)
+      for (u32 i = 0; i < (lane & 3u) + count(piece); ++i) sum += i;
+    if (kind == PieceLoop::Store) test.expected[extra / 4u + lane] = sum;
+    if (kind == PieceLoop::Atomic) test.expected[extra / 4u + lane] += addend(piece);
+  }
+  for (u32 lane = 0; lane < threads; ++lane) {
+    if (!runs(lane)) continue;
+    const auto first = std::ranges::find_if(
+        order, [&](u32 other) { return test.initial[other] == test.initial[lane]; });
+    const u32 out[] = {sums[lane],
+                       kind == PieceLoop::LaneOperation ? *first
+                       : addend(test.initial[kind == PieceLoop::UseAfter ? order.back() : lane]),
+                       sums[order.front()], sums[threads - 1u]};
+    std::ranges::copy(out, test.expected.begin() + output / 4u + lane * 4u);
+  }
+  test.bda_mappings = {{GuestBase, 0}};
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::S_FF1_I32_B64, O::V_READLANE_B32, O::V_CMP_EQ_U32, O::S_AND_SAVEEXEC_B64,
+                  O::S_BUFFER_LOAD_DWORDX4, O::BUFFER_LOAD_DWORD, O::S_ANDN2_B64,
+                  O::V_READFIRSTLANE_B32, O::BUFFER_STORE_DWORDX4};
+  return test;
+}
+
+void CheckPieceLoops(VulkanHarness &vulkan) {
+  using ShaderRecompiler::IR::g_threads_reconverge;
+  if (!vulkan.MaximalReconvergence())
+    std::printf("[compute] no maximal reconvergence, loops over pieces only as they are\n");
+  for (const bool on : {false, true}) {
+    if (on && !vulkan.MaximalReconvergence()) break;
+    g_threads_reconverge = on;
+    for (const auto kind : {PieceLoop::Plain, PieceLoop::VectorLoop}) {
+      for (const u32 pieces : {1u, 2u, 7u, 64u})
+        for (const u32 lanes : {0u, 2u, 32u}) // All, some of both halves of the wave, only one half.
+          RunCase(&vulkan, PieceLoopCase(kind, pieces, 64u, 64u, lanes, on));
+      for (const u32 active : {40u, 1u, 0u}) RunCase(&vulkan, PieceLoopCase(kind, 7u, 64u, active, 0u, on));
+      RunCase(&vulkan, PieceLoopCase(kind, 7u, 32u, 32u, 0u, on));
+    }
+    for (const auto kind : {PieceLoop::UseAfter, PieceLoop::Store, PieceLoop::Atomic,
+                            PieceLoop::LaneOperation, PieceLoop::CountBeside})
+      RunCase(&vulkan, PieceLoopCase(kind, 7u, 64u, 64u, 0u, false));
+    RunCase(&vulkan, MeshWalkCase(0xd7587a2c21acb403ull, 5u, 64u, 64u, 306u, false, false, true));
+  }
+  // The mark by which a store's modules are left out without the extension. Making one needs no device.
+  for (const bool on : {false, true}) {
+    g_threads_reconverge = on;
+    const auto spirv = CompileCase(PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, on), vulkan.SubgroupSize()).spirv;
+    Require("PieceLoop", "extension", ShaderRecompiler::Spirv::NeedsMaximalReconvergence(spirv) == on,
+            "a module that needs maximal reconvergence was not told from one that does not");
+  }
+  // What is refused or not listed stays the same word for word.
+  const auto same = [&](const TestCase &test, const char *what) {
+    g_threads_reconverge = false;
+    const auto before = CompileCase(test, vulkan.SubgroupSize()).spirv;
+    g_threads_reconverge = true;
+    Require("PieceLoop", what, CompileCase(test, vulkan.SubgroupSize()).spirv == before,
+            "a loop that is not split got other SPIR-V");
+  };
+  same(PieceLoopCase(PieceLoop::UseAfter, 7u, 64u, 64u, 0u, false), "scalar used after the loop");
+  same(PieceLoopCase(PieceLoop::Store, 7u, 64u, 64u, 0u, false), "store in the loop");
+  same(PieceLoopCase(PieceLoop::Atomic, 7u, 64u, 64u, 0u, false), "atomic in the loop");
+  same(PieceLoopCase(PieceLoop::LaneOperation, 7u, 64u, 64u, 0u, false), "lane operation in the loop");
+  same(PieceLoopCase(PieceLoop::CountBeside, 7u, 64u, 64u, 0u, false), "loop beside the work");
+  auto unlisted = PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, false);
+  unlisted.shader_hash = 1u;
+  same(unlisted, "shader that is not listed");
+  g_threads_reconverge = false;
+}
+
+// Says which loops SplitPieceLoops would split in guest compute shaders of 64 lanes, one per file with
+// the hash as its name. For shaders that are not listed yet. Runs nothing on the card.
+void ListPieceLoops(const std::filesystem::path &folder) {
+  using namespace ShaderRecompiler::IR;
+  for (const auto &file : std::filesystem::directory_iterator(folder)) {
+    std::vector<u32> code(file.file_size() / sizeof(u32));
+    std::ifstream(file.path(), std::ios::binary)
+        .read(reinterpret_cast<char *>(code.data()), static_cast<std::streamsize>(code.size() * sizeof(u32)));
+    ShaderComputeInputInfo info{};
+    info.threads_num[0] = 64u;
+    info.threads_num[1] = info.threads_num[2] = 1u;
+    info.lds_size_dwords = info.scratch_size_dwords = 256u;
+    info.host_subgroup_size = 32u;
+    info.group_id[0] = true;
+    info.thread_ids_num = 1;
+    info.workgroup_register = 16;
+    const std::array<u32, 16> user_data{};
+    ShaderRecompiler::CompileOptions options;
+    options.dump_ir = false;
+    options.profile = &Maintenance8Profile;
+    options.input_info.compute = &info;
+    options.user_data = user_data;
+    auto program = ShaderRecompiler::TranslateProgram(code, options).program;
+    // As CompileProgram does, without the resources, which only the game has.
+    for (auto &inst : program.value_storage) inst.Invalidate();
+    program.value_storage.clear();
+    RemoveIdentities(program);
+    EliminateDeadCode(program.blocks);
+    ForwardActiveValues(program);
+    EliminateDeadCode(program.blocks);
+    const auto loops = SplitPieceLoops(program);
+    std::printf("%s: %u of %zu loops over pieces", file.path().stem().string().c_str(), loops.split,
+                loops.split + loops.refused.size());
+    for (const auto *why : loops.refused) std::printf(" [%s]", why);
+    std::printf("\n");
+  }
 }
 
 // In each round every lane stores a word and adds a distant lane's word of that round. Loads with
@@ -52020,6 +54868,106 @@ TestCase Wave64CrossHalfLaneAndLds() {
   test.compute_info.thread_ids_num = 1;
   test.has_compute_info = true;
   return test;
+}
+
+// Long code that takes nothing from other lanes, before and after a lane operation and under a mask.
+TestCase HalfTurnsCase(u32 threads) {
+  using O = ShaderOpcode;
+  constexpr u32 rounds = 24u, table = 64u;
+  TestCase test;
+  test.name = "HalfTurns";
+  auto &code = test.code;
+  const auto mix = [&](u32 other) {
+    for (u32 i = 0; i < rounds; ++i) {
+      // v1 = (v1 << 2) + v1 + other, v2 = table[v1 & 63], v1 = (v1 ^ v2) + v3
+      code.insert(code.end(), {EncodeVop2(0x1a, 2, InlineU32(2), 1), EncodeVop2(0x25, 1, Vgpr(2), 1),
+                               EncodeVop2(0x25, 1, other, 1), EncodeVop2(0x1b, 2, InlineU32(63), 1),
+                               EncodeVop2(0x1a, 2, InlineU32(2), 2)});
+      AppendBufferLoadDword(&code, 2, 2);
+      code.insert(code.end(), {EncodeVop2(0x1d, 1, Vgpr(2), 1), EncodeVop2(0x25, 1, Vgpr(3), 1)});
+    }
+  };
+  AppendVop3(&code, 0x365, 3, InlineU32(0) + 65u, InlineU32(0)); // v_mbcnt of all lanes before.
+  AppendVop3(&code, 0x366, 3, InlineU32(0) + 65u, Vgpr(3));
+  code.push_back(EncodeVop1(0x01, 1, Vgpr(0)));
+  mix(Vgpr(0));
+  code.push_back(EncodeVop1(0x01, 4, Vgpr(1)));
+  AppendVop3(&code, 0x360, 8, Vgpr(1), InlineU32(threads % 64u == 0u ? 47u : 3u));
+  mix(8);
+  code.push_back(EncodeVop1(0x01, 5, Vgpr(1)));
+  code.push_back(EncodeSop1(0x04, 10, 126));
+  code.push_back(EncodeVop2(0x1b, 6, InlineU32(7), 3));
+  code.push_back(EncodeVopc(0xc2, InlineU32(5), 6));
+  code.push_back(EncodeSop1(0x04, 126, 106));
+  mix(Vgpr(4));
+  code.push_back(EncodeSop1(0x04, 126, 10));
+  AppendStoreVgprAtLaneDwordOffset(&code, 1, 0, table);
+  AppendStoreVgprAtLaneDwordOffset(&code, 4, 0, table + threads);
+  AppendStoreVgprAtLaneDwordOffset(&code, 5, 0, table + threads * 2u);
+  AppendEnd(&code);
+
+  test.initial.resize(table + threads * 3u);
+  for (u32 i = 0; i < table; ++i) test.initial[i] = (i * 0x9e3779b1u) ^ 0x5bd1u;
+  test.expected = test.initial;
+  const auto after = [&](u32 value, u32 other, u32 lane) {
+    for (u32 i = 0; i < rounds; ++i) {
+      value = value * 5u + other;
+      value = (value ^ test.initial[value & 63u]) + lane % 64u;
+    }
+    return value;
+  };
+  for (u32 lane = 0; lane < threads; ++lane) {
+    const auto source = lane / 64u * 64u + (threads % 64u == 0u ? 47u : 3u);
+    const auto first  = after(lane, lane, lane);
+    const auto second = after(first, after(source, source, source), lane);
+    test.expected[table + lane] = (lane & 7u) == 5u ? after(second, first, lane) : second;
+    test.expected[table + threads + lane] = first;
+    test.expected[table + threads * 2u + lane] = second;
+  }
+  test.compute_info.threads_num[0] = threads;
+  test.compute_info.threads_num[1] = test.compute_info.threads_num[2] = 1u;
+  test.compute_info.thread_ids_num = 1;
+  test.compute_info.wave_size = 64u;
+  test.has_compute_info = true;
+  test.opcodes = {O::V_MBCNT_LO_U32_B32, O::V_MBCNT_HI_U32_B32, O::V_MOV_B32, O::V_LSHLREV_B32,
+                  O::V_ADD_NC_U32, O::V_AND_B32, O::V_XOR_B32, O::BUFFER_LOAD_DWORD, O::V_READLANE_B32,
+                  O::V_CMP_EQ_U32, O::S_MOV_B64, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  return test;
+}
+
+void CheckHalfTurns(VulkanHarness &vulkan) {
+  using ShaderRecompiler::Spirv::g_half_turns;
+  spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+  size_t whole_words = 0;
+  for (const u32 least : {0u, 16u, 1u}) {
+    g_half_turns = least;
+    for (const u32 threads : {64u, 128u, 40u}) {
+      const auto test = HalfTurnsCase(threads);
+      const auto spirv = CompileCase(test, 32u).spirv;
+      std::string text;
+      Require(test.name, "disassembly", tools.Disassemble(spirv, &text), "failed to disassemble");
+      Require(test.name, "loops", (CountText(text, "DontUnroll") >= 2u) == (least != 0u),
+              "the long stretches are not loops over the halves, or are with the switch off");
+      if (least == 0u) whole_words = spirv.size();
+      else if (least == 16u) Require(test.name, "size", spirv.size() * 3u < whole_words * 2u, "saves too little");
+      RunCase(&vulkan, test);
+    }
+  }
+  // A module with loops that is wrong is made without them.
+  g_half_turns = 0;
+  const auto plain = CompileCase(HalfTurnsCase(64u), 32u).spirv;
+  g_half_turns = 16u;
+  for (const u32 pretend : {1u, 2u}) {
+    ShaderRecompiler::Spirv::g_pretend_bad_half_turns = pretend;
+    Require("HalfTurns", "safety net", CompileCase(HalfTurnsCase(64u), 32u).spirv == plain,
+            "a module whose loops failed was not made as without them");
+  }
+  ShaderRecompiler::Spirv::g_pretend_bad_half_turns = 0;
+  g_half_turns = 1u;
+  // Everything else a shader can hold, with even single instructions in turn.
+  for (const auto &test : {Wave64CrossHalfLaneAndLds(), DsPermuteWave64UsesIndependentHalves(),
+                           DsBpermuteWave64UsesIndependentHalves()}) RunCase(&vulkan, test);
+  g_half_turns = 0;
 }
 
 void CheckWave64WholeWaveResults() {
@@ -61876,6 +64824,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 
 #include "OptStateTests.inc"
 #include "LeaveOutGpuTests.inc"
+#include "QueryResultsGpuTests.inc"
 #include "TrimTexturesGpuTests.inc"
 #include "DrawRunsTests.inc"
 #include "ShaderGapsTests.inc"
@@ -61909,7 +64858,8 @@ void CheckVertexFormatModules(VulkanHarness &vulkan) {
     input.resources[0].fields[3] = DstSel(4, 5, 6, 7) | BufferFormat(format) << 12u;
     input.resources_dst[0] = {.registers_num = 4, .attr_id = 0};
     const auto *module = PipelineCacheTestAccess::GetProgram(cache, params, input);
-    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}).Wait()};
+    // As if no register had changed: the vertex input still has to be compared.
+    return std::pair{module, cache.GetGraphicsPipeline(scheduler.Current(), state, {}, true).Wait()};
   };
   const auto uint8 = draw(F::k8_8_8_8UInt);
   const auto uint16 = draw(F::k16_16_16_16UInt);
@@ -61978,6 +64928,10 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   constexpr u32 value = 0x2a;
   std::vector<u32> compute;
   AppendVMovU32(&compute, 1, value);
+  // Long enough for a loop over the halves of the wave. The only thread has the number 0.
+  compute.push_back(EncodeVop1(0x01, 2, Vgpr(0)));
+  for (u32 i = 0; i < 80u; ++i)
+    compute.insert(compute.end(), {EncodeVop2(0x25, 2, Vgpr(0), 2), EncodeVop2(0x1d, 1, Vgpr(2), 1)});
   compute.insert(compute.end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 0, 0)});
   AppendEnd(&compute);
   std::vector<u32> vertex;
@@ -62261,6 +65215,43 @@ void CheckShaderStore(VulkanHarness &vulkan) {
             "modules made with a switch count as current without it");
     Require(name, "after the switch", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
             "a store of this code was renewed");
+    // Modules with loops over the halves of waves and without them live side by side: a change of the setting
+    // makes no stored module anew, neither at once nor with the next code, and new ones follow it.
+    {
+      using ShaderRecompiler::Spirv::g_half_turns;
+      const auto compute_words = [&](const std::filesystem::path &path) {
+        RenderContext context(vulkan.RuntimeContext(), path, true, list);
+        uint64_t words = 0;
+        for (const auto *module : PipelineCacheTestAccess::Modules(context.GetPipelineCache()))
+          if (module->info.stage == ShaderType::Compute) words = module->spirv_words;
+        (void)PipelineCacheTestAccess::WaitForRenewal(context.GetPipelineCache(), std::chrono::seconds(60));
+        return words;
+      };
+      const auto before = compute_words(aged);
+      g_half_turns = ShaderRecompiler::Spirv::HalfTurnsLeast;
+      Require(name, "halves in turn", renew() == Renewed{} && loaded == Loaded{3, 0, 0, 0},
+              "the setting alone had stored modules made anew");
+      g_shader_build.code++;
+      Require(name, "halves in turn, other code",
+              renew() == Renewed{3, 3, 0, 0} && loaded == Loaded{0, 3, 0, 0} && compute_words(aged) == before,
+              "a stored module without loops over the halves was replaced by one with them");
+      ShaderRecompiler::Spirv::g_half_turns_words = 1000u;
+      const auto turned = store.parent_path() / "TURNS00000.shaders";
+      const auto after = compute_words(turned);
+      Require(name, "new module in turns", after != before,
+              "a new module did not follow the setting, words " + std::to_string(after));
+      Require(name, "dispatch in turns", run(turned, list) == warm, "a new module does something else");
+      g_half_turns = 0;
+      g_shader_build.code++;
+      Require(name, "stored module in turns", compute_words(turned) == after && compute_words(turned) == after,
+              "a stored module with loops over the halves was replaced by one without them");
+      // Too small a module to have them.
+      g_half_turns = ShaderRecompiler::Spirv::HalfTurnsLeast;
+      ShaderRecompiler::Spirv::g_half_turns_words = ShaderRecompiler::Spirv::HalfTurnsWords;
+      Require(name, "small module", compute_words(store.parent_path() / "SMALL00000.shaders") == before,
+              "a small module got loops over the halves");
+      g_half_turns = ShaderRecompiler::Spirv::g_half_turns_words = 0;
+    }
     // Stored plans have the numbers of opcodes.
     Require(name, "opcodes of version 20", MeanTheSame(Version20Opcodes),
             "stores of version 20 cannot be read any more: an opcode is not at the end, or changed");
@@ -62302,6 +65293,194 @@ void CheckShaderStore(VulkanHarness &vulkan) {
       }
       g_shader_build = build;
     }
+  }
+  // Shader lists of other players: what the own one lacks is built before the start.
+  {
+    const auto folder = store.parent_path() / "others";
+    std::filesystem::create_directories(folder);
+    const auto mine = folder / "MINE00000.shaders", own = folder / "MINE00000.v1.shaderlist";
+    const auto driver_cache = folder / "MINE00000.bin", theirs = folder / "friend-MINE00000.v1.shaderlist";
+    const auto read = [](const std::filesystem::path &path) {
+      std::ifstream file(path, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(file), {});
+    };
+    const auto write = [](const std::filesystem::path &path, std::string_view bytes) {
+      std::ofstream(path, std::ios::binary).write(bytes.data(), std::ssize(bytes));
+    };
+    double start_seconds = 0; // Of the last start.
+    uint64_t cache_limit = 0; // For the driver cache, 0 for the usual one.
+    uint32_t enough = UINT32_MAX; // So many built in all are waited for.
+    uint32_t together = 0; // Most that ran in the background at a time.
+    std::vector<uint64_t> words; // Of the compute modules.
+    std::vector<GraphicsPipelineKey> known;
+    uint32_t in_all = 0;      // Built by it and in the background.
+    const auto built = [&](bool anew = true) { // By a start on which no game follows.
+      if (anew) {
+        for (const auto &path : {mine, own, driver_cache, folder / "MINE00000.shaders.used",
+                                 folder / "MINE00000.shaders.others"})
+          std::filesystem::remove(path);
+      }
+      RenderContext context(vulkan.RuntimeContext(), mine, false, own);
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::UseDriverCache(cache, driver_cache);
+      if (cache_limit != 0) PipelineCacheTestAccess::SetOthersCacheLimit(cache, cache_limit);
+      const auto start = std::chrono::steady_clock::now();
+      cache.RunWarmUp();
+      start_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+      const auto at_start = PipelineCacheTestAccess::OthersBuilt(cache);
+      in_all = PipelineCacheTestAccess::WaitForOthers(cache, std::chrono::seconds(60), enough);
+      together = PipelineCacheTestAccess::OthersTogether(cache);
+      known = PipelineCacheTestAccess::KnownPipelines(cache);
+      words.clear();
+      for (const auto *module : PipelineCacheTestAccess::Modules(cache))
+        if (module->info.stage == ShaderType::Compute) words.push_back(module->spirv_words);
+      std::ranges::sort(words);
+      return at_start;
+    };
+    const auto friends = read(list); // The compute, vertex and pixel shader above, and the pipeline.
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+    Require(name, "others, none", built() == 0, "shaders were built without a list of others");
+    write(theirs, friends);
+    Require(name, "others, added", built() == 2 && read(own).empty() && read(theirs) == friends,
+            "the shaders of another list were not built, or one of the lists was written to");
+    Require(name, "others, second start", built(false) == 0 && read(own).empty(),
+            "a shader of another list was built twice, or listed though the game never used it");
+    const auto session = run(mine, own, driver_cache);
+    Require(name, "others, used",
+            session.output == value && session.prewarmed == std::array<size_t, 2>{} &&
+                session.pipelines == cold.pipelines && session.compiled == warm.compiled,
+            "the game compiled a shader that was built from another list, or a start loaded one nobody used");
+    Require(name, "others, in the own list", built(false) == 0, "a listed shader was built from another list");
+    for (const auto &path : {mine, theirs, folder / "MINE00000.shaders.others"}) std::filesystem::remove(path);
+    Require(name, "others, listed when used", run(mine, own).prewarmed == cold.pipelines,
+            "the own list lacks what the game used from another one");
+    write(theirs, friends);
+    write(folder / "MINE00000.v1 (1).shaderlist", friends);
+    Require(name, "others, doubled", built() == 2, "a shader in two lists was not built once");
+    std::filesystem::remove(folder / "MINE00000.v1 (1).shaderlist");
+    write(theirs, friends.substr(0, friends.size() - 3));
+    Require(name, "others, cut off", built() == 0, "a list that was cut off was used");
+    auto damaged = friends;
+    damaged[damaged.size() / 2] ^= 1;
+    write(theirs, damaged);
+    Require(name, "others, damaged", built() == 0, "a damaged list was used");
+    write(folder / "MINE00000.v1 (1).shaderlist", friends);
+    write(folder / "MINE00000.v1 (0).shaderlist", friends.substr(0, friends.size() - 3));
+    Require(name, "others, damaged beside a whole one", built() == 2, "a damaged list cost a whole one its shaders");
+    std::filesystem::remove(folder / "MINE00000.v1 (1).shaderlist");
+    std::filesystem::remove(folder / "MINE00000.v1 (0).shaderlist");
+    write(theirs, "");
+    Require(name, "others, empty", built() == 0, "an empty list was used");
+    std::filesystem::remove(theirs);
+    for (const char *other : {"friend-ELSE00000.v1.shaderlist", "MINE00000.v2.shaderlist",
+                              "MINE00000.v10.shaderlist", "MINE00000.v1.shaderlist.bak"}) {
+      write(folder / other, friends);
+      Require(name, "others, wrong name", built() == 0, other);
+    }
+    {
+      // Under a hash that is not that of its code the game would take it for another shader.
+      const auto hash = XXH3_64bits(compute.data(), compute.size() * sizeof(u32));
+      RenderContext context(vulkan.RuntimeContext(), {}, true, theirs);
+      PipelineCacheTestAccess::ListCompute(context.GetPipelineCache(), compute, hash + 1);
+    }
+    Require(name, "others, wrong hash", !read(theirs).empty() && built() == 0,
+            "a shader was built under the hash of another");
+    write(theirs, friends);
+    Require(name, "others, pipeline", built() == 2 && known.size() == 1, "the pipeline of another list was not built");
+    const auto good = known;
+    {
+      // Two more variants of the compute shader, and pipelines that no driver may get.
+      const auto hash = XXH3_64bits(compute.data(), compute.size() * sizeof(u32));
+      RenderContext context(vulkan.RuntimeContext(), {}, true, theirs);
+      auto &cache = context.GetPipelineCache();
+      PipelineCacheTestAccess::ListCompute(cache, compute, hash, 4);
+      PipelineCacheTestAccess::ListCompute(cache, compute, hash, 8);
+      PipelineCacheTestAccess::ListBadPipelines(cache);
+    }
+    Require(name, "others, newest variant", read(theirs).size() > friends.size() && built() == 2 && built(false) == 0,
+            "more than the last variant of a shader was built");
+    Require(name, "others, bad pipelines", known == good, "a pipeline that makes no sense was taken from another list");
+    // A driver that takes longer than the start may: the game starts all the same.
+    write(theirs, friends);
+    const auto build = g_shader_build;
+    g_shader_build.pretend_slow_ms = 2500;
+    Config::Load({.other_shader_lists_seconds = 1, .printf_direction = Config::LogDirection::Silent});
+    Require(name, "others, time over", built() == 0 && start_seconds >= 0.9 && start_seconds < 2.2 && in_all == 2,
+            fmt::format("the start took {:.1f} s, and {} were built in all", start_seconds, in_all));
+    g_shader_build = build;
+    const auto late = run(mine, own, driver_cache);
+    Require(name, "others, built late", late.output == value && late.compiled == warm.compiled,
+            "the game compiled a shader that was built in the background");
+    {
+      ScopedEnv one_thread("KYTY_SHADER_THREADS", "1");
+      g_shader_build.pretend_slow_ms = 1500;
+      Config::Load({.other_shader_lists_seconds = 1, .other_shader_lists_background = false,
+                    .printf_direction = Config::LogDirection::Silent});
+      Require(name, "others, no background", built() == 0 && in_all == 1,
+              fmt::format("{} were built in all, not only the one that ran", in_all));
+      g_shader_build = build;
+      Require(name, "others, the next start goes on", built(false) == 1 && built(false) == 0,
+              "a start did not build what the last one left");
+    }
+    // After a crash the driver cache's file lacks what was built since its last save.
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
+    Require(name, "others, built", built() == 2, "the shaders of another list were not built");
+    const auto noted = folder / "MINE00000.shaders.others";
+    auto unsaved = read(noted);
+    Require(name, "others, saved", unsaved.size() > 16 && unsaved[8] != 0, "no shader counts as saved");
+    unsaved.replace(8, 8, 8, ' ');
+    write(noted, unsaved);
+    Require(name, "others, after a crash", built(false) == 2 && built(false) == 0,
+            "shaders that the driver cache's file lacks count as built");
+    cache_limit = 1;
+    Require(name, "others, full driver cache", built() == 0 && in_all == 0, "more was built into a full driver cache");
+    cache_limit = 0;
+    {
+      // Newest last: two small shaders, two large ones and two small ones.
+      std::vector<std::vector<u32>> codes(6);
+      for (u32 i = 0; i < codes.size(); i++) {
+        AppendVMovU32(&codes[i], 1, value + 1 + i);
+        // A loaded word, as the number of the only thread is known, and all steps with it.
+        codes[i].insert(codes[i].end(), {EncodeMubuf0(0x0c), EncodeMubuf1(0, 0, 0), EncodeVop1(0x01, 2, Vgpr(0))});
+        for (u32 step = 0; step < (i / 2 == 1 ? 400u : 20u); ++step)
+          codes[i].insert(codes[i].end(), {EncodeVop2(0x25, 2, Vgpr(0), 2), EncodeVop2(0x1d, 1, Vgpr(2), 1)});
+        codes[i].insert(codes[i].end(), {EncodeMubuf0(0x1c), EncodeMubuf1(1, 0, 0)});
+        AppendEnd(&codes[i]);
+      }
+      {
+        RenderContext context(vulkan.RuntimeContext(), {}, true, theirs);
+        for (const auto &code : codes)
+          PipelineCacheTestAccess::ListCompute(context.GetPipelineCache(), code,
+                                               XXH3_64bits(code.data(), code.size() * sizeof(u32)));
+      }
+      Require(name, "others, many", built() == 8 && words.size() == 7 && words[5] > words[4],
+              fmt::format("{} modules were built, and the large ones have {} words, the others up to {}", words.size(),
+                          words.size() == 7 ? words[5] : 0, words.size() == 7 ? words[4] : 0));
+      const auto large = words[5];
+      {
+        ScopedEnv threads("KYTY_SHADER_THREADS", "6");
+        g_shader_build.pretend_slow_ms = 2000;
+        Config::Load({.other_shader_lists_seconds = 1, .printf_direction = Config::LogDirection::Silent});
+        Require(name, "others, two at a time", built() == 0 && in_all == 8 && together >= 1 && together <= 2,
+                fmt::format("{} were built in all, up to {} at a time in the background", in_all, together));
+      }
+      {
+        // Giants that find no memory hold up nothing else. The start does not get to them.
+        ScopedEnv one_thread("KYTY_SHADER_THREADS", "1");
+        g_shader_build.pretend_slow_ms = 700;
+        g_shader_build.pretend_giant_words = large;
+        enough = 6;
+        (void)built();
+        Require(name, "others, no room for giants", in_all == 6 && words.size() == 5 && words.back() < large,
+                fmt::format("{} of 6 small ones were built beside two giants without room", in_all));
+        enough = UINT32_MAX;
+      }
+      g_shader_build = build;
+      write(theirs, friends);
+    }
+    Config::Load({.other_shader_lists_seconds = 0, .printf_direction = Config::LogDirection::Silent});
+    Require(name, "others, off", built() == 0 && in_all == 0, "shaders of another list were built though that is off");
+    Config::Load({.printf_direction = Config::LogDirection::Silent});
   }
   // With a driver cache a start only loads what the last sessions used, and the game the rest.
   {
@@ -64624,12 +67803,14 @@ void CheckImageTransitionState(RenderContext &renderer) {
           image.backing.state.access_mask == vk::AccessFlagBits2::eShaderRead &&
           image.backing.state.pl_stage == graphics_stage,
       "initial transition did not record or retain pinned state");
+  Require(name, "first use of the section", image.CouldGoFirst(), "a new image counts as used");
   Require(name, "repeat read elision",
           image
               .GetBarriers(vk::ImageLayout::eShaderReadOnlyOptimal,
                            vk::AccessFlagBits2::eShaderRead, graphics_stage, {})
               .empty(),
           "identical read-only transition emitted a barrier");
+  Require(name, "second use of the section", !image.CouldGoFirst(), "an image that was used counts as unused");
   barriers = image.GetBarriers(vk::ImageLayout::eShaderReadOnlyOptimal,
                                vk::AccessFlagBits2::eShaderRead |
                                    vk::AccessFlagBits2::eTransferRead,
@@ -64678,6 +67859,23 @@ void CheckImageTransitionState(RenderContext &renderer) {
             Write(true, level) == 0 && Write(false, level) == 1 &&
                 Write(true, level) == 1 && Write(true, level) == 0,
             "a level lost who wrote it last");
+    // A dispatch that samples in the layout of the store: the barrier between the dispatches is enough. What
+    // comes after both and is no dispatch still needs one for the store.
+    const auto Sample = [&](bool by_dispatch, std::optional<ImageSubresourceRange> range) {
+      return image
+          .GetBarriers(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderRead, graphics_stage, range,
+                       by_dispatch)
+          .size();
+    };
+    image.backing.state = {};
+    image.backing.subresource_states.clear();
+    Require(name, "dispatch samples what another stored",
+            Write(true, {}) == 1 && Sample(true, {}) == 0 && Write(true, {}) == 0 && Sample(true, {}) == 0 &&
+                Sample(false, {}) == 1 && Sample(true, {}) == 0 && Write(true, {}) == 1,
+            "a sample in the layout of the store took or lost a barrier");
+    Require(name, "dispatch samples levels stored apart",
+            Sample(false, level) == 1 && Sample(true, {}) == 0 && Sample(false, {}) == 5,
+            "sampling the whole image forgot which levels are still those of a store");
   }
   image.backing.state = {};
   image.backing.subresource_states.clear();
@@ -67035,6 +70233,25 @@ void CheckEmbeddedFetchLaneSpill() {
   std::printf("[host]    %-32s ok\n", "EmbeddedFetchLaneSpill");
 }
 
+void CheckFrameChain() {
+  FrameChainSums sums;
+  Require("FrameChain", "empty", sums.Text().empty(), "a line without a chain");
+  // The card's clock is 1000 behind. The second submission begins at once, the others wait on the card.
+  sums.AddSubmission(1001.0, 3.0);
+  sums.AddSubmission(1010.0, 10.0);
+  sums.AddChain({.awake = 1006.0, .handed = 1006.5, .began = 1008.0}, 5.0, 10.0);
+  sums.AddPass(0, 1010.0, 8.0);
+  sums.AddPass(1, 1011.0, 14.0);
+  const auto text = sums.Text();
+  Require("FrameChain", "steps",
+          text.find("awake 1.00,") != std::string::npos && text.find("over 0.50,") != std::string::npos &&
+              text.find("thread 1.50,") != std::string::npos && text.find("card 2.00 ") != std::string::npos,
+          text);
+  Require("FrameChain", "passes", text.find("main pass -2.00, shadow pass 3.00") != std::string::npos, text);
+  Require("FrameChain", "anew", sums.Text().empty(), "old sums stayed");
+  std::printf("[host]    %-32s ok\n", "FrameChain");
+}
+
 void CheckReferenceClockScale() {
   uint64_t value = 0;
   Require("ReferenceClockScale", "zero",
@@ -69005,8 +72222,10 @@ void CheckComputeDerivativesDevice() {
 void CheckPm4Flip() {
   namespace EventQueue = LibKernel::EventQueue;
   constexpr const char *name = "Pm4Flip";
+  // The results are not in guest memory here, so the card could not write them.
   Config::Load({.printf_direction = Config::LogDirection::Silent,
-                .occlusion_queries_enabled = true});
+                .occlusion_queries_enabled = true,
+                .gpu_backend = {.queries_on_card = false}});
   Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO),
           "SDL video init failed");
   WindowContext window;
@@ -69900,10 +73119,18 @@ void CheckPm4RewindResume(RenderContext &renderer) {
 } // namespace Libs::Graphics
 
 int main(int argc, char **argv) {
+  // The collector tests expect GPU-written images to leave; CheckKeptTargets sets its own.
+  Libs::Graphics::g_keep_targets = 0;
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   EnsureConfigInitialized();
+  if (argc == 4 && std::strcmp(argv[1], "--half-turns") == 0) {
+    // Another test with the halves of waves in turn wherever they can be: --half-turns 1 --wave64-only
+    ShaderRecompiler::Spirv::g_half_turns = static_cast<u32>(std::strtoul(argv[2], nullptr, 10));
+    argv += 2;
+    argc -= 2;
+  }
   CheckLeastRecentlyUsedCacheOrdering();
   if (argc == 2 && std::strcmp(argv[1], "--mul-hi24-only") == 0) {
     VulkanHarness vulkan;
@@ -70015,6 +73242,17 @@ int main(int argc, char **argv) {
     CheckShaderGaps();
     return argc == 2 || ReportShaderGaps(argv[2]) ? 0 : 1; // The path of a shader list, which is only read.
   }
+  if ((argc == 3 || argc == 4) && std::strcmp(argv[1], "--why-whole-waves") == 0) {
+    // The path of a shader list, which is only read, and the hash of one shader.
+    return ReportWholeWaves(argv[2], argc == 4 ? std::strtoull(argv[3], nullptr, 16) : 0u) ? 0 : 1;
+  }
+  if (argc >= 5 && std::strcmp(argv[1], "--list-spirv") == 0) {
+    // A shader list, which is only read, a folder for the result, the least half_turns or "whole", and the hashes to write.
+    std::set<uint64_t> hashes;
+    for (int i = 5; i < argc; ++i) hashes.insert(std::strtoull(argv[i], nullptr, 16));
+    return WriteListedSpirv(argv[2], argv[3], hashes, static_cast<u32>(std::strtoul(argv[4], nullptr, 10)),
+                            std::strcmp(argv[4], "whole") == 0) ? 0 : 1;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
     VulkanHarness vulkan;
     CheckRuns(vulkan);
@@ -70025,6 +73263,11 @@ int main(int argc, char **argv) {
     CheckDrawState(vulkan);
     CheckDepthBias(vulkan);
     CheckLeftOutDraws(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--queries-on-card-only") == 0) {
+    VulkanHarness vulkan;
+    CheckQueriesOnCard(vulkan);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--lds-limit-only") == 0) {
@@ -70362,9 +73605,15 @@ int main(int argc, char **argv) {
     CheckSigned16ImageStore(vulkan);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckGeneralLayouts();
+#endif
     vulkan.CheckOfferedMaterials();
     vulkan.CheckOfferedRows();
     vulkan.CheckDepthWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckHtileWords();
+#endif
     RunCase(&vulkan, ImageLoadPackedUintUnpacksAndSwizzles());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, false>());
     RunCase(&vulkan, ImageLoadPackedUnorm<false, true>());
@@ -70478,6 +73727,25 @@ int main(int argc, char **argv) {
     CheckWorkgroupVisibility(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--overwritten-halves-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckGpuProfile();
+    CheckOverwrittenHalves(vulkan);
+    for (const uint64_t hash : {uint64_t{0}, uint64_t{0x556a66a552ba5339}}) RunCase(&vulkan, FogReadsCase(hash));
+    for (const auto &[threads, wave] : {std::pair{64u, 64u}, std::pair{32u, 32u}, std::pair{128u, 64u}})
+      RunCase(&vulkan, NeighbourWordCase(threads, wave));
+    CheckHalvesAndFences(vulkan);
+    return 0;
+  }
+  if (argc == 3 && std::strcmp(argv[1], "--piece-loops-only") == 0) {
+    ListPieceLoops(argv[2]);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--piece-loops-only") == 0) {
+    VulkanHarness vulkan;
+    CheckPieceLoops(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--mesh-walk-only") == 0) {
     VulkanHarness vulkan;
     CheckMeshWalk(vulkan);
@@ -70549,8 +73817,32 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, ImageStoreSingleMipBounds<2>());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--half-turns-only") == 0) {
+    VulkanHarness vulkan;
+    CheckHalfTurns(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--half-turns-speed") == 0) {
+    // Time of a dispatch without and with loops over the halves of waves, less that of a small one.
+    VulkanHarness vulkan;
+    for (int round = 0; round < 3; ++round)
+      for (const u32 least : {0u, 16u}) {
+        ShaderRecompiler::Spirv::g_half_turns = least;
+        double ms[2]{};
+        for (const bool large : {false, true}) {
+          auto test = HalfTurnsCase(64u);
+          test.dispatch_x = large ? 60000u : 1u;
+          test.dispatch_y = large ? 60u : 1u;
+          const auto start = std::chrono::steady_clock::now();
+          RunCase(&vulkan, test);
+          ms[large] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
+        std::printf("least %u: %.2f ms\n", least, ms[1] - ms[0]);
+      }
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--wave64-only") == 0) {
-    CheckWave64WholeWaveResults();
+    if (ShaderRecompiler::Spirv::g_half_turns == 0) CheckWave64WholeWaveResults();
     VulkanHarness vulkan;
     RunCase(&vulkan, Wave32VccMasksPreserveOtherHalf());
     RunCase(&vulkan, DsPermuteWave64UsesIndependentHalves());
@@ -70649,6 +73941,7 @@ int main(int argc, char **argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--reference-clock-only") == 0) {
     CheckReferenceClockScale();
+    CheckFrameChain();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--async-queue-only") == 0) {
@@ -70660,6 +73953,10 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckAsyncCompute(false);
     vulkan.CheckAsyncCompute(true);
+    vulkan.CheckAsyncCompute(false, GpuTimer::Mode::Serial);
+    vulkan.CheckAsyncCompute(true, GpuTimer::Mode::Groups);
+    vulkan.CheckEarlyResults(false);
+    vulkan.CheckEarlyResults(true);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {
@@ -70667,6 +73964,12 @@ int main(int argc, char **argv) {
     vulkan.CheckSchedulerTimeline();
     vulkan.CheckSubmitInPass();
     vulkan.CheckSubmitTrial();
+    vulkan.CheckGpuProfile();
+    vulkan.CheckCommandTimes();
+    vulkan.CheckCardClock();
+    vulkan.CheckGuestStamps(false);
+    vulkan.CheckGuestStamps(true);
+    vulkan.CheckComputeRuns();
     vulkan.CheckCommandRecorder();
     return 0;
   }
@@ -70696,6 +73999,14 @@ int main(int argc, char **argv) {
     CheckPm4Predication(vulkan.RuntimeRenderer());
     return 0;
   }
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  if (argc == 2 && std::strcmp(argv[1], "--moved-blocks-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckMovedBlocks();
+    vulkan.CheckImageHeapChanges();
+    return 0;
+  }
+#endif
   if (argc == 2 && std::strcmp(argv[1], "--image-heap-changes-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckResidentImageHeap();
@@ -71160,10 +74471,19 @@ int main(int argc, char **argv) {
     vulkan.CheckImageFlips();
     vulkan.CheckTextureLevelsFile();
     vulkan.CheckFirstBlocks();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckMemoryBudget();
+#endif
     for (const bool overlaid : {false, true}) vulkan.CheckSkippedTextureLevels(overlaid);
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckGeneralLayouts();
+#endif
     vulkan.CheckDepthWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckHtileWords();
+#endif
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-offset-only") == 0) {
@@ -71266,6 +74586,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
+    vulkan.CheckBufferGrowth();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
@@ -71531,6 +74852,8 @@ int main(int argc, char **argv) {
   CheckTwoLaneHelperCarry(vulkan);
   CheckGuestTreeShaders(vulkan);
   CheckMeshWalk(vulkan);
+  CheckOverwrittenHalves(vulkan);
+  CheckPieceLoops(vulkan);
   CheckWorkgroupVisibility(vulkan);
   for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
   if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
@@ -71556,6 +74879,9 @@ int main(int argc, char **argv) {
   CheckIndirectImageKeySwitch(vulkan);
   vulkan.CheckResidentImageHeap();
   vulkan.CheckImageHeapChanges();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  vulkan.CheckMovedBlocks();
+#endif
   vulkan.CheckHugeTextureLayer();
   vulkan.CheckParticleCounts();
   vulkan.CheckUploadJobs();
@@ -71593,6 +74919,7 @@ int main(int argc, char **argv) {
   CheckDrawState(vulkan);
   CheckDepthBias(vulkan);
   CheckLeftOutDraws(vulkan);
+  CheckQueriesOnCard(vulkan);
   CheckTrimmedTextures(vulkan);
   CheckRuns(vulkan);
   CheckVertexFormatModules(vulkan);
@@ -71605,6 +74932,7 @@ int main(int argc, char **argv) {
   vulkan.CheckNullStorageBufferDescriptor();
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
+  vulkan.CheckBufferGrowth();
   vulkan.CheckBdaSyncUploads();
   vulkan.CheckGuestInput();
   vulkan.CheckBvhMirror();
@@ -71636,7 +74964,13 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     vulkan.CheckBgra16Readback();
     vulkan.CheckFullWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckGeneralLayouts();
+#endif
     vulkan.CheckDepthWriter();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+    vulkan.CheckHtileWords();
+#endif
     vulkan.CheckRasterization(false);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k11_11_10Float);
     vulkan.CheckRasterization(false, Prospero::BufferFormat::k10_10_10_2UScaled);

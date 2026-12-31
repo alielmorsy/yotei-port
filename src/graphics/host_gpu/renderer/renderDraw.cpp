@@ -14,8 +14,10 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -56,6 +58,7 @@
 #include <span>
 #include <unordered_map>
 #include <vector>
+#include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
 
 namespace Libs::Graphics {
@@ -682,10 +685,13 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	state.height                = std::numeric_limits<uint32_t>::max();
 	state.num_layers            = std::numeric_limits<uint32_t>::max();
 	state.num_color_attachments = 0;
+	m_loaded_colors             = 0;
 	for (uint32_t i = 0; i < color_count; i++) {
 		auto& target = colors[i];
 		EXIT_IF(!target.image_id);
+		const auto loads      = cache.ImageLoads();
 		const auto image_view = cache.FindRenderTarget(target.image_id, target.desc);
+		m_loaded_colors |= cache.ImageLoads() != loads ? 1u << i : 0u;
 		auto&      image      = cache.GetImage(target.image_id);
 		EXIT_IF(image.backing.samples != target.desc.info.samples || image_view == nullptr);
 		const auto& view   = target.desc.view_info;
@@ -713,7 +719,7 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		depth.desc.info.metadata.clear_word = std::bit_cast<uint32_t>(depth.depth_clear_value) |
 		                                      uint64_t {depth.stencil_clear_value} << 32u;
 		// The image keeps the clear value for pending HTile clears applied outside a depth bind.
-		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc);
+		const auto  image_view = cache.FindDepthTarget(depth.image_id, depth.desc, depth.UsesStencil());
 		const auto& metadata   = depth.desc.info.metadata;
 		const auto  aspects    = depth.desc.view_info.aspect;
 		const bool  meta_clear = cache.TakeMetaClears(depth.image_id, depth.desc);
@@ -887,16 +893,6 @@ static uint64_t VertexBufferDescriptorSize(int binding, const ShaderVertexInputI
 	return size;
 }
 
-struct PreparedVertexBuffers {
-	static constexpr uint32_t MaxBuffers = ShaderVertexInputInfo::RES_MAX;
-
-	// Filled only up to count.
-	std::array<vk::Buffer, MaxBuffers>     buffers;
-	std::array<vk::DeviceSize, MaxBuffers> offsets;
-	std::array<vk::DeviceSize, MaxBuffers> sizes;
-	uint32_t                               count = 0;
-};
-
 void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRanges& vertices) {
 	EXIT_IF(vs_input_info.buffers_num < 0 ||
 	        vs_input_info.buffers_num > ShaderVertexInputInfo::RES_MAX);
@@ -945,32 +941,16 @@ void DescribeVertexBuffers(const ShaderVertexInputInfo& vs_input_info, VertexRan
 	vertices.count = merged_count;
 }
 
-static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
-                                 const VertexRanges* known, PreparedVertexBuffers& prepared) {
-	VertexRanges own;
-	if (known == nullptr) {
-		DescribeVertexBuffers(vs_input_info, own);
-		known = &own;
-	}
-	const auto merged_ranges = std::span(known->ranges).first(known->count);
-
-	auto& cache = buffer.GetContext().GetBufferCache();
-	std::array<std::pair<Buffer*, uint64_t>, ShaderVertexInputInfo::RES_MAX> acquired;
-	for (size_t i = 0; i < merged_ranges.size(); i++) {
-		const auto& range = merged_ranges[i];
-		acquired[i]       = cache.ObtainBuffer(range.begin, range.end - range.begin, false);
-	}
-
-	// Rebuild slot bindings, offsetting non-empty slots into their acquired merged range.
-	prepared.count         = static_cast<uint32_t>(vs_input_info.buffers_num);
-	vk::Buffer null_buffer = nullptr;
+// Gives each slot its place in the merged ranges, whose buffers and offsets these are.
+static void PlaceVertexBuffers(const ShaderVertexInputInfo& vs_input_info, const VertexRanges& known,
+                               std::span<const std::pair<vk::Buffer, uint64_t>> acquired, vk::Buffer null_buffer,
+                               PreparedVertexBuffers& prepared) {
+	const auto merged_ranges = std::span(known.ranges).first(known.count);
+	prepared.count           = static_cast<uint32_t>(vs_input_info.buffers_num);
 	for (int i = 0; i < vs_input_info.buffers_num; i++) {
 		const auto& vertex = vs_input_info.buffers[i];
-		const auto  size   = known->sizes[i];
+		const auto  size   = known.sizes[i];
 		if (size == 0) {
-			if (null_buffer == nullptr) {
-				null_buffer = cache.GetBuffer(NULL_BUFFER_ID).Handle();
-			}
 			prepared.buffers[i] = null_buffer;
 			prepared.offsets[i] = 0;
 			prepared.sizes[i]   = 0;
@@ -986,10 +966,68 @@ static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputI
 		}
 
 		const auto& [host, offset] = acquired[static_cast<size_t>(range - merged_ranges.begin())];
-		prepared.buffers[i]        = host->Handle();
+		prepared.buffers[i]        = host;
 		prepared.offsets[i]        = offset + vertex.addr - range->begin;
 		prepared.sizes[i]          = std::min(size, range->end - vertex.addr);
 	}
+}
+
+static void AcquireVertexBuffers(CommandBuffer& buffer, const ShaderVertexInputInfo& vs_input_info,
+                                 const VertexRanges* known, PreparedVertexBuffers& prepared) {
+	VertexRanges own;
+	if (known == nullptr) {
+		DescribeVertexBuffers(vs_input_info, own);
+		known = &own;
+	}
+	auto& cache = buffer.GetContext().GetBufferCache();
+	std::array<std::pair<vk::Buffer, uint64_t>, ShaderVertexInputInfo::RES_MAX> acquired;
+	for (size_t i = 0; i < known->count; i++) {
+		const auto& range          = known->ranges[i];
+		const auto [found, offset] = cache.ObtainBuffer(range.begin, range.end - range.begin, false);
+		acquired[i]                = {found->Handle(), offset};
+	}
+	PlaceVertexBuffers(vs_input_info, *known, acquired, cache.NullHandle(), prepared);
+}
+
+bool FinishVertexBuffers(BufferCache& cache, const ShaderVertexInputInfo& vs_input_info,
+                         const VertexRanges& vertices, PreparedVertexBuffers& prepared) {
+	prepared.table = cache.PageTableChanges(); // Before the lookups.
+	std::array<std::pair<vk::Buffer, uint64_t>, ShaderVertexInputInfo::RES_MAX> found;
+	for (size_t i = 0; i < vertices.count; i++) {
+		const auto& range = vertices.ranges[i];
+		if (!cache.PeekReadable(range.begin, range.end - range.begin, found[i].first, found[i].second)) {
+			return false;
+		}
+	}
+	PlaceVertexBuffers(vs_input_info, vertices, found, cache.NullHandle(), prepared);
+	return true;
+}
+
+// What a draw thread found, if it still holds, else null. In the check mode always null, and the buffers that this
+// thread finds are compared with it.
+static const PreparedVertexBuffers* TakeVertexBuffers(CommandBuffer& buffer, const DrawRenderState& state) {
+	auto&       cache = buffer.GetContext().GetBufferCache();
+	const auto* found = state.vertex_buffers;
+	if (found == nullptr || found->table != cache.PageTableChanges()) {
+		return nullptr;
+	}
+	auto& stats = PerfDiag::GetStats();
+	stats.finished_vertices.fetch_add(1, std::memory_order_relaxed);
+	if (g_finish_buffers != 2) [[likely]] {
+		return found;
+	}
+	PreparedVertexBuffers own;
+	AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, own);
+	const auto same = [&](const auto& a, const auto& b) { return std::equal(a.begin(), a.begin() + own.count, b.begin()); };
+	if (own.count != found->count || !same(own.buffers, found->buffers) || !same(own.offsets, found->offsets) ||
+	    !same(own.sizes, found->sizes)) {
+		const auto ranges = std::span(state.vertex_ranges->ranges).first(state.vertex_ranges->count);
+		const bool stored = std::ranges::any_of(ranges, [&](const auto& range) {
+			return cache.IsRegionCpuModified(range.begin, range.end - range.begin);
+		});
+		(stored ? stats.finished_stored : stats.finished_wrong).fetch_add(1, std::memory_order_relaxed);
+	}
+	return nullptr;
 }
 
 static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& topology) {
@@ -1166,12 +1204,89 @@ bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
 	return true;
 }
 
-void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask) {
+bool RenderExecutor::ChangesPass(const CommandBuffer& buffer, const NotedDraw* noted) const noexcept {
+	if (buffer.OpenPass() == 0 || !m_target_registers.known) {
+		return false;
+	}
+	const auto& hw      = buffer.GetRegisters();
+	const auto& shaders = buffer.GetShaders();
+	const auto& last    = m_target_registers;
+	const auto& rc      = hw.GetRenderControl();
+	if (rc.depth_clear_enable || rc.stencil_clear_enable) {
+		return true;
+	}
+	const auto& old_z = last.depth;
+	const auto& new_z = hw.GetDepthRenderTarget();
+	if (old_z.z_info.format != new_z.z_info.format ||
+	    old_z.z_info.num_samples != new_z.z_info.num_samples ||
+	    old_z.z_info.max_mip_level != new_z.z_info.max_mip_level ||
+	    old_z.stencil_info.format != new_z.stencil_info.format ||
+	    old_z.depth_view.slice_start != new_z.depth_view.slice_start ||
+	    old_z.depth_view.slice_max != new_z.depth_view.slice_max ||
+	    old_z.depth_view.current_mip_level != new_z.depth_view.current_mip_level ||
+	    old_z.size.x_max != new_z.size.x_max || old_z.size.y_max != new_z.size.y_max ||
+	    old_z.size.valid != new_z.size.valid ||
+	    old_z.z_read_base_addr != new_z.z_read_base_addr ||
+	    old_z.z_write_base_addr != new_z.z_write_base_addr ||
+	    old_z.stencil_read_base_addr != new_z.stencil_read_base_addr ||
+	    old_z.stencil_write_base_addr != new_z.stencil_write_base_addr) {
+		return true;
+	}
+	const bool     has_ps      = shaders.GetPs().ps_regs.data_addr != 0;
+	const uint32_t target_mask = hw.GetRenderTargetMask();
+	const uint32_t shader_mask = hw.GetShaderRegisters().m_cbShaderMask;
+	if (noted != nullptr && noted->ready) {
+		if (last.mrt_mask != noted->state.mrt_mask) {
+			return true;
+		}
+	} else {
+		if (last.mrt_mask != 0 && !has_ps) {
+			return true;
+		}
+		if (has_ps && ((last.mrt_mask == 0 && !last.had_ps) || last.target_mask != target_mask ||
+		               last.shader_mask != shader_mask)) {
+			const uint32_t write_mask = target_mask & shader_mask;
+			for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; ++slot) {
+				const bool was_bound = (last.mrt_mask & (1u << slot)) != 0;
+				const bool enabled   = render_target_mask_slot(write_mask, slot) != 0;
+				if (was_bound && !enabled) {
+					return true;
+				}
+				if (!was_bound && enabled && hw.GetRenderTarget(slot).base.addr != 0) {
+					return true;
+				}
+			}
+		}
+	}
+	for (auto mask = last.mrt_mask; mask != 0; mask &= mask - 1u) {
+		const auto  slot = static_cast<uint32_t>(std::countr_zero(mask));
+		const auto& a    = last.colors[slot];
+		const auto& b    = hw.GetRenderTarget(slot);
+		if (a.base.addr != b.base.addr ||
+		    a.view.base_array_slice_index != b.view.base_array_slice_index ||
+		    a.view.last_array_slice_index != b.view.last_array_slice_index ||
+		    a.view.current_mip_level != b.view.current_mip_level ||
+		    a.info.format != b.info.format || a.info.channel_type != b.info.channel_type ||
+		    a.info.channel_order != b.info.channel_order ||
+		    a.attrib.num_samples != b.attrib.num_samples ||
+		    a.attrib2.width != b.attrib2.width || a.attrib2.height != b.attrib2.height ||
+		    a.attrib2.num_mip_levels != b.attrib2.num_mip_levels ||
+		    a.attrib3.depth != b.attrib3.depth || a.attrib3.tile_mode != b.attrib3.tile_mode ||
+		    a.attrib3.dimension != b.attrib3.dimension) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps) {
 	auto&      last = m_target_registers;
 	const auto copy = [](auto& to, const auto& from) { std::memcpy(&to, &from, sizeof(to)); };
 	last.known       = true;
 	last.mrt_mask    = mrt_mask;
 	last.target_mask = hw.GetRenderTargetMask();
+	last.shader_mask = hw.GetShaderRegisters().m_cbShaderMask;
+	last.had_ps      = has_ps;
 	for (auto mask = mrt_mask; mask != 0; mask &= mask - 1u) {
 		const auto slot = static_cast<uint32_t>(std::countr_zero(mask));
 		copy(last.colors[slot], hw.GetRenderTarget(slot));
@@ -1184,6 +1299,7 @@ void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask) {
 	last.depth_clear_value   = hw.GetDepthClearValue();
 	last.stencil_clear_value = hw.GetStencilClearValue();
 	m_pass.number            = 0;
+	m_target_changes++;
 }
 
 bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
@@ -1219,7 +1335,7 @@ bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
 		    image.info.HasSeparateStencil() != info.HasSeparateStencil()) {
 			return false;
 		}
-		if (info.HasSeparateStencil()) {
+		if (info.HasSeparateStencil() && depth.UsesStencil()) {
 			const auto plane = cache.FindStencilPlane(image, info.stencil);
 			if (image.info.stencil != info.stencil || !plane || !clean(cache.m_slot_images[plane])) {
 				return false;
@@ -1227,10 +1343,12 @@ bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
 			cache.TouchImage(cache.m_slot_images[plane]);
 		}
 		cache.TouchImage(image);
+		if (PerfDiag::g_enabled) [[unlikely]] image.NoteUse();
 	}
 	for (const auto& color: colors) {
 		auto& image = cache.m_slot_images[color.image_id];
 		cache.TouchImage(image);
+		if (PerfDiag::g_enabled) [[unlikely]] image.NoteUse();
 		cache.TrackImageDownload(color.image_id, image);
 	}
 	return true;
@@ -1256,11 +1374,14 @@ static bool SelectPackedUnormViews(const HW::Context& hw, std::span<RenderColorI
 
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state, NotedDraw* noted) {
+	CommandTimes::Lap(CommandTimes::Step::Begin);
 	m_context.GetImageHeap().BeginDraw();
+	m_draw_context  = noted != nullptr ? noted->context_number : 0;
 	auto& pipelines = m_context.GetPipelineCache();
 	auto* tables    = noted != nullptr ? &noted->tables : nullptr;
 	PerfDiag::GetStats().draws_noted.fetch_add(noted != nullptr ? 1u : 0u, std::memory_order_relaxed);
 	if (noted == nullptr || !noted->ready) {
+		CommandTimes::PreparesItself();
 		pipelines.GetGraphicsPrograms(buffer, state, tables);
 	} else if (pipelines.FinishGraphicsPrograms(buffer, *tables, state)) [[likely]] {
 		PerfDiag::GetStats().draws_prepared.fetch_add(1, std::memory_order_relaxed);
@@ -1268,12 +1389,14 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			ChunkTrace::NotePrepared();
 		}
 	} else {
+		CommandTimes::PreparesItself();
 		state = {.topology                 = state.topology,
 		         .primitive_restart_enable = state.primitive_restart_enable,
 		         .indirect_offsets         = state.indirect_offsets,
 		         .indirect_draw            = state.indirect_draw};
 		pipelines.GetGraphicsPrograms(buffer, state, tables);
 	}
+	CommandTimes::Lap(CommandTimes::Step::Tables);
 	// Vertex programs the host cannot run are not compiled.
 	if (state.vertex_info[0].stage.module == nullptr) {
 		return false;
@@ -1293,12 +1416,15 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	if (KeepTargets(hw, state.mrt_mask)) {
 		if (SelectPackedUnormViews(hw, {targets.colors, targets.color_count})) [[unlikely]] {
 			m_pass.number = 0; // The open pass has the other view.
+			m_target_changes++;
 		}
-		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active;
+		// An occlusion query counts the samples of a draw without targets too.
+		const bool has_target = targets.color_count != 0 || targets.depth.image_id || state.ps_active ||
+		                        m_context.QueryOpen();
 		if (!has_target) state.tess_drop = TessDropReason::NoTarget;
 		return has_target;
 	}
-	RememberTargets(hw, state.mrt_mask);
+	RememberTargets(hw, state.mrt_mask, state.ps_active);
 	targets.color_count = 0;
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & (1u << slot)) != 0) {
@@ -1335,7 +1461,8 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	}
 
-	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
+	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active &&
+	    !m_context.QueryOpen()) [[unlikely]] {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
 		state.tess_drop = TessDropReason::NoTarget;
 		return false;
@@ -1655,7 +1782,7 @@ bool RenderExecutor::LeavesOut(const CommandBuffer& buffer, const DrawCallInfo& 
 	auto&       cache    = m_context.GetTextureCache();
 	LeaveOut::Draw info {
 	    .words         = pipeline.words,
-	    .counted       = m_context.GetOcclusionQueries().Open(),
+	    .counted       = m_context.QueryOpen(),
 	    .writes_memory = writes_buffers ||
 	                     std::ranges::any_of(state.VertexStages(), writes_image,
 	                                         &ShaderVertexInputInfo::stage) ||
@@ -1767,6 +1894,135 @@ static void TraceDraw(TextureCache& textures, const DrawRenderState& state,
 	}
 }
 
+// For draws that GPU_PATCHES counts: how each pixel shader blends, once, and now and then what the alpha of a
+// target of 16-bit floats holds after a draw that blended into it. Smoke is opaque where its layers cover all.
+static void ReportOpacity(RenderContext& context, CommandBuffer& buffer, const DrawTargets& targets,
+                          uint64_t shader) {
+	using Clock = std::chrono::steady_clock;
+	constexpr auto Period = std::chrono::seconds(10);
+	static std::unordered_map<uint64_t, Clock::time_point> next; // By shader. GPU thread.
+	if (targets.color_count == 0) {
+		return;
+	}
+	const auto& color             = targets.colors[0];
+	const auto& hw                = buffer.GetRegisters();
+	const auto& blend             = hw.GetBlendControl(color.target_slot);
+	const auto  now               = Clock::now();
+	const auto  [due, first_time] = next.try_emplace(shader, now);
+	if (first_time) {
+		const bool own = blend.separate_alpha_blend;
+		std::fprintf(stderr,
+		             "GPU_BLEND pixel shader 0x%016llx, target %u of %u: %s, source factor, operation, target factor "
+		             "of color %u %u %u, of alpha %u %u %u, channel mask 0x%x (factors: 0 zero, 1 one, 4 source "
+		             "alpha, 5 one minus source alpha; operation 0 adds)\n",
+		             static_cast<unsigned long long>(shader), color.target_slot, targets.color_count,
+		             blend.enable ? "blends" : "no blending", blend.color_srcblend, blend.color_comb_fcn,
+		             blend.color_destblend, own ? blend.alpha_srcblend : blend.color_srcblend,
+		             own ? blend.alpha_comb_fcn : blend.color_comb_fcn,
+		             own ? blend.alpha_destblend : blend.color_destblend,
+		             hw.GetRenderTargetMask() >> (color.target_slot * 4u) & 0xfu);
+	}
+	auto& image = context.GetTextureCache().GetImage(color.image_id);
+	if (now < due->second || !blend.enable || targets.color_count != 1 || color.guest_mip_level != 0 ||
+	    image.backing.image == nullptr || image.backing.samples != 1 ||
+	    image.backing.format != vk::Format::eR16G16B16A16Sfloat) {
+		return;
+	}
+	due->second            = now + Period;
+	auto&      scheduler   = context.GetCommandScheduler();
+	const auto width       = image.backing.extent.width;
+	const auto height      = image.backing.extent.height;
+	const auto size        = uint64_t {width} * height * sizeof(uint64_t);
+	auto       copied      = std::make_unique<Buffer>(context.GetGraphics(), scheduler, MemoryUsage::Download, 0,
+	                                                  vk::BufferUsageFlagBits::eTransferDst, size);
+	const vk::BufferImageCopy region {.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+	                                  .imageExtent      = {width, height, 1}};
+	image.Download({&region, 1}, copied->Handle(), 0, size); // Ends the pass.
+	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer,
+	                                  .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eHost,
+	                                  .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+	scheduler.Current().Handle().pipelineBarrier2(
+	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+	scheduler.DeferOperation([copied = std::move(copied), shader, width, height] {
+		copied->Invalidate(0, copied->Size());
+		const auto*   texels = reinterpret_cast<const std::array<uint16_t, 4>*>(copied->Mapped().data());
+		const auto    count  = size_t {width} * height;
+		size_t        clear = 0, dense = 0, full = 0, broken = 0;
+		double        sum   = 0;
+		for (size_t i = 0; i < count; ++i) {
+			if (std::ranges::any_of(texels[i], [](uint16_t half) { return (half & 0x7c00u) == 0x7c00u; })) {
+				broken++;
+				continue;
+			}
+			const auto half     = texels[i][3];
+			const auto exponent = half >> 10u & 0x1fu;
+			const auto fraction = static_cast<float>(half & 0x3ffu) / 1024.0f;
+			const auto value    = std::ldexp(exponent != 0 ? 1.0f + fraction : fraction,
+			                                 static_cast<int>(std::max(exponent, 1u)) - 15);
+			const auto alpha    = (half & 0x8000u) != 0 ? -value : value;
+			sum += alpha;
+			clear += alpha < 0.002f ? 1 : 0;
+			dense += alpha > 0.9f ? 1 : 0;
+			full += alpha > 0.998f ? 1 : 0;
+		}
+		const auto good  = static_cast<double>(std::max<size_t>(count - broken, 1));
+		const auto share = [&](size_t part) { return static_cast<double>(part) * 100.0 / good; };
+		std::fprintf(stderr,
+		             "GPU_OPACITY after pixel shader 0x%016llx, %ux%u: alpha mean %.3f, below 0.002 %.1f %%, above "
+		             "0.9 %.1f %%, above 0.998 %.1f %% | %zu texels with NaN or Inf\n",
+		             static_cast<unsigned long long>(shader), width, height, sum / good, share(clear),
+		             share(dense), share(full), broken);
+	});
+}
+
+// The color targets that were filled from memory for this draw, by index in `loaded`, and whether they had to be.
+static std::vector<GpuProfile::TargetLoad> DescribeTargetLoads(TextureCache& cache, CommandBuffer& buffer,
+                                                               const DrawTargets& targets, uint32_t loaded,
+                                                               bool samples_target, const DrawCallInfo& draw,
+                                                               const DrawRenderState& state,
+                                                               const DrawEmitInfo& emit) {
+	const auto& hw       = buffer.GetRegisters();
+	const auto& test     = hw.GetDepthControl();
+	const auto& combine  = hw.GetColorControl();
+	const auto& pixel    = state.ps_input_info;
+	const auto& vertex   = state.vertex_info[0];
+	const auto& placing  = vertex.stage.module->info;
+	const auto  type     = buffer.GetUserConfig().GetPrimType();
+	const auto  mask     = hw.GetRenderTargetMask() & hw.GetShaderRegisters().m_cbShaderMask;
+	TargetWrite write {
+	    .one_shape = !draw.indexed && draw.index_count == 3 && draw.instance_count == 1 &&
+	                 emit.indirect.address == 0 && emit.instance_count_address == 0 &&
+	                 (Prospero::IsRectList(type) || type == Prospero::PrimitiveType::kTriList),
+	    .tested = targets.depth.image_id &&
+	              (test.z_enable || test.stencil_enable || test.depth_bounds_enable),
+	    .discards = !state.ps_active || pixel.ps_pixel_kill_enable || pixel.ps_sample_mask_export_enable ||
+	                hw.GetShaderRegisters().AlphaToMask(),
+	    .reads_target  = samples_target,
+	    .corners_known = placing.stage == ShaderType::Vertex && vertex.resources_num == 0 &&
+	                     placing.info.buffers.empty() && placing.info.images.empty() &&
+	                     placing.info.user_data_registers.empty() && !placing.info.uses_flattened_srt &&
+	                     !placing.info.uses_dma,
+	};
+	std::vector<GpuProfile::TargetLoad> loads;
+	for (uint32_t i = 0; i < targets.color_count; i++) {
+		if ((loaded >> i & 1u) == 0) {
+			continue;
+		}
+		const auto& color = targets.colors[i];
+		const auto& image = cache.GetImage(color.image_id);
+		write.blends = hw.GetBlendControl(color.target_slot).enable || combine.op != 0xCC || combine.mode != 1;
+		write.written      = render_target_mask_slot(mask, color.target_slot);
+		write.channels     = std::min<uint32_t>(vk::componentCount(color.desc.view_info.format), 4u);
+		write.subresources = image.info.resources.levels * image.info.resources.layers;
+		write.samples      = image.backing.samples;
+		const auto* fault  = write.WhyNotAll();
+		loads.push_back({placing.shader_hash, image.info.data.address, {color.Extent().width, color.Extent().height},
+		                 fault != nullptr ? std::string_view(fault) : std::string_view()});
+	}
+	return loads;
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -1835,9 +2091,14 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		index_end       = (index_source.address + size + 3u) & ~uint64_t {3};
 		(void)m_context.GetBufferCache().FindBuffer(index_begin, index_end - index_begin);
 	}
+	CommandTimes::Lap(CommandTimes::Step::Targets);
 	auto&                            bindings = m_graphics_bindings;
 	std::array<PreparedBindings*, 4> descriptor_stages {};
 	uint32_t                         stage_count = 0;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	auto* const v2 = m_context.GetCommandScheduler().V2();
+	V2StageLaps laps(v2, m_context.GetCommandScheduler().WorkCount());
+#endif
 	for (uint32_t i = 0; i < vertex_stages.size(); i++) {
 		const auto& stage                = state.vertex_info[i].stage;
 		descriptor_stages[stage_count++] = &BindingsOf(stage, bindings.vertex[i]);
@@ -1849,15 +2110,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		PrepareBindings(stage, *descriptor_stages[stage_count - 1u]);
 	}
 	const auto stages = std::span {descriptor_stages.data(), stage_count};
+	CommandTimes::Lap(CommandTimes::Step::Bindings);
 	PrepareGraphicsBindings(stages, m_targets);
+	CommandTimes::Lap(CommandTimes::Step::Buffers);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(3);
+#endif
 	PreparedVertexBuffers        vertex_bindings;
+	const PreparedVertexBuffers* vertex_buffers = &vertex_bindings;
 	PreparedIndexBuffer          index_binding;
 	vk::DeviceAddress            mesh_indices = 0;
 	std::pair<Buffer*, uint64_t> args_buffer {};
 	std::pair<Buffer*, uint64_t> count_buffer {};
 	const auto                   acquire_buffers = [&] {
 		if (!mesh_active) {
-			AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
+			vertex_buffers = TakeVertexBuffers(buffer, state);
+			if (vertex_buffers == nullptr) {
+				AcquireVertexBuffers(buffer, state.vertex_info[0], state.vertex_ranges, vertex_bindings);
+				vertex_buffers = &vertex_bindings;
+			}
 			index_binding = PrepareIndexBuffer(buffer, index_source);
 		} else if (draw.indexed) {
 			const auto [indices, offset] =
@@ -1904,11 +2175,35 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			RebindBuffers(*stage);
 		}
 	}
-	auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(0);
+#endif
+	CommandTimes::Lap(CommandTimes::Step::Vertices);
+	// Targets that were found again for this draw are not known.
+	const bool same_registers = m_draw_context != 0 && m_draw_context == m_fixed_state.context &&
+	                            m_target_changes == m_fixed_state.targets && m_target_registers.known;
+	auto&      pipeline       = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets,
+	                                                                             same_registers);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Skip(); // The pipeline lookup is none of the stages.
+#endif
+	CommandTimes::Lap(CommandTimes::Step::Pipeline);
 	vk::ImageAspectFlags feedback_aspects;
+	uint32_t             loaded_colors = 0;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const bool continues = ContinuesPass(buffer);
+	// Between passes, others (blits, the overlay) may push to set 0 past the filter.
+	if (v2 != nullptr && !continues &&
+	    v2->Config().push_descriptor_mode != Kyty::GpuV2::PushDescriptorMode::Off) {
+		v2->InvalidatePushState(static_cast<VkCommandBuffer>(buffer.Native()), false);
+	}
+	if (!continues) {
+#else
 	if (!ContinuesPass(buffer)) {
+#endif
 		m_pass.rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 		                                        m_targets.depth, feedback_aspects, stages);
+		loaded_colors = m_loaded_colors;
 		// shortcut: loading a target can make a buffer as well, and binding again here could change layouts
 		// that are chosen already. Only counted, until a game is seen to do it.
 		if (buffer_cache.PageTableChanges() != table) [[unlikely]] {
@@ -1949,9 +2244,17 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	const bool synced    = buffer.IsSynced(); // Handle forgets it.
 	auto       vk_buffer = buffer.Handle();
 	if (!mesh_active) {
-		CommitVertexBuffers(vk_buffer, vertex_bindings);
+		CommitVertexBuffers(vk_buffer, *vertex_buffers);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(2);
+#endif
+	CommandTimes::Lap(CommandTimes::Step::Pass);
 	CommitBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, stages);
+	CommandTimes::Lap(CommandTimes::Step::Commit);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(4);
+#endif
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		TraceDraw(m_context.GetTextureCache(), state, stages, m_targets, draw, emit, index_source);
 	}
@@ -1987,11 +2290,27 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
-	UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
-	                           rendering, m_shadow_probes);
+	const FixedState fixed {.context    = m_draw_context,
+	                        .targets    = m_target_changes,
+	                        .last_stage = vertex_stages.back().stage.module->id,
+	                        .primitive  = ucfg.GetPrimType(),
+	                        .width      = rendering.width,
+	                        .height     = rendering.height};
+	if (!same_registers || fixed != m_fixed_state) {
+		UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
+		                           rendering, m_shadow_probes);
+		m_fixed_state = fixed;
+	} else if (dynamic_state.depth_bias_enabled && m_targets.depth.image_id) {
+		m_shadow_probes.NoteDepthBias(m_targets.depth.desc.view_info.format,
+		                              buffer.GetRegisters().GetPolyOffset());
+	}
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(5);
+#endif
+	CommandTimes::Lap(CommandTimes::Step::State);
 	vk::PipelineStageFlags shader_write_stages = {};
 	for (const auto& stage: vertex_stages) {
 		if (HasShaderBufferWrites(stage.stage)) {
@@ -2022,9 +2341,13 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		}
 	}
 	buffer.BeginRendering(rendering);
+	CommandTimes::Lap(CommandTimes::Step::Pass);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(2);
+#endif
 	if (DrawStats::Enabled()) [[unlikely]] {
 		RecordDrawStatsCold(buffer, m_context, draw, state, emit, index_source, pipeline,
-		                    rendering, dynamic_state, stages, vertex_bindings, index_binding,
+		                    rendering, dynamic_state, stages, *vertex_buffers, index_binding,
 		                    mesh_indices, task_params, mesh_active, mesh_task, shader_write_stages,
 		                    pass_before_stats, ended_for_stats);
 	}
@@ -2038,16 +2361,33 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			if (PassProbe::s_active) [[unlikely]] {
 				m_pass_probe.Note("draw left out: its pipeline is not ready");
 			}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+			laps.Lap(5);
+#endif
 			return;
 		}
 	}
 	pipeline.Bind(vk_buffer, vk::PipelineBindPoint::eGraphics);
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
-	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
+	auto&         query_results     = m_context.GetQueryResults();
+	const bool    counts_on_card    = query_results.Open();
+	const int32_t occlusion_query   = counts_on_card ? query_results.Begin(vk_buffer)
+	                                                 : occlusion_queries.Begin(vk_buffer);
 	auto&         gpu_timer         = m_context.GetCommandScheduler().GetGpuTimer();
-	const auto    span              = gpu_timer.BeginSpan(
-	    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
-	                                  : state.vertex_info[0].stage.module->info.shader_hash, false, buffer.OpenPass());
+	const auto&   viewport          = buffer.GetRegisters().GetScreenViewport().viewports[0];
+	const auto    timed_as          = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+	                                                  : state.vertex_info[0].stage.module->info.shader_hash;
+	gpu_timer.NoteDraw(timed_as, viewport.xscale, viewport.yscale);
+	const auto    span              = gpu_timer.BeginSpan(timed_as, false, buffer.OpenPass());
+	const bool    has_patches       = ucfg.GetPrimType() == Prospero::PrimitiveType::kPatch;
+	auto          patches           = GpuTimer::NoQuery;
+	if (has_patches) {
+		patches = gpu_timer.BeginPatches(vk_buffer, timed_as, occlusion_query >= 0);
+	} else if (loaded_colors != 0 && GpuTimer::TimesGroups()) [[unlikely]] {
+		patches = gpu_timer.BeginPatches(vk_buffer, timed_as, occlusion_query >= 0,
+		                                 DescribeTargetLoads(m_context.GetTextureCache(), buffer, m_targets,
+		                                                     loaded_colors, !m_pass.plain, draw, state, emit));
+	}
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
 	} else if (mesh_active) {
@@ -2074,14 +2414,25 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		vk_buffer.drawIndirect(args_buffer.first->Handle(), args_buffer.second,
 		                       emit.indirect.count, emit.indirect.stride);
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	laps.Lap(5);
+#endif
+	gpu_timer.EndPatches(vk_buffer, patches);
 	gpu_timer.EndSpan(span);
-	occlusion_queries.End(vk_buffer, occlusion_query);
+	if (counts_on_card) [[unlikely]] {
+		query_results.End(vk_buffer, occlusion_query);
+	} else {
+		occlusion_queries.End(vk_buffer, occlusion_query);
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
 
 	if (shader_write_stages) {
 		buffer.EndRendering();
 		ShaderWriteBarrier(vk_buffer, shader_write_stages);
+	}
+	if (has_patches && patches != GpuTimer::NoQuery) [[unlikely]] {
+		ReportOpacity(m_context, buffer, m_targets, timed_as);
 	}
 	if (state.ps_active) {
 		NoteFrameGenerationPass(state.ps_input_info.stage);

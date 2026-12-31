@@ -2,6 +2,7 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGEHEAP_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/pageCounts.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
@@ -46,6 +47,10 @@ public:
 	void Rebind(RenderExecutor& executor);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.
 	void Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point, vk::PipelineLayout layout);
+	// Right after Commit, for EarlyResults: whether the card is done with all changes of the images that the draw or
+	// dispatch can select, and of its slots. Bind is for a dispatch on another queue.
+	[[nodiscard]] bool IsSettled();
+	void               Bind(vk::CommandBuffer buffer, vk::PipelineLayout layout) const;
 	// CPU write fault, on any thread.
 	void InvalidateMemory(uint64_t address, uint64_t size);
 	[[nodiscard]] uint64_t WatchEpoch() const noexcept {
@@ -53,6 +58,9 @@ public:
 	}
 	[[nodiscard]] bool HasCleanWatchedTable(uint64_t address, uint64_t size);
 	void UnmapMemory(uint64_t address, uint64_t size);
+	// GPU thread, between draws: the image of this serial has a new handle, so its elements need new views. The next
+	// discovery gives its slots new elements, and pending draws keep the old ones.
+	void NoteMoved(uint64_t serial);
 	// At a suspend point.
 	void RunGarbageCollector();
 	void DumpDiagStats(FILE* out);
@@ -118,6 +126,7 @@ private:
 		size_t                       dirty_end     = 0;
 		std::vector<std::pair<size_t, size_t>> changed; // Table bytes changed since it was probed.
 		bool                         moved = false; // To another table since it was acquired.
+		uint64_t                     upload_tick = 0; // Of the last change of its slots on the card.
 	};
 
 	struct Memory {
@@ -172,9 +181,11 @@ private:
 	RenderContext&                       m_context;
 	PageManager&                         m_page_manager;
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
+	PageCounts                           m_watched_pages; // Changed with it.
 	std::atomic<uint64_t>                m_watch_epoch {0};
 	std::vector<std::unique_ptr<Memory>> m_memories;
 	std::vector<View*>                   m_active; // Acquired since the last commit.
+	std::vector<View*>                   m_committed; // By the last commit. Valid only right after it.
 	uint64_t                             m_draw         = 1;
 	uint64_t                             m_suspend_draw = 0; // m_draw at the last suspend point.
 	uint32_t                                          m_capacity = ShaderRecompiler::IR::ImageHeapCapacity;

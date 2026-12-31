@@ -1,17 +1,24 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "graphics/gpu_v2/adapter/gpuV2Adapter.h"
+#endif
+
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/guestPause.h"
 #include "common/longFrames.h"
 #include "graphics/guest_gpu/burnProbe.h"
-#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/uploadQueue.h"
+#include "graphics/host_gpu/renderer/earlyResults.h"
 #include "graphics/host_gpu/renderer/cardBurn.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
+#include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -19,11 +26,7 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <cstdio>
-#include <format>
-#include <functional>
 #include <optional>
-#include <string>
 #include <type_traits>
 #include <utility>
 
@@ -58,6 +61,9 @@ struct QueuedSubmit {
 	UploadJobs*                      uploads  = nullptr;
 	uint64_t                         upload_jobs = 0;
 	bool                             recorded = false;
+	// Its transfer that the commands read from, or null.
+	UploadQueue*                     queue    = nullptr;
+	uint64_t                         transfer = 0;
 };
 static_assert(std::is_trivially_copyable_v<QueuedSubmit>);
 
@@ -69,8 +75,12 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 	const Common::LongFrames::Scope submitting(Common::LongFrames::Part::Submit);
 	const auto& work = *static_cast<const QueuedSubmit*>(data);
 	auto&       scratch = *static_cast<SubmitScratch*>(work.scratch);
-	// Once the GPU is done, completion labels tell the guest of what it wrote.
-	work.pages->FinishCloses(work.closes);
+	const DispatchRepeats::SlowScope slow("submission", work.tick);
+	{
+		const DispatchRepeats::SlowScope closing("page closes", work.tick);
+		// Once the GPU is done, completion labels tell the guest of what it wrote.
+		work.pages->FinishCloses(work.closes);
+	}
 	if (work.uploads != nullptr) {
 		work.uploads->FinishForSubmit(work.upload_jobs, !work.recorded);
 	}
@@ -93,6 +103,9 @@ void CommandScheduler::QueueSubmit2(const void* data, const vk::CommandBuffer* b
 		wait_info.value     = work.submit.wait_ticks[i];
 		wait_info.stageMask = ToStageFlags2(work.submit.wait_stages[i]);
 		scratch.wait_infos.push_back(wait_info);
+	}
+	if (work.queue != nullptr) [[unlikely]] {
+		work.queue->AddWait(work.transfer, scratch.wait_infos);
 	}
 
 	scratch.signal_infos.clear();
@@ -245,6 +258,7 @@ void CommandScheduler::CommandPool::AdvanceFrameSlot(uint64_t submitted_tick) {
 					oldest_idx  = i;
 				}
 			}
+			const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::CommandPool);
 			m_master.Wait(oldest_tick);
 			found = oldest_idx;
 		}
@@ -335,513 +349,6 @@ CommandScheduler::~CommandScheduler() {
 	Shutdown();
 }
 
-GpuTimer::~GpuTimer() {
-	m_scheduler.Graphics().device.destroyQueryPool(m_pool, nullptr);
-	m_scheduler.Graphics().device.destroyQueryPool(m_async_pool, nullptr);
-}
-
-bool GpuTimer::ProfileEnabled() {
-	static const bool enabled = ReadSchedulerEnvFlag("KYTY_GPU_PROFILE") && !GroupsEnabled();
-	return enabled;
-}
-
-bool GpuTimer::GroupsEnabled() {
-	static const bool enabled = [] {
-		const auto* value = std::getenv("KYTY_GPU_PROFILE");
-		return value != nullptr && value[0] == '2';
-	}();
-	return enabled;
-}
-
-void GpuTimer::BeginBuffer() {
-	// Only the statistics and SubmitTrial read the times.
-	if (!PerfDiag::g_enabled && g_submit_in_pass != 3) {
-		return;
-	}
-	auto& graphics = m_scheduler.Graphics();
-	if (m_spans == 0) {
-		const auto families = graphics.physical_device.getQueueFamilyProperties();
-		if (families[graphics.queue_family].timestampValidBits < 64) {
-			return; // Shorter counters wrap.
-		}
-		m_spans = ProfileEnabled() || GroupsEnabled() ? SpansPerRun : 1;
-		const vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eTimestamp,
-		                                    .queryCount = Blocks * m_spans * 2};
-		RequireVulkanSuccess(graphics.device.createQueryPool(&info, nullptr, &m_pool),
-		                     "create GPU timestamp queries");
-	}
-	auto& block = m_blocks[m_next];
-	if (block.tick != 0) {
-		Collect();
-	}
-	if (block.tick != 0) {
-		m_skipped++;
-		return;
-	}
-	const auto command = m_scheduler.Buffer().Native();
-	const auto first   = m_next * m_spans * 2;
-	command.resetQueryPool(m_pool, first, m_spans * 2);
-	command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_pool, first);
-	block.spans.assign(1, {});
-	s_between = 0;
-	s_groups  = GroupsEnabled() ? this : nullptr;
-	m_open    = true;
-	m_recording_since = std::chrono::steady_clock::now();
-	m_spent_before    = SpentNs();
-}
-
-GpuTimer::Spent GpuTimer::SpentNs() {
-	Spent spent {};
-	for (size_t i = 0; i < spent.size(); ++i) {
-		spent[i] = PerfDiag::GetStats().gpu_thread_ns[i].load(std::memory_order_relaxed);
-	}
-	return spent;
-}
-
-void GpuTimer::EndBuffer(bool waits) {
-	if (!m_open) {
-		return;
-	}
-	m_open   = false;
-	s_groups = nullptr;
-	m_scheduler.EndRendering();
-	auto& block = m_blocks[m_next];
-	m_scheduler.Buffer()
-	    .Handle(PerfDiag::ComputeBarrier::Submit)
-	    .writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool, m_next * m_spans * 2 + 1);
-	block.spans[0].between = std::exchange(s_between, 0u);
-	block.tick             = m_scheduler.CurrentTick();
-	block.waits            = waits;
-	block.recorded         = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-	                                                   std::chrono::steady_clock::now() - m_recording_since)
-	                                                   .count());
-	block.spent            = SpentNs();
-	for (size_t i = 0; i < block.spent.size(); ++i) {
-		block.spent[i] -= m_spent_before[i];
-	}
-	m_next                 = (m_next + 1) % Blocks;
-}
-
-// KYTY_GPU_LABELS=1 names each draw and dispatch by shader hash for Nsight Graphics.
-static bool LabelsEnabled() {
-	static const bool enabled = ReadSchedulerEnvFlag("KYTY_GPU_LABELS");
-	return enabled;
-}
-
-void GpuTimer::NoteGroup() {
-	if (s_between == 0) {
-		BeginGroup(0, 0); // Ends the group before the copies.
-	} else {
-		m_blocks[m_next].spans.back().detail += std::exchange(s_detail, {});
-	}
-}
-
-// The barrier before it is recorded, so its timestamp comes when the work before is done.
-void GpuTimer::BeginGroup(uint64_t shader, uint64_t number) {
-	auto& spans = m_blocks[m_next].spans;
-	if (spans.size() >= m_spans) {
-		s_detail.clear();
-		return;
-	}
-	const auto span = static_cast<uint32_t>(spans.size());
-	auto&      group = spans.emplace_back();
-	group.shader     = shader;
-	group.between    = std::exchange(s_between, 0u);
-	group.cause      = std::exchange(s_cause, PerfDiag::ComputeBarrier::Count);
-	group.queue      = m_scheduler.GuestQueue();
-	group.detail     = std::exchange(s_detail, {});
-	s_parted         = false;
-	if (shader != 0) {
-		group.uses.push_back({shader, 1, number});
-		if (g_guest_markers) {
-			group.detail += " \"" + GuestMarkers::Current() + "\"";
-		}
-	}
-	m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
-	                                              (m_next * m_spans + span) * 2);
-}
-
-// First the buffer: tick, microseconds without work before it, own microseconds. Then its groups:
-// microseconds until the next, kind (C copies, D dispatches, R draws), guest queue, cause of the
-// barrier and work before it, and shader*times/number of each use.
-void GpuTimer::ListGroups(const Block& block, const std::vector<uint64_t>& times) const {
-	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
-	const auto us     = [&](uint64_t from, uint64_t to) {
-		return to > from ? static_cast<double>(to - from) * period / 1e3 : 0.0;
-	};
-	std::string text = std::format("GROUPS {} {:.1f} {:.1f}\n", block.tick,
-	                               us(m_last_end, times[0]), us(times[0], times[1]));
-	for (size_t i = 1; i < block.spans.size(); ++i) {
-		const auto& span  = block.spans[i];
-		const auto  end   = i + 1 < block.spans.size() ? times[(i + 1) * 2] : times[1];
-		const auto  cause = static_cast<size_t>(span.cause);
-		text += std::format(" {:.1f} {} q{} {} {:x}", us(times[i * 2], end),
-		                    span.uses.empty() ? 'C' : (span.compute ? 'D' : 'R'), span.queue,
-		                    cause < PerfDiag::kComputeBarrierNames.size()
-		                        ? PerfDiag::kComputeBarrierNames[cause] : "-", span.between);
-		for (const auto& use: span.uses) {
-			text += std::format(" {:x}*{}/{}", use.shader, use.count, use.number);
-		}
-		text += span.detail;
-		text += '\n';
-	}
-	std::fwrite(text.data(), 1, text.size(), stderr);
-}
-
-uint32_t GpuTimer::BeginSpan(uint64_t shader, bool compute, uint64_t number, bool joins) {
-	if (LabelsEnabled()) {
-		char name[24];
-		std::snprintf(name, sizeof(name), "0x%016llx", static_cast<unsigned long long>(shader));
-		const auto text = g_guest_markers ? GuestMarkers::Current() + " " + name : std::string {name};
-		vk::DebugUtilsLabelEXT label {};
-		label.pLabelName = text.c_str();
-		m_scheduler.Buffer().Native().beginDebugUtilsLabelEXT(&label);
-	}
-	if (this == s_groups) [[unlikely]] {
-		const auto& last = m_blocks[m_next].spans.back();
-		if (last.uses.empty() || last.compute != compute || s_between != 0 ||
-		    (compute ? !joins || s_parted : last.uses.back().number != number)) {
-			if (m_blocks[m_next].spans.size() >= m_spans) {
-				m_untimed++;
-				return 0;
-			}
-			BeginGroup(shader, number);
-			m_blocks[m_next].spans.back().compute = compute;
-			return 0;
-		}
-		auto& uses = m_blocks[m_next].spans.back().uses;
-		if (uses.back().shader == shader && uses.back().number == number) {
-			uses.back().count++;
-		} else {
-			uses.push_back({shader, 1, number});
-		}
-		return 0;
-	}
-	if (!m_open || m_blocks[m_next].spans.size() >= m_spans) {
-		m_untimed += ProfileEnabled() ? 1u : 0u;
-		return 0;
-	}
-	auto&      spans = m_blocks[m_next].spans;
-	const auto span  = static_cast<uint32_t>(spans.size());
-	spans.push_back({shader, std::exchange(s_between, 0u), compute});
-	if (g_guest_markers) [[unlikely]] {
-		spans.back().marker = GuestMarkers::Current();
-	}
-	m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_pool,
-	                                              (m_next * m_spans + span) * 2);
-	return span;
-}
-
-void GpuTimer::EndSpan(uint32_t span) {
-	if (LabelsEnabled()) {
-		m_scheduler.Buffer().Native().endDebugUtilsLabelEXT();
-	}
-	if (span != 0) {
-		m_scheduler.Buffer().Native().writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe,
-		                                              m_pool, (m_next * m_spans + span) * 2 + 1);
-	}
-}
-
-void GpuTimer::Collect() {
-	std::vector<uint64_t> times;
-	for (; m_blocks[m_oldest].tick != 0 && m_scheduler.IsFree(m_blocks[m_oldest].tick);
-	     m_oldest = (m_oldest + 1) % Blocks) {
-		auto& block = m_blocks[m_oldest];
-		times.resize(block.spans.size() * 2);
-		const auto read = [&](uint32_t query, uint32_t count) {
-			RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-			                         m_pool, m_oldest * m_spans * 2 + query, count,
-			                         count * sizeof(uint64_t), &times[query], sizeof(uint64_t),
-			                         vk::QueryResultFlagBits::e64),
-			                     "read GPU timestamps");
-		};
-		if (GroupsEnabled()) [[unlikely]] {
-			// The end queries of groups are never written.
-			read(0, 2);
-			constexpr uint32_t BuffersPerList = 400; // About five frames, at every tenth statistics.
-			if (m_prints % 10 == 9 && m_listed < BuffersPerList) {
-				m_listed++;
-				for (uint32_t i = 2; i < times.size(); i += 2) read(i, 1);
-				ListGroups(block, times);
-			}
-		} else {
-			read(0, static_cast<uint32_t>(times.size()));
-		}
-		const auto idle_since = m_last_end;
-		// A submission can start before the last one ends, so count the overlap once.
-		const auto begin = std::max(times[0], m_last_end);
-		m_busy += times[1] > begin ? times[1] - begin : 0;
-		if (idle_since != 0 && times[0] > idle_since) {
-			// The gap ends with the submission's way to the card, before which lies its recording.
-			const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
-			const auto gap    = static_cast<double>(times[0] - idle_since) * period / 1e6;
-			m_gaps++;
-			if (block.waits) {
-				m_gap_compute += gap;
-			} else {
-				const auto all    = std::max(static_cast<double>(block.recorded) / 1e6, 1e-6);
-				const auto during = std::min(gap, all);
-				auto       rest   = during;
-				for (size_t i = 0; i < block.spent.size(); ++i) {
-					const auto part = std::min(rest, during * static_cast<double>(block.spent[i]) / 1e6 / all);
-					m_gap_spent[i] += part;
-					rest -= part;
-				}
-				m_gap_recorded += rest;
-				m_gap_handover += gap - during;
-			}
-		}
-		auto done = begin;
-		const auto until = [&](uint64_t time) {
-			const auto ticks = time > done ? time - done : 0;
-			done += ticks;
-			return ticks;
-		};
-		m_last_end = std::max(m_last_end, times[1]);
-		m_buffers++;
-		for (size_t index = 1; index < block.spans.size() && !GroupsEnabled(); ++index) {
-			const auto& span = block.spans[index];
-			m_between[span.between] += until(times[index * 2]);
-			const auto own = until(times[index * 2 + 1]);
-			for (auto* total: {&m_shaders[span.shader], &m_stages[span.compute ? 1 : 0]}) {
-				total->first += own;
-				total->second++;
-			}
-			if (g_guest_markers) {
-				auto& total = m_markers[span.marker];
-				total.first += own;
-				total.second++;
-			}
-		}
-		if (ProfileEnabled()) {
-			m_between[block.spans[0].between] += until(times[1]);
-		}
-		if (m_async_pool != nullptr) [[unlikely]] {
-			CollectAsync(block, times[0], times[1], idle_since);
-		}
-		block.tick = 0;
-	}
-}
-
-void GpuTimer::BeginAsync(vk::CommandBuffer command) {
-	auto& graphics = m_scheduler.Graphics();
-	if (m_spans == 0 || m_async_untimed) {
-		return;
-	}
-	if (m_async_pool == nullptr) {
-		const auto families = graphics.physical_device.getQueueFamilyProperties();
-		if (families[graphics.compute_queue_family].timestampValidBits < 64) {
-			m_async_untimed = true;
-			return;
-		}
-		const vk::QueryPoolCreateInfo info {.queryType  = vk::QueryType::eTimestamp,
-		                                    .queryCount = AsyncBlocks * 2};
-		RequireVulkanSuccess(graphics.device.createQueryPool(&info, nullptr, &m_async_pool),
-		                     "create GPU timestamp queries");
-	}
-	if (m_async_ticks[m_async_next] != 0) {
-		Collect();
-	}
-	m_async_open = m_async_ticks[m_async_next] == 0;
-	if (m_async_open) {
-		command.resetQueryPool(m_async_pool, m_async_next * 2, 2);
-		command.writeTimestamp(vk::PipelineStageFlagBits::eTopOfPipe, m_async_pool, m_async_next * 2);
-	}
-}
-
-void GpuTimer::EndAsync(vk::CommandBuffer command, uint64_t tick) {
-	if (!std::exchange(m_async_open, false) || tick == 0) {
-		return;
-	}
-	command.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, m_async_pool, m_async_next * 2 + 1);
-	m_async_ticks[m_async_next] = tick;
-	m_async_next                = (m_async_next + 1) % AsyncBlocks;
-}
-
-// After the graphics part of a tick, which is done with both parts: what earlier compute work ran beside
-// it, then the compute part, which began after it.
-void GpuTimer::CollectAsync(const Block& block, uint64_t begin, uint64_t end, uint64_t idle_since) {
-	std::erase_if(m_async_spans, [&](const auto& span) { return span.second <= idle_since; });
-	const auto counted = std::max(begin, idle_since);
-	for (const auto& [first, last]: m_async_spans) {
-		const auto from = std::max(first, counted);
-		const auto to   = std::min(last, end);
-		m_async_beside += to > from ? to - from : 0;
-	}
-	if (block.waits && begin > idle_since) {
-		m_async_waited += begin - idle_since;
-	}
-	while (m_async_ticks[m_async_oldest] != 0 && m_async_ticks[m_async_oldest] < block.tick) {
-		m_async_ticks[m_async_oldest] = 0; // The graphics part of that tick was not timed.
-		m_async_oldest                = (m_async_oldest + 1) % AsyncBlocks;
-	}
-	if (m_async_ticks[m_async_oldest] != block.tick) {
-		return;
-	}
-	std::array<uint64_t, 2> times {};
-	RequireVulkanSuccess(m_scheduler.Graphics().device.getQueryPoolResults(
-	                         m_async_pool, m_async_oldest * 2, 2, sizeof(times), times.data(),
-	                         sizeof(uint64_t), vk::QueryResultFlagBits::e64),
-	                     "read GPU timestamps");
-	const auto after = std::max(end, m_async_spans.empty() ? 0 : m_async_spans.back().second);
-	m_async_busy += times[1] - times[0];
-	m_async_change += times[0] > after ? times[0] - after : 0;
-	m_async_spans.emplace_back(times[0], times[1]);
-	m_async_ticks[m_async_oldest] = 0;
-	m_async_oldest                = (m_async_oldest + 1) % AsyncBlocks;
-}
-
-// busy above is that of the graphics queue. The card's is the sum of both without what ran side by side.
-void GpuTimer::PrintAsync(FILE* out, double frames) {
-	if (!m_scheduler.Graphics().async_compute) {
-		return;
-	}
-	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
-	const auto ms = [&](uint64_t ticks) { return static_cast<double>(ticks) * period / 1e6 / frames; };
-	auto&      stats = PerfDiag::GetStats();
-	const auto take  = [&](PerfDiag::Counter& value) {
-		return static_cast<double>(value.exchange(0, std::memory_order_relaxed)) / frames;
-	};
-	const auto signals = take(stats.async_signals);
-	const auto held    = take(stats.async_signal_ns) / 1e6;
-	const auto passed  = take(stats.async_barrier_waits);
-	const auto early   = take(stats.async_idle_releases);
-	std::fprintf(out,
-	             "  ASYNC_COMPUTE per frame: submits=%.2f dispatches=%.1f busy=%.2f ms, %.2f of it beside "
-	             "graphics work | change of queue %.3f ms | graphics waited %.2f ms, asked by: page table "
-	             "%.2f, same guest queue %.2f, copy %.2f | signals held %.2f, %.2f ms each | waits made barriers %.2f, "
-	             "stores released early while idle %.2f\n",
-	             take(stats.async_submits), take(stats.async_dispatches), ms(m_async_busy),
-	             ms(m_async_beside), ms(m_async_change), ms(m_async_waited),
-	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Table)]),
-	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Queue)]),
-	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Copy)]), signals,
-	             signals != 0.0 ? held / signals : 0.0, passed, early);
-	std::fprintf(out, "  CARD_BUSY with both queues: %.2f ms/frame\n",
-	             ms(m_busy + m_async_busy - std::min(m_async_beside, m_async_busy)));
-	m_async_busy = m_async_beside = m_async_change = m_async_waited = 0;
-}
-
-// Of what is not printed yet, with both queues.
-double GpuTimer::BusyMs() const {
-	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
-	return static_cast<double>(m_busy + m_async_busy - std::min(m_async_beside, m_async_busy)) * period / 1e6;
-}
-
-double GpuTimer::CardBusyMs() {
-	if (m_spans != 0) {
-		Collect();
-	}
-	return m_busy_printed_ms + BusyMs();
-}
-
-void GpuTimer::Print(FILE* out, double seconds, uint64_t frames) {
-	if (m_spans == 0) {
-		return;
-	}
-	Collect();
-	m_prints++;
-	m_listed          = 0;
-	const auto period = m_scheduler.Graphics().physical_device_properties.limits.timestampPeriod;
-	const auto ms     = [&](uint64_t ticks) { return static_cast<double>(ticks) * period / 1e6; };
-	const auto busy   = ms(m_busy);
-	std::fprintf(out,
-	             "  GPU_TIME: busy=%.1f ms/s (%.1f ms/frame) | submits=%.1f/s (avg %.2f ms/submit) | "
-	             "untimed=%llu\n",
-	             busy / seconds, frames != 0 ? busy / static_cast<double>(frames) : 0.0,
-	             static_cast<double>(m_buffers) / seconds,
-	             m_buffers != 0 ? busy / static_cast<double>(m_buffers) : 0.0,
-	             static_cast<unsigned long long>(m_skipped));
-	const auto  per     = static_cast<double>(std::max<uint64_t>(frames, 1));
-	const auto  spent   = SpentNs();
-	const auto  before  = std::exchange(m_spent_printed, spent);
-	const auto  all     = [&] {
-		double sum = m_gap_compute + m_gap_recorded + m_gap_handover;
-		for (const auto part: m_gap_spent) sum += part;
-		return sum;
-	}();
-	// What the GPU thread did in a gap is taken from the shares in the whole recording of what ended it.
-	std::fprintf(out,
-	             "  CARD_GAPS per frame, graphics queue: %.1f, together %.2f ms: waiting for the compute queue "
-	             "%.2f, recording what came next %.2f, on its way %.2f",
-	             static_cast<double>(m_gaps) / per, all / per, m_gap_compute / per, m_gap_recorded / per,
-	             m_gap_handover / per);
-	constexpr std::array names {"without a list", "all lists stopped", "waiting inside a packet",
-	                            "serving other threads"};
-	static_assert(names.size() == std::tuple_size_v<Spent>);
-	for (size_t i = 0; i < names.size(); ++i) {
-		std::fprintf(out, ", GPU thread %s %.2f", names[i], m_gap_spent[i] / per);
-	}
-	std::fprintf(out, " | GPU thread in all:");
-	for (size_t i = 0; i < names.size(); ++i) {
-		std::fprintf(out, "%s %s %.2f ms", i == 0 ? "" : ",", names[i],
-		             static_cast<double>(spent[i] - before[i]) / 1e6 / per);
-	}
-	std::fprintf(out, "\n");
-	m_gap_spent   = {};
-	m_gap_compute = m_gap_recorded = m_gap_handover = 0;
-	m_gaps                                          = 0;
-	m_busy_printed_ms += BusyMs();
-	PrintAsync(out, per);
-	if (!m_shaders.empty()) {
-		const auto per_frame = [&](uint64_t ticks) {
-			return frames != 0 ? ms(ticks) / static_cast<double>(frames) : ms(ticks);
-		};
-		std::fprintf(out,
-		             "  GPU_SPLIT ms/frame (adds up to busy): draws %.2f in %u, dispatches %.2f in %u, "
-		             "untimed spans %llu\n",
-		             per_frame(m_stages[0].first), m_stages[0].second, per_frame(m_stages[1].first),
-		             m_stages[1].second, static_cast<unsigned long long>(m_untimed));
-		std::vector<std::pair<uint64_t, uint32_t>> between;
-		for (const auto& [work, ticks]: m_between) between.emplace_back(ticks, work);
-		std::ranges::sort(between, std::greater {});
-		constexpr std::array names {"buffer copies", "image uploads", "image readbacks",
-		                            "image copies",  "clears",        "ray tracing"};
-		for (const auto& [ticks, work]: between) {
-			std::string label = work == 0 ? "barriers only" : "";
-			for (uint32_t bit = 0; bit < names.size(); ++bit) {
-				if ((work >> bit & 1u) == 0) continue;
-				if (!label.empty()) label += " + ";
-				label += names[bit];
-			}
-			std::fprintf(out, "    between: %7.2f %s\n", per_frame(ticks), label.c_str());
-		}
-		std::vector<std::pair<uint64_t, uint64_t>> top; // Ticks, shader.
-		for (const auto& [shader, time]: m_shaders) {
-			top.emplace_back(time.first, shader);
-		}
-		std::ranges::sort(top, std::greater {});
-		uint64_t rest = 0;
-		for (size_t index = 40; index < top.size(); ++index) rest += top[index].first;
-		std::fprintf(out, "  GPU_PROFILE of %zu shaders, %.2f ms/frame in those not listed:\n", top.size(),
-		             per_frame(rest));
-		top.resize(std::min<size_t>(top.size(), 40));
-		for (const auto& [ticks, shader]: top) {
-			std::fprintf(out, "    0x%016llx: %7.2f ms/frame in %u spans\n",
-			             static_cast<unsigned long long>(shader),
-			             per_frame(ticks),
-			             m_shaders[shader].second);
-		}
-	}
-	if (!m_markers.empty()) {
-		std::vector<std::pair<std::pair<uint64_t, uint32_t>, std::string_view>> top;
-		for (const auto& [path, time]: m_markers) top.emplace_back(time, path);
-		std::ranges::sort(top, std::greater {});
-		std::fprintf(out, "  GPU_MARKERS: %zu paths, draws and dispatches without what lies between them:\n",
-		             top.size());
-		top.resize(std::min<size_t>(top.size(), 60));
-		for (const auto& [time, path]: top) {
-			std::fprintf(out, "    %7.2f ms/frame in %u spans: %.*s\n", ms(time.first) / per, time.second,
-			             static_cast<int>(path.size()), path.data());
-		}
-	}
-	m_busy = m_buffers = m_skipped = m_untimed = 0;
-	m_stages                                   = {};
-	m_between.clear();
-	m_shaders.clear();
-	m_markers.clear();
-}
-
 void CommandScheduler::Shutdown() {
 	{
 		std::unique_lock lock(m_operation_mutex);
@@ -907,6 +414,7 @@ void CommandScheduler::Flush(SubmitInfo& submit) {
 }
 
 void CommandScheduler::FlushFrame() {
+	m_pass_change_submits = 0;
 	const auto tick = Submit();
 	m_command_pool.AdvanceFrameSlot(tick);
 	if (m_async_pool != nullptr) {
@@ -941,14 +449,17 @@ bool CommandScheduler::HoldsWork() {
 	return waits(m_pending_operations) || waits(m_priority_operations);
 }
 
-void CommandScheduler::CountWork() {
+void CommandScheduler::CountWork(uint32_t following, bool pass_change) {
 	constexpr uint32_t WorkPerCheck = 16;
 	// The next submission takes up the pass again. Every pass loads and stores its targets, so that
 	// costs only time, for which more has to be recorded first.
 	constexpr uint32_t WorkInPass = 32;
+	// A draw outside of a pass begins one. With so many behind it even a little work before it goes ahead.
+	constexpr uint32_t DrawsOfLongPass = 32;
+	constexpr uint32_t WorkBeforePass  = 4;
 	const bool in_passes = g_submit_in_pass == 1 || (g_submit_in_pass == 3 && m_trial_cuts);
-	// KYTY_SUBMIT_AHEAD=1: submits once the card works on the last submission, not only after it.
-	static const bool ahead = ReadSchedulerEnvFlag("KYTY_SUBMIT_AHEAD");
+	// Submits once the card works on the last submission, not only after it. KYTY_SUBMIT_AHEAD=0: only after.
+	static const bool ahead = !ReadSchedulerEnvFlagOff("KYTY_SUBMIT_AHEAD");
 	m_work_count++;
 	if (PassProbe::s_active && PassProbe::TakesCut()) [[unlikely]] {
 		Flush();
@@ -964,36 +475,52 @@ void CommandScheduler::CountWork() {
 		m_work       = 0;
 		m_work_check = WorkPerCheck;
 	}
-	const bool in_pass = m_command.OpenPass() != 0;
-	if (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass))) {
-		const auto before = ahead && m_work_tick > 2 && m_work >= WorkInPass ? 2u : 1u;
+	const bool in_pass        = m_command.OpenPass() != 0;
+	const bool between_passes = in_pass && pass_change && g_submit_between_passes &&
+	                            m_pass_change_submits < s_max_pass_change_submits &&
+	                            (m_work >= WorkPerCheck ||
+	                             (following >= DrawsOfLongPass && m_work >= WorkBeforePass));
+	const bool before_pass    = !in_pass && following >= DrawsOfLongPass && m_work >= WorkBeforePass;
+	if (between_passes || before_pass ||
+	    (m_work >= m_work_check && (!in_pass || (in_passes && m_work >= WorkInPass)))) {
+		const auto before =
+		    m_work_tick > 2 && (between_passes || before_pass || (ahead && m_work >= WorkInPass)) ? 2u : 1u;
 		// While dispatches are recorded for the compute queue, that one counts too.
 		if (m_async_open ? IsFree(m_work_tick - before) : IsGraphicsDone(m_work_tick - before)) {
 			auto& stats = PerfDiag::GetStats();
 			stats.idle_submits.fetch_add(1, std::memory_order_relaxed);
-			stats.pass_submits.fetch_add(in_pass ? 1 : 0, std::memory_order_relaxed);
+			stats.pass_submits.fetch_add(in_pass && !between_passes ? 1 : 0, std::memory_order_relaxed);
+			if (between_passes) {
+				m_pass_change_submits++;
+				m_next_pass_change = true;
+				stats.submits_between_passes.fetch_add(1, std::memory_order_relaxed);
+			} else if (before_pass) {
+				stats.submits_before_pass.fetch_add(1, std::memory_order_relaxed);
+			} else if (before == 2u && !IsGraphicsDone(m_work_tick - 1u)) {
+				stats.submits_ahead.fetch_add(1, std::memory_order_relaxed);
+			}
 			const auto draw_tick = DrawTick();
 			const auto bda_tick  = BdaTick();
-			const bool bda_known = m_command.m_bda_tick == draw_tick;
+			const bool bda_known = m_command.m_bda_tick == bda_tick;
 			const bool followed  = m_command.m_bda_followed;
 			Flush();
 			m_work_tick = CurrentTick();
 			m_idle_from = bda_tick;
 			m_idle_tick = m_work_tick;
-			if (in_pass) {
+			if (in_pass && !between_passes) {
 				m_cut_from = draw_tick;
 				m_cut_tick = m_work_tick;
 			}
-			// For PrepareComputeBda. The check mode looks again and counts what was left waiting.
-			if (bda_known) {
-				m_command.m_bda_tick = DrawTick();
-				if (g_keep_bda_window != 2) [[likely]] {
-					m_command.m_bda_followed = followed;
-				}
+			// For PrepareComputeBda, which goes by BdaTick. The check mode looks again and counts what was left
+			// waiting.
+			if (bda_known && g_keep_bda_window != 2) [[likely]] {
+				m_command.m_bda_followed = followed;
 			}
-			m_work      = 0;
+			m_work = 0;
 		}
-		m_work_check = m_work + WorkPerCheck;
+		if (!between_passes) {
+			m_work_check = m_work + WorkPerCheck;
+		}
 	}
 	// After the submission above: this draw or dispatch goes into the next one.
 	if (WaitLog::g_enabled) [[unlikely]] {
@@ -1003,6 +530,8 @@ void CommandScheduler::CountWork() {
 }
 
 void CommandScheduler::EndTrialFrame() {
+	m_pass_change_submits = 0;
+	m_gpu_timer.EndGuestFrame();
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
 	}
@@ -1271,6 +800,12 @@ void CommandScheduler::CheckActive() const {
 	EXIT_IF(!Active());
 }
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+Kyty::GpuV2::GpuV2Adapter* CommandScheduler::V2() const noexcept {
+	return this == &m_context.GetCommandScheduler() ? m_context.GetV2Adapter() : nullptr;
+}
+#endif
+
 CommandBuffer& CommandScheduler::Current() {
 	EXIT_IF(m_command.IsInvalid());
 	if (m_follows && !m_hoists) [[unlikely]] {
@@ -1320,6 +855,9 @@ CommandBuffer& CommandScheduler::Buffer() {
 }
 
 void CommandScheduler::BeginList(uint32_t guest_queue) {
+	if ((guest_queue != 0) != (m_guest_queue != 0)) {
+		m_gpu_timer.BeginGuestList(guest_queue != 0);
+	}
 	m_guest_queue = guest_queue;
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::Queue(guest_queue);
@@ -1353,6 +891,11 @@ CommandBuffer& CommandScheduler::OpenCompute() {
 		CommandRecorder::RouteBeside(m_async_command.m_buffer);
 	}
 	m_async_command.Begin();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->OnCommandBufferBegin(static_cast<VkCommandBuffer>(m_async_command.m_buffer));
+	}
+#endif
 	m_gpu_timer.BeginAsync(m_async_command.m_buffer);
 	m_async_command.m_touched = false;
 	m_async_queue             = m_guest_queue;
@@ -1434,12 +977,10 @@ std::optional<uint64_t> CommandScheduler::HeldValue(uint64_t address, uint64_t s
 	if (m_guest_queue != m_async_queue) {
 		return std::nullopt;
 	}
+	// They run in the order of the calls, so the last one stays.
 	const HeldStore* found = nullptr;
 	for (const auto& store: m_held_stores) {
 		if (address < store.address + store.size && store.address < address + size) {
-			if (found != nullptr) {
-				return std::nullopt;
-			}
 			found = &store;
 		}
 	}
@@ -1525,6 +1066,11 @@ void CommandScheduler::OpenBuffer(bool times) {
 		CommandRecorder::Route(m_command.m_buffer);
 	}
 	m_command.Begin();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->OnCommandBufferBegin(static_cast<VkCommandBuffer>(m_command.m_buffer));
+	}
+#endif
 	m_dynamic_state.Invalidate();
 	if (times) {
 		m_gpu_timer.BeginBuffer();
@@ -1533,6 +1079,7 @@ void CommandScheduler::OpenBuffer(bool times) {
 }
 
 uint64_t CommandScheduler::Submit(SubmitInfo submit) {
+	const CommandTimes::Scope timed(CommandTimes::Part::Submit);
 	const bool async = RecordsCompute();
 	if (m_async_open) [[unlikely]] {
 		// One without a dispatch is dropped.
@@ -1556,6 +1103,12 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		submit.AddWait(m_graphics.texture_bind_semaphore, bind);
 		m_bind_waited = bind;
 	}
+	if (m_early_results != nullptr && m_early_results->Started() != m_early_waited) [[unlikely]] {
+		// They read what later commands of this queue may write, move or free. Mostly they are done long since.
+		m_early_waited = m_early_results->Started();
+		submit.AddWait(m_early_results->Timeline(), m_early_waited);
+	}
+	const bool pass_change = std::exchange(m_next_pass_change, false);
 	if (!m_command.IsInvalid()) {
 		if (m_command.OpenPass() != 0) {
 			// The next submission can take up the pass with its targets in the same state, which gives no
@@ -1566,14 +1119,14 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		if (BurnProbe::CardEnabled()) [[unlikely]] {
 			BurnCard();
 		}
-		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait));
+		m_gpu_timer.EndBuffer(m_graphics_wait != 0 && !m_master.IsFinished(m_graphics_wait), pass_change);
 		m_command.End();
 		m_pending_buffers.push_back(m_command.m_buffer);
 		m_command.m_buffer = nullptr;
 	}
-	if (const auto first = RecordFirst(); first) {
-		m_pending_buffers.insert(m_pending_buffers.begin(), first);
-	}
+	PlaceFirst();
+	m_section_at = 0;
+	m_sections.fetch_add(1); // Before anything of the next submission is recorded.
 	EXIT_IF(m_pending_buffers.empty() && submit.num_wait_semaphores == 0 &&
 	        submit.num_signal_semaphores == 0);
 	EXIT_IF(m_graphics.queue == nullptr);
@@ -1594,6 +1147,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		                   PerfDiag::g_cp_opcode);
 	}
 	m_graphics_wait          = 0;
+	const auto transfer      = m_upload_queue != nullptr ? m_upload_queue->Started() : 0;
+	const bool reads         = std::exchange(m_upload_waited, transfer) != transfer;
 	auto&              pages = m_context.GetPageManager();
 	const QueuedSubmit work {&m_graphics,
 	                         &m_submit_scratch,
@@ -1604,7 +1159,9 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 	                         false,
 	                         m_upload_jobs,
 	                         m_upload_jobs != nullptr ? m_upload_jobs->Requested() : 0u,
-	                         m_recorded};
+	                         m_recorded,
+	                         reads ? m_upload_queue : nullptr,
+	                         transfer};
 	if (m_recorded) {
 		CommandRecorder::EnqueueSubmit(&QueueSubmit2, &work, sizeof(work), m_pending_buffers);
 	} else {
@@ -1666,14 +1223,39 @@ void CommandScheduler::BurnCard() {
 }
 
 void CommandScheduler::CopyFirst(vk::Buffer source, vk::Buffer destination,
-                                 std::span<const vk::BufferCopy> regions, bool ordered) {
+                                 std::span<const vk::BufferCopy> regions, bool ordered, bool for_host) {
 	if (regions.empty()) {
 		return;
 	}
+	m_first_for_host = m_first_for_host || for_host;
 	m_first_copies.push_back({source, destination, static_cast<uint32_t>(m_first_regions.size()),
 	                          static_cast<uint32_t>(regions.size()), ordered});
 	m_first_regions.insert(m_first_regions.end(), regions.begin(), regions.end());
 	m_command.m_touched = true;
+}
+
+void CommandScheduler::BeginSection() {
+	CheckActive();
+	EXIT_IF(m_command.IsInvalid());
+	m_command.EndRendering();
+	(void)m_command.SyncAll(PerfDiag::ComputeBarrier::Upload);
+	GpuTimer::Note(GpuTimer::BufferCopy);
+	m_command.End();
+	m_pending_buffers.push_back(std::exchange(m_command.m_buffer, nullptr));
+	PlaceFirst();
+	m_section_at = m_pending_buffers.size();
+	m_sections.fetch_add(1);
+	m_signal_tick        = 0;
+	m_address_write_tick = 0; // What such a shader stored is before the section.
+	OpenBuffer(false);
+	// Only the copies come between, and the barrier after them is for everything.
+	m_command.m_synced = true;
+}
+
+void CommandScheduler::PlaceFirst() {
+	if (const auto first = RecordFirst(); first) {
+		m_pending_buffers.insert(m_pending_buffers.begin() + static_cast<ptrdiff_t>(m_section_at), first);
+	}
 }
 
 vk::CommandBuffer CommandScheduler::RecordFirst() {
@@ -1702,9 +1284,11 @@ vk::CommandBuffer CommandScheduler::RecordFirst() {
 			buffer.pipelineBarrier(from, to, {}, 1, &barrier, 0, nullptr, 0, nullptr);
 		};
 		// Any stage of earlier submissions may have used these buffers, and any of this one may next. Reads
-		// before a copy only need the order, so just writes are made available.
-		order(vk::PipelineStageFlagBits::eAllCommands, vk::AccessFlagBits::eMemoryWrite,
-		      vk::PipelineStageFlagBits::eTransfer, copy);
+		// before a copy only need the order, so just writes are made available. BeginSection has done it.
+		if (!InLaterSection()) {
+			order(vk::PipelineStageFlagBits::eAllCommands, vk::AccessFlagBits::eMemoryWrite,
+			      vk::PipelineStageFlagBits::eTransfer, copy);
+		}
 		for (size_t i = 0; i < m_first_copies.size(); ++i) {
 			const auto& entry = m_first_copies[i];
 			if (entry.ordered && i != 0) [[unlikely]] {
@@ -1714,8 +1298,11 @@ vk::CommandBuffer CommandScheduler::RecordFirst() {
 			buffer.copyBuffer(entry.source, entry.destination, entry.count,
 			                  m_first_regions.data() + entry.first);
 		}
-		order(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite,
-		      vk::PipelineStageFlagBits::eAllCommands, any);
+		vk::PipelineStageFlags next = vk::PipelineStageFlagBits::eAllCommands;
+		if (std::exchange(m_first_for_host, false)) [[unlikely]] {
+			next |= vk::PipelineStageFlagBits::eHost;
+		}
+		order(vk::PipelineStageFlagBits::eTransfer, vk::AccessFlagBits::eTransferWrite, next, any);
 	}
 	RequireVulkanSuccess(buffer.end(), "end first commands");
 	m_first_barriers.clear();

@@ -222,14 +222,14 @@
         std::memcpy(reinterpret_cast<void *>(slot(index)), &value, sizeof(value));
       };
       const auto bind = [&](u32 index) { return cache.ObtainBuffer(slot(index), block, false); };
-      const auto gained = [](PerfDiag::Counter &counter, auto &&work) {
+      const auto gained = [](auto &counter, auto &&work) {
         const auto before = counter.load();
         work();
         return counter.load() - before;
       };
       // Records a read of the slot's first word, as a draw or dispatch would.
-      auto results = CreateHostBuffer(name, 8 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
-                                      std::vector<u32>(8, 0xdeadbeefu));
+      auto results = CreateHostBuffer(name, 21 * sizeof(u32), vk::BufferUsageFlagBits::eTransferDst,
+                                      std::vector<u32>(21, 0xdeadbeefu));
       const auto read = [&](u32 index, u32 result) {
         const auto [buffer, offset] = bind(index);
         scheduler.EndRendering();
@@ -253,7 +253,8 @@
       scheduler.NoteGuestSignal();
       write(0, 2);
       Require(name, "signal after a read", scheduler.GuestSignalled() &&
-                                               gained(stats.uploads_after_signal, [&] { read(0, 1); }) == 1,
+                                               gained(stats.front_sections, [&] { read(0, 1); }) == 1 &&
+                                               !scheduler.GuestSignalled(),
               "an upload overtook work the guest may know to be done");
 
       // A fill in the place of a dispatch.
@@ -296,7 +297,7 @@
               "an unmap waited for a command that only reads its copy of the range");
       context.MapMemory(slot(5), block);
       write(5, 8);
-      Require(name, "mapped anew", gained(stats.uploads_after_signal, [&] { read(5, 7); }) == 1,
+      Require(name, "mapped anew", gained(stats.front_sections, [&] { read(5, 7); }) == 1,
               "bytes of a new mapping overtook a command that read the old one");
 
       // The full barrier before a fill or copy also serves the next writer.
@@ -305,9 +306,78 @@
       Require(name, "one barrier", scheduler.Current().IsSynced() == g_one_barrier,
               "a fill left the command buffer in the wrong state");
 
+      // After a signal, bytes stored since the submission began are uploaded behind what is recorded, where a
+      // section begins. Later uploads join it ahead of what the section holds, but not over bytes that one of
+      // its commands may have read before they were stored.
       scheduler.Finish();
-      const auto words = ReadBuffer(name, results, 8);
-      const std::vector<u32> expected{1, 2, 3, 4, 0, 0xffffffffu, 7, 8};
+      g_front_copies = 2;
+      const auto wrong = gained(stats.front_wrong, [&] {
+        write(0, 10);
+        read(0, 8);
+        scheduler.NoteGuestSignal();
+        for (u32 index = 0; index < 3; ++index) write(index, 11 + index);
+        const auto tick = scheduler.CurrentTick();
+        Require(name, "section", gained(stats.front_sections, [&] { read(0, 9); }) == 1 &&
+                                     scheduler.InLaterSection(),
+                "bytes stored after a command read them began no section");
+        (void)cache.ObtainBuffer(slot(0), 256, false); // The check mode keeps these bytes.
+        Require(name, "joins the section",
+                gained(stats.uploads_first, [&] { read(1, 10); }) == 1 && !scheduler.GuestSignalled(),
+                "an upload stored before the section was not put ahead of it");
+        write(0, 14);
+        Require(name, "read in the section", gained(stats.front_sections, [&] { read(0, 11); }) == 1,
+                "an upload overtook a command of its section that read the bytes");
+        const auto sections = scheduler.SectionCount();
+        Require(name, "beside a store", gained(stats.uploads_first, [&] { read(2, 12); }) == 1 &&
+                                            scheduler.SectionCount() == sections,
+                "a store kept the upload of other bytes in place");
+        scheduler.NoteGuestSignal();
+        write(1, 15);
+        read(1, 13);
+        Require(name, "one submission", scheduler.SectionCount() == sections + 1 &&
+                                            scheduler.CurrentTick() == tick,
+                "a second signal began no section of the same submission");
+        // Bytes stored before the submission began cross signals: whoever had read them had uploaded them.
+        write(0, 16);
+        write(1, 17);
+        scheduler.Finish();
+        const auto next = scheduler.SectionCount();
+        read(0, 14);
+        scheduler.NoteGuestSignal();
+        Require(name, "across a signal", gained(stats.uploads_first, [&] { read(1, 15); }) == 1 &&
+                                             scheduler.SectionCount() == next && scheduler.GuestSignalled(),
+                "an upload that was due before a signal stayed behind it");
+        // The guest uses memory again as soon as its label says so, before the card has done anything.
+        write(0, 18);
+        read(0, 16);
+        Require(name, "used again", scheduler.SectionCount() == next + 1, "a store after a signal went ahead of it");
+      });
+      g_front_copies = 1;
+      Require(name, "sections checked", wrong == 0, "an upload changed bytes under an earlier binding");
+      scheduler.Finish();
+      Require(name, "next submission", !scheduler.InLaterSection(), "a section outlasted its submission");
+
+      // With gpuBackend.signalSections a later section asks for a signal of its own, as the first one does.
+      g_signal_sections = 1;
+      Require(name, "sections by signals", gained(stats.front_sections, [&] {
+                write(0, 19);
+                read(0, 17);
+                scheduler.NoteGuestSignal();
+                write(0, 20);
+                read(0, 18); // Begins one.
+                write(1, 21);
+                read(1, 19); // Joins it: nothing in it read these bytes, and no signal came.
+                scheduler.NoteGuestSignal();
+                write(1, 22);
+                read(1, 20); // Begins another, or the read before would see it.
+              }) == 2,
+              "a store without a signal began a section, or one after a signal did not");
+      g_signal_sections = 0;
+      scheduler.Finish();
+
+      const auto words = ReadBuffer(name, results, 21);
+      const std::vector<u32> expected{1,  2,  3,  4,  0,  0xffffffffu, 7,  8,  10, 11, 12,
+                                      14, 13, 15, 16, 17, 18,          19, 20, 21, 22};
       for (u32 i = 0; i < expected.size(); ++i) {
         Require(name, "contents", words[i] == expected[i],
                 "read " + std::to_string(i) + " gave " + std::to_string(words[i]) + " instead of " +
@@ -496,7 +566,7 @@
                 "an image did not hear of a write to a range that was free before it");
         (void)textures.NoteMetaFill(slot(5), 0x100, 0, false);
         (void)textures.NoteMetaFill(slot(5) + 0x400, 0x100, 0, false);
-        Require(name, "between two fills", !lone(slot(5) + 0x200, 0x100) &&
+        Require(name, "between two fills", lone(slot(5) + 0x200, 0x100) &&
                     textures.MayOverlapMetaFills(slot(5), 0x100) &&
                     textures.MayOverlapMetaFills(slot(5) + 0x400, 0x100), "a write beside the fills took one");
         Require(name, "new range of a fill", !lone(slot(5), 0x100) &&
@@ -504,7 +574,125 @@
                     textures.MayOverlapMetaFills(slot(5) + 0x400, 0x100), "a first write left a fill as it was");
         Require(name, "last fill", !lone(slot(5) + 0x400, 0x100) && lone(slot(5) + 0x300, 0x10),
                 "the bounds of the fills outlived them");
+        // More fills than the list has places: the last place stands for all from there on.
+        const auto fill_at = [&](u32 index) { return slot(5) + uint64_t{index} * 0x200; };
+        const auto all_noted = [&](u32 first, u32 count) {
+          bool noted = true;
+          for (u32 i = first; i < first + count; ++i)
+            noted &= textures.MayOverlapMetaFills(fill_at(i) + 0xff, 1) && textures.MayOverlapMetaFills(fill_at(i), 1);
+          return noted;
+        };
+        for (u32 i = 0; i < 70; ++i) (void)textures.NoteMetaFill(fill_at(69 - i), 0x100, 0, false);
+        bool between = textures.MayOverlapMetaFills(slot(5) - 0x100, 0x100);
+        for (u32 i = 0; i < 63; ++i) between |= textures.MayOverlapMetaFills(fill_at(i) + 0x100, 0x100);
+        Require(name, "many fills", all_noted(0, 70) && !between && !textures.MayOverlapMetaFills(fill_at(70), 0x100),
+                "a fill is not seen, or a write beside the fills looks like one to them");
+        (void)textures.InvalidateMemoryFromGPU(fill_at(1), 0x100);
+        Require(name, "one of many fills", !textures.MayOverlapMetaFills(fill_at(1), 0x100) && all_noted(0, 1) &&
+                    all_noted(2, 68), "a write to one fill took another or left it");
+        (void)textures.InvalidateMemoryFromGPU(slot(5), 70 * 0x200);
+        Require(name, "no fill left", !textures.MayOverlapMetaFills(slot(5), 70 * 0x200), "fills outlived a write to all");
         Require(name, "nothing missing", cache.WrongKnownWrites() == 0, "the check found a write missing");
+      }
+
+      // Writes of one shader that lie side by side are noted as one, with the same bytes.
+      {
+        const uint64_t side = base + 27 * block, border = side + block, pictured = base + 29 * block,
+                       holed = base + 30 * block;
+        for (const auto address : {side, border, pictured, holed}) (void)cache.FindBuffer(address, block);
+        auto picture = MakeLinearDesc(pictured + 0x4000, 0x4000, vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                      Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+        (void)textures.FindImage(picture);
+        const auto join = [&](std::vector<JoinedWrite> writes) {
+          std::array<Libs::Graphics::Buffer *, 4> buffers{};
+          (void)JoinWrites(context, writes, buffers);
+          return buffers;
+        };
+        using Buffers = std::array<Libs::Graphics::Buffer *, 4>;
+        for (const int mode : {0, 1, 2}) {
+          g_dedup_written = mode;
+          // The second and the last overlap, as an output that a shader does not have begins with the next one.
+          const auto neighbours = join({{side + 0x140, 0x24, 0}, {side + 0x100, 0x40, 1}, {side + 0x2000, 4, 2},
+                                        {side + 0x150, 0x400, 3}});
+          auto *whole = &cache.GetBuffer(cache.OwnerOf(side));
+          Require(name, "joined neighbours",
+                  neighbours == (mode == 0 ? Buffers{} : Buffers{whole, whole, nullptr, whole}),
+                  "the wrong writes were noted together");
+          Require(name, "joined bytes",
+                  cache.HasOnlyGpuDirtyBytes(side + 0x100, 0x450) == (mode != 0) &&
+                      !cache.HasGpuDirtyBytes(side, 0x100) && !cache.HasGpuDirtyBytes(side + 0x550, 0x1ab0),
+                  "joined writes left out bytes or noted others");
+          // A hole within a page or two stays as it is. With a page between them they are not joined.
+          auto *by = mode == 0 ? nullptr : &cache.GetBuffer(cache.OwnerOf(holed));
+          Require(name, "writes with a hole",
+                  join({{holed + 0x5000, 4, 3}, {holed, 0x40, 0}, {holed + 0x44, 0x40, 1}, {holed + 0x1800, 8, 2}}) ==
+                          Buffers{by, by, by, nullptr} &&
+                      cache.HasOnlyGpuDirtyBytes(holed, 0x40) == (mode != 0) &&
+                      cache.HasOnlyGpuDirtyBytes(holed + 0x44, 0x40) == (mode != 0) &&
+                      cache.HasOnlyGpuDirtyBytes(holed + 0x1800, 8) == (mode != 0) &&
+                      !cache.HasGpuDirtyBytes(holed + 0x40, 4) && !cache.HasGpuDirtyBytes(holed + 0x84, 0x177c) &&
+                      !cache.HasGpuDirtyBytes(holed + 0x1808, 0x37f8 + 4),
+                  "writes near each other were not joined, or the bytes between them were noted");
+          // A clear that was noted for the hole outlives the writes beside it.
+          (void)textures.NoteMetaFill(holed + 0x7040, 0x100, 0, false);
+          (void)join({{holed + 0x7000, 0x40, 0}, {holed + 0x7140, 0x40, 1}});
+          Require(name, "fill in a hole", textures.MayOverlapMetaFills(holed + 0x7040, 0x100),
+                  "writes beside a fill took it");
+          (void)textures.InvalidateMemoryFromGPU(holed + 0x7040, 0x100);
+          Require(name, "writes with an image", join({{pictured + 0x3fc0, 0x40, 0}, {pictured + 0x4000, 0x40, 1}}) ==
+                      Buffers{}, "a write to an image was joined with one beside it");
+          Require(name, "writes of two buffers", cache.OwnerOf(side) != cache.OwnerOf(border) &&
+                      join({{border - 0x40, 0x40, 0}, {border, 0x40, 1}}) == Buffers{},
+                  "writes to two buffers were joined");
+        }
+        // As many as the dispatch that culls the game's proxy sets has. A search for each of them held the GPU
+        // thread up for 4 ms. Once all side by side in another order than their index, once with holes.
+        g_dedup_written = 1;
+        constexpr u32 many = 2500;
+        for (const u32 apart : {0u, 4u}) {
+          std::vector<JoinedWrite> writes;
+          for (u32 index = 0; index < many; ++index) {
+            const uint64_t place = uint64_t{index} * 7u % many;
+            writes.push_back({(apart == 0 ? side + 0x2800 : holed + 0x2000) + place * (4u + apart), 4, index});
+          }
+          std::vector<Libs::Graphics::Buffer *> buffers(many);
+          const auto steps = JoinWrites(context, writes, buffers);
+          auto *const wanted = &cache.GetBuffer(cache.OwnerOf(apart == 0 ? side : holed));
+          Require(name, "many writes", std::ranges::all_of(buffers, [&](auto *buffer) { return buffer == wanted; }),
+                  "of many writes some got the wrong buffer");
+          Require(name, "bytes of many writes", apart == 0 || (!cache.HasGpuDirtyBytes(holed + 0x2004, 4) &&
+                      cache.HasOnlyGpuDirtyBytes(holed + 0x2008, 4)), "a hole between many writes was noted");
+          // Sorting takes about 11 comparisons for each, a search 1,250.
+          Require(name, "work for many writes", steps >= many && steps < many * 40u,
+                  "the work grows faster than the number of writes: " + std::to_string(steps));
+        }
+        // Pages that all get a write are closed by one call. A page without one stays the CPU's.
+        {
+          const auto closes = [&](auto &&obtain) {
+            const bool enabled = std::exchange(PerfDiag::g_enabled, true);
+            const uint64_t before = PerfDiag::GetStats().gpu_closes;
+            obtain();
+            PerfDiag::g_enabled = enabled;
+            return PerfDiag::GetStats().gpu_closes - before;
+          };
+          const auto joined = closes([&] {
+            (void)join({{border, 0x40, 0}, {border + 0x100, 0x40, 1}, {border + 0x1ff0, 0x20, 2}, {border + 0x3000, 4, 3}});
+          });
+          Require(name, "pages of joined writes", joined == (KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2 ? 1u : 3u) &&
+                      cache.HasOnlyGpuDirtyBytes(border + 0x100, 0x40) && cache.HasOnlyGpuDirtyBytes(border + 0x1ff0, 0x20) &&
+                      cache.HasOnlyGpuDirtyBytes(border + 0x3000, 4) && !cache.HasGpuDirtyBytes(border + 0x140, 0x1eb0) &&
+                      !cache.HasGpuDirtyBytes(border + 0x2010, 0xff0),
+                  "the pages of joined writes were closed one by one, or bytes between them were noted");
+          const std::array<BufferCache::Part, 2> sparse{{{0, 0x40}, {0x2000, 0x40}}};
+          const auto apart = closes([&] {
+            (void)cache.ObtainBuffer(border + 0x5000, 0x2040, true, false, {}, sparse);
+          });
+          Require(name, "page between parts", apart == 2 && cache.IsRegionGpuModified(border + 0x5000, 1) &&
+                      !cache.IsRegionGpuModified(border + 0x6000, 0x1000) && cache.IsRegionGpuModified(border + 0x7000, 1),
+                  "a page without a write was closed as if the GPU wrote to it");
+        }
+        Require(name, "joined writes", PerfDiag::GetStats().joins_wrong == 0,
+                "writes noted together differ from each alone");
       }
       g_dedup_written = saved;
 

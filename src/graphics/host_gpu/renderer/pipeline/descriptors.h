@@ -19,6 +19,7 @@
 
 namespace Libs::Graphics {
 
+class RenderContext;
 struct GraphicContext;
 struct ShaderStageRuntime;
 
@@ -40,6 +41,20 @@ void DescribeBuffers(const GraphicContext&                      graphics,
 // less than the whole.
 [[nodiscard]] uint32_t StoredEnd(uint64_t shader, const ShaderRecompiler::IR::BufferResource& resource,
                                  const ShaderBufferResource& descriptor, uint64_t size);
+
+// A range that a stage stores to, by its index in the descriptor binding.
+struct JoinedWrite {
+	uint64_t address = 0;
+	uint64_t size    = 0;
+	uint32_t index   = 0;
+};
+// Obtains writes to the same or neighbouring pages at once, and notes those that lie back to back or overlap as
+// one, with the bytes that they have one by one: holes between them stay the guest's. Leaves alone those of
+// several buffers and those with an image among them, which has to hear of each. Sorts them.
+// buffers: by index, gets the buffer of each write that is noted. A dispatch can have thousands, so the
+// work has to stay close to their number; returns the comparisons and steps for the test of that. GPU thread.
+// Off with KYTY_DEDUP_WRITTEN=0; 2 also does each alone and compares.
+uint64_t JoinWrites(RenderContext& context, std::span<JoinedWrite> writes, std::span<Buffer*> buffers);
 
 // Copies all of a binding but its mip_views. Where the levels lie in guest memory is left out as well, see
 // CopyKept.
@@ -66,8 +81,9 @@ struct PreparedBindings {
 	std::vector<vk::DescriptorBufferInfo> buffers;
 	std::vector<TextureBinding>           images;
 	std::vector<ImageSource>              image_sources;
-	// Whole-array cache for images: valid when module, descriptor words, ResolveCache epoch,
-	// and (when any bound image uses clear_keys) draw window / scheduler tick all match.
+	// Whole-array cache for images: valid when module, descriptor words, ResolveCache epoch, or
+	// what each image depends on, and (when any bound image uses clear_keys) draw window / scheduler
+	// tick all match.
 	std::vector<ShaderRecompiler::IR::DescriptorValue> image_values;
 	uint64_t                                           images_module         = 0;
 	uint64_t                                           images_resolve_epoch  = 0;
@@ -75,6 +91,8 @@ struct PreparedBindings {
 	uint64_t                                           images_tick           = 0;
 	bool                                               images_cache_valid    = false;
 	bool                                               images_has_clear_keys = false;
+	// One of them lacks its finest levels, which ResolveCache::Reuse has to look at each time.
+	bool                                               images_partial        = false;
 	std::vector<vk::Sampler>              samplers;
 	// What the samplers were made from, as for an image.
 	std::vector<ShaderRecompiler::IR::DescriptorValue> sampler_values;
@@ -88,6 +106,14 @@ struct PreparedBindings {
 	std::vector<uint32_t>                 shader_data;
 	// BufferCache::PageTableChanges for which LookUpAhead found buffer_sources; 0: it did not.
 	uint64_t                              buffers_table = 0;
+	// By descriptor index, what the draw thread that filled buffer_sources finished of them, as far as it could. It
+	// holds as long as they do. Empty if none.
+	struct FinishedBuffer {
+		vk::DescriptorBufferInfo info;
+		uint32_t                 offset = 0; // Of the range within that, see NativeStorageBuffer.
+		bool                     ready  = false;
+	};
+	std::vector<FinishedBuffer>           finished;
 };
 
 // The shader with which Ghost of Yotei compresses the levels of cube faces: each thread writes the

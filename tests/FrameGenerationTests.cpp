@@ -28,6 +28,46 @@ using namespace std::chrono_literals;
 using Step = FrameGenerationLimit::Step;
 using Time = FrameSchedule::Clock::time_point;
 
+// Shows each frame at the first moment of the presenting thread, which looks every millisecond and at each vblank,
+// that is due. ready: when a frame is, given when the one before was shown.
+template <typename Ready>
+std::vector<std::chrono::microseconds> Shown(size_t count, Ready&& ready) {
+	constexpr std::chrono::microseconds        period {16'667};
+	std::vector<std::chrono::microseconds>     shown;
+	std::chrono::microseconds                  now {0}, vblank {0}, last {-1'000'000};
+	while (shown.size() < count) {
+		const bool at_vblank = now >= vblank;
+		vblank += at_vblank ? period : 0us;
+		if (now >= ready(shown.size(), last) && IsFlipDue(now - last, period, period, at_vblank)) {
+			shown.push_back(last = now);
+		}
+		now = std::min(now + 1ms, std::max(vblank, now + 1us));
+	}
+	return shown;
+}
+
+TEST(FlipPacing, ALateFlipDoesNotWaitForAVblank) {
+	constexpr std::array gaps {35ms, 42ms, 38ms, 45ms, 36ms, 44ms, 40ms};
+	std::vector<std::chrono::microseconds> made {0us};
+	for (size_t i = 0; i < 70; ++i) made.push_back(made.back() + gaps[i % gaps.size()]);
+	const auto shown = Shown(made.size(), [&](size_t frame, auto) { return made[frame]; });
+	for (size_t i = 0; i < shown.size(); ++i) {
+		EXPECT_GE(shown[i], made[i]) << i;
+		EXPECT_LE(shown[i], made[i] + 1ms) << i;
+	}
+}
+
+TEST(FlipPacing, FastFramesKeepToTheVblanks) {
+	// Ready at once, after one that was late by half a period.
+	const auto shown = Shown(121, [](size_t frame, auto) { return frame == 0 ? 8000us : 0us; });
+	for (size_t i = 1; i < shown.size(); ++i) {
+		EXPECT_GE(shown[i] - shown[i - 1], 14ms) << i;
+		EXPECT_LE(shown[i] - shown[i - 1], 18ms) << i;
+	}
+	EXPECT_GE(shown.back() - shown.front(), 1980ms); // Never more than 60 in a second for long.
+	EXPECT_LE(shown.back() - shown.front(), 2040ms);
+}
+
 TEST(FrameGenerationLimit, KeepsToThePercentage) {
 	for (uint32_t percent = 1; percent <= 100; ++percent) {
 		FrameGenerationLimit limit(percent);
@@ -111,6 +151,22 @@ TEST(FrameSchedule, StaysInOrderWithUnevenFrames) {
 			EXPECT_GE(*times.generated, now);
 			EXPECT_GE(*times.generated, shown);
 			EXPECT_LT(*times.generated, times.real);
+		}
+		shown = times.real;
+	}
+}
+
+TEST(FrameSchedule, SplitsLongAndShortGapsInHalves) {
+	FrameSchedule schedule;
+	Time          now = Time {} + 1h, shown {};
+	for (int i = 0; i < 40; ++i) {
+		now += i % 2 == 0 ? 46ms : 28ms;
+		const auto times = schedule.Arrive(now, true, true);
+		if (i > 4) {
+			ASSERT_TRUE(times.generated.has_value());
+			const auto before = *times.generated - shown, after = times.real - *times.generated;
+			EXPECT_LE(before - after, 3ms) << i;
+			EXPECT_LE(after - before, 3ms) << i;
 		}
 		shown = times.real;
 	}
@@ -511,6 +567,7 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 	// A panned scene behind a sign that stands still, as a game's UI does. Tells how far the generated
 	// picture is from the right one in both, for motion vectors that are zero, right or not a number, and
 	// for right ones with the picture from before the sign, which HudlessPass takes through the last pass.
+	// A layer that hides 30 % of all of it must not count as such a sign.
 	constexpr uint32_t PAN = 32, SIGN_LEFT = 1000, SIGN_TOP = 300, SIGN_SIDE = 256;
 	const auto         scene = [](uint32_t x, uint32_t y) {
 		const uint32_t cell = ((x / 24u) * 2654435761u) ^ ((y / 24u) * 2246822519u);
@@ -561,18 +618,26 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 		const char* kind;
 		uint32_t    vector;
 		bool        hudless;
+		uint32_t    left        = 10; // Tenths of the scene under a black layer.
+		float       least_scene = 2.0f;
 	};
 	double   sign_moved = 0.0, scene_moved = 0.0; // With right motion vectors, without the picture.
+	double   scene_doubled = 0.0;                 // Under a layer that counts as UI.
 	uint64_t next_id = 3;
-	for (const auto& [kind, vector, with_hudless]:
+	for (const auto& [kind, vector, with_hudless, left, least_scene]:
 	     {Case {"zero", 0u, false}, Case {"right", 0x2200u, false}, Case {"NaN", 0x7e007e00u, false},
-	      Case {"right, without the sign", 0x2200u, true}}) {
+	      Case {"right, without the sign", 0x2200u, true},
+	      Case {"right, a layer as UI", 0x2200u, true, 7},
+	      Case {"right, a layer as scene", 0x2200u, true, 7, 0.5f}}) {
+		const auto layered = [&](uint32_t x, uint32_t y, uint32_t shift) {
+			return on_sign(x, y) ? look(x, y, shift) : look(x, y, shift) * left / 10u;
+		};
 		for (uint32_t i = 0; i < 4; ++i) {
 			const auto& color = colors[i % 2];
 			for (uint32_t y = 0; y < HEIGHT; ++y) {
 				for (uint32_t x = 0; x < WIDTH; ++x) {
 					const uint32_t noise  = (x * 7u + y * 13u) % 3u; // One step up or down.
-					const uint32_t shown  = last_pass[look(x, y, i * PAN)] + noise - 1u;
+					const uint32_t shown  = last_pass[layered(x, y, i * PAN)] + noise - 1u;
 					pixels[y * WIDTH + x] = 0xc0000000u | shown * 0x100401u;
 				}
 			}
@@ -597,13 +662,21 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 					pass.Record(command, views[i % 2], views[2], count_buffer,
 					            {.curve     = {12.92f, 1.0f / 2.4f, 1.055f, -0.055f},
 					             .size      = {WIDTH, HEIGHT},
-					             .tolerance = 2.5f / 1023.0f});
+					             .tolerance = 2.5f / 1023.0f,
+					             .least_scene = least_scene});
 				});
 				run([&](vk::CommandBuffer command) {
 					const vk::BufferCopy copy {0, 0, sizeof(uint32_t)};
 					command.copyBuffer(count_buffer, staging, 1, &copy);
 				});
-				EXPECT_EQ(pixels[0], SIGN_SIDE * SIGN_SIDE) << "only the sign differs";
+				if (left == 10) {
+					EXPECT_EQ(pixels[0], SIGN_SIDE * SIGN_SIDE) << "only the sign differs";
+				} else if (least_scene <= 1.0f) {
+					// Two rows of groups are half sign and half scene.
+					EXPECT_EQ(pixels[0], SIGN_SIDE * (SIGN_SIDE + 8)) << "the layer is part of the scene";
+				} else {
+					EXPECT_GT(pixels[0], WIDTH * HEIGHT / 10 * 9) << "the layer differs";
+				}
 			}
 			fill(depths[i % 2], 0, 0x3c23d70au, 0x3c23d70au);
 			fill(motions[i % 2], 0, vector, vector);
@@ -620,7 +693,7 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 				const auto is   = static_cast<int>(pixels[y * WIDTH + x] & 0x3ffu);
 				const auto part = on_sign(x, y) ? 1 : 0;
 				errors_in[part] +=
-				    std::abs(is - static_cast<int>(last_pass[look(x, y, 3 * PAN - PAN / 2)]));
+				    std::abs(is - static_cast<int>(last_pass[layered(x, y, 3 * PAN - PAN / 2)]));
 				count[part]++;
 			}
 		}
@@ -628,7 +701,14 @@ TEST(FrameGeneration, InterpolatesOnTheGpuWithoutValidationErrors) {
 		const double sign_error  = errors_in[1] / static_cast<double>(count[1]);
 		std::printf("motion %s: mean error of 1023 in the scene %.1f, on the sign %.1f\n", kind,
 		            scene_error, sign_error);
-		if (with_hudless) {
+		if (left != 10 && least_scene > 1.0f) {
+			scene_doubled = scene_error;
+			EXPECT_GT(scene_doubled, 2.0 * scene_moved) << "the scene under the layer is that of the newer frame";
+		} else if (left != 10) {
+			EXPECT_LE(sign_error, 4.0) << "the sign stands still";
+			EXPECT_LE(scene_error, scene_moved + 4.0) << "the scene moves under the layer";
+			EXPECT_LT(scene_error, scene_doubled / 2.0);
+		} else if (with_hudless) {
 			// The sign is that of the finished picture, noise included: at most one step off, and one of
 			// 8 bits is allowed.
 			EXPECT_LE(sign_error, 4.0) << "the sign stands still";

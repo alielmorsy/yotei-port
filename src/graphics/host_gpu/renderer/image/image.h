@@ -50,8 +50,9 @@ struct ImageBinding {
 class Image final {
 public:
 	// native: an image that fits info already, instead of a new one. Its older uses stay in its state.
+	// shared: a new one gets GraphicContext::image_families.
 	Image(GraphicContext& graphics, CommandScheduler& scheduler, const ImageInfo& info,
-	      VulkanImage native = {});
+	      VulkanImage native = {}, bool shared = false);
 	~Image();
 	KYTY_CLASS_NO_COPY(Image);
 
@@ -75,6 +76,11 @@ public:
 	             const ImageSubresourceRange& destination_range);
 	void CopyImageWithBuffer(Image& source, Buffer& buffer, TileManager& tiler);
 	void CopyMip(Image& source, uint32_t mip, uint32_t layer);
+	// A native image of the same kind with other memory, or one without a handle if there is none to have.
+	[[nodiscard]] VulkanImage                MakeTwin();
+	// Copies all levels, layers and aspects to the twin, which takes the place of the native image. Gives that one
+	// and its views, which the commands recorded so far may use.
+	std::pair<VulkanImage, std::vector<vk::ImageView>> MoveTo(VulkanImage&& twin);
 
 	// The guest bytes of a buffer-modified image while they are those of one fill: value over and over
 	// or, with head_bytes, only that much of it at the start of each 256-byte block, as DCC stores a
@@ -199,6 +205,23 @@ public:
 		           ? vk::ImageLayout::eShaderReadOnlyOptimal
 		           : vk::ImageLayout::eDepthStencilReadOnlyOptimal;
 	}
+	// Whether another queue may sample the image: it is shared and in its read layout, and all that wrote to it or
+	// brought it there is done on the card. So nothing changes it until a barrier is recorded that takes it out of that layout.
+	[[nodiscard]] bool IsSettled() const;
+	// gpuBackend.generalLayouts: storage that shaders sample in between keeps the layout it is stored in, once
+	// it came back from the read layout twice. Then no layout change parts the dispatches that use it, only
+	// the barriers they need. Never render targets, whose compression could suffer, nor what a resident heap
+	// samples, which expects the read layout.
+	void NoteStorageUse() noexcept {
+		if (backing.state.layout == ReadLayout() && m_general_turns < GeneralTurns) {
+			m_general_turns++;
+		}
+	}
+	[[nodiscard]] bool StaysGeneral() const noexcept {
+		return m_general_turns == GeneralTurns && !usage.render_target && !usage.video_out &&
+		       heap_refs.load(std::memory_order_relaxed) == 0u;
+	}
+
 	struct HeapChange {
 		GuestRange data;
 		uint64_t   serial = 0;
@@ -214,6 +237,14 @@ public:
 		}
 	}
 
+	// Notes that a command of the current section of the submission uses the image. GetBarriers does it.
+	void               NoteUse() noexcept;
+	// Whether the barriers that GetBarriers just gave could go before the section (CommandScheduler::BarrierFirst)
+	// and part no dispatches there: nothing in it had used the image. Heaps sample images without a note.
+	[[nodiscard]] bool CouldGoFirst() const noexcept {
+		return m_used_before != m_used_section && heap_refs.load(std::memory_order_relaxed) == 0u;
+	}
+
 	static inline std::mutex              heap_mutex; // After TextureCache::m_lock.
 	static inline std::vector<HeapChange> heap_changes;
 	static inline std::atomic<bool>       heap_has_changes {false};
@@ -227,6 +258,7 @@ public:
 	ImageUsage       usage;
 	ImageBinding     binding;
 	bool             registered     = false;
+	uint32_t         freed_line     = 0; // For messages: which line of textureCache.cpp took it out last.
 	// PS5: the collector's tick at the last use, and at the last move to the end of its list. Beside the
 	// binding, which each use loads anyway, unlike the entry of the list.
 	uint64_t         used_tick      = 0;
@@ -245,6 +277,7 @@ public:
 	size_t           lru_id             = 0;
 	bool             kept               = false; // lru_id is of the cache's idle textures.
 	bool             parked             = false; // In no list of the collector, as image heaps select it.
+	bool             stays              = false; // DLSS or FSR got its handle: see BlockStay::Upscaler.
 	// The GPU wrote to its memory, but not from its start on, and only some images take note of that. Kept
 	// when idle, it would show the old bytes long after.
 	bool             missed_write       = false;
@@ -278,6 +311,11 @@ private:
 	bool              m_gpu_modified    = false;
 	bool              m_buffer_modified = false;
 	bool              m_filled          = false;
+	static constexpr uint8_t GeneralTurns = 2;
+	uint8_t           m_general_turns   = 0;
+	uint64_t          m_used_section    = UINT64_MAX; // CommandScheduler::SectionCount of the last use.
+	uint64_t          m_used_before     = UINT64_MAX; // The same of the use before.
+	uint64_t          m_moved_tick      = 0; // Of the last barrier.
 	std::optional<Fill> m_fill;
 };
 

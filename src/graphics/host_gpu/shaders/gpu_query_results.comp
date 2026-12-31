@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+
+// Writes the counters of a guest occlusion query, as the console does at the begin or end of one: a pair of
+// running 64-bit counts per DB, bit 63 set in each that is written. All samples are in the pair of DB 0.
+layout(local_size_x = 1) in;
+
+const uint QUERIES = 16384; // QueryResults::QueryCount
+const uint DBS     = 16;    // OCCLUSION_QUERY_DBS
+
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Counts {
+	uvec2 count[];
+};
+// QueryResults::State
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer State {
+	uvec2 total;
+	uvec2 begun;      // The total at the last begin.
+	uvec2 samples[2]; // Of the last two queries, the newest first. Only for the log.
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) writeonly buffer Slot {
+	uvec2 counter[2 * DBS];
+};
+// Params in queryResults.cpp.
+layout(push_constant) uniform Push {
+	Counts counts;
+	State  state;
+	Slot   slot;
+	uint   first;
+	uint   count;
+	uint   uncounted;
+	uint   begins;
+};
+
+uvec2 Add(uvec2 a, uvec2 b) {
+	uint       carry;
+	const uint low = uaddCarry(a.x, b.x, carry);
+	return uvec2(low, a.y + b.y + carry);
+}
+
+uvec2 Subtract(uvec2 a, uvec2 b) {
+	uint       borrow;
+	const uint low = usubBorrow(a.x, b.x, borrow);
+	return uvec2(low, a.y - b.y - borrow);
+}
+
+void main() {
+	uvec2 total = Add(state.total, uvec2(uncounted, 0));
+	for (uint i = 0; i < count; ++i) {
+		total = Add(total, counts.count[(first + i) % QUERIES]);
+	}
+	state.total = total;
+
+	const uint side = begins != 0 ? 0 : 1;
+	for (uint db = 0; db < DBS; ++db) {
+		const uvec2 value           = db == 0 ? total : uvec2(0);
+		slot.counter[db * 2 + side] = uvec2(value.x, value.y | 0x80000000u);
+		if (begins != 0) {
+			slot.counter[db * 2 + 1] = uvec2(0);
+		}
+	}
+	if (begins != 0) {
+		state.begun = total;
+	} else {
+		state.samples[1] = state.samples[0];
+		state.samples[0] = Subtract(total, state.begun);
+	}
+}

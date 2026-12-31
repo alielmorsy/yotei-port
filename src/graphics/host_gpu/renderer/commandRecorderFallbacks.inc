@@ -7,7 +7,6 @@
 // members unless that macro is defined, so they are not listed. When Vulkan-Headers is updated, regenerate: take the
 // PFN_vkCmd* members of DispatchLoaderDynamic and remove the hooked names.
 #define KYTY_RECORD_FALLBACK_HOOKS(X) \
-	X(vkCmdCopyQueryPoolResults) \
 	X(vkCmdExecuteCommands) \
 	X(vkCmdSetEvent) \
 	X(vkCmdResetEvent) \

@@ -13,6 +13,14 @@ namespace Libs::Graphics {
 inline constexpr std::chrono::steady_clock::duration MAX_GENERATION_GAP =
     std::chrono::milliseconds(100);
 
+// Whether a flip can be shown that has waited since the last one for so long, if at least `least` has to lie
+// between two. At a vblank a little less does, so that a game in step with the vblanks stays so. Between them a
+// frame that came too late for one need not wait for the next: that would make 33 or 50 ms out of 40.
+constexpr bool IsFlipDue(std::chrono::steady_clock::duration since_last, std::chrono::steady_clock::duration least,
+                         std::chrono::steady_clock::duration period, bool at_vblank) {
+	return since_last + (at_vblank ? period / 8 : std::chrono::steady_clock::duration::zero()) >= least;
+}
+
 // Which real frames get a generated one before them: at most `percent` of all, evenly spread.
 class FrameGenerationLimit {
 public:
@@ -49,7 +57,7 @@ private:
 };
 
 // When to show the frames. A generated picture shows the middle of a gap, but exists only once the
-// gap is over. So every real frame waits half an average gap, also those without a generated one
+// gap is over. So every real frame waits half of the longer gaps, also those without a generated one
 // before them: then each picture is shown a constant time after the moment it depicts, motion keeps
 // its speed, and only the rate of pictures changes.
 class FrameSchedule {
@@ -68,15 +76,16 @@ public:
 		    gap <= MAX_GENERATION_GAP;
 		m_arrival = now;
 		if (!paced) {
-			m_average = {};
+			m_longer = {};
 			m_shown   = now;
 			return {std::nullopt, now};
 		}
 		if (steady) {
-			m_average = m_average == Clock::duration::zero() ? gap
-			                                                 : m_average + (gap - m_average) / 8;
+			// Half the average would be too short for every longer gap, whose generated picture then comes
+			// late and the real one right after it.
+			m_longer = std::max(gap, m_longer - (m_longer - gap) / 8);
 		}
-		Times times {std::nullopt, std::max(now + m_average / 2, m_shown)};
+		Times times {std::nullopt, std::max(now + m_longer / 2, m_shown)};
 		if (generated && steady) {
 			const auto middle = std::max(now, m_shown + (times.real - m_shown) / 2);
 			if (middle < times.real) {
@@ -90,7 +99,7 @@ public:
 private:
 	Clock::time_point m_arrival {};
 	Clock::time_point m_shown {}; // Of the last real frame, as planned.
-	Clock::duration   m_average {};
+	Clock::duration   m_longer {}; // Of the last gaps, falling slowly.
 };
 
 } // namespace Libs::Graphics

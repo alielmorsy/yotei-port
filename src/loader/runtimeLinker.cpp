@@ -10,6 +10,7 @@
 #include "common/guestPause.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/platform/sysDbg.h"
 #include "common/profiler.h"
 #include "common/singleton.h"
@@ -17,6 +18,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
@@ -29,6 +31,7 @@
 #include "loader/guestInstructionPatcher.h"
 #include "loader/particleCountHook.h"
 #include "loader/skinMatrixWrites.h"
+#include "loader/storeSites.h"
 #include "loader/symbolDatabase.h"
 #include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
@@ -43,6 +46,7 @@
 #include <fmt/format.h>
 #include <magic_enum.hpp>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -726,6 +730,115 @@ static void StoreParticleRecord(uint64_t vaddr, const void* data, size_t size) {
 	            size - done);
 }
 
+// gpuBackend.storeRuns: 0 off, 1 on, 2 lets every store fault, and compares it with what a run would store.
+static uint32_t StoreRunMode() noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return Config::GetGpuBackendConfig().store_runs;
+#else
+	return 0;
+#endif
+}
+
+// A page closed to loads keeps its own way, which may wait for the card.
+static bool LoadForStoreRun(uint64_t vaddr, void* data, uint64_t size) noexcept {
+	if (Libs::LibKernel::Memory::PageWatchState(vaddr, size) == Libs::LibKernel::Memory::WatchKind::Access) {
+		return false;
+	}
+	std::memcpy(data, reinterpret_cast<const void*>(vaddr), size);
+	return true;
+}
+
+static bool EmulateFaultedStore(const Common::HostException::ExceptionInfo& info) {
+	namespace Emulator = Loader::X64InstructionEmulator;
+	using Libs::LibKernel::Memory::StoreInPlace;
+	const auto mode  = StoreRunMode();
+	const auto vaddr = info.access_violation_vaddr;
+	if (mode != 2) [[likely]] {
+		if (!Emulator::TryEmulateStore(info.native_context, vaddr, StoreInPlace)) {
+			return false;
+		}
+		if (mode != 0) {
+			Libs::Graphics::PerfDiag::GetStats().store_run_stores.fetch_add(
+			    Emulator::EmulateStoreRun(info.native_context, vaddr, LoadForStoreRun, StoreInPlace),
+			    std::memory_order_relaxed);
+		}
+		return true;
+	}
+	struct Expected {
+		std::array<Emulator::EmulatedStore, Emulator::MaxStoreRun> stores {};
+		uint32_t                                                   next = 0, count = 0;
+		uint64_t                                                   pc = 0; // Of the store at hand.
+	};
+	thread_local Expected expected;
+	expected.pc         = info.exception_address;
+	const auto compared = [](uint64_t address, const void* data, uint64_t size) noexcept {
+		if (!StoreInPlace(address, data, size)) {
+			return false;
+		}
+		// Those that found their page open are left out.
+		auto& next = expected.next;
+		while (next < expected.count && expected.stores[next].pc != expected.pc) {
+			++next;
+		}
+		if (next == expected.count) {
+			return true;
+		}
+		const auto& store = expected.stores[next++];
+		auto&       stats = Libs::Graphics::PerfDiag::GetStats();
+		stats.store_run_checked.fetch_add(1, std::memory_order_relaxed);
+		if ((store.address != address || store.size != size ||
+		     std::memcmp(store.bytes.data(), data, size) != 0) &&
+		    stats.store_run_wrong.fetch_add(1, std::memory_order_relaxed) < 16) {
+			std::fprintf(stderr, "[STORE_RUNS] store at 0x%" PRIx64 " to 0x%" PRIx64 ", expected to 0x%" PRIx64 "\n",
+			             store.pc, address, store.address);
+		}
+		return true;
+	};
+	if (!Emulator::TryEmulateStore(info.native_context, vaddr, compared)) {
+		return false;
+	}
+	if (expected.next == expected.count) {
+		expected.next  = 0;
+		expected.count = Emulator::PredictStoreRun(info.native_context, vaddr, LoadForStoreRun, expected.stores);
+	}
+	return true;
+}
+
+static StoreSites::Mode StoreSiteMode() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	const auto& config = Config::GetGpuBackendConfig();
+	const auto  mode   = static_cast<StoreSites::Mode>(config.store_sites);
+	if (mode > StoreSites::Mode::Record && !config.vmem_fast_writes) {
+		Log::WriteToConsoleAndLog("Store sites: off, as gpuBackend.vmemFastWrites is off\n");
+		return StoreSites::Mode::Off;
+	}
+	return mode;
+#else
+	return StoreSites::Mode::Off;
+#endif
+}
+
+// With a handle of the file of its own: the linker reads relocations through the program's at any time.
+static StoreSites::CodeReader UnpatchedCode(const std::filesystem::path& file, uint64_t base) {
+	return [file, base, elf = std::shared_ptr<Elf64>()](uint64_t address, void* data, uint64_t size) mutable {
+		if (elf == nullptr) {
+			elf = std::make_shared<Elf64>();
+			elf->Open(file);
+		}
+		const auto* ehdr = elf->GetEhdr();
+		const auto* phdr = elf->GetPhdr();
+		for (Elf64_Half i = 0; ehdr != nullptr && phdr != nullptr && i < ehdr->e_phnum; ++i) {
+			const auto start = phdr[i].p_vaddr + base;
+			if (phdr[i].p_type == PT_LOAD && address >= start && address - start < phdr[i].p_filesz &&
+			    size <= phdr[i].p_filesz - (address - start)) {
+				elf->LoadSegment(reinterpret_cast<uint64_t>(data), phdr[i].p_offset + (address - start), size);
+				return true;
+			}
+		}
+		return false;
+	};
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -770,6 +883,10 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Unknown: return false;
 		}
 		const Libs::Graphics::WaitLog::PcScope pc_scope(info->exception_address);
+		std::optional<Common::LongFrames::Scope>                 write_fault;
+		std::optional<Libs::Graphics::PerfDiag::WriteFaultTimer> timed;
+		std::optional<Libs::Graphics::FaultSiteScope>            site;
+		std::optional<StoreSites::FaultScope>                    store_site;
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// Walkers ask before they load, so this is unmapped memory, a page that closed in
@@ -819,6 +936,13 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		}
 		if (access == GpuAccess::Write) {
 			Libs::Graphics::PerfDiag::GetStats().write_faults.fetch_add(1, std::memory_order_relaxed);
+			write_fault.emplace(Common::LongFrames::Part::WriteFault);
+			timed.emplace();
+			site.emplace(info->exception_address, info->access_violation_vaddr);
+			if (StoreSites::Current() != StoreSites::Mode::Off) [[unlikely]] {
+				StoreSites::SetWatchers(Libs::LibKernel::Memory::PageWatchers());
+				store_site.emplace(info->native_context, info->exception_address, info->access_violation_vaddr);
+			}
 			if (auto end = Loader::X64InstructionEmulator::LoopStoreEnd(
 			        info->native_context, info->access_violation_vaddr, IsReadableRange);
 			    end != 0) {
@@ -838,11 +962,15 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		if (access == GpuAccess::Write &&
 		    Libs::LibKernel::Memory::CanStoreInPlace(info->exception_address,
 		                                             info->access_violation_vaddr) &&
-		    Loader::X64InstructionEmulator::TryEmulateStore(info->native_context,
-		                                                    info->access_violation_vaddr,
-		                                                    Libs::LibKernel::Memory::StoreInPlace)) {
+		    EmulateFaultedStore(*info)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
+		}
+		if (site) {
+			site->Opens();
+		}
+		if (store_site) {
+			store_site->Opens();
 		}
 		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
@@ -1625,6 +1753,26 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		        ? "on, but for the fused MADs of one forward shader and the buffers of one cloth solver"
 		        : "off for changed shaders (unknown version)"));
 	}
+	// Last, as those above and the user's patches look for code, or change it.
+	if (StoreSites::Current() != StoreSites::Mode::Off) {
+		std::vector<std::pair<uint64_t, uint64_t>> reserved;
+		if (g_emitter_copy != 0) {
+			reserved.emplace_back(g_emitter_copy, X64InstructionEmulator::EmitterCopy::Code.size());
+		}
+		for (size_t place = 0; loads_found && place < CpuOnlyLoads::Count; ++place) {
+			reserved.emplace_back(m_programs.front()->base_vaddr + g_cpu_only_loads.Offset(place),
+			                      CpuOnlyLoads::LoadLength);
+		}
+		StoreSites::SetWatchers(Libs::LibKernel::Memory::PageWatchers());
+		StoreSites::SetWriter([](uint64_t vaddr, const void* data, uint64_t size) noexcept {
+			return Libs::LibKernel::Memory::TryStoreGuest(vaddr, data, size,
+			                                              Libs::LibKernel::Memory::GuestWriteSource::Libc);
+		});
+		StoreSites::SetOpener([](uint64_t pc, uint64_t vaddr) noexcept {
+			return Libs::LibKernel::Memory::OpenForStore(pc, vaddr);
+		});
+		StoreSites::Patch(reserved, GamePatch::Written());
+	}
 	CreateThreadTls();
 	Common::WriteFpEnv(Common::GuestFpEnv);
 	if (libc != nullptr && libc->dynamic_info->init_vaddr != 0) {
@@ -1944,8 +2092,11 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	const uint64_t tsc_multiplier =
 	    Config::GuestTscEnabled() ? Libs::LibKernel::KernelGuestTscMultiplier() : 0;
 	const auto* tsc_clock = Common::GuestPause::TscClock();
+	// Of the game's own program. Recording needs no room for stubs.
+	const auto  store_sites = is_shared ? StoreSites::Mode::Off : StoreSiteMode();
 	const bool  patch_guest_instructions =
-	    protect_memory_faults || emulate_amd || tsc_multiplier != 0 || tsc_clock != nullptr;
+	    protect_memory_faults || emulate_amd || tsc_multiplier != 0 || tsc_clock != nullptr ||
+	    store_sites > StoreSites::Mode::Record;
 
 	constexpr uint64_t INSTRUCTION_TRAMPOLINE_SIZE = 8u * 1024u * 1024u;
 	if (patch_guest_instructions) {
@@ -2040,10 +2191,31 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 			program->proc_param_vaddr = phdr[i].p_vaddr + program->base_vaddr;
 		}
 
-		if (patch_guest_instructions && phdr[i].p_type == PT_GNU_EH_FRAME) {
+		if ((patch_guest_instructions || store_sites != StoreSites::Mode::Off) &&
+		    phdr[i].p_type == PT_GNU_EH_FRAME) {
 			eh_frame_header_addr = phdr[i].p_vaddr + program->base_vaddr;
 			eh_frame_header_size = phdr[i].p_memsz;
 		}
+	}
+
+	// Before the patches below, as it looks for jumps in the code.
+	if (std::string title_id, version; store_sites != StoreSites::Mode::Off &&
+	                                   SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	                                   SystemContentParamSfoGetString("APP_VER", &version)) {
+		std::vector<uintptr_t> function_starts;
+		(void)DecodeEhFrameFunctionStarts(eh_frame_header_addr, eh_frame_header_size, &function_starts);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		const auto limit = Config::GetGpuBackendConfig().store_site_limit;
+#else
+		const uint32_t limit = 0;
+#endif
+		StoreSites::Open(store_sites, limit, "_PipelineCache",
+		                 {.title           = title_id,
+		                  .version         = version,
+		                  .base            = program->base_vaddr,
+		                  .code            = executable_segments,
+		                  .function_starts = function_starts,
+		                  .read            = UnpatchedCode(program->file_name, program->base_vaddr)});
 	}
 
 	if (patch_guest_instructions) {
@@ -2122,6 +2294,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 
 	if (!is_shared) {
 		g_tls_main_program = program;
+		Libs::Graphics::g_fault_sites.SetProgram(program->base_vaddr);
 	}
 
 	LOGF("entry = 0x%016" PRIx64 "\n", program->elf->GetEntry() + program->base_vaddr);

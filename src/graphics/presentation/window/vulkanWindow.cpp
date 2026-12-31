@@ -12,6 +12,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
+#include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
@@ -26,6 +27,7 @@
 #include "graphics/presentation/window.h"
 #include "graphics/presentation/window/windowInternal.h"
 #include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 #include "kernel/memory.h"
 #include "libs/controller.h"
 #include "loader/systemContent.h"
@@ -464,13 +466,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceShaderFloat8FeaturesEXT,
 	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
 	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
-	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT>
+	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT,
+	                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority,
-	       unused_attachments, depth_bias_control] = supported;
+	       unused_attachments, depth_bias_control, maximal_reconvergence] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	if (const char* in_place = std::getenv("KYTY_IN_PLACE");
@@ -543,6 +546,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!add(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
+	}
+	if (!add(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>();
 	}
 	Vr::OpenXrAppendExtensions(device_extensions, available_extensions, true);
 #ifdef KYTY_DEBUG_VALID_BUILD
@@ -640,6 +646,12 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.conditional_rendering_enabled = conditional_rendering.conditionalRendering;
 	graphics.memory_priority_enabled       = memory_priority.memoryPriority;
 	graphics.unused_attachments_enabled = unused_attachments.dynamicRenderingUnusedAttachments;
+	ShaderRecompiler::IR::g_threads_reconverge = maximal_reconvergence.shaderMaximalReconvergence;
+	ShaderRecompiler::Spirv::g_half_turns =
+	    Config::HalvesInTurnEnabled() ? ShaderRecompiler::Spirv::HalfTurnsLeast : 0u;
+	ShaderRecompiler::Spirv::g_half_turns_words = ShaderRecompiler::Spirv::HalfTurnsWords;
+	LOGF("Vulkan maximal reconvergence support: %s\n",
+	     maximal_reconvergence.shaderMaximalReconvergence ? "true" : "false");
 	LOGF("Vulkan unused attachments support: %s\n",
 	     graphics.unused_attachments_enabled ? "true" : "false");
 	LOGF("Vulkan memory priority support: %s\n",
@@ -687,6 +699,10 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.multiViewport                        = VK_TRUE;
 	device_features.fillModeNonSolid                      = VK_TRUE;
 	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
+	GpuTimer::s_counts_stages =
+	    GpuTimer::Setting() == GpuTimer::Mode::Groups && supported2.features.pipelineStatisticsQuery &&
+	    supported2.features.occlusionQueryPrecise;
+	device_features.pipelineStatisticsQuery = GpuTimer::s_counts_stages;
 	// Storage image sample counts beyond 1x require the feature.
 	if (!device_features.shaderStorageImageMultisample) {
 		graphics.physical_device_properties.limits.storageImageSampleCounts =
@@ -698,7 +714,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	graphics.occlusion_query_precise_enabled =
 	    graphics.occlusion_queries_enabled && supported2.features.occlusionQueryPrecise;
 	features12.hostQueryReset             = graphics.occlusion_queries_enabled;
-	device_features.occlusionQueryPrecise = graphics.occlusion_query_precise_enabled;
+	device_features.occlusionQueryPrecise =
+	    graphics.occlusion_query_precise_enabled || GpuTimer::s_counts_stages;
 	LOGF("Vulkan ray query: %s\n", ray_query_enabled ? "true" : "false");
 	LOGF("Vulkan occlusion queries: %s, precise: %s\n",
 	     graphics.occlusion_queries_enabled ? "true" : "false",
@@ -754,6 +771,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	std::fprintf(stderr, "Vulkan: async compute %s (%s compute queue family)\n",
 	             graphics.async_compute ? "on" : "off",
 	             graphics.has_dedicated_compute_queue ? "separate" : "no separate");
+	graphics.shares_images =
+	    g_early_results != 0 && graphics.async_compute &&
+	    physical_device.getQueueFamilyProperties()[graphics.compute_queue_family].queueCount > 1;
+	graphics.image_families = {queue_family, graphics.compute_queue_family};
+	if (g_early_results != 0) {
+		std::fprintf(stderr, "Vulkan: early results %s\n",
+		             graphics.shares_images ? "on" : "off, as there is no second compute queue");
+	}
 	graphics.sparse_buffers_enabled =
 	    GraphicContext::SupportsSparseBuffers(physical_device, queue_family);
 	device_features.sparseBinding         = graphics.sparse_buffers_enabled;
@@ -781,7 +806,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    {.queueFamilyIndex = queue_family, .queueCount = 1, .pQueuePriorities = queue_priorities});
 	if (graphics.has_dedicated_compute_queue && graphics.compute_queue_family != queue_family) {
 		queue_create_infos.push_back({.queueFamilyIndex = graphics.compute_queue_family,
-		                              .queueCount       = 1,
+		                              .queueCount       = graphics.shares_images ? 2u : 1u,
 		                              .pQueuePriorities = queue_priorities});
 	}
 	if (transfer_queue && graphics.transfer_queue_family != queue_family &&
@@ -813,7 +838,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
-	    memory_priority, unused_attachments, depth_bias_control,
+	    memory_priority, unused_attachments, depth_bias_control, maximal_reconvergence,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -866,6 +891,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!graphics.unused_attachments_enabled) {
 		create.unlink<vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT>();
+	}
+	if (!maximal_reconvergence.shaderMaximalReconvergence) {
+		create.unlink<vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>();
 	}
 	if (!ray_query_enabled) {
 		create.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
@@ -1304,6 +1332,9 @@ void WindowContext::CreateVulkan() {
 		graphic_ctx.device.getQueue(graphic_ctx.compute_queue_family, 0,
 		                            &graphic_ctx.compute_queue);
 		EXIT_IF(graphic_ctx.compute_queue == nullptr);
+		if (graphic_ctx.shares_images) {
+			graphic_ctx.device.getQueue(graphic_ctx.compute_queue_family, 1, &graphic_ctx.early_queue);
+		}
 	} else {
 		graphic_ctx.compute_queue = graphic_ctx.queue;
 	}
@@ -1316,11 +1347,9 @@ void WindowContext::CreateVulkan() {
 			                            &graphic_ctx.ready_transfer_queue);
 		}
 	}
-	Dlss::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr,
-	           VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
-	Fsr::Init(graphic_ctx, VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
-	FrameGeneration::Init(graphic_ctx.physical_device, graphic_ctx.device,
-	                      VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr);
+	Dlss::Init(graphic_ctx, GraphicContext::UpscalerInstanceProcAddr, GraphicContext::UpscalerDeviceProcAddr);
+	Fsr::Init(graphic_ctx, GraphicContext::UpscalerDeviceProcAddr);
+	FrameGeneration::Init(graphic_ctx.physical_device, graphic_ctx.device, GraphicContext::UpscalerDeviceProcAddr);
 
 	if (!graphic_ctx.CreateAllocator()) {
 		EXIT("Could not create Vulkan memory allocator");

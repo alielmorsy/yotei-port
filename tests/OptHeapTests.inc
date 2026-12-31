@@ -324,6 +324,22 @@
               filtered[32] != other && renewed({filtered[24], filtered[32], idle[24], idle[32]}, {}),
               "a remaining table's slot was not found");
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+      // An image that moves to other memory keeps its id, and all its slots select elements with new views.
+      image = ImageHeapTestAccess::ImageOf(heap, filtered[32]);
+      before = filtered[32];
+      const auto refs = TextureCacheTestAccess::HeapRefs(textures, image).load();
+      Require(name, "move", BlockMoverTestAccess::MoveImage(context.GetBlockMover(), image), "it could not move");
+      heap.BeginDraw();
+      Require(name, "after the move", acquire(sampled, table), "the table was declined");
+      draw();
+      Require(name, "moved image",
+              filtered[32] != before && filtered[24] == filtered[32] && idle[32] == filtered[32] &&
+                  ImageHeapTestAccess::ImageOf(heap, filtered[32]) == image &&
+                  TextureCacheTestAccess::HeapRefs(textures, image).load() == refs,
+              "a slot kept the old view of a moved image, or the image is not counted as before");
+#endif
+
       // A full heap waits for the GPU and uses the elements again that the same table just released.
       constexpr uint32_t many = 90;
       bool filled = false;

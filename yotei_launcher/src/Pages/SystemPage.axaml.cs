@@ -22,6 +22,8 @@ public partial class SystemPage : Page
         new(9, "Korean"), new(10, "Chinese (traditional)"), new(11, "Chinese (simplified)"), new(16, "Polish"), new(17, "Portuguese (Brazil)"), new(18, "English (UK)"), new(19, "Turkish"),
         new(20, "Spanish (Latin America)"), new(21, "Arabic"),
     ];
+    public static readonly Choice[] PushModes = [new("off", "Off"), new("incremental", "Incremental"), new("verify", "Verify (slow check)")];
+    public static readonly Choice[] PipeSizes = Enumerable.Range(0, 11).Select(i => new Choice((double)(1 << i), $"{1 << i} MiB")).ToArray();
     Info? known;
     string[] lines = [];
     readonly Dictionary<string, (Row Row, CheckBox Box)> patches = [];
@@ -126,6 +128,17 @@ public partial class SystemPage : Page
         m.StandardAdvanced();
         m.Toast("The standard values are back.", "Undo", () => { m.Use(before); m.Save(); });
     }
+    void OnGpuBackend(object? sender, RoutedEventArgs e)
+    {
+        GpuBackendValues.IsVisible = !GpuBackendValues.IsVisible;
+        GpuBackendButton.Content = GpuBackendValues.IsVisible ? "Hide" : "Show";
+    }
+    void OnGpuBackendReset(object? sender, RoutedEventArgs e)
+    {
+        var (m, before) = (M, M.S.Copy());
+        m.StandardGpuBackend();
+        m.Toast("The standard values are back.", "Undo", () => { m.Use(before); m.Save(); });
+    }
     async void OnCopy(object? sender, RoutedEventArgs e) => await Clipboards.Put(this, M, M.CommandText);
 }
 
@@ -158,12 +171,17 @@ public sealed partial class Model
     public void StandardPause() => (S.WaitWords, S.DrawWords, S.SumWords, S.LeaveOutDraws, S.SkipNonPausing) = (Standard.WaitWords, Standard.DrawWords, Standard.SumWords, Standard.LeaveOutDraws, Standard.SkipNonPausing);
 
     // ---- the advanced settings ----
-    public bool AdvancedChanged { get { var (now, standard) = (S.ToNode(), Standard.ToNode()); return Settings.Advanced.Any(k => !JsonNode.DeepEquals(now[k], standard[k])); } }
+    public bool AdvancedChanged => Differs(Settings.Advanced);
     public string AdvancedTitle => AdvancedChanged ? "You changed advanced values" : "Speed and faults";
-    public void StandardAdvanced()
+    public void StandardAdvanced() => Standardize(Settings.Advanced);
+    public bool GpuBackendChanged => Differs(Settings.GpuBackend);
+    public string GpuBackendTitle => GpuBackendChanged ? "You changed GPU backend values" : "Features one by one";
+    public void StandardGpuBackend() => Standardize(Settings.GpuBackend);
+    bool Differs(string[] keys) { var (now, standard) = (S.ToNode(), Standard.ToNode()); return keys.Any(k => !JsonNode.DeepEquals(now[k], standard[k])); }
+    void Standardize(string[] keys)
     {
         var (now, standard) = (S.ToNode(), Standard.ToNode());
-        foreach (var key in Settings.Advanced) now[key] = standard[key]!.DeepClone();
+        foreach (var key in keys) now[key] = standard[key]!.DeepClone();
         Use(Settings.Parse(now));
         Save();
     }

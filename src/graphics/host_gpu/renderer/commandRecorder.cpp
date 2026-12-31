@@ -603,6 +603,7 @@ template <typename T>
 	X(vkCmdResetQueryPool, false)                                                                  \
 	X(vkCmdBeginQuery, false)                                                                      \
 	X(vkCmdEndQuery, false)                                                                        \
+	X(vkCmdCopyQueryPoolResults, false)                                                            \
 	X(vkCmdEndConditionalRenderingEXT, false)                                                      \
 	X(vkCmdSetCullMode, false)                                                                     \
 	X(vkCmdSetFrontFace, false)                                                                    \

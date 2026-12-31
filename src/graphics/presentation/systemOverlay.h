@@ -30,6 +30,8 @@ enum class ShaderWarmUpPhase : uint8_t {
 	// Counts shaders in the pipeline counters.
 	RebuildingShaders,
 	CompilingPipelines,
+	// Those that only the shader lists of other players have, for a limited time.
+	BuildingOthers,
 	SavingCache,
 };
 
@@ -42,6 +44,8 @@ struct ShaderWarmUpSnapshot {
 	uint32_t          total_pipelines = 0;
 	uint32_t          threads         = 0;
 	uint64_t          elapsed_ms      = 0;
+	uint64_t          limit_ms        = 0; // Of SetShaderWarmUpTimeLimit.
+	uint64_t          left_ms         = 0; // Of it.
 	uint64_t          file_bytes      = 0;
 };
 
@@ -56,6 +60,8 @@ struct ShaderCompileHudSnapshot {
 
 void                                   SetShaderWarmUpActive(bool active, uint32_t threads) noexcept;
 void                                   SetShaderWarmUpPhase(ShaderWarmUpPhase phase) noexcept;
+// How long BuildingOthers may take from now on.
+void                                   SetShaderWarmUpTimeLimit(uint32_t seconds) noexcept;
 void                                   SetShaderWarmUpFileBytes(uint64_t file_bytes) noexcept;
 void                                   SetShaderWarmUpLoadedCounts(uint32_t programs,
                                                                    uint32_t modules) noexcept;

@@ -109,8 +109,10 @@ void ShaderMapUserData(uint64_t addr, const ShaderMappedData& data) {
 		}
 	}
 	std::scoped_lock lock(g_shader_map_mutex);
-	(*g_shader_map)[addr] = {mapped, hash};
-	g_shader_map_version.fetch_add(1, std::memory_order_release);
+	// Nobody keeps what he found at an address without a shader, so a new one there outdates nothing.
+	if (!g_shader_map->insert_or_assign(addr, ShaderMapEntry {mapped, hash}).second) {
+		g_shader_map_version.fetch_add(1, std::memory_order_release);
+	}
 }
 
 uint64_t ShaderMapVersion() { return g_shader_map_version.load(std::memory_order_acquire); }
@@ -237,6 +239,7 @@ static void ShaderApplyAttribSemantics(ShaderVertexInputInfo&          info,
 
 	const bool debug_dump = Config::GraphicsDebugDumpEnabled();
 
+	// Assumed: the guest leaves both tables alone, also their mapping, until the draw is recorded (DrawRuns).
 	for (uint32_t i = 0; i < input_semantics.size(); i++) {
 		const auto& in = input_semantics[i];
 

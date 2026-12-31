@@ -12,6 +12,11 @@ namespace Libs::Graphics {
 
 enum class PageFaultAccess { Read, Write, Execute };
 
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+// For tests: mode 2 of the late closes, which the config cannot ask for. -1: as the config says.
+void ForceLateCloseMode(int mode);
+#endif
+
 class PageManager final {
 public:
 	PageManager();
@@ -24,6 +29,26 @@ public:
 	void UpdatePageWatchers(uint64_t vaddr, uint64_t size);
 	template <bool track, bool is_read = false>
 	void UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& mask);
+
+	// Opening in two steps, so that others need not wait for the protection calls. BeginOpening takes one write
+	// watcher from each page of the mask, as UpdatePageWatchersForRegion<false, false> does, and notes the pages
+	// that nobody watches any more. FinishOpening opens those, without any lock of a page's trackers. Until then
+	// stores to them still trap, and whatever changes their protection waits for them.
+	struct Opening {
+		void*      region    = nullptr; // Null: nothing to open.
+		uint64_t   base_addr = 0;
+		RegionBits pages;
+	};
+	void BeginOpening(uint64_t base_addr, const RegionBits& mask, Opening& opening);
+	void FinishOpening(Opening& opening) noexcept;
+	// Waits for the pages of the range that other threads have begun to open. The caller may hold no lock that
+	// ProtectGuestHostMemory takes.
+	void AwaitOpenings(uint64_t vaddr, uint64_t size) const noexcept;
+	// Without a lock: whether some page of the range has such a mark. Who may pass over a busy region asks this
+	// too, instead of waiting with the region's lock held.
+	[[nodiscard]] bool IsOpening(uint64_t vaddr, uint64_t size) const noexcept;
+	// gpuBackend.vmemOpenUnlocked.
+	[[nodiscard]] static bool OpensUnlocked() noexcept;
 
 	// The live watcher table (TRACKER_PAGE_STATE_SIZE), for code that asks without a lock whether a
 	// read would trap. The count changes before the protection does, so a page can still trap.
@@ -38,6 +63,8 @@ public:
 	// The range was written past its protection, or may be writable whatever the watchers say.
 	void NoteWrite(uint64_t vaddr, uint64_t size) const noexcept;
 	void ForgetStamps(uint64_t vaddr, uint64_t size) const noexcept;
+	// The protection calls the calling thread has made, for statistics.
+	[[nodiscard]] static uint64_t OwnProtects() noexcept;
 
 	// Late closing: a thread that called CloseLateHere leaves it to another one to take a page's read
 	// access away after UpdatePageWatchersForRegion<true, true>. The watchers and stamps change at

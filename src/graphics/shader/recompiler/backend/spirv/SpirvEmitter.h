@@ -5,6 +5,8 @@
 #include "common/stringUtils.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <span>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
@@ -36,9 +38,27 @@ struct Profile {
 
 inline constexpr Profile DefaultProfile {};
 
+// Where both halves of a wave run in one thread, that many instructions in a row without use of other
+// lanes become a loop over the halves instead of being there twice. 0 for never. Set once, before the
+// first shader is compiled. Not in the profile, which is part of the records in the shader store.
+inline uint32_t g_half_turns = 0;
+// A loop has its cost, and shorter stretches than this hardly shorten the compile.
+constexpr uint32_t HalfTurnsLeast = 128;
+// Modules with fewer words stay without such loops, and those that save little by them. The driver takes 0.3 s
+// for one of 35,000 words either way, while some need more registers with loops. 0 for tests of small shaders.
+inline uint32_t    g_half_turns_words = 0;
+constexpr uint32_t HalfTurnsWords     = 40'000;
+// For tests: SPIR-V with such loops fails a check (1) or is not valid (2).
+inline uint32_t g_pretend_bad_half_turns = 0;
+// Whether the module may have such loops.
+bool HasHalfTurns(std::span<const uint32_t> spirv);
+
 // Whether compute shaders with 64-lane waves may run each half as a subgroup of 32. KYTY_WAVE32_CS=0
 // keeps both halves in one thread; the shader store has a file for each setting.
 bool SplitsWaves();
+// What keeps the halves of a compute shader's waves from running as subgroups of their own, or nothing if they
+// do. Of a program that is ready to be emitted.
+std::string WhyWholeWaves(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup);
 // Whether f16 maths may run in f16. KYTY_NATIVE_F16=0 keeps it in f32, with its own store file too.
 bool AllowsNativeF16();
 
@@ -49,11 +69,36 @@ constexpr bool PlacesMeshParticles(uint64_t shader_hash) {
 	       shader_hash == 0xc5423e10d3225ce2ull || shader_hash == 0x3c1ecbf1eaf43cf7ull;
 }
 
+// How often a shader walks the triangles of a mesh as above, or 0 for all others.
+constexpr uint32_t MeshWalkCount(uint64_t shader_hash) {
+	// Of 02.002.000. Not in PlacesMeshParticles: where their srt words lie was not checked.
+	switch (shader_hash) {
+		case 0x85345fc443c5178full:
+		case 0x73b6a2fc1ccbbf27ull:
+		case 0x1644eb398013a14eull:
+		case 0x88ed2a5653800e9cull: return 4u;
+		case 0xd7587a2c21acb403ull:
+		case 0xfabe2a67e496929aull:
+		case 0xa893be6e5bb32506ull:
+		case 0x503a70b8f33a55bbull:
+		case 0xe61c8f3963243550ull:
+		case 0x3abc17d816d88696ull:
+		case 0x44da548ff7af7310ull:
+		case 0x4d48fdfdfeff638full: return 5u;
+		default: return PlacesMeshParticles(shader_hash) ? 4u : 0u;
+	}
+}
+
+// Whether the module has loops of SplitPieceLoops. A driver without VK_KHR_shader_maximal_reconvergence must
+// not get it.
+bool NeedsMaximalReconvergence(std::span<const uint32_t> spirv);
+
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},
                                   const Profile&       profile         = DefaultProfile,
-                                  bool                 emit_debug_info = false);
+                                  bool                 emit_debug_info = false,
+                                  uint32_t half_turns = g_half_turns);
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv
 

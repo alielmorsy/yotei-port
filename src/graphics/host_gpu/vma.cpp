@@ -7,7 +7,11 @@
 #pragma clang diagnostic ignored "-Wunused-variable"
 #endif
 
+#include "common/config.h"
+// V2 builds have the vma* functions from gpu_v2/adapter/gpuV2Allocator.cpp instead.
+#if KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2
 #define VMA_IMPLEMENTATION
+#endif
 #include <vk_mem_alloc.h>
 
 #if defined(__clang__)
@@ -23,6 +27,11 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+#include "common/emulatorConfig.h"
+#include "graphics/gpu_v2/adapter/gpuV2Allocator.h"
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -44,22 +53,82 @@ namespace Libs::Graphics {
 // allocated while the card is full stays in system memory, although textures of the host heap that
 // the driver placed on the card could make room. VMA cannot do this: its shared blocks have 0.5.
 static uint32_t g_device_local_types = 0;
+// Types for textures in system memory that the driver keeps on the card while there is room.
+static uint32_t g_texture_types    = 0;
+static float    g_texture_priority = 0.5f;
 
 static VKAPI_ATTR VkResult VKAPI_CALL AllocateWithPriority(VkDevice                     device,
                                                            const VkMemoryAllocateInfo*  info,
                                                            const VkAllocationCallbacks* callbacks,
                                                            VkDeviceMemory*              memory) {
-	const bool local = (g_device_local_types >> info->memoryTypeIndex & 1u) != 0;
+	const bool local   = (g_device_local_types >> info->memoryTypeIndex & 1u) != 0;
+	const bool texture = (g_texture_types >> info->memoryTypeIndex & 1u) != 0;
 	const VkMemoryPriorityAllocateInfoEXT priority {
 	    .sType    = VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT,
 	    .pNext    = info->pNext,
-	    .priority = local ? 1.0f : 0.5f};
+	    .priority = local ? 1.0f : texture ? g_texture_priority : 0.5f};
 	auto prioritized  = *info;
 	prioritized.pNext = &priority;
 	return VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, &prioritized, callbacks, memory);
 }
 
+static VKAPI_ATTR VkResult VKAPI_CALL AllocateForUpscaler(VkDevice device, const VkMemoryAllocateInfo* info,
+                                                          const VkAllocationCallbacks* callbacks,
+                                                          VkDeviceMemory*              memory) {
+	bool has_priority = g_device_local_types == 0; // Without the extension.
+	for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next != nullptr; next = next->pNext) {
+		has_priority |= next->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT;
+	}
+	if (info->allocationSize >= 1u << 20u) {
+		Log::WriteToConsoleAndLog(fmt::format("Upscaler: {:.1f} MB of memory type {}{}\n",
+		                                      static_cast<double>(info->allocationSize) / 1048576.0,
+		                                      info->memoryTypeIndex, has_priority ? ", priority left as it is" : ""));
+	}
+	return has_priority ? VULKAN_HPP_DEFAULT_DISPATCHER.vkAllocateMemory(device, info, callbacks, memory)
+	                    : AllocateWithPriority(device, info, callbacks, memory);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GraphicContext::UpscalerDeviceProcAddr(VkDevice device, const char* name) {
+	return std::strcmp(name, "vkAllocateMemory") == 0
+	           ? reinterpret_cast<PFN_vkVoidFunction>(AllocateForUpscaler)
+	           : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr(device, name);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL GraphicContext::UpscalerInstanceProcAddr(VkInstance instance, const char* name) {
+	if (std::strcmp(name, "vkGetDeviceProcAddr") == 0) {
+		return reinterpret_cast<PFN_vkVoidFunction>(UpscalerDeviceProcAddr);
+	}
+	return std::strcmp(name, "vkAllocateMemory") == 0
+	           ? reinterpret_cast<PFN_vkVoidFunction>(AllocateForUpscaler)
+	           : VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr(instance, name);
+}
+
 static bool DisabledByEnvironment(const char* name);
+
+#if KYTY_GPU_BACKEND != KYTY_GPU_BACKEND_V2
+static bool EnabledByEnvironment(const char* name) {
+	const auto* value = std::getenv(name);
+	return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+#endif
+
+// The largest buffer or target that shares a block is half as large.
+static uint64_t DeviceBlockSize() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	return GraphicContext::MemoryBlockSize; // gpuBackend.deviceBlockMb is for the slab allocator.
+#else
+	static const uint64_t size = [] {
+		const auto* value = std::getenv("KYTY_DEVICE_BLOCK_MB");
+		if (value == nullptr || value[0] == '\0') {
+			return GraphicContext::MemoryBlockSize;
+		}
+		const uint64_t mb = std::clamp<uint64_t>(std::strtoull(value, nullptr, 10), 4, 64);
+		return mb << 20u;
+	}();
+	return size;
+#endif
+}
 
 static bool MakesBlocksAhead() {
 	static const bool enabled = !DisabledByEnvironment("KYTY_FIRST_BLOCKS");
@@ -77,11 +146,21 @@ bool GraphicContext::CreateAllocator() {
 	functions.vkGetInstanceProcAddr = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetInstanceProcAddr;
 	functions.vkGetDeviceProcAddr   = VULKAN_HPP_DEFAULT_DISPATCHER.vkGetDeviceProcAddr;
 	// Windows makes one or two more of its slow steps for it with every allocation.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (memory_priority_enabled && Config::GetGpuBackendConfig().enable_memory_priority) {
+#else
 	if (memory_priority_enabled && !DisabledByEnvironment("KYTY_MEMORY_PRIORITY")) {
+#endif
 		g_device_local_types = 0;
+		g_texture_types      = 0;
 		for (uint32_t type = 0; type < physical_device_memory_properties.memoryTypeCount; type++) {
 			g_device_local_types |= static_cast<uint32_t>(IsDeviceLocal(type)) << type;
+			g_texture_types |=
+			    static_cast<uint32_t>(!physical_device_memory_properties.memoryTypes[type].propertyFlags) << type;
 		}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		g_texture_priority = static_cast<float>(Config::GetGpuBackendConfig().texture_priority) / 100.0f;
+#endif
 		functions.vkAllocateMemory = AllocateWithPriority;
 	}
 	DeviceLostDebug::HookAllocator(functions);
@@ -267,23 +346,37 @@ uint64_t GraphicContext::GetCacheMemoryUsage() const {
 	}
 	usage -= MischargedHostBytes(host, budgets[device], GetHiddenHostBlocks());
 	// Holes in shared blocks: collecting makes more of them, but seldom gives a block back.
-	uint64_t   unused = m_freeing_device_bytes;
-	const auto add    = [&](VmaPool pool) {
-		VmaStatistics statistics {};
-		vmaGetPoolStatistics(allocator, pool, &statistics);
-		unused += statistics.blockBytes - statistics.allocationBytes;
-	};
-	{
-		std::scoped_lock lock(m_blocks_mutex);
-		for (const auto& [pool, type]: m_blocks) {
-			add(pool);
+	uint64_t unused = m_freeing_device_bytes;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Over budget, the holes in the blocks count as used, so that collecting goes on.
+	if (Config::GetGpuBackendConfig().strict_budget_gc && budgets[device].usage > budgets[device].budget) {
+		return usage - std::min(usage, unused);
+	}
+	const auto slabs = Kyty::GpuV2::GetSlabUsage(allocator, true);
+	unused += slabs.blocks - slabs.used;
+#else
+	// With KYTY_VRAM_STRICT_GC=1, stop discounting dead slab slack while the card is over budget.
+	static const bool strict_gc = EnabledByEnvironment("KYTY_VRAM_STRICT_GC");
+	const bool        full      = strict_gc && budgets[device].usage > budgets[device].budget;
+	if (!full) {
+		const auto add = [&](VmaPool pool) {
+			VmaStatistics statistics {};
+			vmaGetPoolStatistics(allocator, pool, &statistics);
+			unused += statistics.blockBytes - statistics.allocationBytes;
+		};
+		{
+			std::scoped_lock lock(m_blocks_mutex);
+			for (const auto& [pool, type]: m_blocks) {
+				add(pool);
+			}
+		}
+		for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
+			if (const auto pool = m_texture_pools[type].load(); pool != nullptr && IsDeviceLocal(type)) {
+				add(pool);
+			}
 		}
 	}
-	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
-		if (const auto pool = m_texture_pools[type].load(); pool != nullptr && IsDeviceLocal(type)) {
-			add(pool);
-		}
-	}
+#endif
 	return usage - std::min(usage, unused);
 }
 
@@ -431,7 +524,7 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	static const bool targets_in_blocks = !DisabledByEnvironment("KYTY_TARGET_BLOCKS");
 	const bool        prefers_own = own.prefersDedicatedAllocation &&
 	                         !(targets_in_blocks && target_blocks && physical_device_properties.vendorID == NvidiaId);
-	const bool in_block = !texture && size <= MemoryBlockSize / 2 && !prefers_own &&
+	const bool in_block = !texture && size <= DeviceBlockSize() / 2 && !prefers_own &&
 	                      !own.requiresDedicatedAllocation;
 	if (!texture && !in_block && alloc_info.flags != 0) {
 		WaitForRoom(size);
@@ -525,10 +618,17 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 	VmaAllocationCreateInfo info {};
 	info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	uint32_t type      = 0;
-	if (!enabled || requirements.size > MemoryBlockSize / 2 ||
+	const uint64_t block_size = DeviceBlockSize();
+	if (!enabled || requirements.size > block_size / 2 ||
 	    vmaFindMemoryTypeIndex(allocator, requirements.memoryTypeBits, &info, &type) != VK_SUCCESS) {
 		return VK_ERROR_FEATURE_NOT_PRESENT;
 	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// The slab allocator picks a slab by the size, and keeps it.
+	WaitForRoom(requirements.size);
+	return vmaAllocateMemory(allocator, &requirements, &info, &allocation, &allocated);
+}
+#else
 	{
 		std::scoped_lock lock(m_blocks_mutex);
 		for (const auto& [pool, pool_type]: m_blocks) { // In order, so that the last ones get empty.
@@ -539,10 +639,10 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 			}
 		}
 	}
-	WaitForRoom(MemoryBlockSize); // Without the lock, as the thread that frees takes it too.
+	WaitForRoom(block_size); // Without the lock, as the thread that frees takes it too.
 	VmaPoolCreateInfo pool_info {};
 	pool_info.memoryTypeIndex = type;
-	pool_info.blockSize       = MemoryBlockSize;
+	pool_info.blockSize       = block_size;
 	pool_info.minBlockCount   = 1;
 	pool_info.maxBlockCount   = 1;
 	info.pool                 = nullptr;
@@ -554,11 +654,12 @@ VkResult GraphicContext::AllocateInBlock(const VkMemoryRequirements& requirement
 	m_blocks.emplace_back(info.pool, type);
 	return result;
 }
+#endif
 
 bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuffer& buffer,
                                          VmaAllocation& allocation, VmaAllocationInfo& allocated) {
 	vk::Buffer native = nullptr;
-	if (info.size > MemoryBlockSize / 2 ||
+	if (info.size > DeviceBlockSize() / 2 ||
 	    device.createBuffer(&info, nullptr, &native) != vk::Result::eSuccess) {
 		return false;
 	}
@@ -574,15 +675,33 @@ bool GraphicContext::CreateBufferInBlock(const vk::BufferCreateInfo& info, VkBuf
 	return true;
 }
 
+void GraphicContext::NoteFrame() noexcept {
+	m_last_frame.store(std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_relaxed);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	Kyty::GpuV2::NoteFrame(allocator);
+#endif
+}
+
 void GraphicContext::TrimBlocks() {
 	// One at a time: many of those made ahead can be empty when the card gets full, and it stands still while
 	// Windows takes them back.
-	constexpr auto Pause = std::chrono::milliseconds(250);
-	const auto     now   = std::chrono::steady_clock::now();
-	if (now - m_last_trim < Pause) {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// The slab allocator has the pauses. Asking whether the card is full costs more than the clock.
+	const auto now = std::chrono::steady_clock::now();
+	if (now - m_last_trim < std::chrono::milliseconds(Config::GetGpuBackendConfig().strict_budget_gc ? 50 : 250)) {
 		return;
 	}
-	const bool   full      = IsCardFull();
+	m_last_trim = now;
+	Kyty::GpuV2::TrimSlabs(allocator, IsCardFull());
+#else
+	static const bool strict = EnabledByEnvironment("KYTY_VRAM_STRICT_GC");
+	const bool        full   = IsCardFull();
+	const auto        pause  = std::chrono::milliseconds(full && strict ? 50 : 250);
+	const auto        now    = std::chrono::steady_clock::now();
+	if (now - m_last_trim < pause) {
+		return;
+	}
+	// Not the last one, even with KYTY_VRAM_STRICT_GC: the next buffer or target would make it anew.
 	const size_t max_empty = full ? 1 : 3;
 	size_t       empty     = 0;
 	VmaPool      unused    = nullptr;
@@ -601,9 +720,15 @@ void GraphicContext::TrimBlocks() {
 	}
 	vmaDestroyPool(allocator, unused);
 	m_last_trim = now;
+#endif
 }
 
 std::pair<uint64_t, uint64_t> GraphicContext::GetBlocks() {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// The slabs of the card: textures there share them.
+	const auto slabs = Kyty::GpuV2::GetSlabUsage(allocator, true);
+	return {slabs.used, slabs.blocks};
+#else
 	uint64_t         used = 0, blocks = 0;
 	std::scoped_lock lock(m_blocks_mutex);
 	for (const auto& [pool, type]: m_blocks) {
@@ -613,9 +738,21 @@ std::pair<uint64_t, uint64_t> GraphicContext::GetBlocks() {
 		blocks += statistics.blockBytes;
 	}
 	return {used, blocks};
+#endif
 }
 
 std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	uint64_t used = 0, blocks = 0;
+	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
+		if (!IsDeviceLocal(type) && m_texture_pools[type] != nullptr) { // Those on the card share its slabs.
+			const auto slabs = Kyty::GpuV2::GetSharedUsage(allocator, type);
+			used += slabs.used;
+			blocks += slabs.blocks;
+		}
+	}
+	return {used, blocks};
+#else
 	uint64_t used = 0, blocks = 0;
 	for (const auto& pool: m_texture_pools) {
 		if (pool != nullptr) {
@@ -626,6 +763,7 @@ std::pair<uint64_t, uint64_t> GraphicContext::GetTextureBlocks() const {
 		}
 	}
 	return {used, blocks};
+#endif
 }
 
 static vk::ImageCreateInfo DescribeKind(const GraphicContext::LevelKind& kind) {
@@ -909,7 +1047,7 @@ bool GraphicContext::ReadLevels(Levels& levels, LastBlocks& blocks) const {
 	    !std::equal(expected.begin() + 2, expected.begin() + 10, words.begin() + 2)) {
 		return false;
 	}
-	blocks = {words[10], words[11], words[12], words[13]};
+	blocks = {words[10], words[11], words[12], words[13] & 0xffffu, words[13] >> 16u};
 	if (blocks.texture_type >= physical_device_memory_properties.memoryTypeCount ||
 	    blocks.other_type >= physical_device_memory_properties.memoryTypeCount) {
 		return false;
@@ -946,7 +1084,8 @@ void GraphicContext::WriteLevels(const Levels& levels, const LastBlocks& blocks)
 	words[10] = blocks.texture_type;
 	words[11] = blocks.textures;
 	words[12] = blocks.other_type;
-	words[13] = blocks.others;
+	// Together, so that files of before hold: they have no small ones.
+	words[13] = std::min(blocks.others, 0xffffu) | std::min(blocks.little, 0xffffu) << 16u;
 	for (const auto& [kind, begin]: levels) {
 		words.insert(words.end(), kind.begin(), kind.end());
 		words.push_back(static_cast<uint32_t>(begin));
@@ -995,19 +1134,20 @@ void GraphicContext::PrepareTextures(const std::filesystem::path& path, std::spa
 	const auto ms = [](auto time) { return std::chrono::duration<double, std::milli>(time).count(); };
 	Log::WriteToConsoleAndLog(
 	    fmt::format("Large textures: the places of levels of {} kinds were known, {} were found in {:.1f} ms; "
-	                "{} blocks of memory for textures and {} for others at the last end, reading that and "
+	                "{} blocks of memory for textures, {} for others and {} for small ones at the last end, reading that and "
 	                "allocating them ahead took {:.1f} ms\n",
 	                read, m_levels.size() - read, ms(std::chrono::steady_clock::now() - reserved),
-	                m_last_blocks.textures, m_last_blocks.others, ms(reserved - start)));
+	                m_last_blocks.textures, m_last_blocks.others, m_last_blocks.little, ms(reserved - start)));
 }
 
 // Of the free bytes of the card, a third is for other programs, the driver, and what needs memory of its own.
 constexpr GraphicContext::LastBlocks GraphicContext::CapBlocks(LastBlocks last, uint64_t card, uint64_t host) {
 	const uint64_t most = card / 3 * 2 / MemoryBlockSize;
-	const uint64_t all  = uint64_t {last.textures} + last.others;
+	const uint64_t all  = uint64_t {last.textures} + last.others + last.little;
 	if (all > most) {
 		last.textures = static_cast<uint32_t>(last.textures * most / all);
 		last.others   = static_cast<uint32_t>(last.others * most / all);
+		last.little    = static_cast<uint32_t>(last.little * most / all);
 	}
 	last.textures = static_cast<uint32_t>(std::min<uint64_t>(last.textures, host / MemoryBlockSize));
 	return last;
@@ -1020,10 +1160,12 @@ static_assert(GraphicContext::CapBlocks({0, 33, 1, 45}, 12ull << 30u, 1ull << 30
               GraphicContext::LastBlocks {0, 16, 1, 45});
 static_assert(GraphicContext::CapBlocks({0, UINT32_MAX, 1, UINT32_MAX}, 192ull << 20u, 0) ==
               GraphicContext::LastBlocks {0, 0, 1, 1});
+static_assert(GraphicContext::CapBlocks({0, 0, 1, 40, 20}, 3840ull << 20u, UINT64_MAX) ==
+              GraphicContext::LastBlocks {0, 0, 1, 26, 13});
 static_assert(GraphicContext::CapBlocks({}, 0, 0) == GraphicContext::LastBlocks {});
 
 void GraphicContext::ReserveBlocks(LastBlocks last) {
-	if (!MakesBlocksAhead() || !CanReportMemoryUsage() || (last.textures == 0 && last.others == 0)) {
+	if (!MakesBlocksAhead() || !CanReportMemoryUsage() || (last.textures == 0 && last.others == 0 && last.little == 0)) {
 		return;
 	}
 	VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
@@ -1045,6 +1187,13 @@ void GraphicContext::ReserveBlocks(LastBlocks last) {
 		                          Common::FreeMemoryBytes() / 4);
 	}
 	last = CapBlocks(last, room, host);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	Kyty::GpuV2::WarmupSlabs(allocator, last.texture_type, last.textures);
+	if (IsDeviceLocal(last.other_type)) {
+		Kyty::GpuV2::WarmupSlabs(allocator, last.other_type, last.others);
+		Kyty::GpuV2::WarmupSlabs(allocator, last.other_type, last.little, true);
+	}
+#else
 	VmaPoolCreateInfo info {};
 	info.blockSize = MemoryBlockSize;
 	if (last.textures != 0 && m_texture_pools[last.texture_type] == nullptr) {
@@ -1060,6 +1209,7 @@ void GraphicContext::ReserveBlocks(LastBlocks last) {
 	}
 	std::scoped_lock lock(m_blocks_mutex);
 	info.memoryTypeIndex = last.other_type;
+	info.blockSize       = DeviceBlockSize();
 	info.minBlockCount   = 1;
 	info.maxBlockCount   = 1;
 	while (m_blocks.size() < last.others) {
@@ -1070,6 +1220,7 @@ void GraphicContext::ReserveBlocks(LastBlocks last) {
 		m_blocks.emplace_back(pool, last.other_type);
 	}
 	m_first_blocks = m_blocks.size();
+#endif
 }
 
 void GraphicContext::SaveTextures() {
@@ -1080,6 +1231,27 @@ void GraphicContext::SaveTextures() {
 		m_levels = m_measuring.get();
 	}
 	LastBlocks last {};
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// Textures of the card share their slabs with everything else there, so they count among the others.
+	const auto blocks_for = [](uint64_t used) {
+		return static_cast<uint32_t>((used + MemoryBlockSize - 1) / MemoryBlockSize);
+	};
+	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
+		if (!IsDeviceLocal(type) && m_texture_pools[type] != nullptr) {
+			// Only what is there: the rings lie in other types. An eighth is lost between textures.
+			last.texture_type = type;
+			last.textures     = blocks_for(Kyty::GpuV2::GetSharedUsage(allocator, type).used / 8 * 9);
+		}
+	}
+	VmaAllocationCreateInfo local {};
+	local.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	if (vmaFindMemoryTypeIndex(allocator, ~0u, &local, &last.other_type) == VK_SUCCESS) {
+		// Without what has a block of its own: that never lies in these. A third of them was holes in play.
+		const auto shared = Kyty::GpuV2::GetSharedUsage(allocator, last.other_type);
+		last.others       = blocks_for((shared.used - shared.little) / 2 * 3);
+		last.little       = blocks_for(shared.little / 2 * 3);
+	}
+#else
 	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
 		if (const auto pool = m_texture_pools[type].load(); pool != nullptr) {
 			VmaStatistics statistics {};
@@ -1095,13 +1267,16 @@ void GraphicContext::SaveTextures() {
 	}
 	{
 		std::scoped_lock lock(m_blocks_mutex);
+		uint64_t bytes = 0; // Blocks may differ in size, ReserveBlocks makes large ones.
 		for (const auto& [pool, type]: m_blocks) {
 			VmaStatistics statistics {};
 			vmaGetPoolStatistics(allocator, pool, &statistics);
-			last.others += statistics.allocationCount != 0 ? 1 : 0;
+			bytes += statistics.allocationCount != 0 ? statistics.blockBytes : 0;
 			last.other_type = type;
 		}
+		last.others = static_cast<uint32_t>((bytes + MemoryBlockSize - 1) / MemoryBlockSize);
 	}
+#endif
 	WriteLevels(m_levels, last);
 }
 
@@ -1291,6 +1466,7 @@ void GraphicContext::DescribeImage(const vk::ImageCreateInfo& image_info,
 	image.samples    = static_cast<uint32_t>(image_info.samples);
 	image.usage      = image_info.usage;
 	image.flags      = image_info.flags;
+	image.shared     = image_info.sharingMode == vk::SharingMode::eConcurrent;
 	image.state      = {.layout = image_info.initialLayout};
 	image.subresource_states.clear();
 }
@@ -1378,7 +1554,31 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 	const CommandRecorder::FinishedWork finished; // Who deleted it waited for the recorder.
 	std::unique_lock lock(m_free_mutex);
 	// Once stopped, what is left is still freed.
-	while (m_free_added.wait(lock, stop, [this] { return !m_to_free.empty(); })) {
+	const auto next = [&] {
+		const auto any = [this] { return !m_to_free.empty(); };
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		// Unused blocks leave a full card also if nothing else is freed: the last one to come was too new to go.
+		// But not while the game ends frames: the card stands still for each.
+		constexpr auto NoFrames = std::chrono::seconds(1);
+		while (!m_free_added.wait_for(lock, stop, std::chrono::milliseconds(250), any)) {
+			if (stop.stop_requested()) {
+				return false;
+			}
+			lock.unlock();
+			const std::chrono::steady_clock::time_point frame {
+			    std::chrono::steady_clock::duration(m_last_frame.load(std::memory_order_relaxed))};
+			if (std::chrono::steady_clock::now() - frame >= NoFrames && IsCardFull()) {
+				const Common::LongFrames::Scope freeing(Common::LongFrames::Part::Free);
+				TrimBlocks();
+			}
+			lock.lock();
+		}
+		return true;
+#else
+		return m_free_added.wait(lock, stop, any);
+#endif
+	};
+	while (next()) {
 		const auto freed = std::move(m_to_free.front());
 		lock.unlock();
 		const auto start = std::chrono::steady_clock::now();

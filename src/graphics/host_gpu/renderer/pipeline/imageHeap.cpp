@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/regionManager.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
@@ -422,6 +423,11 @@ void ImageHeap::Watch(const Memory& memory, size_t begin, size_t end) {
 	}
 	const auto [address, limit] = PageRange(memory.base, memory.size, begin, end);
 	m_page_manager.UpdatePageWatchers<track>(address, limit - address);
+	if constexpr (track) {
+		m_watched_pages.Add(address, limit - address); // Before the table is read.
+	} else {
+		m_watched_pages.Remove(address, limit - address);
+	}
 }
 
 void ImageHeap::Unwatch(const Memory& memory) {
@@ -450,6 +456,10 @@ bool ImageHeap::HasCleanWatchedTable(uint64_t address, uint64_t size) {
 }
 
 void ImageHeap::InvalidateMemory(uint64_t address, uint64_t size) {
+	if (!m_watched_pages.Any(address, size)) {
+		g_game_lock_waits.tables_unlocked.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
 	std::scoped_lock lock {m_mutex};
 	for (auto& memory: m_memories) {
 		// Watches cover whole pages, so a write next to the table must unwatch its page too.
@@ -613,6 +623,11 @@ void ImageHeap::ForEachChanged(Fn&& fn) {
 	}
 }
 
+void ImageHeap::NoteMoved(uint64_t serial) {
+	const auto [first, last] = m_by_serial.equal_range(serial);
+	for (auto entry = first; entry != last; ++entry) Mark(entry->second, State::Stale);
+}
+
 // Moves the slots of every view off marked elements; pending draws keep reading those.
 void ImageHeap::Repoint() {
 	for (const auto index: m_marked) [[unlikely]] {
@@ -666,6 +681,7 @@ void ImageHeap::Reclaim(bool wait) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: image heap full, {} images in use, waits for the GPU to free {}\n",
 		    m_elements.size() - m_retired.size(), m_retired.size()));
+		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::ImageHeapFull);
 		scheduler.Wait(m_retired.back().first);
 	}
 	while (!m_retired.empty() && scheduler.IsFree(m_retired.front().first)) {
@@ -873,7 +889,9 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		m_slot_copies.push_back({view->buffer->Handle(), offset,
 		                         view->dirty_begin * sizeof(uint32_t), slots.size_bytes()});
 		view->dirty_begin = view->dirty_end = 0;
+		view->upload_tick = m_context.GetCommandScheduler().CurrentTick();
 	}
+	m_committed.swap(m_active);
 	m_active.clear();
 	if (!m_slot_copies.empty()) {
 		buffer.EndRendering();
@@ -968,6 +986,30 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	}
 	buffer.Native().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
+}
+
+bool ImageHeap::IsSettled() {
+	auto& textures  = m_context.GetTextureCache();
+	auto& scheduler = m_context.GetCommandScheduler();
+	return std::ranges::all_of(m_committed, [&](const View* view) {
+		if (!scheduler.IsGraphicsDone(view->upload_tick)) {
+			return false;
+		}
+		uint32_t last = 0; // Tables have many entries of one texture in a row.
+		for (uint64_t probe = 0; probe < view->count; ++probe) {
+			const auto index = view->slots[(view->first + probe * view->step) / 4u];
+			if (index == std::exchange(last, index) || index == 0u || !m_elements[index].image) continue;
+			const auto* image = textures.m_slot_images.try_get(m_elements[index].image);
+			if (image == nullptr || image->serial != m_elements[index].serial || !image->IsSettled()) {
+				return false;
+			}
+		}
+		return true;
+	});
+}
+
+void ImageHeap::Bind(vk::CommandBuffer buffer, vk::PipelineLayout layout) const {
+	buffer.bindDescriptorSets(vk::PipelineBindPoint::eCompute, layout, IR::ImageHeapSet, 1, &m_set, 0, nullptr);
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {

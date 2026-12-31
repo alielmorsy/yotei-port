@@ -2,10 +2,13 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_COMMANDSCHEDULER_H_
 
 #include "common/common.h"
+#include "common/config.h"
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
 #include "graphics/host_gpu/renderer/chunkBuffers.h"
+#include "graphics/host_gpu/renderer/computeRuns.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
+#include "graphics/host_gpu/renderer/gpuTimer.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -22,154 +25,21 @@
 #include <optional>
 #include <queue>
 #include <span>
-#include <string>
-#include <string_view>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 namespace Libs::Graphics {
 
 class CardBurn;
-
-// Times submissions on the GPU and, with KYTY_GPU_PROFILE=1, each draw and dispatch by shader and
-// the work between them. A span runs from the end of everything before it to its own end, so the
-// parts add up to the busy time. KYTY_GPU_PROFILE=2 leaves the overlap of dispatches on and times
-// what lies between two barriers instead: now and then a list of these groups goes to stderr.
-class GpuTimer {
-public:
-	// Work recorded between spans; without any, the time went to barriers and waiting.
-	enum Work : uint32_t {
-		BufferCopy    = 1,
-		ImageUpload   = 2, // Detiling included.
-		ImageReadback = 4,
-		ImageCopy     = 8,
-		Clear         = 16,
-		RayTracing    = 32,
-	};
-	static void Note(Work work) {
-		if (s_groups != nullptr) [[unlikely]] {
-			s_groups->NoteGroup();
-		}
-		s_between |= work;
-	}
-	[[nodiscard]] static bool TimesGroups() { return s_groups != nullptr; }
-	// Text for the next group, or for the open one of copies.
-	static void Describe(std::string_view text) { s_detail += text; }
-	// An image barrier parts dispatches that could overlap otherwise.
-	static void NoteImageBarrier() { s_parted = true; }
-	// What put a barrier after the dispatches so far.
-	static void NoteBarrier(PerfDiag::ComputeBarrier cause) { s_cause = cause; }
-
-	explicit GpuTimer(CommandScheduler& scheduler): m_scheduler(scheduler) {}
-	~GpuTimer();
-	KYTY_CLASS_NO_COPY(GpuTimer);
-
-	[[nodiscard]] static bool ProfileEnabled();
-	[[nodiscard]] static bool GroupsEnabled();
-	// Whether the buffers of the running submission are timed.
-	[[nodiscard]] bool        Timing() const noexcept { return m_open; }
-	void                      BeginBuffer();
-	// waits: the submission waits for the compute queue.
-	void                      EndBuffer(bool waits = false);
-	// The same around a buffer of the compute queue, which belongs to the tick.
-	void                      BeginAsync(vk::CommandBuffer command);
-	void                      EndAsync(vk::CommandBuffer command, uint64_t tick);
-	// Returns the span for EndSpan, or 0 when it is not timed.
-	// For groups: number is the dispatch's workgroups (0: not known) or the draw's pass, and joins
-	// tells that no barrier lies before a dispatch.
-	[[nodiscard]] uint32_t    BeginSpan(uint64_t shader, bool compute, uint64_t number = 0,
-	                                    bool joins = false);
-	void                      EndSpan(uint32_t span);
-	// The time the card has worked since the start, as far as it is known.
-	[[nodiscard]] double      CardBusyMs();
-	// Prints what finished since the last call.
-	void                      Print(FILE* out, double seconds, uint64_t frames);
-
-private:
-	static constexpr uint32_t Blocks      = 512;
-	static constexpr uint32_t SpansPerRun = 1024; // Including the submission's own span.
-
-	using Spent = std::array<uint64_t, static_cast<size_t>(PerfDiag::GpuThreadTime::Count)>;
-	// Nanoseconds of PerfDiag::Stats::gpu_thread_ns.
-	static Spent         SpentNs();
-	[[nodiscard]] double BusyMs() const;
-
-	struct Span {
-		uint64_t shader  = 0;
-		uint32_t between = 0; // Work since the span before; of the submission: after its last span.
-		bool     compute = false;
-		struct Use {
-			uint64_t shader = 0;
-			uint32_t count  = 0;
-			uint64_t number = 0;
-		};
-		std::vector<Use>         uses; // Of a group, in order.
-		uint32_t                 queue = 0; // The guest's.
-		std::string              detail;
-		PerfDiag::ComputeBarrier cause = PerfDiag::ComputeBarrier::Count; // Of the barrier before it.
-		std::string              marker; // The guest's, with KYTY_GUEST_MARKERS.
-	};
-	struct Block {
-		uint64_t          tick  = 0; // 0 while its queries are unused.
-		bool              waits = false;
-		// Of its recording by the GPU thread: nanoseconds in all, and of them those not spent recording.
-		uint64_t          recorded = 0;
-		Spent             spent {};
-		std::vector<Span> spans;
-	};
-	static constexpr uint32_t AsyncBlocks = 64;
-	inline static thread_local uint32_t  s_between = 0;
-	inline static thread_local GpuTimer* s_groups  = nullptr; // While it times groups in a buffer.
-	inline static thread_local PerfDiag::ComputeBarrier s_cause = PerfDiag::ComputeBarrier::Count;
-
-	inline static thread_local bool        s_parted = false;
-	inline static thread_local std::string s_detail;
-
-	void NoteGroup();
-	void BeginGroup(uint64_t shader, uint64_t number);
-	void ListGroups(const Block& block, const std::vector<uint64_t>& times) const;
-
-	void Collect();
-	void CollectAsync(const Block& block, uint64_t begin, uint64_t end, uint64_t idle_since);
-	void PrintAsync(FILE* out, double frames);
-
-	CommandScheduler&         m_scheduler;
-	vk::QueryPool             m_pool       = nullptr;
-	uint32_t                  m_spans      = 0; // Per block; 0 before the first use.
-	// On the heap, as tests keep whole renderers on their stack.
-	std::vector<Block>        m_blocks     = std::vector<Block>(Blocks);
-	uint32_t                  m_next       = 0;
-	uint32_t                  m_oldest     = 0;
-	bool                      m_open       = false;
-	uint64_t                  m_last_end   = 0;
-	uint64_t                  m_busy       = 0; // Device ticks.
-	uint32_t                  m_prints = 0, m_listed = 0; // Statistics so far; buffers listed since.
-	double                    m_busy_printed_ms = 0; // Of both queues, already printed.
-	// The time the graphics queue had no work, in milliseconds.
-	double                    m_gap_compute = 0, m_gap_recorded = 0, m_gap_handover = 0;
-	std::array<double, std::tuple_size_v<Spent>> m_gap_spent {};
-	uint64_t                  m_gaps        = 0;
-	Spent                     m_spent_printed {};
-	std::chrono::steady_clock::time_point m_recording_since;
-	Spent                                 m_spent_before {};
-	// Of the compute queue: the ticks of the buffers whose queries are in use, and in device ticks its
-	// busy time, that beside graphics work, the time from the end of what a buffer waits for to its
-	// begin, and the time the graphics queue stood still for it.
-	vk::QueryPool                     m_async_pool = nullptr;
-	std::array<uint64_t, AsyncBlocks> m_async_ticks {};
-	uint32_t                          m_async_next = 0, m_async_oldest = 0;
-	bool                              m_async_open = false, m_async_untimed = false;
-	std::vector<std::pair<uint64_t, uint64_t>> m_async_spans; // That later graphics work may overlap.
-	uint64_t m_async_busy = 0, m_async_beside = 0, m_async_change = 0, m_async_waited = 0;
-	uint64_t                  m_buffers    = 0;
-	uint64_t                  m_skipped    = 0;
-	uint64_t                  m_untimed    = 0; // Draws and dispatches past SpansPerRun.
-	std::array<std::pair<uint64_t, uint32_t>, 2>                m_stages {}; // Draws, dispatches.
-	std::unordered_map<uint32_t, uint64_t>                      m_between;   // Ticks by Work.
-	std::unordered_map<uint64_t, std::pair<uint64_t, uint32_t>> m_shaders; // Ticks, spans.
-	std::unordered_map<std::string, std::pair<uint64_t, uint32_t>> m_markers; // The same.
-};
+class EarlyResults;
+class UploadQueue;
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+} // namespace Libs::Graphics
+namespace Kyty::GpuV2 {
+class GpuV2Adapter;
+}
+namespace Libs::Graphics {
+#endif
 
 class CommandScheduler {
 public:
@@ -203,8 +73,12 @@ public:
 	// or an operation deferred to the current tick.
 	[[nodiscard]] bool HoldsWork();
 	// Before a draw or dispatch: submits the recorded work once enough of it waits on an idle GPU,
-	// so that a later readback does not find all of it still ahead.
-	void           CountWork();
+	// so that a later readback does not find all of it still ahead. following: draws known to come right
+	// after this one. Many make a long pass, in which nothing is submitted. pass_change: the upcoming
+	// draw ends the open render pass and begins another, so submitting here adds no extra load/store.
+	void           CountWork(uint32_t following = 0, bool pass_change = false);
+	// Maximum extra submissions per frame made at pass changes (tests may adjust).
+	static inline uint32_t s_max_pass_change_submits = 12;
 	// How often it was called: the same count again tells that no draw or dispatch was begun in between.
 	[[nodiscard]] uint64_t WorkCount() const noexcept { return m_work_count; }
 	// The current tick, or for a render pass that CountWork cut the one it began in. Nothing but the cut
@@ -253,10 +127,12 @@ public:
 	// recorded since the last submission. On NVIDIA any barrier parts the dispatches around it.
 	void BarrierFirst(const vk::ImageMemoryBarrier2& barrier) { m_first_barriers.push_back(barrier); }
 
-	// Copies ahead of everything recorded since the last submission, after everything before it. With
+	// Copies ahead of everything recorded in the current section, after everything before it. With
 	// ordered, also after the copies this has already taken; without, none of those may touch the bytes.
+	// A submission begins with a section, and BeginSection begins another in it. for_host: the CPU reads the
+	// destination once the submission is done.
 	void CopyFirst(vk::Buffer source, vk::Buffer destination, std::span<const vk::BufferCopy> regions,
-	               bool ordered);
+	               bool ordered, bool for_host = false);
 	// The guest may learn from now on that work recorded so far is done, or the command processor itself
 	// stores to guest memory. That says nothing about a submission in which nothing is recorded yet.
 	void               NoteGuestSignal() noexcept {
@@ -267,13 +143,24 @@ public:
 	}
 	// The buffer cache's copies to staging memory that other threads make, or null.
 	void               SetUploadJobs(UploadJobs* jobs) noexcept { m_upload_jobs = jobs; }
+	// Submissions wait on the card for the transfers it started before them.
+	void               SetUploadQueue(UploadQueue* queue) noexcept { m_upload_queue = queue; }
+	// The same of dispatches that ran early.
+	void               SetEarlyResults(EarlyResults* results) noexcept { m_early_results = results; }
 	// GPU thread, before the guest may rewrite memory: makes those that are pending.
 	void               DrainUploads() noexcept {
 		if (m_upload_jobs != nullptr) {
 			m_upload_jobs->Drain();
 		}
 	}
+	// Whether a signal came since the section began.
 	[[nodiscard]] bool GuestSignalled() const noexcept { return m_signal_tick == CurrentTick(); }
+	// Ends the open pass and what was recorded so far. Copies that go first from now on follow it, behind
+	// one full barrier.
+	void                   BeginSection();
+	[[nodiscard]] bool     InLaterSection() const noexcept { return m_section_at != 0; }
+	// Another number for each section, also for the first of a submission. Any thread.
+	[[nodiscard]] uint64_t SectionCount() const noexcept { return m_sections.load(); }
 	// A shader that stores by address, so nobody knows where, was recorded.
 	void               NoteAddressWrites() noexcept { m_address_write_tick = CurrentTick(); }
 	[[nodiscard]] bool WrittenByAddress() const noexcept { return m_address_write_tick == CurrentTick(); }
@@ -289,8 +176,14 @@ public:
 	// what is recorded next waits for them: only uploads and the preparation of such a dispatch, in a
 	// HoistScope, are recorded ahead of them.
 	CommandBuffer&                 Current();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// The adapter, on the renderer's own scheduler only, or null.
+	[[nodiscard]] Kyty::GpuV2::GpuV2Adapter* V2() const noexcept;
+#endif
 	// The same without that order, for looking at the buffer or handing it on.
 	[[nodiscard]] CommandBuffer&   Buffer();
+	// For the timer's queries, which do not count as something recorded.
+	[[nodiscard]] vk::CommandBuffer OpenHandle() const noexcept { return m_command.m_buffer; }
 
 	// ---- The compute queue (KYTY_ASYNC_COMPUTE). A tick has up to two buffers: that of the graphics
 	// queue, and one of the compute queue, which waits for the graphics work up to and including its
@@ -301,6 +194,8 @@ public:
 	// Whether dispatches of the current guest queue can go there. The order of labels is kept for one guest
 	// queue at a time, so those of another stay on the graphics queue until the first one's are all stored.
 	[[nodiscard]] bool   TakesCompute();
+	// Of all guest queues.
+	[[nodiscard]] ComputeRuns& GetComputeRuns() noexcept { return m_compute_runs; }
 	// The compute queue's buffer of the current tick. Submitting closes it.
 	CommandBuffer&       OpenCompute();
 	// The buffer the dispatch being prepared goes to, for commands only that dispatch depends on.
@@ -325,8 +220,8 @@ public:
 	void                 AfterCompute(Common::UniqueFunction<void>&& store, uint64_t address,
 	                                  uint64_t size, Common::UniqueFunction<void>&& interrupt,
 	                                  std::optional<uint64_t> value = std::nullopt);
-	// GPU thread: what the bytes will hold, if the current guest queue holds exactly one store that touches
-	// them, and that one covers them with a known value.
+	// GPU thread: what the bytes will hold, if the current guest queue holds stores that touch them and the
+	// last of those covers them with a known value.
 	[[nodiscard]] std::optional<uint64_t> HeldValue(uint64_t address, uint64_t size) const;
 	// What is dispatched next on the compute queue waits for everything there before it, caches included.
 	void                 BarrierCompute();
@@ -456,7 +351,8 @@ private:
 	void     QueueAfterCompute(Common::UniqueFunction<void>&& operation, bool all_work);
 	void     RunHeldStores(uint64_t until);
 	void     AfterComputeThread(std::stop_token stop);
-	// The command buffer for BarrierFirst and CopyFirst, or null without any.
+	// Puts the commands of BarrierFirst and CopyFirst, if there are any, where the section begins.
+	void     PlaceFirst();
 	[[nodiscard]] vk::CommandBuffer RecordFirst();
 	static void QueueSubmit2(const void* data, const vk::CommandBuffer* buffers, uint32_t count);
 	void     PriorityOperationsThread(std::stop_token stop);
@@ -481,14 +377,23 @@ private:
 	};
 	std::vector<FirstCopy>               m_first_copies;
 	std::vector<vk::BufferCopy>          m_first_regions;
+	bool                                 m_first_for_host  = false;
+	size_t                               m_section_at      = 0; // Its place in m_pending_buffers.
+	std::atomic<uint64_t>                m_sections {0};
 	UploadJobs*                          m_upload_jobs     = nullptr;
-	uint64_t                             m_signal_tick     = 0; // Of the last guest signal.
+	UploadQueue*                         m_upload_queue    = nullptr;
+	uint64_t                             m_upload_waited   = 0; // Its last transfer that a submission waits for.
+	EarlyResults*                        m_early_results   = nullptr;
+	uint64_t                             m_early_waited    = 0; // The same of its dispatches.
+	uint64_t                             m_signal_tick     = 0; // Of the section's last guest signal.
 	uint64_t                             m_address_write_tick = 0; // Of the last NoteAddressWrites.
 	uint64_t                             m_bind_waited     = 0; // Highest GraphicContext::texture_binds.
 	uint64_t                             m_work_tick       = 0; // Tick m_work counts for.
 	uint32_t                             m_work            = 0; // Draws and dispatches.
 	uint32_t                             m_work_check      = 0; // Of them before the next check.
-	uint64_t                             m_work_count      = 0; // Of them since the start.
+	uint64_t                             m_work_count          = 0; // Of them since the start.
+	uint32_t                             m_pass_change_submits = 0; // Extra pass-change submits in this frame.
+	bool                                 m_next_pass_change    = false;
 	uint64_t                             m_cut_from = 0, m_cut_tick = 0; // See DrawTick.
 	uint64_t                             m_idle_from = 0, m_idle_tick = 0; // See BdaTick.
 	SubmitTrial                          m_trial;
@@ -522,6 +427,7 @@ private:
 	bool                                 m_hoists           = false; // See HoistScope.
 	bool                                 m_prepares_compute = false;
 	bool                                 m_follows          = false; // Current has to look for an order.
+	ComputeRuns                          m_compute_runs;
 	uint32_t                             m_guest_queue      = 0;
 	uint32_t                             m_async_queue      = 0; // Guest queue of the dispatches.
 	uint64_t                             m_async_tick       = 0; // Not yet waited for on graphics, or 0.

@@ -30,6 +30,10 @@ struct RenderDepthInfo {
 	ImageId                     image_id;
 
 	[[nodiscard]] vk::ImageAspectFlags AttachmentWriteAspects() const;
+	// Whether the draw reads or writes the stencil plane, or a clear of its HTile takes the plane along.
+	[[nodiscard]] bool UsesStencil() const noexcept {
+		return stencil_test_enable || stencil_clear_enable || desc.info.metadata.stencil_compressed;
+	}
 };
 
 inline vk::ImageAspectFlags DepthFeedbackAspects(vk::ImageAspectFlags draw_writes,

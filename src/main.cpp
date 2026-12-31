@@ -58,6 +58,60 @@ static void PrintUsage() {
 	    "  --present-mode <value>               Fifo, Mailbox, or Immediate. Default: Mailbox.\n");
 	::printf(
 	    "  --gpu <index>                        Vulkan physical device index. Default: -1, auto.\n");
+	::printf("  The next ones, up to --gpu-cpu-sample-stride, need a build with KYTY_GPU_BACKEND=V2:\n");
+	::printf("  --gpu-device-block-mb <4-64>         Size of a video memory block. Default: 16.\n");
+	::printf("  --no-gpu-strict-budget-gc            Do not free memory strictly by the budget.\n");
+	::printf("  --no-gpu-keep-render-targets         Free idle images the card drew into like others.\n");
+	::printf("  --gpu-vram-budget-mb <num>           Video memory to use at most; 0 is all that the system\n"
+	         "                                       offers. Default: 0.\n");
+	::printf("  --no-gpu-memory-priority             Do not tell the driver which memory matters most.\n");
+	::printf("  --gpu-texture-priority <0-100>       How much textures matter there; targets have 100, DLSS 50.\n"
+	         "                                       Default: 50.\n");
+	::printf("  --gpu-pipe-capacity-mb <num>         Size of the command ring, rounded up to a power\n"
+	         "                                       of two. Default: 16.\n");
+	::printf("  --gpu-pipe-spin-us <0-10000>         Time its thread stays awake idle. Default: 100.\n");
+	::printf("  --no-gpu-async-compute               Do not use the separate compute queue.\n");
+	::printf("  --gpu-push-descriptor-mode <value>   Off, Incremental, or Verify. Default: Off.\n");
+	::printf("  --gpu-force-descriptor-pool          Do not use push descriptors.\n");
+	::printf("  --gpu-image-heap-slots <64-65536>    Images the shaders can pick from. Default: 1024.\n");
+	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
+	::printf("  --no-gpu-prompt-image-readback       Give the CPU the card's images only after the frame.\n");
+	::printf("  --no-gpu-queries-on-card             Write the results of occlusion queries on the CPU.\n");
+	::printf("  --gpu-image-fills                    Clear motion vectors as the console does, not from\n"
+	         "                                       memory. Experimental.\n");
+	::printf("  --gpu-true-card-times                Tell the game how long the card really works. It may then\n"
+	         "                                       lower its resolution or effects, as on the console.\n");
+	::printf("  --no-gpu-vmem-late-closes            Close guest pages at once, each with its own call.\n");
+	::printf("  --gpu-vmem-protect-max-gap-pages <0-1024>  Closed pages between two others that one call\n"
+	         "                                       may cover. Default: 64.\n");
+	::printf("  --no-gpu-vmem-load-in-place          Open a page for a load beside bytes of the card.\n");
+	::printf("  --no-gpu-vmem-store-in-place         Likewise for a store.\n");
+	::printf("  --no-gpu-vmem-open-unlocked          Open guest pages with the lock of their region held.\n");
+	::printf("  --no-gpu-vmem-fast-writes            Let the game's memory copies fault like other stores.\n");
+	::printf("  --gpu-store-sites <0-3>              Stores of the game that fault often: off, record them,\n"
+	         "                                       patch and check, patch. Default: 0.\n");
+	::printf("  --gpu-store-site-limit <1-4096>      How many of them are patched. Default: 400.\n");
+	::printf("  --gpu-move-blocks <0-2>              Empty mostly unused blocks of a full card. 2: compare contents.\n");
+	::printf("  --gpu-old-target-frames <0-80>       Unused targets leave a full card after so many frames. 0: usual.\n");
+	::printf("  --gpu-kept-textures-mb <0-4096>      Idle textures that stay while their memory has room.\n"
+	         "                                       Default: 1024.\n");
+	::printf("  --gpu-buffer-growth <0-1>            Growing buffers of 256 KB to 8 MB get room on top, too.\n"
+	         "                                       Default: 0.\n");
+	::printf("  --gpu-buffer-reserve-percent <0-100> Room that a growing buffer of 8 MB or more gets on top.\n"
+	         "                                       Default: 25.\n");
+	::printf("  --gpu-draw-batch <1-8>               Draws a preparing thread takes at once. Default: 2.\n");
+	::printf("  --gpu-draw-worth-waking <1-16>       Draws in a row that wake those threads. Default: 4.\n");
+	::printf("  --gpu-draw-priority <0-2>            Their priority: normal, above, highest. Default: 1.\n");
+	::printf("  --gpu-draw-pipe                      Record draws on a thread of their own. Experimental.\n");
+	::printf("  --gpu-submit-between-passes          Submit recorded work at a change of render pass when\n"
+	         "                                       the card is about to run dry. Default: off.\n");
+	::printf("  --gpu-fault-window-kb <0-256>        Read back around a page fault. Default: 0, off.\n");
+	::printf("  --no-gpu-profile-groups              Do not time the passes on the card.\n");
+	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
+	::printf("  --gpu-cpu-sample-stride <num>        Time 1 in <num> draws and dispatches on the\n"
+	         "                                       processor; 0 is off. Default: 64.\n");
+	::printf("  --gpu-sample-game-thread             With the performance log, sample the game frame thread's\n"
+	         "                                       RIP at 1 kHz when it runs long. Default: off.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
 	::printf("  --hdr                                Enable HDR10 output when supported.\n");
 	::printf(
@@ -90,6 +144,7 @@ static void PrintUsage() {
 	::printf("  --amd-cpu                            Apply AMD CPU instruction patches.\n");
 	::printf("  --guest-tsc                          Run the guest TSC at the PS5's 1.6 GHz.\n");
 	::printf("  --vblank-frequency <num>             Virtual vblank frequency. Default: 60.\n");
+	::printf("  --flips-when-ready                   Show a late frame at once, not at the next vblank.\n");
 	::printf("  --console-language <0-%u>            Console language. Default: 1 (English US).\n",
 	         Config::MAX_CONSOLE_LANGUAGE);
 	::printf("  --vulkan-validation                  Enable Vulkan validation.\n");
@@ -101,6 +156,9 @@ static void PrintUsage() {
 	::printf("  --shader-cache                       Keep compiled shaders and pipelines between boots.\n");
 	::printf("  --shader-list                        List the shaders met, and on later boots rebuild\n"
 	         "                                       those missing from the cache before the game starts.\n");
+	::printf("  --other-shader-lists-seconds <n>     Time a start may spend on shaders that only lists of other\n"
+	         "                                       players have (*<title>.v1.shaderlist). Default: 60; 0: off.\n");
+	::printf("  --no-other-shader-lists-background   Do not build the rest of them while you play.\n");
 	::printf("  --no-background-shaders              After an update keep the shaders of the older build. Without\n"
 	         "                                       this, new ones are built while you play and used from the\n"
 	         "                                       next start on.\n");
@@ -115,6 +173,7 @@ static void PrintUsage() {
 	::printf("  --tessellation                      Draw tessellation patches; skipped by default.\n");
 	::printf("  --occlusion-queries                  Count occlusion query samples on the GPU.\n");
 	::printf("  --relaxed-shader-float               Native GPU float ops in shaders; faster, can be inaccurate.\n");
+	::printf("  --halves-in-turn                     Smaller compute shaders, which compile faster. Same results.\n");
 	::printf("  --native-rt                          Use native RT on the GPU.\n");
 	::printf("  --lod-stats                          Report bound textures in mip statistics.\n");
 	::printf("  --shader-log-direction <value>       Silent, Console, or File.\n");
@@ -225,11 +284,17 @@ static bool ParseUserId(const std::string& value, int32_t& out) {
 }
 
 using Config::ConfigOptions;
+using Kyty::GpuV2::GpuV2Config;
 
 struct Flag {
 	std::string_view name;
-	bool ConfigOptions::* field;
-	bool                  value = true;
+	bool ConfigOptions::* field; // Or gpu_field, for one in ConfigOptions::gpu_backend.
+	bool                  value     = true;
+	bool GpuV2Config::*   gpu_field = nullptr;
+
+	[[nodiscard]] bool& In(ConfigOptions& config) const {
+		return gpu_field != nullptr ? config.gpu_backend.*gpu_field : config.*field;
+	}
 };
 
 static constexpr Flag FLAGS[] = {
@@ -239,6 +304,7 @@ static constexpr Flag FLAGS[] = {
     {"--hdr", &ConfigOptions::hdr_enabled},
     {"--hide-cursor", &ConfigOptions::hide_cursor_enabled},
     {"--stretch", &ConfigOptions::stretch_enabled},
+    {"--flips-when-ready", &ConfigOptions::flips_when_ready},
     {"--no-splash", &ConfigOptions::splash_enabled, false},
     {"--vr", &ConfigOptions::vr_enabled},
     {"--trinity", &ConfigOptions::pro_enabled},
@@ -254,12 +320,14 @@ static constexpr Flag FLAGS[] = {
     {"--shader-cache", &ConfigOptions::shader_cache_enabled},
     {"--shader-list", &ConfigOptions::shader_list_enabled},
     {"--background-shaders", &ConfigOptions::background_shaders_enabled},
+    {"--other-shader-lists-background", &ConfigOptions::other_shader_lists_background},
     {"--pipelines-on-demand", &ConfigOptions::pipelines_on_demand},
     {"--pause-on-compile", &ConfigOptions::pause_on_compile_enabled},
     {"--auto-pause-on-compile", &ConfigOptions::auto_pause_on_compile},
     {"--tessellation", &ConfigOptions::tessellation_enabled},
     {"--occlusion-queries", &ConfigOptions::occlusion_queries_enabled},
     {"--relaxed-shader-float", &ConfigOptions::relaxed_shader_float},
+    {"--halves-in-turn", &ConfigOptions::halves_in_turn},
     {"--native-rt", &ConfigOptions::native_rt},
     {"--lod-stats", &ConfigOptions::lod_stats_enabled},
     {"--command-buffer-dump", &ConfigOptions::command_buffer_dump_enabled},
@@ -274,9 +342,66 @@ static constexpr Flag FLAGS[] = {
     {"--perf-overlay", &ConfigOptions::perf_overlay_enabled},
     {"--playgo-hack", &ConfigOptions::playgo_hack_enabled},
     {"--skip-notice-screen", &ConfigOptions::skip_notice_screen},
+    {"--gpu-strict-budget-gc", nullptr, true, &GpuV2Config::strict_budget_gc},
+    {"--gpu-keep-render-targets", nullptr, true, &GpuV2Config::keep_render_targets},
+    {"--gpu-memory-priority", nullptr, true, &GpuV2Config::enable_memory_priority},
+    {"--gpu-force-descriptor-pool", nullptr, true, &GpuV2Config::force_descriptor_pool},
+    {"--gpu-async-compute", nullptr, true, &GpuV2Config::async_compute},
+    {"--gpu-lazy-linear-readback", nullptr, true, &GpuV2Config::lazy_linear_readback},
+    {"--gpu-prompt-image-readback", nullptr, true, &GpuV2Config::prompt_image_readback},
+    {"--gpu-queries-on-card", nullptr, true, &GpuV2Config::queries_on_card},
+    {"--gpu-image-fills", nullptr, true, &GpuV2Config::image_fills},
+    {"--gpu-general-layouts", nullptr, true, &GpuV2Config::general_layouts},
+    {"--gpu-true-card-times", nullptr, true, &GpuV2Config::true_card_times},
+    {"--gpu-signal-sections", nullptr, true, &GpuV2Config::signal_sections},
+    {"--gpu-skip-unread-passes", nullptr, true, &GpuV2Config::skip_unread_passes},
+    {"--gpu-vmem-late-closes", nullptr, true, &GpuV2Config::vmem_late_closes},
+    {"--gpu-vmem-load-in-place", nullptr, true, &GpuV2Config::vmem_load_in_place},
+    {"--gpu-vmem-store-in-place", nullptr, true, &GpuV2Config::vmem_store_in_place},
+    {"--gpu-vmem-open-unlocked", nullptr, true, &GpuV2Config::vmem_open_unlocked},
+    {"--gpu-vmem-fast-writes", nullptr, true, &GpuV2Config::vmem_fast_writes},
+    {"--gpu-draw-pipe", nullptr, true, &GpuV2Config::draw_pipe},
+    {"--gpu-submit-between-passes", nullptr, true, &GpuV2Config::submit_between_passes},
+    {"--gpu-profile-groups", nullptr, true, &GpuV2Config::gpu_profile_groups},
+    {"--gpu-debug-labels", nullptr, true, &GpuV2Config::gpu_debug_labels},
+    {"--gpu-sample-game-thread", nullptr, true, &GpuV2Config::sample_game_thread},
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
     {"--redzone", &ConfigOptions::red_zone_protection_enabled},
 #endif
+};
+
+struct GpuNumber {
+	std::string_view         name;
+	uint32_t GpuV2Config::* field;
+};
+
+static constexpr GpuNumber GPU_NUMBERS[] = {
+    {"--gpu-device-block-mb", &GpuV2Config::device_block_mb},
+    {"--gpu-vram-budget-mb", &GpuV2Config::vram_budget_mb},
+    {"--gpu-texture-priority", &GpuV2Config::texture_priority},
+    {"--gpu-image-heap-slots", &GpuV2Config::image_heap_slots},
+    {"--gpu-pipe-capacity-mb", &GpuV2Config::pipe_capacity_mb},
+    {"--gpu-pipe-spin-us", &GpuV2Config::pipe_spin_us},
+    {"--gpu-vmem-protect-max-gap-pages", &GpuV2Config::vmem_protect_max_gap_pages},
+    {"--gpu-vmem-open-after-writes", &GpuV2Config::vmem_open_after_writes},
+    {"--gpu-store-runs", &GpuV2Config::store_runs},
+    {"--gpu-store-sites", &GpuV2Config::store_sites},
+    {"--gpu-store-site-limit", &GpuV2Config::store_site_limit},
+    {"--gpu-buffer-reserve-percent", &GpuV2Config::buffer_reserve_percent},
+    {"--gpu-buffer-growth", &GpuV2Config::buffer_growth},
+    {"--gpu-kept-textures-mb", &GpuV2Config::kept_textures_mb},
+    {"--gpu-move-blocks", &GpuV2Config::move_blocks},
+    {"--gpu-old-target-frames", &GpuV2Config::old_target_frames},
+    {"--gpu-upload-queue", &GpuV2Config::upload_queue},
+    {"--gpu-early-results", &GpuV2Config::early_results},
+    {"--gpu-draw-batch", &GpuV2Config::draw_batch},
+    {"--gpu-draw-worth-waking", &GpuV2Config::draw_worth_waking},
+    {"--gpu-draw-priority", &GpuV2Config::draw_priority},
+    {"--gpu-finish-buffers", &GpuV2Config::finish_buffers},
+    {"--gpu-runs-past-waits", &GpuV2Config::runs_past_waits},
+    {"--gpu-processor-lists-first", &GpuV2Config::processor_lists_first},
+    {"--gpu-fault-window-kb", &GpuV2Config::fault_window_kb},
+    {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},
 };
 
 static const Flag* FindFlag(std::string_view name) {
@@ -297,7 +422,7 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		}
 
 		if (const auto* flag = FindFlag(arg); flag != nullptr) {
-			options.config.*flag->field = flag->value;
+			flag->In(options.config) = flag->value;
 			continue;
 		}
 		// The opposite: --no-fullscreen for --fullscreen, --splash for --no-splash.
@@ -305,7 +430,7 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 		                                : arg.starts_with("--") ? "--no-" + arg.substr(2)
 		                                                        : arg);
 		    flag != nullptr) {
-			options.config.*flag->field = !flag->value;
+			flag->In(options.config) = !flag->value;
 			if (flag->field == &ConfigOptions::pause_on_compile_enabled) {
 				options.config.auto_pause_on_compile = false;
 			}
@@ -507,9 +632,26 @@ static bool ParseArgs(const std::vector<std::string>& args, const std::filesyste
 				::printf("invalid gpu index: %s\n", value.c_str());
 				return false;
 			}
+		} else if (const auto* number = std::ranges::find(GPU_NUMBERS, arg, &GpuNumber::name);
+		           number != std::end(GPU_NUMBERS)) {
+			// Config::Load brings it within its limits.
+			if (!ParseUint32(value, options.config.gpu_backend.*number->field)) {
+				::printf("invalid number for %s: %s\n", arg.c_str(), value.c_str());
+				return false;
+			}
+		} else if (arg == "--gpu-push-descriptor-mode") {
+			if (!ParseEnum(value, options.config.gpu_backend.push_descriptor_mode)) {
+				::printf("invalid push descriptor mode: %s\n", value.c_str());
+				return false;
+			}
 		} else if (arg == "--vblank-frequency") {
 			if (!ParseUint32(value, options.config.vblank_frequency)) {
 				::printf("invalid vblank frequency: %s\n", value.c_str());
+				return false;
+			}
+		} else if (arg == "--other-shader-lists-seconds") {
+			if (!ParseUint32(value, options.config.other_shader_lists_seconds)) {
+				::printf("invalid number for %s: %s\n", arg.c_str(), value.c_str());
 				return false;
 			}
 		} else if (arg == "--flush-draws") {

@@ -96,7 +96,7 @@ struct DrawAutoArgs {
 };
 
 struct SubmitInfo {
-	static constexpr uint32_t MaxSemaphores = 4;
+	static constexpr uint32_t MaxSemaphores = 5;
 
 	std::array<vk::Semaphore, MaxSemaphores>          wait_semaphores {};
 	std::array<uint64_t, MaxSemaphores>               wait_ticks {};
@@ -390,6 +390,29 @@ private:
 	friend struct RenderExecutorTestAccess;
 };
 
+// Pages whose buffers were kept for shaders that read by address, as long as nothing changes.
+class KeptPages {
+public:
+	struct State {
+		uint64_t buffers  = 0; // BufferCache::PageTableChanges
+		uint64_t frame    = 0; // The collector asks for a use in each.
+		uint32_t mappings = 0; // LibKernel::Memory::MappingEpoch
+		bool operator==(const State&) const = default;
+	};
+	[[nodiscard]] bool Holds(uint64_t page, const State& state) const noexcept {
+		const auto& known = m_known[page % m_known.size()];
+		return known.page == page && known.state == state;
+	}
+	void Note(uint64_t page, const State& state) noexcept { m_known[page % m_known.size()] = {page, state}; }
+
+private:
+	struct Known {
+		uint64_t page = UINT64_MAX;
+		State    state;
+	};
+	std::array<Known, 256> m_known {};
+};
+
 class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context)
@@ -428,7 +451,9 @@ public:
 	// Any thread, while the GPU thread records: fills what PrepareBindings and FindBuffers would find for a
 	// stage of a draw or dispatch noted in the draw window, as far as it is known already. Both check that
 	// nothing changed since, and do the rest. Touches no image, buffer or guest memory.
-	void LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window, PreparedBindings& prepared) const;
+	// finishes: also the buffers that are only read. Then all stores before the draw have to be made.
+	void LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window, PreparedBindings& prepared,
+	                 bool finishes = false) const;
 	// The bindings to prepare for a stage: those of LookUpAhead if their images still hold, else own, which
 	// keeps the images of a whole stage from one draw to the next.
 	[[nodiscard]] PreparedBindings& BindingsOf(const ShaderStageRuntime& stage, PreparedBindings& own) const;
@@ -445,8 +470,9 @@ public:
 	                    std::span<PreparedBindings* const> bindings);
 	// Without CommandRecorder::BuildAndBindSet: the writes of all stages into `set`, in m_descriptor_writes.
 	// They point into the bindings, m_descriptor_images and address_buffers.
-	void DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
-	                    std::array<vk::DescriptorBufferInfo, 2>& address_buffers);
+	std::span<const vk::WriteDescriptorSet>
+	DescribeWrites(std::span<PreparedBindings* const> bindings, vk::DescriptorSet set,
+	               std::array<vk::DescriptorBufferInfo, 2>& address_buffers);
 	// Why a descriptor was bound as null.
 	struct Refusal {
 		Common::CheckFailed check;
@@ -467,11 +493,15 @@ public:
 	                       const ShaderRecompiler::IR::DescriptorValue& value,
 	                       const TextureBinding&                        binding) const;
 
-private:
 	// False, with nothing drawn, when the draw's indirect records or instance count need the CPU.
 	// noted is what other threads may have prepared of the draw.
 	bool DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args, NotedDraw* noted = nullptr);
 	bool DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args, NotedDraw* noted = nullptr);
+	// Whether the next draw with buffer's current registers ends the open render pass and begins another.
+	// Returns false when no pass is open, targets are not yet known, or only non-attachment state changed.
+	[[nodiscard]] bool ChangesPass(const CommandBuffer& buffer, const NotedDraw* noted = nullptr) const noexcept;
+
+private:
 
 	struct GraphicsBindings {
 		std::array<PreparedBindings, 3> vertex;
@@ -503,7 +533,7 @@ private:
 	void                      BindRenderTarget(ImageId id);
 	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
 	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
-	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask);
+	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps);
 	// Whether an indirect draw can be left out: the host can read its records, none has vertices and
 	// instances, and all that recording it would do besides was done for the last draw.
 	[[nodiscard]] bool        DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
@@ -533,6 +563,9 @@ private:
 	void NoteFrameGenerationPass(const ShaderStageRuntime& pixel);
 	// With --fsr3-to-dlss, true when DLSS takes the place of this dispatch of the game's FSR3.
 	[[nodiscard]] bool        ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer);
+	// For a pass that is left out: looks up the integer images it only reads. The game clears FSR3's before each
+	// run, and without an image that would be a fill of 14.7 MB of guest memory by the GPU thread.
+	void KeepClearedInputs(const ShaderStageRuntime& stage);
 
 	// A null feature is one the upscaler refused or failed.
 	struct UpscalerContext {
@@ -557,6 +590,8 @@ private:
 		bool                                                       known       = false;
 		uint32_t                                                   mrt_mask    = 0;
 		uint32_t                                                   target_mask = 0;
+		uint32_t                                                   shader_mask = 0;
+		bool                                                       had_ps      = false;
 		std::array<HW::RenderTarget, RENDER_COLOR_ATTACHMENTS_MAX> colors;
 		HW::DepthRenderTarget                                      depth;
 		HW::RenderControl                                          render_control;
@@ -582,11 +617,25 @@ private:
 	// The current draw's targets; PrepareDrawRenderState resolves them if they changed.
 	DrawTargets                           m_targets;
 	TargetRegisters                       m_target_registers;
+	uint32_t                              m_loaded_colors  = 0; // By AcquireRenderTargets, from memory. By index.
+	uint64_t                              m_target_changes = 0; // Counts RememberTargets.
+	uint64_t                              m_draw_context   = 0; // NotedDraw::context_number, or 0.
+	// What the last draw took its fixed state from, besides its pipeline's own sources.
+	struct FixedState {
+		uint64_t                context = 0, targets = 0;
+		uint64_t                last_stage = 0; // Id of the module.
+		Prospero::PrimitiveType primitive {};
+		uint32_t                width = 0, height = 0;
+
+		bool operator==(const FixedState&) const = default;
+	};
+	FixedState                            m_fixed_state;
 	TargetPass                            m_pass;
 	uint64_t                              m_frame      = 0;
 	LeaveOut::Stats                       m_leave_out_stats;
 	ShadowProbes                          m_shadow_probes;
 	PreparedBindings                     m_compute_bindings;
+	KeptPages                            m_kept_pages;
 	std::vector<ImageId>                  m_bound_images;
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.
 	std::optional<Refusal>                m_refused;      // Of the last ResolveTexture.

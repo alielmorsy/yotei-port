@@ -85,6 +85,17 @@ static class ClickTests
         ClickIn(w, RowOf(w, "Advanced"), c => c is Button { Content: "Hide" });
         Yes(!RowOf(w, "AsyncCompute").IsEffectivelyVisible, "folded again");
 
+        var untouched = m.S.ToJson();
+        ClickIn(w, RowOf(w, "GpuBackend"), c => c is Button { Content: "Show" });
+        Yes(m.S.ToJson() == untouched && !m.GpuBackendChanged, "looking at the GPU backend changes nothing");
+        foreach (var key in Settings.GpuBackend) Yes(RowOf(w, char.ToUpperInvariant(key[0]) + key[1..]).IsEffectivelyVisible, "a row for " + key);
+        ClickIn(w, RowOf(w, "GpuAsyncCompute"), c => c is CheckBox);
+        Yes(!m.S.GpuAsyncCompute && m.GpuBackendChanged && !m.AdvancedChanged, "a GPU backend switch");
+        ClickIn(w, RowOf(w, "GpuBackend"), c => c is Button { Content: "Back to standard" });
+        Yes(m.S is { GpuAsyncCompute: true, Hdr: true } && !m.GpuBackendChanged, "GPU backend back to standard, the rest stays");
+        ClickIn(w, RowOf(w, "GpuBackend"), c => c is Button { Content: "Hide" });
+        Yes(!RowOf(w, "GpuAsyncCompute").IsEffectivelyVisible, "GPU backend folded again");
+
         m.S.DlssDir = "C:\\"; Tests.Settle(w, 60);
         ClickIn(w, RowOf(w, "DlssDir"), c => c is Button { Content: "Automatic" });
         Yes(m.S.DlssDir == "", "back to automatic");

@@ -20,6 +20,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceTracking.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <array>
@@ -30,6 +31,7 @@
 #include <fmt/format.h>
 #include <map>
 #include <span>
+#include <spirv-tools/libspirv.hpp>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler {
@@ -647,6 +649,65 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 	return result;
 }
 
+static void DropListedHalves(IR::Program& ir) {
+	if (!IR::DropsOverwrittenHalves(ir.shader_hash)) return;
+	const auto lane_moves = [&] {
+		size_t count = 0;
+		for (const auto* block: ir.blocks) {
+			count += std::ranges::count_if(*block, [](const IR::Inst& inst) {
+				const auto op = inst.GetOpcode();
+				return op == IR::ValueOpcode::DppMoveU32 || op == IR::ValueOpcode::DppUpdateU32 ||
+				       op == IR::ValueOpcode::Permlane16U32;
+			});
+		}
+		return count;
+	};
+	const auto before  = lane_moves();
+	const auto dropped = IR::DropOverwrittenHalves(ir);
+	if (dropped != 0) {
+		IR::ForwardActiveValues(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
+	std::fprintf(stderr, "ShaderRecompiler: 0x%016" PRIx64 ": %u overwritten halves dropped, lane moves %zu, then %zu\n",
+	             ir.shader_hash, dropped, before, lane_moves());
+}
+
+static void SplitListedLoops(IR::Program& ir) {
+	if (!IR::g_threads_reconverge || !IR::SplitsPieceLoops(ir.shader_hash)) return;
+	const auto loops = IR::SplitPieceLoops(ir);
+	if (loops.split != 0) {
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
+	auto text = fmt::format("ShaderRecompiler: 0x{:016x}: {} of {} loops over pieces split by thread",
+	                        ir.shader_hash, loops.split, loops.split + loops.refused.size());
+	for (const auto* why: loops.refused) text += fmt::format(" [{}]", why);
+	std::fprintf(stderr, "%s\n", text.c_str());
+}
+
+// Runs `emit`, which makes `spirv` with loops over the halves of waves, and says what is wrong with it. Only
+// modules that have such loops are checked, as that takes time.
+template <typename Emit>
+static std::string WhyNoHalfTurns(Emit&& emit, const std::vector<uint32_t>& spirv, const Spirv::Profile& profile) {
+	const auto pretend = Spirv::g_pretend_bad_half_turns;
+	if (const auto failed = Common::FailedCheck([&] {
+		    emit();
+		    if (pretend == 1) [[unlikely]] EXIT("failed by a test\n");
+	    })) {
+		return fmt::format("{}:{} {}", failed->file, failed->line, failed->text);
+	}
+	if (!Spirv::HasHalfTurns(spirv)) return {};
+	spvtools::SpirvTools tools(SPV_ENV_VULKAN_1_3);
+	std::string          message;
+	tools.SetMessageConsumer([&](spv_message_level_t, const char*, const spv_position_t&, const char* text) {
+		if (message.empty()) message = text;
+	});
+	spvtools::ValidatorOptions rules;
+	rules.SetAllowOffsetTextureOperand(profile.maintenance8);
+	const bool valid = tools.Validate(spirv.data(), pretend == 2 ? spirv.size() - 1u : spirv.size(), rules);
+	return valid ? std::string {} : "not valid, " + message;
+}
+
 CompileResult CompileProgram(TranslateResult translated, const CompileOptions& options,
                              const IR::ResourceSpecialization& specialization,
                              IR::PushData::Window push_data) {
@@ -712,6 +773,8 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	// Last, since the passes above match the selects this removes.
 	IR::ForwardActiveValues(ir);
 	IR::EliminateDeadCode(ir.blocks);
+	DropListedHalves(ir);
+	SplitListedLoops(ir);
 
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;
@@ -722,8 +785,30 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 
 	LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " SPIR-V EmitProgram\n", stage,
 	     ir.shader_hash);
-	auto spirv = Spirv::EmitProgram(ir, options.input_info, push_data, *options.profile,
-	                                options.emit_debug_info);
+	const auto spirv_of = [&](uint32_t half_turns) {
+		return Spirv::EmitProgram(ir, options.input_info, push_data, *options.profile,
+		                          options.emit_debug_info, half_turns);
+	};
+	std::vector<uint32_t> spirv;
+	if (options.half_turns != 0) {
+		const auto why = WhyNoHalfTurns([&] {
+			spirv = spirv_of(options.half_turns);
+			if (Spirv::g_half_turns_words == 0 || !Spirv::HasHalfTurns(spirv)) return;
+			auto       plain = spirv_of(0);
+			const auto saved = plain.size() - std::min(plain.size(), spirv.size());
+			if (plain.size() < Spirv::g_half_turns_words || (saved < plain.size() / 8u && saved < 50'000u)) {
+				spirv = std::move(plain);
+			}
+		}, spirv, *options.profile);
+		if (!why.empty()) [[unlikely]] {
+			Log::WriteToConsoleAndLog(fmt::format("ShaderRecompiler: {} 0x{:016x} has both halves of its waves "
+			                                      "side by side, as a loop over them failed: {}\n",
+			                                      stage, ir.shader_hash, why));
+			spirv = spirv_of(0);
+		}
+	} else {
+		spirv = spirv_of(0);
+	}
 	LOGF("ShaderRecompiler %s phase end: hash=0x%016" PRIx64 " SPIR-V EmitProgram words=%" PRIu64
 	     " wave_size=%u elapsed_ms=%" PRIu64 "\n",
 	     stage, ir.shader_hash, static_cast<uint64_t>(spirv.size()), ir.wave_size,

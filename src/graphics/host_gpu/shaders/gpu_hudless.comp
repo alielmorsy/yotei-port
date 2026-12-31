@@ -3,6 +3,9 @@
 
 // The picture from before the UI becomes what the game's last pass would have made of it, so that it differs
 // from the finished one where the UI is and nowhere else.
+// Frame generation takes what differs from the finished picture, that is, from the newer of its two frames.
+// That is right for the UI, but the scene seen through an even layer over it, such as a dark rim or a tint,
+// would appear at two places at once. So such a layer counts as part of the scene.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(binding = 0) uniform texture2D finished;
 layout(binding = 1) uniform texture2D picture;
@@ -14,9 +17,13 @@ layout(push_constant) uniform Parameters {
 	vec4 curve; // Slope near black, exponent, factor, offset.
 	uvec2 size;
 	float tolerance;
+	float least_scene; // The part of the scene that must be left under an even layer. Above 1: no layers.
 } parameters;
 
 shared uint group_differing;
+shared vec3 group_shown[64];
+shared vec3 group_bare[64];
+shared bool group_even;
 
 // Pixel shader 0x2932e66999cd9b1a of Ghost of Yotei, without its noise.
 vec3 last_pass(vec3 x) {
@@ -26,20 +33,69 @@ vec3 last_pass(vec3 x) {
 	           linear * parameters.curve.x, lessThanEqual(linear, vec3(0.00313080009)));
 }
 
+bool differs(vec3 shown, vec3 bare) {
+	return any(greaterThan(abs(shown - bare), vec3(parameters.tolerance)));
+}
+
+// Whether what is shown in the group is `scene` times the bare picture plus one color. UI has edges and text.
+bool even_layer() {
+	uvec2 part = min(parameters.size - gl_WorkGroupID.xy * 8, uvec2(8));
+	float count = float(part.x * part.y);
+	vec3 shown = vec3(0.0), bare = vec3(0.0);
+	for (uint i = 0; i < 64; ++i) {
+		if (i % 8 < part.x && i / 8 < part.y) {
+			shown += group_shown[i] / count;
+			bare += group_bare[i] / count;
+		}
+	}
+	float variance = 0.0, covariance = 0.0;
+	for (uint i = 0; i < 64; ++i) {
+		if (i % 8 < part.x && i / 8 < part.y) {
+			vec3 from_mean = group_bare[i] - bare;
+			variance += dot(from_mean, from_mean);
+			covariance += dot(from_mean, group_shown[i] - shown);
+		}
+	}
+	float scene;
+	if (variance > 0.0004 * count) {
+		scene = covariance / variance;
+	} else {
+		// One color cannot tell. Take the thinnest layer, black or white, that explains the change.
+		vec3 change = shown - bare;
+		vec3 layer = abs(change) / max(mix(1.0 - bare, bare, lessThan(change, vec3(0.0))), 1.0 / 1023.0);
+		scene = 1.0 - max(layer.r, max(layer.g, layer.b));
+	}
+	if (scene < parameters.least_scene || scene > 1.1) return false;
+	for (uint i = 0; i < 64; ++i) {
+		if (i % 8 < part.x && i / 8 < part.y) {
+			vec3 rest = group_shown[i] - shown - scene * (group_bare[i] - bare);
+			if (any(greaterThan(abs(rest), vec3(parameters.tolerance + 0.02)))) return false;
+		}
+	}
+	return true;
+}
+
 void main() {
 	if (gl_LocalInvocationIndex == 0) group_differing = 0;
 	barrier();
 	ivec2 at = ivec2(gl_GlobalInvocationID.xy);
-	if (all(lessThan(gl_GlobalInvocationID.xy, parameters.size))) {
-		vec3 shown = texelFetch(finished, at, 0).rgb;
-		vec3 bare = clamp(last_pass(texelFetch(picture, at, 0).rgb), 0.0, 1.0);
-		if (any(greaterThan(abs(shown - bare), vec3(parameters.tolerance)))) {
-			atomicAdd(group_differing, 1);
-		} else {
-			bare = shown; // With the noise.
-		}
-		imageStore(hudless, at, vec4(bare, 1.0));
+	bool inside = all(lessThan(gl_GlobalInvocationID.xy, parameters.size));
+	vec3 shown = vec3(0.0), bare = vec3(0.0);
+	if (inside) {
+		shown = texelFetch(finished, at, 0).rgb;
+		bare = clamp(last_pass(texelFetch(picture, at, 0).rgb), 0.0, 1.0);
+		if (differs(shown, bare)) atomicAdd(group_differing, 1);
+	}
+	group_shown[gl_LocalInvocationIndex] = shown;
+	group_bare[gl_LocalInvocationIndex] = bare;
+	barrier();
+	if (gl_LocalInvocationIndex == 0) {
+		group_even = group_differing != 0 && parameters.least_scene <= 1.0 && even_layer();
+		if (group_differing != 0 && !group_even) atomicAdd(differing, group_differing);
 	}
 	barrier();
-	if (gl_LocalInvocationIndex == 0 && group_differing != 0) atomicAdd(differing, group_differing);
+	if (inside) {
+		// What does not differ is taken with the noise.
+		imageStore(hudless, at, vec4(group_even || !differs(shown, bare) ? shown : bare, 1.0));
+	}
 }

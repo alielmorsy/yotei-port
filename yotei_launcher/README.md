@@ -8,7 +8,7 @@ Starts your own copy of Ghost of Yōtei (PPSA26344, version 1.512 or 2.002) in t
 - **Trophies**: the game's list with what you have unlocked. Hidden ones stay hidden until you click them.
 - **Saves**: copies, and bringing one back. Nothing is ever deleted.
 - **Versions**: new versions of launcher and emulator, older ones to play with, DLSS, FSR and game patches.
-- **System**: folders, emulator version, loading with the values of the automatic pause, language, extra game patches, advanced settings for speed and faults, and the config.json that Play uses.
+- **System**: folders, emulator version, loading with the values of the automatic pause, language, extra game patches, advanced settings for speed and faults, the switches of the V2 GPU backend, and the config.json that Play uses.
 
 ## Controller shortcuts
 

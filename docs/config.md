@@ -27,11 +27,11 @@ These are the launcher's settings, not the built-in defaults.
 {
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": false, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "folder": "" },
-    "frameGeneration": { "enabled": true, "maxPercent": 20 }
+    "frameGeneration": { "enabled": true, "maxPercent": 20, "overlayPercent": 50 }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
   "advanced": {
@@ -39,7 +39,7 @@ These are the launcher's settings, not the built-in defaults.
     "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32
   },
   "shaders": {
-    "cache": true, "list": true, "background": true, "onDemand": true, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "otherLists": { "seconds": 60, "background": true }, "background": true, "onDemand": true, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -66,6 +66,7 @@ These are the launcher's settings, not the built-in defaults.
 | `upscaling.dlss` | Runs DLSS in place of the game's FSR3. `preset`: a letter from `A` to `O`. |
 | `upscaling.dlss.folder` | Folder with `nvngx_dlss.dll`. Not set: `dlss`, then the folder of `config.json`, then `dlss` next to the program. |
 | `upscaling.fsr.folder` | Folder with `amd_fidelityfx_loader_vk.dll`. Not set: `fsr`, then the folder of `config.json`, then `fsr` next to the program. |
+| `upscaling.frameGeneration.overlayPercent` | The game draws dark rims and tints over the finished scene. If such an even layer hides at most this much of the scene, it moves along in generated frames; otherwise it is held still like the UI, and the scene under it shows double. `0`: always held still. Default `50`. |
 | `graphics.lastParticleCount` | Only Ghost of Yotei 1.512. The game reads how many particles are alive in each effect and waits for the graphics card to know. `true` gives it the last finished count plus what was added since, so it does not wait; some effects still make it wait. Particles then stop or start again a few frames late. Off by default; also `KYTY_LAST_PARTICLE_COUNT=1`, and `2` waits as usual and compares the counts in the performance log. |
 | `graphics.asyncCompute` | Runs the cloth work of Ghost of Yotei on a separate queue of the card, beside the picture. Off by default; also `KYTY_ASYNC_COMPUTE=1`. |
 | `advanced` | Fine tuning of the emulator. The values above are the built-in ones and right for most; change them to look for a fault or to compare speed. |
@@ -81,8 +82,10 @@ These are the launcher's settings, not the built-in defaults.
 | `advanced.drawSpin` | Microseconds a helper thread stays awake for the next draw, up to 100000. |
 | `advanced.protectGapPages`, `advanced.uploadGapPages` | Memory pages between two changed places up to which both are handled in one step: when pages are protected again (`0`: no limit), and when data goes to the card. |
 | `shaders.threads` | Threads that build shaders. `0`: one less than the processor has. |
+| `shaders.otherLists` | Shader lists of other players: put them into `_PipelineCache` with the title and version in the name, such as `friend-PPSA26344.v1.shaderlist`. A start builds the shaders and pipelines that only they have, so that the game does not stop for them later: for up to `seconds` (`0`: off), the last ones of each list first, and of each shader only its last variant. Then the game starts in any case. With `background` (and `shaders.background`) the rest is built while you play, one or two at a time and only with enough free memory; the next starts go on. Your own list and those files stay as they are; your own gets a shader once the game uses it. Needs `shaders.cache` and `shaders.list`. |
 | `shaders.background` | An update of the emulator can change how shaders are built. The game then starts with the stored ones, and new ones are built at low priority while you play; the next start uses them. Needs `shaders.cache` and `shaders.list`. `false`: the stored ones stay as they are. On by default; also `KYTY_BACKGROUND_SHADERS=0` or `--no-background-shaders`. To build everything anew before the game starts, delete the `.shaders` files in `_PipelineCache`, but keep the `.shaderlist`. The work stops when the `.bin` file there comes near its size limit (3.5 GiB, or `KYTY_DRIVER_CACHE_COMPACT_MB`); the log says so. Keep the folder `GLCache` beside it: with it a start makes a `.bin` that has grown to twice its size (and over 1 GiB) anew in seconds, without it only at the limit, which takes many minutes. Do not run older versions of the emulator on the same folder: they throw most of the stored shaders away. |
 | `shaders.onDemand` | A start loads the shader pipelines that the last four sessions used, and the game loads any other from `_PipelineCache` when it needs it, which takes a few milliseconds at most. `false` loads all at the start, which takes several GB of memory. Needs `shaders.cache`. On by default; also `KYTY_PIPELINES_ON_DEMAND=0` or `--no-pipelines-on-demand`. The file `.shaders.used` there names what was used; it can be deleted, and the next start then checks every pipeline. |
+| `shaders.halvesInTurn` | Compute shaders for 64 lanes run on cards with 32 lanes as two halves in one thread. With `true`, long stretches of their code are in the shader once, in a loop over the halves, instead of twice. The driver compiles large ones about a third faster and with less memory; the results are the same. Only shaders that are not stored yet are made this way; stored ones stay as they are. Default `true`. |
 | `shaders.pauseOnCompile.mode` | `auto` holds the game only for large shaders, `always` for all, `never` for none. |
 | `shaders.pauseOnCompile.auto` | Sizes in SPIR-V words above which `auto` holds the game: for a shader the game waits for (`waitWords`), for a draw (`drawWords`), and for everything being built (`sumWords`). `leaveOutDraws` leaves small draws out until their shader is there. `skipNonPausing` does so for more of the draws, those whose shader is too small to pause for (up to `waitWords`). |
 | `audio.output` | `TV`, `AVReceiver`, `SoundBar` or `Headphones`. |

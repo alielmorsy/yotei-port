@@ -1,6 +1,9 @@
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/hotPages.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/renderer/cache/transferStats.h"
+#include "graphics/host_gpu/renderer/cache/uploadCheck.h"
+#include "graphics/host_gpu/renderer/cache/uploadRing.h"
 
 #include <atomic>
 #include <barrier>
@@ -299,6 +302,13 @@ void TestHotPages() {
   hot.NoteWrite(page * 6, 8, 50);
   hot.Forget(4 + Libs::Graphics::HotPages::IdleFrames);
   Check(hot.Size() == 0 && !hot.AnyWritten(), "an idle page stayed hot");
+  Check(hot.TakeCooled() == std::pair {2u, 0u}, "pages that cooled down were not counted");
+  hot.NoteWait(page * 6, 5 + Libs::Graphics::HotPages::IdleFrames);
+  Check(hot.TakeCooled() == std::pair {0u, 1u}, "a page read again was not counted");
+  hot.Forget(5 + 2 * Libs::Graphics::HotPages::IdleFrames + 1);
+  hot.NoteWait(page * 4, 6 + 2 * Libs::Graphics::HotPages::IdleFrames);
+  Check(hot.TakeCooled() == std::pair {0u, 0u}, "a page read again much later counted");
+  hot.Forget(7 + 3 * Libs::Graphics::HotPages::IdleFrames);
 
   // A page still being written neither holds up a finished one nor gets lost.
   for (const uint64_t address : {page * 4, page * 6})
@@ -308,6 +318,36 @@ void TestHotPages() {
   Check(copy(61, 6) == 1 && copied[0] == std::pair {page * 6, uint64_t {60}} && hot.AnyWritten() &&
             copy(62, 6) == 1 && copied[0] == std::pair {page * 4, uint64_t {61}} && !hot.AnyWritten(),
         "an unfinished page held up a finished one or was forgotten");
+
+  // The pages of a table are hot together and stay longer. A write past its end takes the new pages along.
+  {
+    Libs::Graphics::HotPages tables;
+    std::vector<uint64_t> found;
+    const auto write = [&](uint64_t address, uint64_t size, uint64_t tick) {
+      found.clear();
+      tables.NoteWrite(address, size, tick);
+      tables.ForEachSubmitted(tick + 1, tick, [&](uint64_t page_address, uint64_t) {
+        found.push_back(page_address);
+        return true;
+      });
+    };
+    tables.NoteWait(page * 40, 1);
+    tables.NoteWait(page * 40, 2);
+    for (uint64_t frame = 1; frame <= 2; ++frame) tables.NoteTable(page * 10, page * 11 + 8, frame);
+    write(page * 10, page * 2, 1);
+    Check(found == std::vector<uint64_t>{page * 10, page * 11}, "a table was not copied whole");
+    write(page * 10, page * 3 + 4, 2);
+    Check(found == std::vector<uint64_t>{page * 10, page * 11, page * 12, page * 13},
+          "the new pages of a table were not copied with their first write");
+    write(page * 40, page * 2, 3);
+    Check(found == std::vector<uint64_t>{page * 40}, "a page that is no table grew");
+    write(page * 10, page * (Libs::Graphics::HotPages::MaxTablePages + 1), 4);
+    Check(tables.Size() == 5, "a write far larger than the table was taken for one");
+    tables.Forget(3 + Libs::Graphics::HotPages::IdleFrames);
+    Check(tables.Size() == 4, "a table was forgotten as early as other pages");
+    tables.Forget(3 + Libs::Graphics::HotPages::TableIdleFrames);
+    Check(tables.Size() == 0, "an idle table stayed hot");
+  }
 
   // Pages found in any order are copied in address order, also after a stop and after some left.
   constexpr uint64_t count = Libs::Graphics::HotPages::MaxPages;
@@ -1067,11 +1107,110 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size,
 
 } // namespace Libs::LibKernel::Memory
 
+void TestUploadCheck() {
+  constexpr uint64_t page = TRACKER_PAGE_SIZE;
+  std::vector<uint8_t> memory(page * 4);
+  Libs::Graphics::UploadCheck check;
+  // Returns whether the upload held anything new.
+  const auto upload = [&](uint64_t address, uint64_t size, uint64_t frame) {
+    check.Note(address, size, frame, [&](uint64_t from, void *data, uint64_t bytes) {
+      std::memcpy(data, memory.data() + from, bytes);
+      return true;
+    });
+    return check.EndUpload();
+  };
+  Check(upload(0, page * 2, 1) && !upload(0, page * 2, 1), "an upload of the same bytes was new");
+  memory[page + 70] = 1;
+  memory[page + 200] = 1;
+  Check(upload(0, page * 2, 2), "a changed byte was missed");
+  check.NoteWrite(page + 8, 4);
+  Check(!upload(0, page, 3) && upload(page, page, 3) && !upload(page, page, 4),
+        "a write of the card concerned the wrong page or lasted");
+  Check(upload(page * 2 + 16, 32, 4) && upload(page * 2 + 16, 32, 4), "a part of a page was compared");
+  const auto &counts = check.Blocks().at(0);
+  Check(counts.pages == 11 && counts.unknown == 4 && counts.written == 1 && counts.same == 5 &&
+            counts.lines == 2 && counts.again == 2,
+        "the pages of uploads were counted wrong");
+}
+
+void TestTransferStats() {
+  constexpr uint64_t page = TRACKER_PAGE_SIZE;
+  using Stats = Libs::Graphics::TransferStats;
+  // Find two distinct pages selected by the 1-in-16 sampler.
+  uint64_t p0 = 0, p1 = 0;
+  for (uint64_t p = 1; p1 == 0; ++p) {
+    if (Stats::IsSampledPage(p)) {
+      if (p0 == 0) {
+        p0 = p;
+      } else {
+        p1 = p;
+      }
+    }
+  }
+  const uint64_t max_page = std::max(p0, p1) + 2;
+  std::vector<uint8_t> memory(max_page * page, 0);
+  Stats stats;
+  const auto read = [&](uint64_t from, void *data, uint64_t bytes) {
+    std::memcpy(data, memory.data() + from, bytes);
+    return true;
+  };
+  // First upload of p0 and p1: counted as first-time.
+  stats.NoteUpload(p0 * page, page, 1, read);
+  stats.NoteUpload(p1 * page, page, 1, read);
+  // Second upload of p0 unchanged; p1 modified in two 64-byte lines.
+  stats.NoteUpload(p0 * page, page, 2, read);
+  memory[p1 * page + 10] = 7;
+  memory[p1 * page + 200] = 9;
+  stats.NoteUpload(p1 * page, page, 2, read);
+  // GPU write invalidates p0's shadow before the third upload.
+  stats.NoteGpuWrite(p0 * page + 4, 8);
+  stats.NoteUpload(p0 * page, page, 3, read);
+  const auto up = stats.Up();
+  Check(up.total_bytes == 5 * page && up.sampled_pages == 5 && up.first_pages == 2 &&
+            up.same_pages == 1 && up.changed_pages == 1 && up.changed_lines == 2 && up.gpu_pages == 1,
+        "TransferStats upload counters were wrong");
+
+  stats.NoteHotCopy(0x10000, 3 * page, page);
+  stats.NoteHotJoinedRead(page);
+  stats.NoteHotProbedRead();
+  stats.NoteHotProbedUnread();
+  const auto hot = stats.Hot();
+  Check(hot.copied_bytes == 3 * page && hot.gap_bytes == page && hot.joined_read_bytes == page &&
+            hot.probed_read_pages == 1 && hot.probed_unread_pages == 1,
+        "TransferStats hot-copy counters were wrong");
+
+  Libs::Graphics::HotPages table_check;
+  table_check.NoteTable(page * 4, page * 6, 1);
+  Check(table_check.IsTable(page * 4) && table_check.IsTable(page * 5) && !table_check.IsTable(page * 6),
+        "HotPages::IsTable disagreed with NoteTable");
+}
+
+void TestUploadRing() {
+  Libs::Graphics::UploadRing ring(1024);
+  uint64_t done = 0;
+  const auto take = [&](uint64_t size, uint64_t tick) {
+    return ring.Take(size, tick, [&](uint64_t used) { return used <= done; });
+  };
+  Check(take(300, 1) == 0u && take(256, 2) == 512u, "parts of the ring overlap or are not aligned");
+  Check(!take(512, 3) && !take(2048, 3), "a part in use or a size beyond the ring was given");
+  Check(take(256, 3) == 768u && !take(256, 4), "the end of the ring was not used, or more than all of it");
+  done = 1;
+  Check(take(512, 4) == 0u && !take(256, 5), "a part was not free after its tick, or one still in use was given");
+  done = 3;
+  Check(take(256, 5) == 512u && take(256, 6) == 768u, "parts in the middle were not free again");
+  done = 6;
+  Check(take(512, 7) == 0u && !take(768, 8), "a part went over the end of the ring");
+  done = 7;
+  Check(take(1024, 8) == 0u && !take(1, 9), "an empty ring did not give all of itself");
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && std::strcmp(argv[1], "--death") == 0) {
     RunDeathCase(argv[2]);
   }
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+  Libs::Graphics::ForceLateCloseMode(2);
+#elif KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   _putenv_s("KYTY_LATE_CLOSES", "2");
 #else
   setenv("KYTY_LATE_CLOSES", "2", 1);
@@ -1083,6 +1222,9 @@ int main(int argc, char **argv) {
   TestStamps();
   TestCrossRegionRange();
   TestHotPages();
+  TestUploadCheck();
+  TestTransferStats();
+  TestUploadRing();
   TestBatchedWatcherRanges();
   TestRegionMaskWatcherRanges();
   TestRegionEndpointBatching();

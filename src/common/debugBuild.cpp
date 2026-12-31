@@ -200,6 +200,7 @@ void LogStart(const Config::ConfigOptions& options) {
 	KYTY_SHOW(network_connected);
 	KYTY_SHOW(psn_emulation_enabled);
 	KYTY_SHOW(vblank_frequency);
+	KYTY_SHOW(flips_when_ready);
 	KYTY_SHOW(vulkan_validation_enabled);
 	KYTY_SHOW(gpu_assisted_validation_enabled);
 	KYTY_SHOW(shader_validation_enabled);
@@ -223,6 +224,7 @@ void LogStart(const Config::ConfigOptions& options) {
 	KYTY_SHOW(tessellation_enabled);
 	KYTY_SHOW(occlusion_queries_enabled);
 	KYTY_SHOW(relaxed_shader_float);
+	KYTY_SHOW(halves_in_turn);
 	KYTY_SHOW(native_rt);
 	KYTY_SHOW(lod_stats_enabled);
 	KYTY_SHOW(perf_overlay_enabled);

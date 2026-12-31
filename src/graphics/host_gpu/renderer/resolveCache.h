@@ -11,6 +11,9 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <span>
+#include <string>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -39,6 +42,19 @@ public:
 	// Whether FindImage, given the same inputs, would find `id` again; if so, accesses it as
 	// FindImage does.
 	[[nodiscard]] bool Reuse(ImageId id, const ResolveStamp& stamp);
+	// The same for all of them. One without an image depends on none.
+	[[nodiscard]] bool ReuseAll(std::span<const TextureBinding> images);
+
+	// On the GPU thread, since the last print. Why FindTexture found nothing, and stages with images looked
+	// up ahead: their threads lacked one, all were kept though other images changed, or one of them changed.
+	struct Counts {
+		uint64_t unknown = 0, changed = 0, clear_keys = 0, partial = 0;
+		uint64_t ahead_unknown = 0, ahead_kept = 0, ahead_changed = 0;
+		uint64_t null = 0, replaced = 0, unkept = 0; // See DumpDiagStats.
+	};
+	Counts                          counts;
+	std::map<std::string, uint64_t> unkept; // By shader and reason, with PerfDiag::g_enabled, estimated.
+	void                            NoteUnkept(uint64_t shader, const TextureBinding& binding);
 
 	// The last target resolved from the same arguments, while Reuse holds.
 	[[nodiscard]] bool FindColor(uint32_t slot, const HW::RenderTarget& rt, bool exact_format,

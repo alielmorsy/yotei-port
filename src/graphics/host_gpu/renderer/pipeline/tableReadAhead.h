@@ -48,6 +48,8 @@ public:
 		uint32_t (*stamp)(uint64_t address)             = LibKernel::Memory::WatchedPageStamp;
 		bool (*holds)(uint64_t address, uint32_t stamp) = LibKernel::Memory::HasPageStamp;
 		uint32_t (*mappings)()                          = LibKernel::Memory::MappingEpoch;
+		// GPU thread: whether the changes of mappings since then leave the range alone.
+		bool (*keeps_mapping)(uint32_t since, uint64_t address, uint64_t size) = LibKernel::Memory::KeepsMapping;
 		// Helper, before it reads a list: closes the pages the guest wrote for it, so their stamps
 		// hold and the GPU thread finds them closed.
 		void (*close_written)()                         = LibKernel::Memory::CloseWrittenPages;
@@ -155,6 +157,8 @@ public:
 	[[nodiscard]] Place Here() const;
 	// Goes back to a draw of the list whose packet was passed over, and forth again.
 	void GoTo(const Place& place);
+	// Goes back for good: the packets behind the place are read again.
+	void Rewind(const Place& place);
 	void NextBuffer(bool beside_gpu_written, bool gpu_written);
 	// Fills resources and specialization as MaterializeResources would, or returns false.
 	// Acquires the image heaps of the stage from runtime.image_heap, as the materialization does.
