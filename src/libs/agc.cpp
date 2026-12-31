@@ -6,6 +6,7 @@
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/hardwareContext.h"
@@ -4273,9 +4274,20 @@ uint64_t KYTY_SYSV_ABI AgcDcbWaitOnAddressGetSize(uint32_t size) {
 	}
 }
 
+// Markers only name the work around them, for tools. Two threads of Ghost of Yotei can be in one
+// buffer at once: while one adds a dispatch, the other ends a marker. Both got the same place then,
+// and the marker lay over the header of the dispatch, which stopped the emulator while the game
+// loaded. So nothing is added unless somebody reads them.
+static bool KeepsMarkers() {
+	return g_guest_markers;
+}
+
 static uint32_t* write_marker(CommandBuffer* buf, const char* str, uint32_t code) {
 	if (buf == nullptr) {
 		return nullptr;
+	}
+	if (!KeepsMarkers()) [[likely]] {
+		return buf->cursor_up;
 	}
 
 	if (str == nullptr) {
@@ -4318,6 +4330,9 @@ uint32_t* KYTY_SYSV_ABI AgcAcbPushMarker(CommandBuffer* buf, const char* str, ui
 uint32_t* KYTY_SYSV_ABI AgcDcbPopMarker(CommandBuffer* buf) {
 	if (buf == nullptr) {
 		return nullptr;
+	}
+	if (!KeepsMarkers()) [[likely]] {
+		return buf->cursor_up;
 	}
 
 	auto* cmd = buf->AllocateDW(2);
@@ -4543,6 +4558,9 @@ struct TessellationDriverState {
 static TessellationDriverState g_tessellation_driver_state {};
 
 static void submit_dcb(uint32_t* dcb, uint32_t size_in_dwords) {
+	if (size_in_dwords == 0) { // Of markers alone.
+		return;
+	}
 	GraphicsDbgDumpDcb("d", size_in_dwords, dcb);
 	g_renderer->GetGpu().Submit(std::span {dcb, size_in_dwords});
 }
