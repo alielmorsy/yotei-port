@@ -58,7 +58,7 @@ struct GpuV2Config {
 	// write: 0 none, 1 those that write images it reads, 2 also those that write buffers it has waited for. Others
 	// may wait for 2 ms. 3 also submits the work on such a buffer ahead of the label that tells of it.
 	uint32_t processor_lists_first = 3;
-	bool     image_fills          = false; // Clears motion vectors by their DCC, as the console does.
+	bool     image_fills          = false; // Clears motion vectors to NaN by their DCC, as the console does.
 	// Storage images that shaders also sample keep one layout, so fewer barriers part the dispatches.
 	bool     general_layouts      = false;
 	// An upload of bytes stored since a later section of a submission began goes ahead of it if the guest got no

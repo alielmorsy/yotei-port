@@ -223,7 +223,7 @@ double     g_last_game_ran_ms = 0.0;
 uint32_t   g_last_game_frames = 0;
 // Kept from the first TakeFrameTimes on, with the same mutex.
 struct FrameTimes {
-	Intervals              game, shown, pictures;
+	Intervals              game, scene, shown, pictures;
 	std::vector<GameFrame> game_frames;
 	FramePage              page;
 };
@@ -910,6 +910,13 @@ void OnGameFrame() {
 	last_flip_ticks = flip_ticks;
 }
 
+void OnScene(double ms) {
+	if (g_keeps_times.load(std::memory_order_relaxed)) [[unlikely]] {
+		std::scoped_lock lock(g_summary_mutex);
+		g_frame_times.scene.Add(ms);
+	}
+}
+
 void OnPicture() {
 	static std::optional<Clock::time_point> last;
 	AddInterval(&FrameTimes::pictures, last);
@@ -929,9 +936,10 @@ std::string TakeFrameTimes() {
 	if (times.game.MeanChange() > 20.0 && !times.game_frames.empty()) {
 		alt = FormatFrameAlt(times.game_frames);
 	}
-	return fmt::format("  FRAME_TIMES in ms, how many: the game ends a frame {} | it is shown {} | pictures handed to "
+	return fmt::format("  FRAME_TIMES in ms, how many: the game ends a frame {} | its scene moves on by {} | "
+	                   "it is shown {} | pictures handed to "
 	                   "Windows, with generated ones {}\n{}{}",
-	                   times.game.Text(), times.shown.Text(), times.pictures.Text(), alt, times.page.Text());
+	                   times.game.Text(), times.scene.Text(), times.shown.Text(), times.pictures.Text(), alt, times.page.Text());
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

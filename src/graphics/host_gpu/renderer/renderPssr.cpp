@@ -1,6 +1,7 @@
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/threads.h"
 #include "gpu_blit_shaders/gpu_pssr_linear_spv.h"
 #include "graphics/guest_gpu/pssr.h"
@@ -472,7 +473,19 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
 	const auto hash = pixel.module->info.shader_hash;
 	if (hash != HUDLESS_TONE_MAPPING && hash != HUDLESS_TONE_MAPPING_2_002 &&
-	    hash != HUDLESS_LAST_PASS) [[likely]] {
+	    hash != HUDLESS_LAST_PASS && hash != Fsr3::CAMERA_MOTION) [[likely]] {
+		return;
+	}
+	if (hash == Fsr3::CAMERA_MOTION) {
+		// Of a whole clear to NaN nothing may be left for the game's own passes, whose histories keep it.
+		if (g_image_fills != 0 && m_targets.color_count != 0 && m_targets.colors[0].image_id) {
+			auto& image = m_context.GetTextureCache().GetImage(m_targets.colors[0].image_id);
+			const UpscaleGuard::Input motion {&image, {.format = image.info.pixel_format},
+			                                  UpscaleGuard::Motion, image.info.extent.width,
+			                                  image.info.extent.height};
+			const float any_length[2] {};
+			m_upscale_guard.Check(m_context.GetCommandScheduler(), {&motion, 1}, any_length, 1, 1, m_frame);
+		}
 		return;
 	}
 	auto* generator = GetFrameGenerator();
@@ -523,6 +536,7 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 				    [[unlikely]] {
 					m_upscale_guard.Note(UpscaleGuard::PreExposure, m_frame, 1, 0, 0);
 				}
+				Common::LongFrames::OnScene(constants.delta_time * 1000.0);
 				std::copy_n(image(0), 8, request.depth);
 				std::copy_n(image(1), 8, request.motion);
 				std::copy_n(image(3), 8, request.input);

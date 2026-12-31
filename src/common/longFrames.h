@@ -395,6 +395,8 @@ inline void NoteCard(bool over_budget) noexcept {
 void OnFlip();
 // The game's thread that ends the frames, each time it does.
 void OnGameFrame();
+// The upscaler's pass of a frame: the time that the game says its scene moved on by.
+void OnScene(double ms);
 // A new picture, generated ones too, was handed to Windows once the card had finished the frame.
 void OnPicture();
 // Of the frames since the last call, for a page of the performance log. Nothing is kept before the first call.

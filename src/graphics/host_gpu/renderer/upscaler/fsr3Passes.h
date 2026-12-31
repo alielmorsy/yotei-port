@@ -24,6 +24,10 @@ inline constexpr uint64_t ACCUMULATE_2_002 = 0xe2e65237da8e78dd;
 // In lists of all layout changes of 405 frames only this pass itself read what it writes, in the next frame.
 inline constexpr uint64_t PREPARE_REACTIVITY_2_002 = 0xb0abdee9f5bae3bd;
 
+// The pixel shader of Ghost of Yotei, both versions, that writes the camera's motion wherever the motion
+// vectors are neither numbers in x nor in y, that is, where nothing was drawn since the clear to NaN.
+inline constexpr uint64_t CAMERA_MOTION = 0x9e6bfb9b5e17dd93;
+
 // The start of cbFSR3Upscaler (ffx_fsr3upscaler_callbacks_hlsl.h).
 struct Constants {
 	int32_t render_size[2];

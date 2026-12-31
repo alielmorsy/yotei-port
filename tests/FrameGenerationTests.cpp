@@ -156,6 +156,22 @@ TEST(FrameSchedule, StaysInOrderWithUnevenFrames) {
 	}
 }
 
+TEST(FrameSchedule, SplitsLongAndShortGapsInHalves) {
+	FrameSchedule schedule;
+	Time          now = Time {} + 1h, shown {};
+	for (int i = 0; i < 40; ++i) {
+		now += i % 2 == 0 ? 46ms : 28ms;
+		const auto times = schedule.Arrive(now, true, true);
+		if (i > 4) {
+			ASSERT_TRUE(times.generated.has_value());
+			const auto before = *times.generated - shown, after = times.real - *times.generated;
+			EXPECT_LE(before - after, 3ms) << i;
+			EXPECT_LE(after - before, 3ms) << i;
+		}
+		shown = times.real;
+	}
+}
+
 TEST(FrameSchedule, ShowsFramesWithoutMotionVectorsAtOnce) {
 	FrameSchedule schedule;
 	Time          now = Time {} + 1h;
