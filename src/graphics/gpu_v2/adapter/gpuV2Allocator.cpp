@@ -88,12 +88,13 @@ VkResult Allocate(Allocator& self, const VkMemoryRequirements& requirements, con
 		const auto mem_class = ClassOf(info);
 		made = self.slabs.AllocateRequirements(requirements, mem_class, content, dedicated, *alloc);
 		// What only prefers the card goes to system memory when the card has no more, and the other way round.
-		if (!made && (info.requiredFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
-			made = self.slabs.AllocateRequirements(requirements,
-			                                       mem_class == SlabMemoryClass::DeviceLocal
-			                                           ? SlabMemoryClass::HostTexture
-			                                           : SlabMemoryClass::DeviceLocal,
-			                                       content, dedicated, *alloc);
+		// What the processor writes or reads has to stay in memory that is mapped.
+		const auto other = mem_class == SlabMemoryClass::DeviceLocal   ? SlabMemoryClass::HostTexture
+		                   : mem_class == SlabMemoryClass::HostTexture ? SlabMemoryClass::DeviceLocal
+		                   : mem_class == SlabMemoryClass::Stream      ? SlabMemoryClass::HostUpload
+		                                                               : mem_class;
+		if (!made && other != mem_class && (info.requiredFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+			made = self.slabs.AllocateRequirements(requirements, other, content, dedicated, *alloc);
 		}
 	}
 	if (!made) {
