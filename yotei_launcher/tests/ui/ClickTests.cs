@@ -108,6 +108,60 @@ static class ClickTests
         w.Close();
     }
 
+    // The upscaler by card, as the Picture page offers it.
+    static void Upscalers()
+    {
+        void Page(string[] flags, Action<MainWindow, Model> look)
+        {
+            var w = Tests.Open(1280, 800, ["fresh", .. flags]);
+            w.Show("picture", null);
+            Tests.Settle(w, 200);
+            look(w, (Model)w.DataContext!);
+            w.Close();
+            File.Delete(Emulator.ConfigFile);
+        }
+        static string[] Offered(MainWindow w) => RowOf(w, "Upscaler").GetVisualDescendants().OfType<ListBoxItem>().Where(i => i.IsEffectivelyVisible).Select(i => ((Choice)i.DataContext!).Name).ToArray();
+        static bool Asks(MainWindow w, string button) => w.GetVisualDescendants().OfType<Button>().Any(b => b.IsEffectivelyVisible && b.Content as string == button);
+
+        Page(["amd", "fsr", "dlss"], (w, m) =>
+        {
+            Yes(Offered(w) is ["FSR 4", "FSR 3"] && m is { UpscalerName: "FSR 4", RealUpscaler: "fsr4", UpscalerWarn: null }, "AMD: FSR 4 first, no DLSS");
+            ClickIn(w, RowOf(w, "Upscaler"), c => c is ListBoxItem { DataContext: Choice { Name: "FSR 3" } });
+            Yes(m is { UpscalerName: "FSR 3", S.Upscaler: "game" }, "FSR 3 chosen");
+            ClickIn(w, RowOf(w, "Upscaler"), c => c is ListBoxItem { DataContext: Choice { Name: "FSR 4" } });
+            Yes(m is { UpscalerName: "FSR 4", S.Upscaler: "fsr4" }, "and FSR 4 again");
+            Yes(m is { Even: true, S: { MaxFps: 34, FlipsWhenReady: true } }, "even frame times on AMD");
+            ClickIn(w, RowOf(w, "EvenFrames"), c => c is CheckBox);
+            Yes(m is { Even: false, S: { MaxFps: 0, FlipsWhenReady: false } }, "and off");
+            m.S.FsrModel = "fsr3"; Tests.Settle(w, 100);
+            Yes(Offered(w) is ["FSR 3.1", "FSR 3"] && m.UpscalerName == "FSR 3.1", "the library's FSR 3 by hand");
+        });
+        Page(["amd", "loader"], (w, m) => Yes(Offered(w) is [] && Asks(w, "Download FSR 4") && !Asks(w, "Download DLSS") && m is { UpscalerName: "FSR 3", HasFsr: true } && m.UpscalerWarn!.Contains("FSR 4"), "AMD without the upscaler is offered it"));
+        Page(["nvidia", "loader", "dlss"], (w, m) =>
+        {
+            Yes(Offered(w) is ["DLSS", "FSR 3"] && !Asks(w, "Download FSR 4") && m is { UpscalerName: "DLSS", UpscalerWarn: null }, "NVIDIA: nothing is missing");
+            m.S.Upscaler = "fsr4"; Tests.Settle(w, 100);
+            Yes(m.UpscalerName == "FSR 3" && RowOf(w, "Upscaler").GetVisualDescendants().OfType<ListBox>().Single().SelectedItem is Choice { Name: "FSR 3" }, "settings of an AMD PC");
+        });
+        Page(["nvidia", "fsr"], (w, m) => Yes(Offered(w) is [] && Asks(w, "Download DLSS") && !Asks(w, "Download FSR 4") && m.UpscalerName == "FSR 3", "NVIDIA without DLSS"));
+        Page(["intel", "fsr", "dlss"], (w, m) => Yes(Offered(w) is [] && !Asks(w, "Download DLSS") && !Asks(w, "Download FSR 4") && m is { UpscalerName: "FSR 3", UpscalerWarn: null }, "Intel: FSR 3"));
+        Page(["amd", "fsr", "old"], (w, m) => Yes(m.UpscalerName == "FSR 3" && !Asks(w, "Download FSR 4"), "an old emulator knows no FSR 4"));
+        Page(["amd", "fsr", "game"], (w, m) =>
+        {
+            void Look() { for (var look = m.Look(); !look.IsCompleted;) Tests.Settle(w, 20); }
+            m.S.Suggested = true;
+            m.S.GpuImageFills = false;
+            Look();
+            Yes(m.S.GpuImageFills, "a file from before says nothing about the fills: on with AMD");
+            m.S.GpuImageFills = false;
+            m.Save();
+            Look();
+            Yes(!m.S.GpuImageFills, "switched off, they stay off");
+        });
+        Directory.Delete(Emulator.GameFolder, true);
+        Page(["nvidia"], (w, m) => { }); // the rest goes on with this card and without files
+    }
+
     // Every long page can be scrolled to its end, with the wheel anywhere on it and with the bar.
     static void Scrolling()
     {
@@ -197,10 +251,7 @@ static class ClickTests
         }
 
         // Play shows its links only with a game.
-        var game = Directory.CreateDirectory(Path.Combine(Emulator.Root, "game", "sce_sys")).FullName;
-        File.WriteAllText(Path.Combine(game, "..", "eboot.bin"), "");
-        File.WriteAllText(Path.Combine(game, "param.json"), """{"titleId":"PPSA26344","contentVersion":"01.512.000"}""");
-        var window = Tests.Open(1280, 800);
+        var window = Tests.Open(1280, 800, "game");
         Tests.Settle(window, 200);
         var model = (Model)window.DataContext!;
         Click(window, Find<Button>(window, b => b.Classes.Contains("link") && b.Content as string == model.UpscalerName));
@@ -225,6 +276,7 @@ static class ClickTests
         window.Close();
         Yes(Config.Read(Config.Parse(File.ReadAllText(Emulator.ConfigFile))!).Hdr == model.S.Hdr, "a change right before closing is saved");
         Directory.Delete(Path.Combine(Emulator.Root, "game"), true); // the rest starts without one
+        Upscalers();
         SystemPage();
         Scrolling();
         PictureAtOnce();

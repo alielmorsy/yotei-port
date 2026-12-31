@@ -110,21 +110,16 @@ namespace Yotei
         public JsonObject Fill(Settings s, Info info, bool padConnected)
         {
             var next = config.DeepClone().AsObject();
-            Config.Write(next, s, info.AskedGame == s.GameDir ? Short(info.GameDir) : "", padConnected);
+            var fitting = s.Copy();
+            fitting.Upscaler = Logic.ChosenUpscaler(s, info);
+            Config.Write(next, fitting, info.AskedGame == s.GameDir ? Short(info.GameDir) : "", padConnected);
             // The emulator does not start with a patch for another version. Without one, an unknown version runs as it is.
             if (!Logic.Knows(info.PatchVersion)) next["game"]!["patch"] = "";
-            if (Logic.LikesFsr4(info)) Config.UseFsr4(next);
-            if (Logic.IsAmd(info)) Config.UseImageFills(next);
             return next;
         }
 
-        /// The model of FSR 4 that takes the place of the game's FSR 3, "" for the library's choice. Null: the game's own FSR 3 runs.
-        public string? Fsr4(Info info)
-        {
-            if (!info.FsrUpscales || !(Config.Fsr4(config) ?? Logic.LikesFsr4(info))) return null;
-            var model = Config.Fsr4Model(config);
-            return model == "" && Config.Fsr4(config) == null ? "int8-lite" : model;
-        }
+        /// config.json says something about this, as last read or written.
+        public bool Says(string path) => Config.Get(config, path) != null;
 
         /// Writes config.json and the game patch that belongs to it.
         public void SaveSettings(Settings s, Info info, bool padConnected)
@@ -211,10 +206,10 @@ namespace Yotei
             string First(string file, string own, string usual) => (own != "" ? [Full(own)] : new[] { Path.Combine(Root, usual), Root }).FirstOrDefault(p => File.Exists(Path.Combine(p, file))) ?? "";
             info.DlssDir = First("nvngx_dlss.dll", s.DlssDir, "dlss");
             info.FsrDir = First("amd_fidelityfx_loader_vk.dll", s.FsrDir, "fsr");
-            info.FsrUpscales = info.FsrDir != "" && File.Exists(Path.Combine(info.FsrDir, "amd_fidelityfx_upscaler_vk.dll"));
+            info.FsrUpscales = info.FsrDir != "" && File.Exists(Path.Combine(info.FsrDir, Updates.FsrUpscaler));
             info.Patches = Patches.Load(Path.Combine(Root, "game_patches"), info.PatchVersion);
             info.Gpus = Gpus();
-            info.Pc = FindPc(info.Gpus);
+            info.Pc = PcOf(info.Gpus);
             return info;
         }
 
@@ -264,6 +259,7 @@ namespace Yotei
         struct MemoryStatus { public int size, load; public ulong total, free, totalPage, freePage, totalVirtual, freeVirtual, extended; }
         [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
 
+        internal static Func<string[], Pc> PcOf = FindPc; // The tests put their own in here.
         static Pc FindPc(string[] gpus)
         {
             var memory = new MemoryStatus { size = Marshal.SizeOf<MemoryStatus>() };

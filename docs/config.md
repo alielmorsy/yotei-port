@@ -27,7 +27,7 @@ These are the launcher's settings, not the built-in defaults.
 {
   "version": 1,
   "game": { "folder": "game", "updateFolder": "", "patch": "game_patch.json", "addContentFolder": "", "language": 1, "skipIntro": true, "userName": "Kyty" },
-  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": false, "flipTicks": 1, "maxFps": 0, "overlay": true },
+  "display": { "width": 2560, "height": 1440, "fullscreen": true, "hideCursor": true, "hdr": false, "stretch": false, "presentMode": "Mailbox", "gpu": -1, "vblankFrequency": 60, "flipsWhenReady": false, "maxFps": 0, "overlay": true },
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "enabled": false, "model": "", "folder": "" },
@@ -63,16 +63,16 @@ These are the launcher's settings, not the built-in defaults.
 | `game.skipIntro` | Skips the emulator's splash screen and the game's logos and notices. |
 | `display.presentMode` | `Fifo`, `Mailbox` or `Immediate`. |
 | `display.gpu` | Number of the graphics card, `-1` for automatic. |
-| `display.flipTicks` | How often in one vblank period a finished frame can be shown. `4` suits a 240 Hz screen: a late frame waits 4 ms and not 17 ms. The game keeps its own 60 Hz. Also `KYTY_FLIP_TICKS`. |
-| `display.maxFps` | Shows no more frames per second than this, evenly spaced. `0`: no limit. Also `KYTY_MAX_FPS`. |
+| `display.flipsWhenReady` | A frame that came too late for one 60th of a second is shown as soon as it is ready, not at the next one. The game keeps its own 60 Hz. Also `--flips-when-ready`. |
+| `display.maxFps` | Shows no more real frames per second than this, evenly spaced; generated ones come on top. Most even with `display.flipsWhenReady`: without it a frame can only be shown every 60th of a second, so only 60, 30, 20 and 15 are even. `0`: no limit. Also `KYTY_MAX_FPS`. |
 | `upscaling.dlss` | Runs DLSS in place of the game's FSR3. `preset`: a letter from `A` to `O`. |
 | `upscaling.dlss.folder` | Folder with `nvngx_dlss.dll`. Not set: `dlss`, then the folder of `config.json`, then `dlss` next to the program. |
-| `upscaling.fsr.enabled` | Runs AMD's FSR library, with FSR 4 where the card can, in place of the game's FSR3. Not together with `upscaling.dlss.enabled`. Off by default; also `KYTY_FSR4=1`. |
-| `upscaling.fsr.model` | The model of FSR 4. `int8-lite`: the fastest. `int8` and `int8-rdna2`: larger and slower. `fp8`: only where the driver supports 8-bit floats. `fsr3`: the library's FSR 3 instead. Not set: the library's choice. Also `KYTY_FSR_MODEL`. |
+| `upscaling.fsr.enabled` | Runs FSR 4 from AMD's library in place of the game's FSR3. Only with an AMD card; with any other the emulator prints a warning and the game's FSR3 runs, as it does when the library's `amd_fidelityfx_upscaler_vk.dll` is missing or fails. With `upscaling.dlss.enabled` on as well, this one does nothing. Frame generation works beside it. Tested only by iko14 on an RX 7900 XT. Off by default; also `KYTY_FSR4=1`. |
+| `upscaling.fsr.model` | The model of FSR 4. `int8-lite`: the fastest, and the launcher's. `int8` and `int8-rdna2`: larger and slower. `fp8`: only where the driver supports 8-bit floats. Not set: the library's choice for the card. The library has no setting for this: a named model answers in the library's place, in memory, whether it fits the card, also where the library would say no (not for `fp8`). `fsr3`: the library's FSR 3.1 instead, on every card. Also `KYTY_FSR_MODEL`. |
 | `upscaling.fsr.folder` | Folder with `amd_fidelityfx_loader_vk.dll`. Not set: `fsr`, then the folder of `config.json`, then `fsr` next to the program. |
 | `upscaling.frameGeneration.overlayPercent` | The game draws dark rims and tints over the finished scene. If such an even layer hides at most this much of the scene, it moves along in generated frames; otherwise it is held still like the UI, and the scene under it shows double. `0`: always held still. Default `50`. |
 | `graphics.lastParticleCount` | Only Ghost of Yotei 1.512. The game reads how many particles are alive in each effect and waits for the graphics card to know. `true` gives it the last finished count plus what was added since, so it does not wait; some effects still make it wait. Particles then stop or start again a few frames late. Off by default; also `KYTY_LAST_PARTICLE_COUNT=1`, and `2` waits as usual and compares the counts in the performance log. |
-| `graphics.asyncCompute` | Runs the cloth work of Ghost of Yotei on a separate queue of the card, beside the picture. Off by default; also `KYTY_ASYNC_COMPUTE=1`. |
+| `graphics.asyncCompute` | Runs the cloth work of Ghost of Yotei on a separate queue of the card, beside the picture. Off by default; also `KYTY_ASYNC_COMPUTE=1`. The V2 GPU backend does not read it: there it is `gpuBackend.asyncCompute`, on by default. |
 | `advanced` | Fine tuning of the emulator. The values above are the built-in ones and right for most; change them to look for a fault or to compare speed. |
 | `advanced.asyncEarlyLabels` | Only with `graphics.asyncCompute`: lets the card wait for the separate queue, instead of the emulator. |
 | `advanced.upscaleGuard` | Replaces broken numbers in what DLSS, FSR and frame generation are given; they can turn the scene black. `0`: off. `1`: in the motion vectors, once per frame. `2`: also in colour and exposure, slower. |
@@ -101,4 +101,4 @@ These are the launcher's settings, not the built-in defaults.
 | `environment` | Any other `KYTY_` variable: `{ "KYTY_GPU_PROFILE": "1" }`. |
 | `launcher` | Only for the launcher; the emulator skips it. |
 
-If DLSS or frame generation is on but its DLL is missing, the emulator prints a warning and runs without it.
+If DLSS, FSR 4 or frame generation is on but its DLL is missing, the emulator prints a warning and runs without it.

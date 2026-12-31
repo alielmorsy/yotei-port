@@ -16,16 +16,25 @@ public sealed class KitState(Kit kit, string from)
     public Kit Kit { get; } = kit;
     public KitNews? News;
     public string? Fault;
+    /// The card can run FSR 4. For others its file is neither missing nor fetched.
+    public bool Fsr4;
     Version? have;
-    bool newest;
+    bool newest, lacks;
 
     /// Reads the disk.
-    public void Read(string root) { have = Updates.Have(root, Kit); newest = News != null && Updates.IsNewest(root, Kit, News); }
+    public void Read(string root)
+    {
+        have = Updates.Have(root, Kit);
+        newest = Needed(root) is { } news && Updates.IsNewest(root, Kit, news);
+        lacks = Fsr4 && have != null && !File.Exists(Path.Combine(root, Kit.Folder, Updates.FsrUpscaler));
+    }
+    /// What there is, without the file for FSR 4 where it is of no use. One that is there already is kept up to date.
+    public KitNews? Needed(string root) => News == null ? null : News with { Files = News.Files.Where(f => Fsr4 || f.Name != Updates.FsrUpscaler || File.Exists(Path.Combine(root, Kit.Folder, f.Name))).ToArray() };
     public bool Wanted => !newest;
-    public string Do => newest ? "Installed" : have == null ? "Download" : "Update";
+    public string Do => newest ? "Installed" : have == null || lacks ? "Download" : "Update";
     public string Help(string own)
     {
-        var state = have == null ? "Not installed." : newest ? $"Installed: {have}, the newest." : $"Installed: {have}." + (News == null ? "" : Kit.TagIsVersion ? $" {News.Tag.TrimStart('v')} is available." : " A newer one is available.");
+        var state = have == null ? "Not installed." : newest ? $"Installed: {have}, the newest." : lacks ? $"Installed: {have}, without FSR 4." : $"Installed: {have}." + (News == null || lacks ? "" : Kit.TagIsVersion ? $" {News.Tag.TrimStart('v')} is available." : " A newer one is available.");
         return from + "\n" + state + (Fault == null ? "" : "\n" + Fault) + (own == "" ? "" : $"\nYou play with your own in {own}. It stays as it is, and this one is not used.");
     }
 }
@@ -116,6 +125,7 @@ public sealed partial class Model
     /// What lies in root now.
     async Task ReadVersions()
     {
+        fsr.Fsr4 = Logic.IsAmd(Info);
         try { (present, kept) = await Task.Run(() => { dlss.Read(Root); fsr.Read(Root); return (Updates.Present(Root), Updates.Kept(Root)); }); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { JobFault = e.Message; }
         Refresh();
@@ -181,10 +191,10 @@ public sealed partial class Model
 
     public Task FetchDlss() => Fetch(dlss, Own(S.DlssDir, Updates.Dlss) != "");
     public Task FetchFsr() => Fetch(fsr, Own(S.FsrDir, Updates.Fsr) != "");
-    Task Fetch(KitState kit, bool own) => Job(kit.Kit.Name, kit.News?.Files.Sum(f => f.Size) ?? 0, async stop =>
+    Task Fetch(KitState kit, bool own) => Job(kit.Kit.Name, kit.Needed(Root)?.Files.Sum(f => f.Size) ?? 0, async stop =>
     {
         if (kit.News == null) await Learn(kit, stop);
-        if (kit.News is not { } news) throw new InvalidDataException(kit.Fault);
+        if (kit.Needed(Root) is not { } news) throw new InvalidDataException(kit.Fault);
         if (Updates.IsNewest(Root, kit.Kit, news)) return $"You have the newest {kit.Kit.Name}.";
         jobSize = news.Files.Sum(f => f.Size);
         await Updates.Install(Root, kit.Kit, news, Count, stop);
@@ -195,6 +205,7 @@ public sealed partial class Model
     string Getting(KitState kit, string text) => job == null ? text : jobName == kit.Kit.Name ? jobSize == 0 ? "Downloading" : $"{Interlocked.Read(ref jobDone) >> 20} of {jobSize >> 20} MB" : text;
     public string GetDlssText => Getting(dlss, "Download DLSS");
     public string GetFsrText => Getting(fsr, "Download");
+    public string GetFsr4Text => Getting(fsr, "Download FSR 4");
     public async Task GetDlss()
     {
         await FetchDlss();
@@ -206,6 +217,13 @@ public sealed partial class Model
         await FetchFsr();
         if (!HasFsr && S.FsrDir != "") { S.FsrDir = ""; await Try(Look); }
         if (HasFsr) S.FrameGen = true;
+    }
+    public async Task GetFsr4()
+    {
+        await FetchFsr();
+        // A chosen folder without the file, but only for one that has it.
+        if (!Info.FsrUpscales && File.Exists(Path.Combine(Root, Updates.Fsr.Folder, Updates.FsrUpscaler))) { S.FsrDir = ""; await Try(Look); }
+        if (Info.FsrUpscales) S.Upscaler = "fsr4";
     }
 
     public Task Browse(string address) => Try(() => { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true })?.Dispose(); return Task.CompletedTask; });

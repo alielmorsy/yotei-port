@@ -374,6 +374,21 @@ static class UpdatesTests
         Yes(Fails<InvalidDataException>(() => Updates.Install(root, Updates.Dlss, Updates.News(Updates.Dlss).GetAwaiter().GetResult(), null, default)).Contains("not signed by NVIDIA"), "another company");
         Offer(hub, Updates.Fsr, "v9", ("amd_fidelityfx_loader_dx12.dll", [1]));
         Yes(Fails<InvalidDataException>(() => Updates.News(Updates.Fsr)).Contains("has no amd_fidelityfx_loader_vk.dll"), "a version without the files");
+
+        // The file for FSR 4 is missing only where a card can run it.
+        var files = Updates.Fsr.Files.Select(f => f.As).ToArray();
+        Offer(hub, Updates.Fsr, "v9", files.Select(f => (f == "LICENSE-AMD-FidelityFX.md" ? "license.md" : f, Encoding.UTF8.GetBytes(f + " 4.0.0"))).ToArray());
+        foreach (var f in files) if (f != Updates.FsrUpscaler) Put(root, ("fsr/" + f, f + " 4.0.0"));
+        var fsr = new KitState(Updates.Fsr, "") { News = Updates.News(Updates.Fsr).GetAwaiter().GetResult() };
+        fsr.Read(root);
+        Yes(!fsr.Wanted && fsr.Do == "Installed" && fsr.Needed(root)!.Files.Length == 3, "not for NVIDIA: " + fsr.Help(""));
+        fsr.Fsr4 = true;
+        fsr.Read(root);
+        Yes(fsr.Wanted && fsr.Do == "Download" && fsr.Help("").Contains("without FSR 4") && fsr.Needed(root)!.Files.Length == 4, "for AMD: " + fsr.Help(""));
+        Put(root, ("fsr/" + Updates.FsrUpscaler, Updates.FsrUpscaler + " 3.0.0"));
+        fsr.Fsr4 = false;
+        fsr.Read(root);
+        Yes(fsr.Wanted && fsr.Do == "Update" && fsr.Needed(root)!.Files.Length == 4, "one that is there is kept up to date");
     }
 
     static void GamePatches(Hub hub)

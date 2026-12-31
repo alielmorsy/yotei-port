@@ -21,12 +21,12 @@ public sealed class Settings : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
-    string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "",
+    string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite",
         detail = "full", presentMode = "Mailbox", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
-    bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
+    bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
-    int fps = 60, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks, flipTicks = 1, maxFps;
+    int fps = 60, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks, maxFps;
     double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
     bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuImageFills, gpuTrueCardTimes, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
     double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
@@ -45,8 +45,11 @@ public sealed class Settings : INotifyPropertyChanged
     public string FsrDir { get => fsrDir; set => Set(ref fsrDir, value); }
     public string Output { get => output; set => Set(ref output, value ?? output); }
     public string Scale { get => scale; set => Set(ref scale, value ?? scale); }
+    /// "dlss", "fsr4" (AMD's library, with FsrModel) or "game" (its own FSR 3). What the card can take of it: Logic.ChosenUpscaler.
     public string Upscaler { get => upscaler; set => Set(ref upscaler, value ?? upscaler); }
     public string DlssPreset { get => dlssPreset; set => Set(ref dlssPreset, value); }
+    /// Only by hand in config.json. The lite model is the one that was tested, "" is the library's choice and "fsr3" its FSR 3.1.
+    public string FsrModel { get => fsrModel; set => Set(ref fsrModel, value); }
     public int Fps { get => fps; set => Set(ref fps, value); }
     public bool FrameGen { get => frameGen; set => Set(ref frameGen, value); }
     public double FrameGenMax { get => frameGenMax; set => Set(ref frameGenMax, Math.Round(value)); }
@@ -57,8 +60,8 @@ public sealed class Settings : INotifyPropertyChanged
     public bool Hdr { get => hdr; set => Set(ref hdr, value); }
     public bool Stretch { get => stretch; set => Set(ref stretch, value); }
     public string PresentMode { get => presentMode; set => Set(ref presentMode, value ?? presentMode); }
-    /// How often in a 60th of a second a finished frame can be shown, and the most frames per second (0: no limit). Together they keep the time between frames even.
-    public int FlipTicks { get => flipTicks; set => Set(ref flipTicks, value); }
+    /// A late frame does not wait for the next 60th of a second. With the most frames per second (0: no limit) it keeps the time between frames even.
+    public bool FlipsWhenReady { get => flipsWhenReady; set => Set(ref flipsWhenReady, value); }
     public int MaxFps { get => maxFps; set => Set(ref maxFps, value); }
     public int Gpu { get => gpu; set => Set(ref gpu, value); }
     /// Control id -> key or controller button. Replace the whole table to change it, so that everybody hears of it.
@@ -164,14 +167,14 @@ public sealed class Settings : INotifyPropertyChanged
     static readonly Dictionary<string, string[]> Allowed = new()
     {
         ["output"] = Logic.Outputs.Select(o => o.Id).ToArray(), ["scale"] = Logic.Scales.Select(o => o.Id).ToArray(), ["detail"] = Logic.Details.Select(o => o.Id).ToArray(),
-        ["upscaler"] = ["dlss", "game"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["mouseLook"] = ["auto", "always", "never"],
+        ["upscaler"] = ["dlss", "fsr4", "game"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["mouseLook"] = ["auto", "always", "never"],
         ["lightMode"] = ["game", "mine"], ["compile"] = ["auto", "always", "never"], ["audio"] = ["TV", "Headphones", "SoundBar", "AVReceiver"],
         ["gpuPushDescriptorMode"] = ["off", "incremental", "verify"],
     };
     static readonly Dictionary<string, (double Low, double High)> Ranges = new()
     {
         ["frameGenMax"] = (1, 100), ["textureSkip"] = (0, 4), ["mouseSpeed"] = (0.1, 5), ["vibration"] = (0, 100), ["speaker"] = (0, 100),
-        ["shaderThreads"] = (1, 64), ["trophySeconds"] = (5, 10), ["language"] = (0, 30), ["gpu"] = (-1, 16), ["flipTicks"] = (1, 16), ["maxFps"] = (0, 1000),
+        ["shaderThreads"] = (1, 64), ["trophySeconds"] = (5, 10), ["language"] = (0, 30), ["gpu"] = (-1, 16), ["maxFps"] = (0, 1000),
         ["waitWords"] = (0, 1000000), ["drawWords"] = (0, 1000000), ["sumWords"] = (0, 1000000),
         ["upscaleGuard"] = (0, 2), ["emitterLoads"] = (0, 3), ["drawSpin"] = (0, 1000), ["protectGapPages"] = (0, 1024), ["uploadGapPages"] = (0, 256), ["chunks"] = (0, 2),
         ["gpuDeviceBlockMb"] = (4, 64),
@@ -182,7 +185,7 @@ public sealed class Settings : INotifyPropertyChanged
         ["gpuVmemProtectMaxGapPages"] = (0, 1024),
         ["gpuCpuSampleStride"] = (0, 1024),
     };
-    static readonly string[] Whole = ["flipTicks", "maxFps", "textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads", "chunks"];
+    static readonly string[] Whole = ["maxFps", "textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads", "chunks"];
 
     /// A damaged or older settings file must never stop the launcher: bad values fall back one by one.
     public static Settings Parse(string text) => Config.Parse(text) is { } saved ? Parse(saved) : new Settings();

@@ -165,6 +165,8 @@ public sealed partial class Model : INotifyPropertyChanged
             (info.Screen, info.Hz) = (Info.Screen, Info.Hz);
             Info = info;
             if (!S.Suggested && Ready) { S.Suggested = true; Logic.Suggest(S, info); }
+            // Without it other pictures shine through moving things on AMD's cards. A file that says anything about it is somebody's choice.
+            if (Ready && Logic.IsAmd(info) && !Emulator.Says("gpuBackend.imageFills")) S.GpuImageFills = true;
             Refresh();
         }
         finally { looking.Release(); }
@@ -179,14 +181,15 @@ public sealed partial class Model : INotifyPropertyChanged
     public string PlayText => Game.Kind == GameKind.Running ? "Playing" : "Play";
     public bool HasDlss => Info.DlssDir != "";
     public bool HasFsr => Info.FsrDir != "";
+    /// Old emulators without config.json know nothing of AMD's upscaler.
+    bool HasFsrUpscaler => Info.FsrUpscales && Exe is not { Version: "" };
     /// The upscaler that will really run.
-    public string UpscalerName => S.Upscaler == "dlss" && HasDlss ? "DLSS" : Emulator.Fsr4(Info) switch { null => "FSR 3", "fsr3" => "FSR 3.1", _ => "FSR 4" };
-    public bool HasFsr4 => UpscalerName == "FSR 4";
-    public string? UpscalerTip => !HasFsr4 ? null : Emulator.Fsr4(Info) switch { "int8-lite" => "FSR 4 Lite", "int8" => "FSR 4 INT8", "int8-rdna2" => "FSR 4 INT8 for RDNA 2", "fp8" => "FSR 4 FP8", _ => "FSR 4, the model AMD's library picks" };
+    public string UpscalerName => RealUpscaler switch { "dlss" => "DLSS", "fsr4" => S.FsrModel == "fsr3" ? "FSR 3.1" : "FSR 4", _ => "FSR 3" };
+    public string? UpscalerTip => UpscalerName != "FSR 4" ? null : S.FsrModel switch { "int8-lite" => "FSR 4 Lite", "int8" => "FSR 4 INT8", "int8-rdna2" => "FSR 4 INT8 for RDNA 2", "fp8" => "FSR 4 FP8", _ => "FSR 4, the model AMD's library picks" };
     public bool Generates => S.FrameGen && HasFsr;
     public Pixels OutputSize { get { var o = Logic.OutputOf(S); return new(o.W, o.H); } }
     public Pixels RenderSize => Logic.RenderSize(S);
-    public LaunchFacts Facts => new(Info.GameDir, Emulator.Full(S.UpdateDir), Emulator.PatchFile, Info.DlssDir, Info.FsrDir, Pad != null, Exe?.MouseLook == true);
+    public LaunchFacts Facts => new(Info.GameDir, Emulator.Full(S.UpdateDir), Emulator.PatchFile, RealUpscaler == "dlss" ? Info.DlssDir : "", Info.FsrDir, Pad != null, Exe?.MouseLook == true);
 
     // ---- what the pages do ----
     public void Go(string page, string? row = null) => Went?.Invoke(page, row);

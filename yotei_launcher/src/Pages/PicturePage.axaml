@@ -16,12 +16,16 @@
         </ui:Row>
         <ui:Row x:Name="Upscaler" Classes="last" Title="Upscaler" Help="{Binding UpscalerHelp}" Warn="{Binding UpscalerWarn}">
           <Panel>
-            <ListBox Classes="seg" IsVisible="{Binding HasDlss}" AutomationProperties.Name="Upscaler" ItemsSource="{x:Static ui:PicturePage.Upscalers}" ui:Pick.Value="{Binding RealUpscaler}"/>
+            <ListBox Classes="seg" IsVisible="{Binding PicksUpscaler}" AutomationProperties.Name="Upscaler" ItemsSource="{Binding Upscalers}" ui:Pick.Value="{Binding RealUpscaler}" ToolTip.Tip="{Binding UpscalerTip}"/>
             <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding AsksDlss}">
               <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Dlss}" Click="OnLicence" AutomationProperties.Name="NVIDIA's licence"/>
               <Button x:Name="GetDlss" Classes="ink" Content="{Binding GetDlssText}" IsEnabled="{Binding MayFetch}" Click="OnGetDlss"/>
             </StackPanel>
-            <TextBlock x:Name="Fsr4" IsVisible="{Binding ShowsFsr4}" Text="{Binding UpscalerName}" ToolTip.Tip="{Binding UpscalerTip}" VerticalAlignment="Center" Background="Transparent"/>
+            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding AsksFsr4}">
+              <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence for FSR 4"/>
+              <Button x:Name="GetFsr4" Classes="ink" Content="{Binding GetFsr4Text}" IsEnabled="{Binding MayFetch}" Click="OnGetFsr4"/>
+            </StackPanel>
+            <TextBlock x:Name="OnlyUpscaler" IsVisible="{Binding OneUpscaler}" Text="{Binding UpscalerName}" VerticalAlignment="Center"/>
           </Panel>
         </ui:Row>
       </StackPanel>

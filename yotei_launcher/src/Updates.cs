@@ -22,13 +22,16 @@ public static class Updates
 {
     public const string Home = "alielmorsy/yotei-port", EmulatorExe = "kyty_emulator.exe", LauncherExe = "YoteiLauncher.exe";
 
+    /// FSR 4, for AMD's cards.
+    public const string FsrUpscaler = "amd_fidelityfx_upscaler_vk.dll";
+
     public static readonly Kit Dlss = new("DLSS", "NVIDIA", "NVIDIA/DLSS", "dlss", [("lib/Windows_x86_64/rel/nvngx_dlss.dll", "nvngx_dlss.dll")],
         "nvngx_dlss.dll", "https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt", true);
     public static readonly Kit Fsr = new("FSR", "Advanced Micro Devices", "GPUOpen-LibrariesAndSDKs/FidelityFX-SDK", "fsr",
         [
             ("Kits/FidelityFX/signedbin/amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_loader_vk.dll"),
             ("Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_vk.dll", "amd_fidelityfx_framegeneration_vk.dll"),
-            ("Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll", "amd_fidelityfx_upscaler_vk.dll"),
+            ("Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_vk.dll", FsrUpscaler),
             ("docs/license.md", "LICENSE-AMD-FidelityFX.md"),
         ],
         "amd_fidelityfx_framegeneration_vk.dll", "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/main/docs/license.md", false);

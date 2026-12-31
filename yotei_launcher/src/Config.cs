@@ -13,8 +13,8 @@ public static class Config
     static readonly (string Key, string Path)[] Places =
     [
         ("updateDir", "game.updateFolder"), ("language", "game.language"), ("skipIntro", "game.skipIntro"),
-        ("fullscreen", "display.fullscreen"), ("hdr", "display.hdr"), ("stretch", "display.stretch"), ("presentMode", "display.presentMode"), ("gpu", "display.gpu"), ("flipTicks", "display.flipTicks"), ("maxFps", "display.maxFps"), ("overlay", "display.overlay"),
-        ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"),
+        ("fullscreen", "display.fullscreen"), ("hdr", "display.hdr"), ("stretch", "display.stretch"), ("presentMode", "display.presentMode"), ("gpu", "display.gpu"), ("flipsWhenReady", "display.flipsWhenReady"), ("maxFps", "display.maxFps"), ("overlay", "display.overlay"),
+        ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"), ("fsrModel", "upscaling.fsr.model"),
         ("frameGen", "upscaling.frameGeneration.enabled"), ("frameGenMax", "upscaling.frameGeneration.maxPercent"),
         ("rayTracing", "graphics.rayTracing"), ("textureSkip", "graphics.skipTextureLevels"),
         ("asyncCompute", "graphics.asyncCompute"), ("tessellation", "graphics.tessellation"), ("lastParticleCount", "graphics.lastParticleCount"), ("occlusionQueries", "graphics.occlusionQueries"), ("backgroundShaders", "shaders.background"),
@@ -72,28 +72,13 @@ public static class Config
         return Encoding.UTF8.GetString(stream.ToArray());
     }
 
-    static JsonNode? Get(JsonObject from, string path)
+    public static JsonNode? Get(JsonObject from, string path)
     {
         JsonNode? at = from;
         foreach (var part in path.Split('.')) at = (at as JsonObject)?[part];
         return at;
     }
-    /// FSR 4 in place of the game's FSR 3. Null: the file says nothing about it.
-    public static bool? Fsr4(JsonObject from) => Get(from, "upscaling.fsr.enabled")?.GetValueKind() switch { JsonValueKind.True => true, JsonValueKind.False => false, _ => null };
-    public static string Fsr4Model(JsonObject from) => Word(Get(from, "upscaling.fsr.model")) ?? "";
-    /// The lite model is what was tested. An edit by hand stays.
-    public static void UseFsr4(JsonObject to)
-    {
-        if (to["upscaling"]?["fsr"] is not JsonObject fsr || Fsr4(to) != null) return;
-        fsr["enabled"] = true;
-        if (Fsr4Model(to) == "") fsr["model"] = "int8-lite";
-    }
-    /// Without it other pictures shine through moving things on AMD's cards. An edit by hand stays.
-    public static void UseImageFills(JsonObject to)
-    {
-        if (to["environment"] is not JsonObject) to["environment"] = new JsonObject();
-        if (to["environment"]!["KYTY_IMAGE_FILLS"] == null) to["environment"]!["KYTY_IMAGE_FILLS"] = "1";
-    }
+    static bool? Flag(JsonNode? node) => node?.GetValueKind() switch { JsonValueKind.True => true, JsonValueKind.False => false, _ => null };
     static string? Word(JsonNode? node) => node?.GetValueKind() == JsonValueKind.String ? node.GetValue<string>() : null;
 
     public static Settings Read(JsonObject from)
@@ -104,7 +89,9 @@ public static class Config
         if (Get(from, "launcher.suggested") == null) flat["suggested"] = true;
         flat["gameDir"] = Word(Get(from, "game.folder"));
         flat["output"] = $"{Get(from, "display.width")}x{Get(from, "display.height")}";
-        if (Get(from, "upscaling.dlss.enabled")?.GetValueKind() == JsonValueKind.False) flat["upscaler"] = "game";
+        var (dlss, fsr) = (Flag(Get(from, "upscaling.dlss.enabled")), Flag(Get(from, "upscaling.fsr.enabled")));
+        // A file from before FSR 4 says nothing about it: AMD's cards take it then, and all others the game's own. See Logic.ChosenUpscaler.
+        if (dlss == false || (dlss == null && fsr == true)) flat["upscaler"] = fsr == false ? "game" : "fsr4";
         if (Word(Get(from, "controller.lightColor")) is { Length: > 0 } color) { flat["lightMode"] = "mine"; flat["lightColor"] = color; }
         // 0 leaves it to the emulator: one less than the processor has.
         if (flat["shaderThreads"]?.ToString() == "0") flat["shaderThreads"] = Math.Max(1.0, Environment.ProcessorCount - 1);
@@ -147,6 +134,7 @@ public static class Config
         // The pointer goes along with full screen, unless somebody set it by hand.
         if (Get(to, "display.hideCursor") == null || (Get(to, "display.fullscreen")?.GetValueKind() == JsonValueKind.True) != s.Fullscreen) Put("display.hideCursor", s.Fullscreen);
         Put("upscaling.dlss.enabled", s.Upscaler == "dlss");
+        Put("upscaling.fsr.enabled", s.Upscaler == "fsr4");
         var flat = s.ToNode();
         foreach (var (key, path) in Places) Put(path, flat[key]?.DeepClone());
         foreach (var (path, on) in Usual) Missing(path, on);

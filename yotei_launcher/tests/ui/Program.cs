@@ -2,7 +2,7 @@
 // clicks                                clicks and keys through all pages
 // controls [folder]                     the Controls page in detail, with pictures of its states if there is a folder
 // updates [real|shots <folder>]         new versions and downloads, see UpdatesTests.cs
-// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad fsr fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other newer (game version 2.002) advanced (System unfolded, to=<row>) gpu (GPU backend unfolded, to=<row>)
+// shots <folder> <page>[@WxH][+flag]... pictures of pages, without a window on the screen. Flags: pad amd nvidia intel (pretends such a card) loader fsr (AMD's files without and with the upscaler) dlss game (one that is ready to play) fresh empty (no emulator either) old (an emulator without a version) patches (three, one chosen, one that does not fit) running failed other newer (game version 2.002) advanced (System unfolded, to=<row>) gpu (GPU backend unfolded, to=<row>)
 //                                       Reads the folders in the player's own settings, writes only into a temporary folder.
 using System.Text.Json.Nodes;
 using Avalonia;
@@ -49,6 +49,7 @@ static class Tests
         Motion.On = false;
         if (args is ["motion", var destination]) return MotionShots(destination);
         if (args is ["shots", var folder, .. var pages]) return Shots(folder, pages);
+        Emulator.PcOf = Card("nvidia"); // the same on every PC
         if (args[0] == "updates") return UpdatesTests.Run(args);
         if (args[0] == "controls") return ControlsTests.Run(args.ElementAtOrDefault(1) ?? "");
         ClickTests.Run();
@@ -122,6 +123,12 @@ static class Tests
         return 0;
     }
 
+    static Func<string[], Pc> Card(string maker)
+    {
+        var (name, memory) = maker switch { "amd" => ("AMD Radeon RX 7900 XT", 20), "intel" => ("Intel(R) Arc(TM) A770 Graphics", 16), _ => ("NVIDIA GeForce RTX 3070 Ti", 8) };
+        return _ => new(name, "AMD Ryzen 7 9800X3D 8-Core Processor", memory, 32);
+    }
+
     public static MainWindow Open(int width, int height, params string[] flags)
     {
         // Only a file with a version (this program's own), or without one.
@@ -132,12 +139,19 @@ static class Tests
             var folder = Directory.CreateDirectory(Path.Combine(Emulator.Root, "game_patches")).FullName;
             foreach (var (file, name, at) in new[] { ("fog.json", "Less fog", "100"), ("no_fog.json", "No fog", "100"), ("lock.json", "Render at 1280x720", "D5E33C") }) File.WriteAllText(Path.Combine(folder, file), LogicTests.PatchFile(name, at, "0011"));
         }
-        if (flags.Contains("fsr")) foreach (var file in new[] { "amd_fidelityfx_loader_vk.dll", "amd_fidelityfx_upscaler_vk.dll" }) File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Emulator.Root, "fsr")).FullName, file), "");
+        foreach (var folder in new[] { "fsr", "dlss" }) if (Directory.Exists(Path.Combine(Emulator.Root, folder)) && flags.Any(f => f is "amd" or "nvidia" or "intel")) Directory.Delete(Path.Combine(Emulator.Root, folder), true);
+        if (flags.Contains("game")) LogicTests.PutGame();
+        void Library(string file) => File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Emulator.Root, file.StartsWith("nv") ? "dlss" : "fsr")).FullName, file), "");
+        if (flags.Contains("fsr") || flags.Contains("loader")) Library("amd_fidelityfx_loader_vk.dll");
+        if (flags.Contains("fsr")) Library(Updates.FsrUpscaler);
+        if (flags.Contains("dlss")) Library("nvngx_dlss.dll");
+        if (flags.FirstOrDefault(f => f is "amd" or "nvidia" or "intel") is { } maker) Emulator.PcOf = Card(maker);
         var model = new Model();
         if (!flags.Contains("empty") && !flags.Contains("fresh") && File.Exists(mine)) model.Use(Settings.Parse(File.ReadAllText(mine)));
         if (flags.Contains("patches")) model.S.Patches = ["fog.json", "lock.json"];
         model.Info = model.Emulator.Look(model.S);
         model.Info.Screen = new(2560, 1440);
+        if (flags.Contains("amd")) { (model.Info.Screen, model.Info.Hz) = (new(3840, 2160), 240); Logic.Suggest(model.S, model.Info); }
         if (flags.Contains("newer")) (model.Info.GameOk, model.Info.GameVersion) = (true, Logic.NewerVersion);
         if (flags.Contains("pad")) model.Pad = new("DualSense", 82, false, true, true, true);
         if (flags.Contains("running")) model.Game = new(GameKind.Running, DateTime.Now.AddMinutes(-12));

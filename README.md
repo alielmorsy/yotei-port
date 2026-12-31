@@ -19,7 +19,7 @@ Work in progress, but playable. Tested on one PC: RTX 3070 Ti 8 GB, Ryzen 7 5700
 
 These are real frames, without generated ones, from our own play sessions. Your numbers will differ.
 
-With an AMD card the launcher sets up what was tested on a second PC (RX 7900 XT 20 GB, Ryzen 7 9800X3D, 32 GB RAM), at the first start and with "Suggest for this PC". It aims for at least 30 FPS and prefers a good picture over more frames:
+FSR 4 needs an AMD card and was tested by one player only, iko14. With an AMD card the launcher sets up what he played on his PC (RX 7900 XT 20 GB, Ryzen 7 9800X3D, 32 GB RAM), at the first start and with "Suggest for this PC". It aims for at least 30 FPS and prefers a good picture over more frames:
 - Output 3840x2160, rendered at 2560x1440 with FSR 4 Lite, full detail, ray tracing, no generated frames, even frame times. At one place in the field it held an even 34 FPS on a 240 Hz screen. Long sessions and fights are not measured.
 - On screens below 200 Hz the limit is 30 FPS. AMD cards slower than an RX 7900 or RX 9070 render at 1920x1080 for a 4K picture. Both are estimates, not tests.
 
@@ -29,8 +29,8 @@ With an AMD card the launcher sets up what was tested on a second PC (RX 7900 XT
 
 **Picture**
 - DLSS in place of the game's FSR 3 (`--fsr3-to-dlss`)
-- FSR 4 in place of the game's FSR 3 (`upscaling.fsr.enabled`). The launcher turns it on by itself with an AMD card, with the lite model
-- Even frame times (`display.flipTicks`, `display.maxFps`), a switch in the launcher and on by itself with an AMD card
+- FSR 4 in place of the game's FSR 3 (`upscaling.fsr.enabled`), only with an AMD card. The launcher chooses it there by itself, with the lite model. Without it, or when it fails, the game's own FSR 3 runs, as on every other card
+- Even frame times (`display.flipsWhenReady` with `display.maxFps`), a switch in the launcher and on by itself with an AMD card
 - Ray tracing on the GPU's own hardware (`--native-rt`)
 - Frame generation with AMD FidelityFX (`--frame-generation`)
 - Patches for the resolution and the 30 FPS cap of the Quality mode, see [game_patches](game_patches/README.md)
@@ -56,7 +56,7 @@ With an AMD card the launcher sets up what was tested on a second PC (RX 7900 XT
 
 1. Download the zip from the [releases](https://github.com/alielmorsy/yotei-port/releases) and unpack it into a folder of its own.
 2. Start `YoteiLauncher.exe`. Put your game into the empty `game` folder beside it, or choose the folder where you have it.
-3. With an NVIDIA RTX card, get DLSS with the button on the launcher's Versions page. It comes from NVIDIA and is not part of the zip.
+3. With an NVIDIA RTX card, get DLSS with the button on the launcher's Versions page. It comes from NVIDIA and is not part of the zip. FSR 4 for AMD cards is in the zip.
 4. Press Play.
 
 Everything stays in that one folder:
@@ -125,7 +125,7 @@ Most speed-ups are on by default. The launcher has the most useful switches unde
 | `KYTY_TRIM_TEXTURES=0` | on | Keeps textures in RAM that the graphics card has too. Without it, they make room while less than 8 GB are available. |
 | `KYTY_FAST_WRITES=0` | on | Goes back to exceptions for the game's copies. Try it if objects flicker. |
 | `KYTY_FULL_ROWS=0` | on | Lets the CPU read which table rows the tile shaders use. Try it if light is wrong. |
-| `KYTY_IMAGE_FILLS` | `0` | `3` clears the game's motion vectors as on the console. Under suspicion of turning the picture black for good. `1` also clears other images directly instead of loading them. |
+| `KYTY_IMAGE_FILLS` | `0` | `3` clears the game's motion vectors as on the console. Under suspicion of turning the picture black for good. `1` also clears other images directly instead of loading them. `gpuBackend.imageFills` in `config.json` is the same as `3`; the launcher turns it on with an AMD card, where other pictures shone through moving things without it. |
 | `KYTY_UPSCALE_GUARD` | `1` | Replaces broken numbers (NaN, infinity) in what DLSS, FSR and frame generation are given. They can turn the scene black for good. `1` checks the motion vectors, `2` also colour and exposure, `0` nothing. |
 | `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
 | `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
