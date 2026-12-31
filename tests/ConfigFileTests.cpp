@@ -347,7 +347,7 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_EQ(gpu.kept_textures_mb, 4096u);
 	EXPECT_EQ(gpu.move_blocks, 2u);
 	EXPECT_EQ(gpu.old_target_frames, 80u);
-	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.store_sites, 0u);
+	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.store_sites, 3u);
 }
 
 // Files of versions 0.5 still have them.

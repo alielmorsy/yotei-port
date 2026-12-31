@@ -36,6 +36,7 @@
 #include "loader/systemContent.h"
 #include "loader/x64InstructionEmulator.h"
 
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2262,13 +2263,16 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 #else
 		const uint32_t limit = 0;
 #endif
+		const char* program_folder = SDL_GetBasePath();
 		StoreSites::Open(store_sites, limit, "_PipelineCache",
 		                 {.title           = title_id,
 		                  .version         = version,
 		                  .base            = program->base_vaddr,
 		                  .code            = executable_segments,
 		                  .function_starts = function_starts,
-		                  .read            = UnpatchedCode(program->file_name, program->base_vaddr)});
+		                  .read            = UnpatchedCode(program->file_name, program->base_vaddr)},
+		                 program_folder != nullptr ? std::filesystem::path(program_folder) / "assets" / "store_sites"
+		                                           : std::filesystem::path {});
 	}
 
 	if (patch_guest_instructions) {

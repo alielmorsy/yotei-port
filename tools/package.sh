@@ -29,7 +29,7 @@ d002dabff8c5e71eaa715fc99438cd4dc81230262a7897b16bc402efec3498b4  amd_fidelityfx
 SUMS
 )
 
-for f in YoteiLauncher.exe av_libglesv2.dll libHarfBuzzSharp.dll libSkiaSharp.dll kyty_emulator.exe libwinpthread-1.dll assets/fonts/NotoSans-Regular.ttf fsr/LICENSE-AMD-FidelityFX.md game_patches/res1440.json; do
+for f in YoteiLauncher.exe av_libglesv2.dll libHarfBuzzSharp.dll libSkiaSharp.dll kyty_emulator.exe libwinpthread-1.dll assets/fonts/NotoSans-Regular.ttf fsr/LICENSE-AMD-FidelityFX.md game_patches/res1440.json assets/store_sites/PPSA26344_02.002.000.shipped.stores; do
 	[ -s "$out/$f" ] || { echo "missing in the package: $f"; exit 1; }
 done
 if find "$out" \( -iname 'nvngx*' -o -name '*.shaderlist' -o -name '*.shaders' -o -name 'eboot.bin' -o -name '*.pdb' -o -name '_*' \) | grep .; then echo "must not be in the package"; exit 1; fi

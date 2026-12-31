@@ -1321,6 +1321,9 @@ add_custom_target(kyty_touch_cursors
 	VERBATIM)
 add_dependencies(kyty_emulator kyty_touch_cursors)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/cursors" DESTINATION assets)
+# Under another name than the player's own, beside which it is read, see StoreSites::Open.
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/store_sites/PPSA26344_02.002.000.stores" DESTINATION assets/store_sites
+	RENAME PPSA26344_02.002.000.shipped.stores)
 
 set(KYTY_NOTO_SANS_FONTS
 	"${KYTY_NOTO_SANS_DIR}/NotoSans-Regular.ttf"

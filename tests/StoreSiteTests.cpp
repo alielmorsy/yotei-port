@@ -152,7 +152,7 @@ protected:
 		return std::memcmp(reinterpret_cast<const void*>(Mapping), m_pristine.data(), m_pristine.size()) != 0;
 	}
 
-	void Open(Mode mode, uint32_t limit = 200) {
+	void Open(Mode mode, uint32_t limit = 200, const std::filesystem::path& shipped = {}) {
 		const std::array<std::pair<uint64_t, uint64_t>, 1> segments {{{Mapping, CodeSize}}};
 		Sites::Open(mode, limit, m_folder,
 		            {.title           = Title,
@@ -163,7 +163,8 @@ protected:
 		             .read            = [this](uint64_t address, void* data, uint64_t size) {
 			             std::memcpy(data, m_pristine.data() + (address - Mapping), size);
 			             return true;
-		             }});
+		             }},
+		            shipped);
 		Sites::Patch({}, m_written);
 	}
 	void Close() {
@@ -547,6 +548,31 @@ TEST_F(StoreSiteTest, ADifferenceIsNotedAndThePlaceStaysUnpatched) {
 		Close();
 		EXPECT_EQ(ReadBook().places.begin()->second.state, State::Failed);
 	}
+}
+
+TEST_F(StoreSiteTest, TheFileThatComesWithTheEmulatorIsUsed) {
+	Load([](Code& c) { Surround(c, Forms().front().store); });
+	FillInput();
+	Record([] { (void)RunSurrounded(); });
+	Restore();
+	Open(Mode::Check);
+	for (uint64_t i = 0; i < Sites::MinCompared; ++i) {
+		Watch(true);
+		(void)RunSurrounded();
+	}
+	Close();
+	const auto shipped = m_folder / "shipped";
+	std::filesystem::create_directory(shipped);
+	std::filesystem::rename(m_folder / Sites::FileName(Title, Version), shipped / "PPSA26344_02.002.000.shipped.stores");
+
+	Restore();
+	Open(Mode::On);
+	EXPECT_FALSE(IsPatched());
+	Close();
+	Restore();
+	Open(Mode::On, 200, shipped);
+	EXPECT_TRUE(IsPatched());
+	Close();
 }
 
 TEST_F(StoreSiteTest, OtherCodeAndTheLimitLeavePlacesOut) {

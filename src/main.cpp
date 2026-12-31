@@ -89,7 +89,7 @@ static void PrintUsage() {
 	::printf("  --no-gpu-vmem-open-unlocked          Open guest pages with the lock of their region held.\n");
 	::printf("  --no-gpu-vmem-fast-writes            Let the game's memory copies fault like other stores.\n");
 	::printf("  --gpu-store-sites <0-3>              Stores of the game that fault often: off, record them,\n"
-	         "                                       patch and check, patch. Default: 0.\n");
+	         "                                       patch and check, patch. Default: 3.\n");
 	::printf("  --gpu-store-site-limit <1-4096>      How many of them are patched. Default: 400.\n");
 	::printf("  --gpu-move-blocks <0-2>              Empty mostly unused blocks of a full card. 2: compare contents.\n");
 	::printf("  --gpu-old-target-frames <0-80>       Unused targets leave a full card after so many frames. 0: usual.\n");

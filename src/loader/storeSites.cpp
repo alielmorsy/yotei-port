@@ -681,7 +681,8 @@ void AddOthers(Session& session, const std::filesystem::path& folder) {
 
 } // namespace
 
-void Open(Mode mode, uint32_t limit, const std::filesystem::path& folder, const GameCode& game) {
+void Open(Mode mode, uint32_t limit, const std::filesystem::path& folder, const GameCode& game,
+          const std::filesystem::path& shipped) {
 	if (mode == Mode::Off || g_session.load() != nullptr) {
 		return;
 	}
@@ -707,6 +708,9 @@ void Open(Mode mode, uint32_t limit, const std::filesystem::path& folder, const 
 		}
 	}
 	AddOthers(*session, folder);
+	if (!shipped.empty()) {
+		AddOthers(*session, shipped);
+	}
 	for (auto& [offset, place]: session->book.places) {
 		if (place.state == State::Sure && place.compared < MinCompared) {
 			place.state = State::Seen;

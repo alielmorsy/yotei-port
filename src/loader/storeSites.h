@@ -79,8 +79,10 @@ struct GameCode {
 
 // Before time stamps and the like are patched in the program's code. Reads the files of this title and version
 // in the folder: FileName(), which is written, and any other that begins with the same title and version and
-// ends with .stores, such as another player's. Then plans what the mode asks for.
-void Open(Mode mode, uint32_t limit, const std::filesystem::path& folder, const GameCode& game);
+// ends with .stores, such as another player's. In `shipped`, the folder of those that come with the emulator, only
+// the latter. Then plans what the mode asks for.
+void Open(Mode mode, uint32_t limit, const std::filesystem::path& folder, const GameCode& game,
+          const std::filesystem::path& shipped = {});
 // After everything else has changed the code or looked at it, and before a thread of the game runs. Leaves out
 // the reserved ranges, whose addresses others know, and places that code in `written` may jump into.
 void Patch(Segments reserved, Segments written);
