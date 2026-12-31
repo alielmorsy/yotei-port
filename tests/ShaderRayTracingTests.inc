@@ -65,6 +65,8 @@ void TestTrinityBvhInstruction() {
   Check(SpirvInstructionOpcodeCount(result.spirv, 54u) == 6 &&
             SpirvInstructionOpcodeCount(result.spirv, 246u) == 1,
         "Trinity BVH8 duplicated helpers or unrolled its four-child loop");
+  Check(SpirvInstructionOpcodeCount(result.spirv, 254u) == 2,
+        "a Trinity BVH8 helper besides get_bda_pointer returned its result by value");
   CheckSpirvBinaryValidates(RecompileForTest(code, MakeCompileOptions(ShaderType::Pixel)).spirv);
   for (const auto words : {std::array{0xf1949f05u, 0x40010000u, 0x0a030201u, 0x0000040du},
                            std::array{0xf1949f05u, 0x0001f700u, 0x0a030201u, 0x0000040du},

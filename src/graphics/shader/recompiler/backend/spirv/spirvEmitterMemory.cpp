@@ -2184,7 +2184,7 @@ void EmitHelperFunction(EmitterState& state, uint32_t function, uint32_t result_
                         std::span<const uint32_t> types) {
 	state.helper_result = 0;
 	auto return_type    = result_type;
-	if (state.lane_count == 2) {
+	if (state.lane_count == 2 || state.program.info.bvh8) {
 		state.helper_result = state.builder.DefineGlobalVariable(
 		    TypePointer(state, spv::StorageClassPrivate, result_type), spv::StorageClassPrivate);
 		state.helper_results.emplace(function, state.helper_result);

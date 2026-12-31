@@ -674,6 +674,8 @@ uint32_t GetBdaPointer(EmitterState& state, uint32_t address);
 // Functions that main calls once per lane half and that stay calls. NVIDIA (seen on driver 621.01)
 // gives lanes 32-63 results of lanes 0-31 where a module with two lanes per invocation uses the
 // composite such a call returned, so there the value comes back in a private variable.
+// Modules with BVH8 do the same with one lane: their helpers returned larger composites, and an RTX 3070 Ti
+// was lost although the code reads and computes the right things. This did not cure the loss.
 void EmitHelperFunction(EmitterState& state, uint32_t function, uint32_t result_type,
                         std::span<const uint32_t> types);
 void EmitHelperReturn(EmitterState& state, uint32_t value);
