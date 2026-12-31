@@ -35,7 +35,7 @@ public partial class PlayPage : Page
         ToolTip.SetTip(Scaler, native ? null : M.UpscalerTip);
         SourceSize.Text = native ? "" : $"from {M.RenderSize}";
         Tracing.Content = s.RayTracing ? "On the graphics card" : "Without card support";
-        Generation.Content = M.Generates ? $"On, up to {s.FrameGenMax} %" : "Off";
+        Generation.Content = !M.Generates ? "Off" : M.DlssFrames ? $"DLSS, {M.Multiplier}x" : $"On, up to {s.FrameGenMax} %";
         InputDevice.Content = M.Pad?.Name ?? "Keyboard and mouse";
         var hasExe = M.Exe != null;
         ExeOk.IsVisible = hasExe; ExeFind.IsVisible = !hasExe; ExeText.Text = hasExe ? $"{M.Exe!.Label}, next to this launcher" : $"Download it under Versions, or put it next to this launcher, into {Emulator.Root}";

@@ -107,7 +107,7 @@ public partial class SystemPage : Page
     async void OnChoose(object? sender, RoutedEventArgs e) { var m = M; await m.Try(() => Folders.Choose(this, m, (string)((Button)sender!).Tag!)); }
     void OnAutomatic(object? sender, RoutedEventArgs e)
     {
-        switch ((string)((Button)sender!).Tag!) { case "gameDir": M.S.GameDir = ""; break; case "updateDir": M.S.UpdateDir = ""; break; case "dlssDir": M.S.DlssDir = ""; break; default: M.S.FsrDir = ""; break; }
+        switch ((string)((Button)sender!).Tag!) { case "gameDir": M.S.GameDir = ""; break; case "updateDir": M.S.UpdateDir = ""; break; case "dlssDir": M.S.DlssDir = ""; break; case "streamlineDir": M.S.StreamlineDir = ""; break; default: M.S.FsrDir = ""; break; }
         _ = M.Try(M.Look);
     }
     async void OnFolder(object? sender, RoutedEventArgs e) => await M.Try(() => { M.Emulator.OpenFolder("emulator"); return Task.CompletedTask; });
@@ -156,6 +156,9 @@ public sealed partial class Model
     public string DlssPlace => Place("NVIDIA's DLSS files", "dlss", S.DlssDir, Info.DlssDir);
     public string? DlssMissing => HasDlss ? null : NotFound;
     public string FsrPlace => Place("AMD's FidelityFX files", "fsr", S.FsrDir, Info.FsrDir);
+    public string StreamlinePlace => Info.StreamlineDir != "" ? $"NVIDIA's Streamline files.\n{Info.StreamlineDir}" : S.StreamlineDir != "" ? Emulator.Full(S.StreamlineDir)
+        : $"NVIDIA's Streamline files, only for frames made by DLSS. The Picture page tells which. They belong into {Path.Combine(Emulator.Root, "streamline")}, or choose their folder.";
+    public string? StreamlineMissing => Info.StreamlineDir != "" && Info.StreamlineLacks is { } file ? $"{file} is missing." : S.StreamlineDir != "" && Info.StreamlineDir == "" ? NotFound : null;
     static string Place(string what, string folder, string chosen, string found) => chosen != "" ? $"{what} from the folder you chose.\n{Emulator.Full(chosen)}"
         : found != "" ? $"{what}, found by itself.\n{found}" : $"Download them under Versions. Your own belong into {Path.Combine(Emulator.Root, folder)}, or choose their folder.";
     public string? FsrMissing => HasFsr ? null : NotFound;

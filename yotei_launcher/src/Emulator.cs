@@ -21,7 +21,7 @@ namespace Yotei
     public sealed class Info
     {
         public Exe[] Exes = [];
-        public string GameDir = "", UpdateDir = "", DlssDir = "", FsrDir = "", GameVersion = "";
+        public string GameDir = "", UpdateDir = "", DlssDir = "", FsrDir = "", StreamlineDir = "", GameVersion = "";
         /// Where the game reads this file: from the update if it has it.
         public string GameFile(params string[] path)
         {
@@ -38,6 +38,8 @@ namespace Yotei
         public Pc Pc = new("", "", 0, 0);
         /// The upscaler is there too, not only the loader and frame generation.
         public bool FsrUpscales;
+        /// The first of NVIDIA's files for frame generation that is not in StreamlineDir. Null: all are there.
+        public string? StreamlineLacks = Updates.Streamline[0];
         public int Threads = Environment.ProcessorCount;
         public Pixels Screen = new(1920, 1080);
         /// Pictures per second of that screen.
@@ -112,6 +114,7 @@ namespace Yotei
             var next = config.DeepClone().AsObject();
             var fitting = s.Copy();
             fitting.Upscaler = Logic.ChosenUpscaler(s, info);
+            fitting.FrameGenMethod = Logic.ChosenGenerator(s, info);
             Config.Write(next, fitting, info.AskedGame == s.GameDir ? Short(info.GameDir) : "", padConnected);
             // The emulator does not start with a patch for another version. Without one, an unknown version runs as it is.
             if (!Logic.Knows(info.PatchVersion)) next["game"]!["patch"] = "";
@@ -207,6 +210,8 @@ namespace Yotei
             info.DlssDir = First("nvngx_dlss.dll", s.DlssDir, "dlss");
             info.FsrDir = First("amd_fidelityfx_loader_vk.dll", s.FsrDir, "fsr");
             info.FsrUpscales = info.FsrDir != "" && File.Exists(Path.Combine(info.FsrDir, Updates.FsrUpscaler));
+            info.StreamlineDir = First(Updates.Streamline[0], s.StreamlineDir, "streamline");
+            info.StreamlineLacks = Updates.Streamline.FirstOrDefault(f => info.StreamlineDir == "" || !File.Exists(Path.Combine(info.StreamlineDir, f)));
             info.Patches = Patches.Load(Path.Combine(Root, "game_patches"), info.PatchVersion);
             info.Gpus = Gpus();
             info.Pc = PcOf(info.Gpus);

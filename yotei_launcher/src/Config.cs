@@ -14,8 +14,8 @@ public static class Config
     [
         ("updateDir", "game.updateFolder"), ("language", "game.language"), ("skipIntro", "game.skipIntro"),
         ("fullscreen", "display.fullscreen"), ("hdr", "display.hdr"), ("stretch", "display.stretch"), ("presentMode", "display.presentMode"), ("gpu", "display.gpu"), ("flipsWhenReady", "display.flipsWhenReady"), ("maxFps", "display.maxFps"), ("overlay", "display.overlay"),
-        ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"), ("fsrModel", "upscaling.fsr.model"),
-        ("frameGen", "upscaling.frameGeneration.enabled"), ("frameGenMax", "upscaling.frameGeneration.maxPercent"),
+        ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"), ("fsrModel", "upscaling.fsr.model"), ("streamlineDir", "upscaling.streamline.folder"),
+        ("frameGen", "upscaling.frameGeneration.enabled"), ("frameGenMethod", "upscaling.frameGeneration.method"), ("frameGenMultiplier", "upscaling.frameGeneration.multiplier"), ("frameGenMax", "upscaling.frameGeneration.maxPercent"),
         ("rayTracing", "graphics.rayTracing"), ("textureSkip", "graphics.skipTextureLevels"),
         ("asyncCompute", "graphics.asyncCompute"), ("tessellation", "graphics.tessellation"), ("lastParticleCount", "graphics.lastParticleCount"), ("occlusionQueries", "graphics.occlusionQueries"), ("backgroundShaders", "shaders.background"),
         ("asyncEarlyLabels", "advanced.asyncEarlyLabels"), ("upscaleGuard", "advanced.upscaleGuard"), ("fastImageClears", "advanced.fastImageClears"), ("narrowImageStages", "advanced.narrowImageStages"),

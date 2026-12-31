@@ -21,12 +21,12 @@ public sealed class Settings : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
     }
 
-    string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite",
+    string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", streamlineDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite", frameGenMethod = "fsr",
         detail = "full", presentMode = "Mailbox", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
-    int fps = 60, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks, maxFps;
+    int fps = 60, frameGenMultiplier = 2, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks, maxFps;
     double frameGenMax = 20, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = 8, waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
     bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuImageFills, gpuTrueCardTimes, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
     double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
@@ -37,12 +37,13 @@ public sealed class Settings : INotifyPropertyChanged
     public int Version { get; set; } = 1;
     /// One of Info.Exes by name, or "" for the newest.
     public string EmulatorExe { get => emulatorExe; set => Set(ref emulatorExe, value ?? ""); }
-    /// This, DlssDir and FsrDir: "" is automatic. A relative path counts from Emulator.Root.
+    /// This, DlssDir, FsrDir and StreamlineDir: "" is automatic. A relative path counts from Emulator.Root.
     public string GameDir { get => gameDir; set => Set(ref gameDir, value); }
     /// A folder whose files are read in place of the game's. "" is none.
     public string UpdateDir { get => updateDir; set => Set(ref updateDir, value); }
     public string DlssDir { get => dlssDir; set => Set(ref dlssDir, value); }
     public string FsrDir { get => fsrDir; set => Set(ref fsrDir, value); }
+    public string StreamlineDir { get => streamlineDir; set => Set(ref streamlineDir, value); }
     public string Output { get => output; set => Set(ref output, value ?? output); }
     public string Scale { get => scale; set => Set(ref scale, value ?? scale); }
     /// "dlss", "fsr4" (AMD's library, with FsrModel) or "game" (its own FSR 3). What the card can take of it: Logic.ChosenUpscaler.
@@ -52,6 +53,11 @@ public sealed class Settings : INotifyPropertyChanged
     public string FsrModel { get => fsrModel; set => Set(ref fsrModel, value); }
     public int Fps { get => fps; set => Set(ref fps, value); }
     public bool FrameGen { get => frameGen; set => Set(ref frameGen, value); }
+    /// "fsr" or "dlss". What the card can take of it: Logic.ChosenGenerator.
+    public string FrameGenMethod { get => frameGenMethod; set => Set(ref frameGenMethod, value ?? frameGenMethod); }
+    /// Frames shown for each real one, with DLSS.
+    public int FrameGenMultiplier { get => frameGenMultiplier; set => Set(ref frameGenMultiplier, value); }
+    /// Generated frames for every 100 real ones, with FSR.
     public double FrameGenMax { get => frameGenMax; set => Set(ref frameGenMax, Math.Round(value)); }
     public bool RayTracing { get => rayTracing; set => Set(ref rayTracing, value); }
     public string Detail { get => detail; set => Set(ref detail, value ?? detail); }
@@ -167,13 +173,13 @@ public sealed class Settings : INotifyPropertyChanged
     static readonly Dictionary<string, string[]> Allowed = new()
     {
         ["output"] = Logic.Outputs.Select(o => o.Id).ToArray(), ["scale"] = Logic.Scales.Select(o => o.Id).ToArray(), ["detail"] = Logic.Details.Select(o => o.Id).ToArray(),
-        ["upscaler"] = ["dlss", "fsr4", "game"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["mouseLook"] = ["auto", "always", "never"],
+        ["upscaler"] = ["dlss", "fsr4", "game"], ["frameGenMethod"] = ["fsr", "dlss"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["mouseLook"] = ["auto", "always", "never"],
         ["lightMode"] = ["game", "mine"], ["compile"] = ["auto", "always", "never"], ["audio"] = ["TV", "Headphones", "SoundBar", "AVReceiver"],
         ["gpuPushDescriptorMode"] = ["off", "incremental", "verify"],
     };
     static readonly Dictionary<string, (double Low, double High)> Ranges = new()
     {
-        ["frameGenMax"] = (1, 100), ["textureSkip"] = (0, 4), ["mouseSpeed"] = (0.1, 5), ["vibration"] = (0, 100), ["speaker"] = (0, 100),
+        ["frameGenMax"] = (1, 100), ["frameGenMultiplier"] = (2, 4), ["textureSkip"] = (0, 4), ["mouseSpeed"] = (0.1, 5), ["vibration"] = (0, 100), ["speaker"] = (0, 100),
         ["shaderThreads"] = (1, 64), ["trophySeconds"] = (5, 10), ["language"] = (0, 30), ["gpu"] = (-1, 16), ["maxFps"] = (0, 1000),
         ["waitWords"] = (0, 1000000), ["drawWords"] = (0, 1000000), ["sumWords"] = (0, 1000000),
         ["upscaleGuard"] = (0, 2), ["emitterLoads"] = (0, 3), ["drawSpin"] = (0, 1000), ["protectGapPages"] = (0, 1024), ["uploadGapPages"] = (0, 256), ["chunks"] = (0, 2),
@@ -185,7 +191,7 @@ public sealed class Settings : INotifyPropertyChanged
         ["gpuVmemProtectMaxGapPages"] = (0, 1024),
         ["gpuCpuSampleStride"] = (0, 1024),
     };
-    static readonly string[] Whole = ["maxFps", "textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads", "chunks"];
+    static readonly string[] Whole = ["maxFps", "frameGenMultiplier", "textureSkip", "language", "gpu", "upscaleGuard", "emitterLoads", "chunks"];
 
     /// A damaged or older settings file must never stop the launcher: bad values fall back one by one.
     public static Settings Parse(string text) => Config.Parse(text) is { } saved ? Parse(saved) : new Settings();
