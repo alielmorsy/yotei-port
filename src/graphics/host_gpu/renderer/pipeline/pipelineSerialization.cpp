@@ -105,6 +105,9 @@ ShaderBuild g_shader_build {
         }, // Not broken, but slow.
         [](const ShaderModule& module) { return module.info.shader_hash == 0x2211c15da7130540ull; },
         // The clouds again, whose halves the entry above left together.
+        [](const ShaderModule& module) {
+            return module.info.stage == ShaderType::Compute;
+        }, // RTX 50 cards ran lanes that are done in other compute shaders too, see EmitConditionRef.
     }};
 
 namespace {
