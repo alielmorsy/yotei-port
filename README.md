@@ -1,12 +1,12 @@
 # Ghost of Yōtei PC Port
 
 > [!IMPORTANT]
-> Please note this still very early in development contributing is very very welcomed. Game is not tested on 2.002 yet. But some community members are helping me going through it. You are welcomed to help or wait till I get the new version which I hope 0.5.0 solve most of the bugs. Thanks for your patience 
+> This is still very early in development, and contributing is very welcome. From 0.6.0 on, only version 02.002.000 of the game is supported. Thanks for your patience!
 > 
 Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
 > [!IMPORTANT]
-> Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 01.512.000). The launcher also knows version 02.002.000, which is hardly tested yet.
+> Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 02.002.000).
 
 ## Status
 
