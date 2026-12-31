@@ -422,7 +422,7 @@ private:
 		}
 	}
 
-	// sampled: it begins as a texture, or takes the place of one, see GraphicContext::shares_images.
+	// sampled: it begins as a texture or as small storage, or takes the place of one, see GraphicContext::shares_images.
 	[[nodiscard]] ImageId     InsertImage(const ImageInfo& info, bool sampled = false);
 	// A retired image with info's guest range and native layout, zeroed as new memory is, or none.
 	[[nodiscard]] ImageId     ReuseImage(const ImageInfo& info, bool shared);

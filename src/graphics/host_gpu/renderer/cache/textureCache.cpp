@@ -2745,7 +2745,13 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			// A view of nothing but levels that would be left out needs them.
 			desc.info.all_levels |= desc.view_info.base_level + desc.view_info.level_count <=
 			                        m_graphics.skipped_texture_levels;
-			result         = InsertImage(whole ? *whole : desc.info, desc.type == BindingType::Texture);
+			// Small ones that a shader writes first too: the heights of the water that Ghost of Yotei waits for in
+			// each frame sample one of 128 KB, which is hardly ever written again. See Image::IsSettled.
+			constexpr uint64_t SmallStorage = 256u << 10u;
+			const auto& info  = whole ? *whole : desc.info;
+			const bool sampled = desc.type == BindingType::Texture ||
+			                     (desc.type == BindingType::Storage && info.data.size <= SmallStorage);
+			result         = InsertImage(info, sampled);
 			auto& inserted = m_slot_images[result];
 			if (m_buffer_cache.HasGpuDirtyBytes(inserted.info.data.address,
 			                                    inserted.info.data.size)) {

@@ -82,8 +82,8 @@ struct GraphicContext {
 	// Whether the renderer submits to it, see KYTY_ASYNC_COMPUTE.
 	bool                               async_compute               = false;
 	// The compute family's second queue, for EarlyResults, or null. With shares_images textures belong to the two
-	// families of image_families, so that it can sample them. Not what begins as a target or as storage, which the
-	// card may compress less then.
+	// families of image_families, so that it can sample them. Not what begins as a target or as large storage,
+	// which the card may compress less then.
 	vk::Queue                          early_queue                 = nullptr;
 	Common::Mutex                      early_queue_mutex;
 	bool                               shares_images               = false;
