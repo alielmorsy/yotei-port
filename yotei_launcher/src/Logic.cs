@@ -6,10 +6,17 @@ using Avalonia.Input;
 namespace Yotei;
 
 public sealed record Output(string Id, int W, int H, string Name);
-public sealed record Scale(string Id, string Name, double Ratio);
-public sealed record Detail(string Id, string Name, float Lod = 0, int Sun = 0, bool Small = false);
-/// One control of the game's controller: id for the emulator, button name, what it does in the default layout, and its key in each preset. Pad null: cannot be moved to another button.
-public sealed record GameControl(string Id, string Button, string Action, string Mouse, string Kyty, string? Pad);
+public sealed record Scale(string Id, double Ratio) { public string Name => Tr("picture.scale." + Id); }
+/// Name: for the game patch, the same in every language. Title: for the player.
+public sealed record Detail(string Id, string Name, float Lod = 0, int Sun = 0, bool Small = false) { public string Title => Tr("picture.detail." + Id); }
+/// One control of the game's controller: id for the emulator and its key in each preset. Pad null: cannot be moved to another button.
+public sealed record GameControl(string Id, string Mouse, string Kyty, string? Pad)
+{
+    /// What it does in the default layout.
+    public string Action => Tr("control." + Id);
+    /// The part of the controller it sits on.
+    public string Button => string.IsNullOrEmpty(Pad) ? Tr($"control.{Id}.button") : Logic.Label(Pad);
+}
 public readonly record struct Pixels(int W, int H)
 {
     public override string ToString() => $"{W}\u00a0×\u00a0{H}";
@@ -42,46 +49,46 @@ public static class Logic
     public static bool Knows(string version) => Known.ContainsKey(version);
 
     public static readonly Output[] Outputs = [new("1280x720", 1280, 720, "720p"), new("1920x1080", 1920, 1080, "1080p"), new("2560x1440", 2560, 1440, "1440p"), new("3840x2160", 3840, 2160, "4K")];
-    public static readonly Scale[] Scales = [new("native", "Native", 1), new("quality", "Quality", 0.7), new("twothirds", "Two thirds", 2 / 3.0), new("balanced", "Balanced", 0.6), new("performance", "Performance", 0.5)];
+    public static readonly Scale[] Scales = [new("native", 1), new("quality", 0.7), new("twothirds", 2 / 3.0), new("balanced", 0.6), new("performance", 0.5)];
     public static readonly Detail[] Details = [new("full", "Full"), new("reduced", "Reduced", 0.7f, 3), new("low", "Low", 0.2f, 2, true)];
     // Played for hours by the owner, and the last one by iko14 on an RX 7900 XT; every other pair is offered as untested.
     static readonly string[] Tested = ["2560x1440/quality", "2560x1440/native", "3840x2160/twothirds"];
 
     public static readonly GameControl[] Controls =
     [
-        new("Square", "Square", "Quick attack", "Mouse:Left", "K", "West"),
-        new("Triangle", "Triangle", "Heavy attack", "Mouse:Right", "I", "North"),
-        new("L1", "L1", "Block, standoff", "Q", "Q", "LeftShoulder"),
-        new("Circle", "Circle", "Dodge", "Left Ctrl", "L", "East"),
-        new("R1", "R1", "Quickfire", "R", "E", "RightShoulder"),
-        new("L2", "L2", "Aim (hold)", "Left Alt", "Z", "LeftTrigger"),
-        new("R2", "R2", "Shoot, interact", "E", "C", "RightTrigger"),
-        new("Down", "D-pad down", "Heal", "F", "Down", "DpadDown"),
-        new("LeftStickUp", "Left stick up", "Walk forward", "W", "W", null),
-        new("LeftStickDown", "Left stick down", "Walk back", "S", "S", null),
-        new("LeftStickLeft", "Left stick left", "Walk left", "A", "A", null),
-        new("LeftStickRight", "Left stick right", "Walk right", "D", "D", null),
-        new("Cross", "Cross", "Jump, confirm", "Space", "J", "South"),
-        new("L3", "L3", "Sprint", "Left Shift", "Left Shift", "LeftStick"),
-        new("R3", "R3", "Crouch, listen (hold)", "C", "Left Ctrl", "RightStick"),
-        new("RightStickUp", "Right stick up", "Look up", "Up", "T", null),
-        new("RightStickDown", "Right stick down", "Look down", "Down", "G", null),
-        new("RightStickLeft", "Right stick left", "Look left", "Left", "F", null),
-        new("RightStickRight", "Right stick right", "Look right", "Right", "H", null),
-        new("TouchPadSwipeUp", "Swipe up", "Guiding wind", "G", "", null),
-        new("TouchPadSwipeDown", "Swipe down", "Touchpad gesture", "V", "", null),
-        new("TouchPadSwipeLeft", "Swipe left", "Touchpad gesture", "B", "", null),
-        new("TouchPadSwipeRight", "Swipe right", "Touchpad gesture", "N", "", null),
-        new("TouchPad", "Touchpad press", "Touchpad press", "M", "Backspace", "Touchpad"),
-        new("Options", "Options", "Menu", "Tab", "Return", "Start"),
-        new("Up", "D-pad up", "D-pad up", "1", "Up", "DpadUp"),
-        new("Left", "D-pad left", "D-pad left", "2", "Left", "DpadLeft"),
-        new("Right", "D-pad right", "D-pad right", "3", "Right", "DpadRight"),
-        new("TouchPadMode", "Draw on touchpad", "Draw with the mouse", "F6", "F6", ""),
-        new("GyroToggle", "Tilt", "Tilt with the stick", "", "", "Back"),
-        new("SpeakerVolume", "Speaker volume", "Change pad speaker volume", "", "1", ""),
-        new("VibrationIntensity", "Vibration", "Change vibration strength", "", "2", ""),
-        new("TriggerEffectIntensity", "Trigger strength", "Change trigger strength", "", "3", ""),
+        new("Square", "Mouse:Left", "K", "West"),
+        new("Triangle", "Mouse:Right", "I", "North"),
+        new("L1", "Q", "Q", "LeftShoulder"),
+        new("Circle", "Left Ctrl", "L", "East"),
+        new("R1", "R", "E", "RightShoulder"),
+        new("L2", "Left Alt", "Z", "LeftTrigger"),
+        new("R2", "E", "C", "RightTrigger"),
+        new("Down", "F", "Down", "DpadDown"),
+        new("LeftStickUp", "W", "W", null),
+        new("LeftStickDown", "S", "S", null),
+        new("LeftStickLeft", "A", "A", null),
+        new("LeftStickRight", "D", "D", null),
+        new("Cross", "Space", "J", "South"),
+        new("L3", "Left Shift", "Left Shift", "LeftStick"),
+        new("R3", "C", "Left Ctrl", "RightStick"),
+        new("RightStickUp", "Up", "T", null),
+        new("RightStickDown", "Down", "G", null),
+        new("RightStickLeft", "Left", "F", null),
+        new("RightStickRight", "Right", "H", null),
+        new("TouchPadSwipeUp", "G", "", null),
+        new("TouchPadSwipeDown", "V", "", null),
+        new("TouchPadSwipeLeft", "B", "", null),
+        new("TouchPadSwipeRight", "N", "", null),
+        new("TouchPad", "M", "Backspace", "Touchpad"),
+        new("Options", "Tab", "Return", "Start"),
+        new("Up", "1", "Up", "DpadUp"),
+        new("Left", "2", "Left", "DpadLeft"),
+        new("Right", "3", "Right", "DpadRight"),
+        new("TouchPadMode", "F6", "F6", ""),
+        new("GyroToggle", "", "", "Back"),
+        new("SpeakerVolume", "", "1", ""),
+        new("VibrationIntensity", "", "2", ""),
+        new("TriggerEffectIntensity", "", "3", ""),
     ];
     /// Keys the emulator keeps for itself.
     public static readonly string[] Reserved = ["F1", "F2", "F7", "F8", "F11"];
@@ -316,12 +323,12 @@ public static class Logic
     /// What a stored key or controller button is called on the screen.
     public static string Label(string input) => input switch
     {
-        "Mouse:Left" => "Left click", "Mouse:Right" => "Right click", "Mouse:Middle" => "Middle click", "Mouse:X1" => "Mouse back", "Mouse:X2" => "Mouse forward",
-        "Return" => "Enter", "Left Shift" => "Shift", "Left Ctrl" => "Ctrl", "Left Alt" => "Alt",
-        "Up" => "Arrow up", "Down" => "Arrow down", "Left" => "Arrow left", "Right" => "Arrow right",
-        "South" => "Cross", "East" => "Circle", "West" => "Square", "North" => "Triangle", "LeftShoulder" => "L1", "RightShoulder" => "R1", "LeftTrigger" => "L2", "RightTrigger" => "R2",
-        "Back" => "Create", "Start" => "Options", "LeftStick" => "L3", "RightStick" => "R3", "DpadUp" => "D-pad up", "DpadDown" => "D-pad down", "DpadLeft" => "D-pad left",
-        "DpadRight" => "D-pad right", "Guide" => "PS", _ => input,
+        "Mouse:Left" => Tr("key.mouseLeft"), "Mouse:Right" => Tr("key.mouseRight"), "Mouse:Middle" => Tr("key.mouseMiddle"), "Mouse:X1" => Tr("key.mouseBack"), "Mouse:X2" => Tr("key.mouseForward"),
+        "Return" => "Enter", "Space" => Tr("key.space"), "Left Shift" => "Shift", "Left Ctrl" => "Ctrl", "Left Alt" => "Alt",
+        "Up" => Tr("key.up"), "Down" => Tr("key.down"), "Left" => Tr("key.left"), "Right" => Tr("key.right"),
+        "South" => Tr("button.cross"), "East" => Tr("button.circle"), "West" => Tr("button.square"), "North" => Tr("button.triangle"), "LeftShoulder" => "L1", "RightShoulder" => "R1", "LeftTrigger" => "L2", "RightTrigger" => "R2",
+        "Back" => Tr("button.create"), "Start" => Tr("button.options"), "LeftStick" => "L3", "RightStick" => "R3", "DpadUp" => Tr("button.up"), "DpadDown" => Tr("button.down"), "DpadLeft" => Tr("button.left"),
+        "DpadRight" => Tr("button.right"), "Touchpad" => Tr("button.touchpad"), "Guide" => "PS", _ => input,
     };
 
     /// One key does one thing: the control that had it loses it. Returns the new table and that control's id or "".

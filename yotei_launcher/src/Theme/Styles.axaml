@@ -2,18 +2,19 @@
   <Style Selector="Window">
     <Setter Property="Background" Value="{DynamicResource Ground}"/>
     <Setter Property="Foreground" Value="{DynamicResource Text}"/>
-    <Setter Property="FontFamily" Value="{StaticResource Body}"/>
+    <Setter Property="FontFamily" Value="{DynamicResource Body}"/>
     <Setter Property="FontSize" Value="15"/>
     <Setter Property="FontWeight" Value="Medium"/>
   </Style>
   <Style Selector="TextBlock.h1">
-    <Setter Property="FontFamily" Value="{StaticResource Display}"/>
-    <Setter Property="FontWeight" Value="Normal"/>
+    <Setter Property="FontFamily" Value="{DynamicResource Display}"/>
+    <Setter Property="FontWeight" Value="{DynamicResource DisplayWeight}"/>
     <Setter Property="FontSize" Value="36"/>
     <Setter Property="LetterSpacing" Value="-0.5"/>
     <Setter Property="Margin" Value="0,-4,0,-2"/>
   </Style>
   <Style Selector="TextBlock.title">
+    <!-- The name of the game is the same in every language, and so is its font. -->
     <Setter Property="FontFamily" Value="{StaticResource Display}"/>
     <Setter Property="FontWeight" Value="Normal"/>
     <Setter Property="FontSize" Value="82"/>
@@ -27,8 +28,8 @@
   </Style>
   <!-- Headline and text of the stage -->
   <Style Selector="TextBlock.head">
-    <Setter Property="FontFamily" Value="{StaticResource Display}"/>
-    <Setter Property="FontWeight" Value="Normal"/>
+    <Setter Property="FontFamily" Value="{DynamicResource Display}"/>
+    <Setter Property="FontWeight" Value="{DynamicResource DisplayWeight}"/>
     <Setter Property="FontSize" Value="26"/>
     <Setter Property="LetterSpacing" Value="-0.3"/>
     <Setter Property="TextWrapping" Value="Wrap"/>

@@ -50,9 +50,9 @@
                 <TextBlock x:Name="PadText" FontSize="13.5" FontWeight="Medium" VerticalAlignment="Center"/>
               </StackPanel>
             </Button>
-            <Button Classes="win" AutomationProperties.Name="Minimize" Click="OnMinimize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2 6h8"/></Button>
-            <Button Classes="win" AutomationProperties.Name="Maximize" Click="OnMaximize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2.5 2.5h7v7h-7z"/></Button>
-            <Button Classes="win close" AutomationProperties.Name="Close" Click="OnClose"><Path Width="12" Height="12" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.2" Data="M2.5 2.5l7 7m0-7l-7 7"/></Button>
+            <Button x:Name="MinimizeButton" Classes="win" Click="OnMinimize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2 6h8"/></Button>
+            <Button x:Name="MaximizeButton" Classes="win" Click="OnMaximize"><Path Width="12" Height="12" Stroke="{DynamicResource Text}" StrokeThickness="1.2" Data="M2.5 2.5h7v7h-7z"/></Button>
+            <Button x:Name="CloseButton" Classes="win close" Click="OnClose"><Path Width="12" Height="12" Stroke="{Binding $parent[Button].Foreground}" StrokeThickness="1.2" Data="M2.5 2.5l7 7m0-7l-7 7"/></Button>
           </StackPanel>
         </ThemeVariantScope>
       </DockPanel>
@@ -63,9 +63,9 @@
       <Border x:Name="Shortcuts" Background="{DynamicResource Surface}" CornerRadius="10" Padding="20,12" IsVisible="False"
               BoxShadow="0 6 16 0 #48000000" IsHitTestVisible="False">
         <StackPanel Orientation="Horizontal" Spacing="20" TextElement.Foreground="{DynamicResource Text}">
-          <TextBlock FontWeight="Bold" Foreground="{StaticResource Ginkgo}" Text="D-pad"/>
-          <TextBlock Text="Left / right    Change tab"/>
-          <TextBlock Text="Up / down    Scroll"/>
+          <TextBlock FontWeight="Bold" Foreground="{StaticResource Ginkgo}" x:Name="DpadKey"/>
+          <TextBlock x:Name="TabKey"/>
+          <TextBlock x:Name="ScrollKey"/>
           <TextBlock x:Name="HomeKey"/>
           <TextBlock x:Name="LaunchKey" FontWeight="Bold" Foreground="{StaticResource Ginkgo}"/>
         </StackPanel>
@@ -86,16 +86,16 @@
           <Border x:Name="UpdateDialog" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="14"
                   Padding="28,24" MaxWidth="500"
                   BoxShadow="0 16 48 0 #80000000" KeyboardNavigation.TabNavigation="Cycle"
-                  AutomationProperties.Name="New release available" AutomationProperties.LiveSetting="Polite">
+                  AutomationProperties.LiveSetting="Polite">
             <StackPanel Spacing="12" TextElement.Foreground="{DynamicResource Text}">
-              <TextBlock Classes="head" Text="New release available"/>
+              <TextBlock x:Name="UpdateTitle" Classes="head"/>
               <TextBlock x:Name="UpdateText" FontSize="15.5" TextWrapping="Wrap"/>
               <TextBlock x:Name="UpdateMeta" Classes="help"/>
               <DockPanel LastChildFill="False" Margin="0,12,0,0">
-                <Button x:Name="UpdateNotes" DockPanel.Dock="Left" Classes="link" Content="What is new" FontSize="14" VerticalAlignment="Center" Click="OnUpdateNotes"/>
+                <Button x:Name="UpdateNotes" DockPanel.Dock="Left" Classes="link" FontSize="14" VerticalAlignment="Center" Click="OnUpdateNotes"/>
                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Spacing="10">
-                  <Button x:Name="UpdateLater" Content="Later" MinWidth="88" Click="OnUpdateLater"/>
-                  <Button x:Name="UpdateAccept" Classes="ink" Content="Update now" MinWidth="124" Click="OnUpdateAccept"/>
+                  <Button x:Name="UpdateLater" MinWidth="88" Click="OnUpdateLater"/>
+                  <Button x:Name="UpdateAccept" Classes="ink" MinWidth="124" Click="OnUpdateAccept"/>
                 </StackPanel>
               </DockPanel>
             </StackPanel>

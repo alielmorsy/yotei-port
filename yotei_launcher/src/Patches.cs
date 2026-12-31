@@ -32,10 +32,10 @@ public static class Patches
         // Many files carry only the game's name there.
         var named = Of("name") != "" && Of("name").Replace('ō', 'o') != "Ghost of Yotei";
         var title = named ? Of("name") : mods.Length > 0 ? string.Join(", ", mods) : file;
-        var fault = body == null || Writes(body) is not { } writes ? "This file is damaged."
-            : Of("id") != Logic.TitleId || !Of("process").Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ? "This patch is for another game."
-            : Of("version") != version ? $"This patch is for version {Of("version")} of the game."
-            : writes.Count == 0 ? "Nothing in this file is turned on." : null;
+        var fault = body == null || Writes(body) is not { } writes ? Tr("patch.damaged")
+            : Of("id") != Logic.TitleId || !Of("process").Equals("eboot.bin", StringComparison.OrdinalIgnoreCase) ? Tr("patch.otherGame")
+            : Of("version") != version ? Tr("patch.otherVersion", Of("version"))
+            : writes.Count == 0 ? Tr("patch.empty") : null;
         // Also when it is for the other version of the game.
         var places = Of("version") == Logic.GameVersion ? OfPicture : Of("version") == Logic.NewerVersion ? OfNewer : [];
         return new(file, title, named && mods.Length > 0 ? $"{file}: {string.Join(", ", mods)}" : file, body, fault, body != null && Writes(body) is { } all && all.Any(w => places.Any(o => Meet(w, o))));
@@ -68,20 +68,20 @@ public static class Patches
     public static (JsonObject Patch, Dictionary<string, string> Refused) Combine(Settings s, GamePatch[] files, string version = Logic.GameVersion)
     {
         var patch = Logic.BuildPatch(s, version);
-        var taken = Writes(patch)!.Select(w => (Write: w, By: "the launcher itself")).ToList();
+        var taken = Writes(patch)!.Select(w => (Write: w, By: Tr("patch.launcher"))).ToList();
         var refused = new Dictionary<string, string>();
         foreach (var file in files.OrderBy(f => !s.Patches.Contains(f.File)))
         {
             if (file.Fault != null) { refused[file.File] = file.Fault; continue; }
-            if (file.Picture) { refused[file.File] = "Not used: the Picture page sets this."; continue; }
+            if (file.Picture) { refused[file.File] = Tr("patch.picture"); continue; }
             var writes = Writes(file.Body!)!;
             if (taken.FirstOrDefault(t => writes.Any(w => Meet(w, t.Write))) is { Write: not null } hit)
             {
-                refused[file.File] = $"Not used: it changes the same place in the game as “{hit.Write.Mod}”, set by {hit.By}.";
+                refused[file.File] = Tr("patch.samePlace", hit.Write.Mod, hit.By);
                 continue;
             }
             if (!s.Patches.Contains(file.File)) continue;
-            taken.AddRange(writes.Select(w => (w, "another patch you chose")));
+            taken.AddRange(writes.Select(w => (w, Tr("patch.another"))));
             foreach (var mod in Mods(file.Body!)) patch["mods"]!.AsArray().Add((JsonNode)mod.DeepClone());
             if (file.Body!["credits"]?.ToString() is { Length: > 0 } credits) patch["credits"] = $"{patch["credits"]}; {file.File}: {credits}";
         }

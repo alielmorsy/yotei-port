@@ -50,4 +50,24 @@ std::string_view Get(int console_language, std::string_view key) {
 	return key;
 }
 
+std::string Format(int console_language, std::string_view key,
+                   std::initializer_list<std::string_view> values) {
+	const auto  text = Get(console_language, key);
+	std::string result;
+	result.reserve(text.size() + values.size() * 16);
+	for (size_t i = 0; i < text.size(); ++i) {
+		if (text[i] == '{' && i + 2 < text.size() && text[i + 1] >= '0' && text[i + 1] <= '9' &&
+		    text[i + 2] == '}') {
+			const auto index = static_cast<size_t>(text[i + 1] - '0');
+			if (index < values.size()) {
+				result += values.begin()[index];
+				i += 2;
+				continue;
+			}
+		}
+		result += text[i];
+	}
+	return result;
+}
+
 } // namespace Common::Localization

@@ -22,7 +22,7 @@ public sealed class Settings : INotifyPropertyChanged
     }
 
     string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", streamlineDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite", frameGenMethod = "fsr",
-        detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
+        detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "", uiLanguage = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
@@ -84,6 +84,8 @@ public sealed class Settings : INotifyPropertyChanged
     public bool Backup { get => backup; set => Set(ref backup, value); }
     public bool Minimize { get => minimize; set => Set(ref minimize, value); }
     public int Language { get => language; set => Set(ref language, value); }
+    /// The launcher's own language: one of Localization.Locales, or "" for that of Windows.
+    public string UiLanguage { get => uiLanguage; set => Set(ref uiLanguage, value ?? ""); }
     public string Audio { get => audio; set => Set(ref audio, value ?? audio); }
     public bool Audio3d { get => audio3d; set => Set(ref audio3d, value); }
     public bool SkipIntro { get => skipIntro; set => Set(ref skipIntro, value); }
@@ -234,6 +236,7 @@ public sealed class Settings : INotifyPropertyChanged
         var result = merged.Deserialize(SettingsJson.Default.Settings)!;
         if (!Regex.IsMatch(result.LightColor, "^#[0-9a-fA-F]{6}$")) result.LightColor = "#F0AE14";
         if (!Regex.IsMatch(result.DlssPreset, "^[A-O]?$")) result.DlssPreset = "";
+        if (!Localization.Locales.Contains(result.UiLanguage)) result.UiLanguage = "";
         return result;
     }
 }

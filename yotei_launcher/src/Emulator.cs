@@ -303,11 +303,11 @@ namespace Yotei
         int saving;
         void Alone(Action work)
         {
-            if (Interlocked.Exchange(ref saving, 1) == 1) throw new InvalidOperationException("The saves are being copied. Try again in a moment.");
+            if (Interlocked.Exchange(ref saving, 1) == 1) throw new InvalidOperationException(Tr("fault.saving"));
             try
             {
                 // A copy made while the game writes would mix two saves, and could make the game's own save fail.
-                if (Running || AnyRunning()) throw new InvalidOperationException("Close the game first.");
+                if (Running || AnyRunning()) throw new InvalidOperationException(Tr("fault.closeGame"));
                 work();
             }
             finally { Volatile.Write(ref saving, 0); }
@@ -332,7 +332,7 @@ namespace Yotei
         public void Restore(string name) => Alone(() => BringBack(name));
         void BringBack(string name)
         {
-            var source = new DirectoryInfo(Store).GetDirectories().FirstOrDefault(d => d.Name == name) ?? throw new InvalidOperationException("That copy is gone.");
+            var source = new DirectoryInfo(Store).GetDirectories().FirstOrDefault(d => d.Name == name) ?? throw new InvalidOperationException(Tr("fault.copyGone"));
             var fresh = Path.Combine(Root, "_SaveData_restoring_" + DateTime.Now.ToString(Stamp));
             CopyFolder(source.FullName, fresh);
             // The present save moves into the list of copies, then the finished copy takes its place.
@@ -384,8 +384,8 @@ namespace Yotei
         void Launch(string exe, IList<string> args, IDictionary<string, string> extra, bool above)
         {
             if (!Directory.Exists(Saves) && Directory.GetDirectories(Root, "_SaveData_restoring_*").Length > 0)
-                throw new InvalidOperationException("Bringing back a save was interrupted. Do it again under Saves, then play.");
-            var path = Exes().FirstOrDefault(x => x.Exe.Name == exe).File?.FullName ?? throw new InvalidOperationException("The emulator is not in its folder any more.");
+                throw new InvalidOperationException(Tr("fault.restoreCut"));
+            var path = Exes().FirstOrDefault(x => x.Exe.Name == exe).File?.FullName ?? throw new InvalidOperationException(Tr("fault.emulatorGone"));
 
             var vars = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (System.Collections.DictionaryEntry e in Environment.GetEnvironmentVariables()) vars[(string)e.Key] = (string?)e.Value ?? "";

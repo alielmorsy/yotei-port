@@ -30,7 +30,7 @@ namespace Yotei
         {
             var data = new byte[size];
             file.Position = at;
-            for (int got = 0, n; got < size; got += n) if ((n = file.Read(data, got, size - got)) <= 0) throw new InvalidDataException("The trophy file is cut short.");
+            for (int got = 0, n; got < size; got += n) if ((n = file.Read(data, got, size - got)) <= 0) throw new InvalidDataException(Tr("fault.trophyShort"));
             return data;
         }
 
@@ -41,13 +41,13 @@ namespace Yotei
             {
                 var head = Read(file, 0, 0x40);
                 var count = (int)Big(head, 0x10, 4);
-                if (Big(head, 0, 4) != 0xB228C60A || count < 0 || count > 4096) throw new InvalidDataException("The trophy file has an unknown format.");
+                if (Big(head, 0, 4) != 0xB228C60A || count < 0 || count > 4096) throw new InvalidDataException(Tr("fault.trophyFormat"));
                 var list = Read(file, (long)Big(head, 0x14, 4) + 0x20, count * 0x40);
                 var found = new Dictionary<string, KeyValuePair<long, int>>();
                 for (var i = 0; i < count; i++)
                 {
                     ulong at = Big(list, i * 0x40 + 0x20, 8), size = Big(list, i * 0x40 + 0x28, 8);
-                    if (at > (ulong)file.Length || size > (ulong)file.Length - at || size > 1 << 26) throw new InvalidDataException("The trophy file is damaged.");
+                    if (at > (ulong)file.Length || size > (ulong)file.Length - at || size > 1 << 26) throw new InvalidDataException(Tr("fault.trophyDamaged"));
                     found[Encoding.ASCII.GetString(list, i * 0x40, 0x20).Split('\0')[0]] = new KeyValuePair<long, int>((long)at, (int)size);
                 }
                 files = found;
@@ -79,7 +79,7 @@ namespace Yotei
         {
             if (!File.Exists(path)) return [];
             Open(path);
-            var conf = Parse(Entry("tropconf.json")) ?? throw new InvalidDataException("The trophy file has no list.");
+            var conf = Parse(Entry("tropconf.json")) ?? throw new InvalidDataException(Tr("fault.trophyList"));
             Locales.TryGetValue(language, out var locale);
             var meta = Parse(Entry("tropmeta_" + locale + ".json")) ?? Parse(Entry("tropmeta_" + Str(conf, "defaultLanguage") + ".json"));
             var texts = (meta?["metadata"]?["trophyMetadata"] as JsonArray ?? []).ToDictionary(x => Str(x, "id"));

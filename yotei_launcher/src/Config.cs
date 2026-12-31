@@ -37,7 +37,7 @@ public static class Config
         ("vibration", "controller.vibration"), ("speaker", "controller.speakerVolume"),
         ("trophyNotice", "trophies.notifications"), ("trophySeconds", "trophies.seconds"),
         ("amdCpu", "cpu.amd"),
-        ("emulatorExe", "launcher.emulator"), ("checkUpdates", "launcher.checkUpdates"), ("suggested", "launcher.suggested"), ("scale", "launcher.scale"), ("detail", "launcher.detail"),
+        ("uiLanguage", "launcher.language"), ("emulatorExe", "launcher.emulator"), ("checkUpdates", "launcher.checkUpdates"), ("suggested", "launcher.suggested"), ("scale", "launcher.scale"), ("detail", "launcher.detail"),
         ("fps", "launcher.fps"), ("patches", "launcher.patches"), ("mouseLook", "launcher.mouseLook"), ("lightColor", "launcher.lightColor"),
         ("backup", "launcher.backup"), ("minimize", "launcher.minimize"), ("above", "launcher.morePriority"),
     ];
