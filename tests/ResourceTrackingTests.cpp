@@ -4342,7 +4342,7 @@ void TestCompactScalarImageTable() {
     Check(!MaterializeResources(plan, runtime, snapshot, specialization),
           "unreadable selected index-list bytes were accepted");
     memory.fail_address = UINT64_MAX;
-    data[2] = (MaxIndirectDescriptorProbes + 1u) * 4u;
+    data[2] = (MaxIndirectDescriptorProbes * 4u + 1u) * 4u;
     memory.selector_attempts = 0u;
     Check(!MaterializeResources(plan, runtime, snapshot, specialization) && memory.selector_attempts == 0u,
           "oversized index list was read before the existing probe cap");
