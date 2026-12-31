@@ -173,6 +173,22 @@ cmake --build _Build/windows --target run_yotei_launcher
 
 The first builds it next to `kyty_emulator.exe`, the second builds both and starts it. In Git Bash, `tools/package.sh _Build/windows <new folder>` makes the complete folder and the zip.
 
+## Contributors
+
+Thank you to everyone who made this port better:
+
+- [iko14](https://github.com/iko14): FSR 4, even frame times, and the fixes and tested setup for AMD cards
+- [WonderingViper](https://github.com/WonderingViper): fixes for crashes on the map and with two pictures at one address, and for RTX 50 cards
+- [havocrrr](https://github.com/havocrrr): faster GPU V2 code, and the push for NVIDIA Reflex
+- [GenePoz](https://github.com/GenePoz): fixes and particle counts for game version 02.002.000, and the bone matrix speedup with `--redzone`
+- [guoqingzeng9610-eng](https://github.com/guoqingzeng9610-eng) (Akira-zee): DLSS frame generation, and the game's language from the system
+- [selebate](https://github.com/selebate): the launcher and the panels in more than one language, with simplified Chinese as the first
+- [SAM33D](https://github.com/SAM33D): found the buffer that was never cleared
+- [burdukowsky](https://github.com/burdukowsky): shared a shader list
+- [Jackich2](https://github.com/Jackich2): found two of the endless loops behind the graphics card crashes (issue 15)
+
+And to everybody who opens issues, tests and sends logs. Pull requests are welcome; you keep the credit for your work.
+
 ## Credits and license
 
 [GPL-2.0](LICENSE), like KytyPS5. Based on [KytyPS5](https://github.com/KytyPS5/KytyPS5) and [Kyty](https://github.com/InoriRus/Kyty).
