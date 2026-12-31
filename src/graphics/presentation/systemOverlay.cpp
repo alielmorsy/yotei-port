@@ -2342,13 +2342,15 @@ struct SystemOverlay::Impl {
 					}
 					break;
 				case ShaderWarmUpPhase::BuildingOthers:
-					phase_text = fmt::format("Preparing shaders that other players met ({} / {})...",
-					                         state.done_pipelines, state.total_pipelines);
+					phase_text = Translate("shader_cache.preparing_others",
+					                       {fmt::to_string(state.done_pipelines),
+					                        fmt::to_string(state.total_pipelines)});
 					fraction   = state.limit_ms == 0 ? 1.0f
 					                                 : std::clamp(1.0f - static_cast<float>(state.left_ms) /
 					                                                         static_cast<float>(state.limit_ms),
 					                                              0.0f, 1.0f);
-					bar_text   = fmt::format("{} s left at most", (state.left_ms + 999u) / 1000u);
+					bar_text   = Translate("shader_cache.seconds_left",
+					                       {fmt::to_string((state.left_ms + 999u) / 1000u)});
 					break;
 				case ShaderWarmUpPhase::SavingCache:
 					phase_text = Translate("shader_cache.saving");

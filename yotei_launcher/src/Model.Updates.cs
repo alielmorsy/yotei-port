@@ -34,7 +34,7 @@ public sealed class KitState(Kit kit, string from)
     public string Do => newest ? Tr("versions.installed") : have == null || lacks ? Tr("versions.download") : Tr("versions.update");
     public string Help(string own)
     {
-        var state = have == null ? Tr("versions.kitNone") : newest ? Tr("versions.kitNewest", have) : lacks ? $"Installed: {have}, without FSR 4." : News == null ? Tr("versions.kitHave", have)
+        var state = have == null ? Tr("versions.kitNone") : newest ? Tr("versions.kitNewest", have) : lacks ? Tr("versions.kitNoFsr4", have) : News == null ? Tr("versions.kitHave", have)
             : Kit.TagIsVersion ? Tr("versions.kitOld", have, News.Tag.TrimStart('v')) : Tr("versions.kitOlder", have);
         return Tr(from) + "\n" + state + (Fault == null ? "" : "\n" + Fault) + (own == "" ? "" : "\n" + Tr("versions.kitOwn", own));
     }
@@ -206,7 +206,7 @@ public sealed partial class Model
     string Getting(KitState kit, string text) => job == null ? text : jobName == kit.Kit.Name ? jobSize == 0 ? Tr("versions.downloading") : Tr("versions.megabytes", Interlocked.Read(ref jobDone) >> 20, jobSize >> 20) : text;
     public string GetDlssText => Getting(dlss, Tr("versions.downloadDlss"));
     public string GetFsrText => Getting(fsr, Tr("versions.download"));
-    public string GetFsr4Text => Getting(fsr, "Download FSR 4");
+    public string GetFsr4Text => Getting(fsr, Tr("versions.downloadFsr4"));
     public async Task GetDlss()
     {
         await FetchDlss();

@@ -6,7 +6,7 @@ using Avalonia.Input;
 namespace Yotei;
 
 public sealed record Output(string Id, int W, int H, string Name);
-public sealed record Scale(string Id, double Ratio) { public string Name => Id == "twothirds" ? "Two thirds" : Tr("picture.scale." + Id); }
+public sealed record Scale(string Id, double Ratio) { public string Name => Tr("picture.scale." + Id); }
 /// Name: for the game patch, the same in every language. Title: for the player.
 public sealed record Detail(string Id, string Name, float Lod = 0, int Sun = 0, bool Small = false) { public string Title => Tr("picture.detail." + Id); }
 /// One control of the game's controller: id for the emulator and its key in each preset. Pad null: cannot be moved to another button.

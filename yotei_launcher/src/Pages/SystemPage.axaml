@@ -199,81 +199,81 @@
       </StackPanel>
     </Border>
 
-    <TextBlock Classes="h2" Text="GPU Backend (V2)"/>
+    <TextBlock Classes="h2" Text="{ui:Tr system.gpuBackend}"/>
     <Border Classes="group">
       <StackPanel>
-        <ui:Row x:Name="GpuBackend" Classes="last" Title="{Binding GpuBackendTitle}" Help="Only for an emulator built with the V2 GPU backend, others pass over them. If something goes dark, switch one feature off at a time. They count from the next start.">
+        <ui:Row x:Name="GpuBackend" Classes="last" Title="{Binding GpuBackendTitle}" Help="{ui:Tr system.gpuBackend.help}">
           <StackPanel Orientation="Horizontal" Spacing="8">
-            <Button Content="Back to standard" IsVisible="{Binding GpuBackendChanged}" Click="OnGpuBackendReset" AutomationProperties.Name="GPU backend settings back to standard"/>
-            <Button x:Name="GpuBackendButton" Content="Show" Click="OnGpuBackend" AutomationProperties.Name="Show or hide the GPU backend settings"/>
+            <Button Content="{ui:Tr system.backToStandard}" IsVisible="{Binding GpuBackendChanged}" Click="OnGpuBackendReset" AutomationProperties.Name="{ui:Tr system.gpuBackendReset.spoken}"/>
+            <Button x:Name="GpuBackendButton" Content="{ui:Tr system.show}" Click="OnGpuBackend" AutomationProperties.Name="{ui:Tr system.gpuBackendShow.spoken}"/>
           </StackPanel>
         </ui:Row>
         <Border x:Name="GpuBackendValues" IsVisible="False" BorderBrush="{DynamicResource Line}" BorderThickness="0,1,0,0">
           <StackPanel Margin="24,0,0,0">
-            <ui:Row x:Name="GpuDeviceBlockMb" Title="Size of a video memory block" Help="Smaller wastes less, larger asks the card less often.&#x0a;gpuBackend.deviceBlockMb">
+            <ui:Row x:Name="GpuDeviceBlockMb" Title="{ui:Tr system.gpuDeviceBlockMb}" Help="{ui:Tr system.gpuDeviceBlockMb.help}">
               <ui:Slide Minimum="4" Maximum="64" Step="4" Unit=" MiB" Value="{Binding S.GpuDeviceBlockMb}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuStrictBudgetGc" Title="Free memory by the budget" Help="Keeps video memory inside what the card offers.&#x0a;gpuBackend.strictBudgetGc">
+            <ui:Row x:Name="GpuStrictBudgetGc" Title="{ui:Tr system.gpuStrictBudgetGc}" Help="{ui:Tr system.gpuStrictBudgetGc.help}">
               <CheckBox IsChecked="{Binding S.GpuStrictBudgetGc}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuKeepRenderTargets" Title="Keep drawn pictures on the card" Help="Until the game gives their memory back, or the card is full.&#x0a;gpuBackend.keepRenderTargets">
+            <ui:Row x:Name="GpuKeepRenderTargets" Title="{ui:Tr system.gpuKeepRenderTargets}" Help="{ui:Tr system.gpuKeepRenderTargets.help}">
               <CheckBox IsChecked="{Binding S.GpuKeepRenderTargets}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVramBudgetMb" Title="Video memory to use at most" Help="0 is all that Windows offers.&#x0a;gpuBackend.vramBudgetMb">
+            <ui:Row x:Name="GpuVramBudgetMb" Title="{ui:Tr system.gpuVramBudgetMb}" Help="{ui:Tr system.gpuVramBudgetMb.help}">
               <ui:Slide Minimum="0" Maximum="65536" Step="256" Unit=" MiB" Value="{Binding S.GpuVramBudgetMb}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuMemoryPriority" Title="Tell the driver what matters most" Help="So that important memory stays on the card.&#x0a;gpuBackend.memoryPriority">
+            <ui:Row x:Name="GpuMemoryPriority" Title="{ui:Tr system.gpuMemoryPriority}" Help="{ui:Tr system.gpuMemoryPriority.help}">
               <CheckBox IsChecked="{Binding S.GpuMemoryPriority}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuPipeCapacityMb" Title="Room for waiting commands" Help="Between the two processor threads that feed the card.&#x0a;gpuBackend.pipeCapacityMb">
+            <ui:Row x:Name="GpuPipeCapacityMb" Title="{ui:Tr system.gpuPipeCapacityMb}" Help="{ui:Tr system.gpuPipeCapacityMb.help}">
               <ComboBox ItemsSource="{x:Static ui:SystemPage.PipeSizes}" ui:Pick.Value="{Binding S.GpuPipeCapacityMb}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuPipeSpinUs" Title="Command thread stays awake for" Help="Longer reacts faster and uses more processor.&#x0a;gpuBackend.pipeSpinUs">
+            <ui:Row x:Name="GpuPipeSpinUs" Title="{ui:Tr system.gpuPipeSpinUs}" Help="{ui:Tr system.gpuPipeSpinUs.help}">
               <ui:Slide Minimum="0" Maximum="10000" Step="50" Unit=" µs" Value="{Binding S.GpuPipeSpinUs}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuAsyncCompute" Title="Separate compute queue" Help="Turn it off if the picture goes dark or flickers.&#x0a;gpuBackend.asyncCompute">
+            <ui:Row x:Name="GpuAsyncCompute" Title="{ui:Tr system.gpuAsyncCompute}" Help="{ui:Tr system.gpuAsyncCompute.help}">
               <CheckBox IsChecked="{Binding S.GpuAsyncCompute}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuPushDescriptorMode" Title="Send only changed textures" Help="Untested. Verify compares both ways and is slow.&#x0a;gpuBackend.pushDescriptorMode">
+            <ui:Row x:Name="GpuPushDescriptorMode" Title="{ui:Tr system.gpuPushDescriptorMode}" Help="{ui:Tr system.gpuPushDescriptorMode.help}">
               <ComboBox ItemsSource="{x:Static ui:SystemPage.PushModes}" ui:Pick.Value="{Binding S.GpuPushDescriptorMode}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuForceDescriptorPool" Title="Old way of handing over textures" Help="Only if the driver has trouble. Slower.&#x0a;gpuBackend.forceDescriptorPool">
+            <ui:Row x:Name="GpuForceDescriptorPool" Title="{ui:Tr system.gpuForceDescriptorPool}" Help="{ui:Tr system.gpuForceDescriptorPool.help}">
               <CheckBox IsChecked="{Binding S.GpuForceDescriptorPool}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuImageHeapSlots" Title="Textures the effects can pick from" Help="gpuBackend.imageHeapSlots">
+            <ui:Row x:Name="GpuImageHeapSlots" Title="{ui:Tr system.gpuImageHeapSlots}" Help="gpuBackend.imageHeapSlots">
               <ui:Slide Minimum="64" Maximum="65536" Step="64" Value="{Binding S.GpuImageHeapSlots}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuLazyLinearReadback" Title="Copy plain images back only when read" Help="Turn it off if something the processor reads looks wrong.&#x0a;gpuBackend.lazyLinearReadback">
+            <ui:Row x:Name="GpuLazyLinearReadback" Title="{ui:Tr system.gpuLazyLinearReadback}" Help="{ui:Tr system.gpuLazyLinearReadback.help}">
               <CheckBox IsChecked="{Binding S.GpuLazyLinearReadback}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuImageFills" Title="Clear motion data as the console does" Help="Untested. Turn it off if the picture goes black or flickers.&#x0a;gpuBackend.imageFills">
+            <ui:Row x:Name="GpuImageFills" Title="{ui:Tr system.gpuImageFills}" Help="{ui:Tr system.gpuImageFills.help}">
               <CheckBox IsChecked="{Binding S.GpuImageFills}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuTrueCardTimes" Title="Tell the game how busy the card is" Help="Faster in smoke and fire, which get softer, as on the console. The game may also lower its resolution.&#x0a;gpuBackend.trueCardTimes">
+            <ui:Row x:Name="GpuTrueCardTimes" Title="{ui:Tr system.gpuTrueCardTimes}" Help="{ui:Tr system.gpuTrueCardTimes.help}">
               <CheckBox IsChecked="{Binding S.GpuTrueCardTimes}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVmemLateCloses" Title="Protect memory on another thread" Help="Several pages with one call.&#x0a;gpuBackend.vmemLateCloses">
+            <ui:Row x:Name="GpuVmemLateCloses" Title="{ui:Tr system.gpuVmemLateCloses}" Help="{ui:Tr system.gpuVmemLateCloses.help}">
               <CheckBox IsChecked="{Binding S.GpuVmemLateCloses}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVmemProtectMaxGapPages" Title="Join memory protection across" Help="Pages that need no change which one call may pass over. 0 has no limit.&#x0a;gpuBackend.vmemProtectMaxGapPages, in pages of memory">
+            <ui:Row x:Name="GpuVmemProtectMaxGapPages" Title="{ui:Tr system.gpuVmemProtectMaxGapPages}" Help="{ui:Tr system.gpuVmemProtectMaxGapPages.help}">
               <ui:Slide Minimum="0" Maximum="1024" Step="16" Value="{Binding S.GpuVmemProtectMaxGapPages}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVmemLoadInPlace" Title="Read beside the card without opening" Help="Turn it off if the game stops or shows old data.&#x0a;gpuBackend.vmemLoadInPlace">
+            <ui:Row x:Name="GpuVmemLoadInPlace" Title="{ui:Tr system.gpuVmemLoadInPlace}" Help="{ui:Tr system.gpuVmemLoadInPlace.help}">
               <CheckBox IsChecked="{Binding S.GpuVmemLoadInPlace}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVmemStoreInPlace" Title="Write beside the card without opening" Help="The same for writing.&#x0a;gpuBackend.vmemStoreInPlace">
+            <ui:Row x:Name="GpuVmemStoreInPlace" Title="{ui:Tr system.gpuVmemStoreInPlace}" Help="{ui:Tr system.gpuVmemStoreInPlace.help}">
               <CheckBox IsChecked="{Binding S.GpuVmemStoreInPlace}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuVmemFastWrites" Title="Faster memory copies of the game" Help="Turn it off if the game stops or shows old data.&#x0a;gpuBackend.vmemFastWrites">
+            <ui:Row x:Name="GpuVmemFastWrites" Title="{ui:Tr system.gpuVmemFastWrites}" Help="{ui:Tr system.gpuVmemFastWrites.help}">
               <CheckBox IsChecked="{Binding S.GpuVmemFastWrites}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuProfileGroups" Title="Time each pass on the card" Help="For measuring. Costs a little speed.&#x0a;gpuBackend.gpuProfileGroups">
+            <ui:Row x:Name="GpuProfileGroups" Title="{ui:Tr system.gpuProfileGroups}" Help="{ui:Tr system.gpuProfileGroups.help}">
               <CheckBox IsChecked="{Binding S.GpuProfileGroups}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuDebugLabels" Title="Name the passes for debugging tools" Help="gpuBackend.gpuDebugLabels">
+            <ui:Row x:Name="GpuDebugLabels" Title="{ui:Tr system.gpuDebugLabels}" Help="gpuBackend.gpuDebugLabels">
               <CheckBox IsChecked="{Binding S.GpuDebugLabels}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuCpuSampleStride" Classes="last" Title="Time 1 in so many draws on the processor" Help="0 is off.&#x0a;gpuBackend.cpuSampleStride">
+            <ui:Row x:Name="GpuCpuSampleStride" Classes="last" Title="{ui:Tr system.gpuCpuSampleStride}" Help="{ui:Tr system.gpuCpuSampleStride.help}">
               <ui:Slide Minimum="0" Maximum="1024" Step="1" Value="{Binding S.GpuCpuSampleStride}"/>
             </ui:Row>
           </StackPanel>

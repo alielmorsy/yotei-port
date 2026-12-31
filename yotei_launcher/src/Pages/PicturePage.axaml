@@ -22,7 +22,7 @@
               <Button x:Name="GetDlss" Classes="ink" Content="{Binding GetDlssText}" IsEnabled="{Binding MayFetch}" Click="OnGetDlss"/>
             </StackPanel>
             <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding AsksFsr4}">
-              <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence for FSR 4"/>
+              <Button Classes="link" Content="{ui:Tr common.licence}" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="{ui:Tr common.licenceFsr4}"/>
               <Button x:Name="GetFsr4" Classes="ink" Content="{Binding GetFsr4Text}" IsEnabled="{Binding MayFetch}" Click="OnGetFsr4"/>
             </StackPanel>
             <TextBlock x:Name="OnlyUpscaler" IsVisible="{Binding OneUpscaler}" Text="{Binding UpscalerName}" VerticalAlignment="Center"/>
@@ -37,8 +37,8 @@
         <ui:Row x:Name="Fps" Title="{ui:Tr picture.fps}" Help="{ui:Tr picture.fps.help}" Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Limits}" ui:Pick.Value="{Binding S.Fps}"/>
         </ui:Row>
-        <ui:Row x:Name="EvenFrames" Title="Even frame times" Help="{Binding EvenHelp}">
-          <CheckBox AutomationProperties.Name="Even frame times" IsChecked="{Binding Even}"/>
+        <ui:Row x:Name="EvenFrames" Title="{ui:Tr picture.even}" Help="{Binding EvenHelp}">
+          <CheckBox AutomationProperties.Name="{ui:Tr picture.even}" IsChecked="{Binding Even}"/>
         </ui:Row>
         <ui:Row x:Name="FrameGen" Title="{ui:Tr picture.frameGen}" Help="{Binding FrameGenHelp}" Warn="{Binding FrameGenWarn}">
           <Panel>

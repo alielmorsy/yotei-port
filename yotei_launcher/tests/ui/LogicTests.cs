@@ -295,7 +295,8 @@ static class LogicTests
         foreach (var locale in Localization.Locales)
         {
             var words = Strings.Catalog(locale);
-            Yes(Localization.NameOf(locale) != "", locale + " has a name");
+            Yes(words.Count > 0 && Localization.NameOf(locale) != "", locale + " is readable and has a name");
+            foreach (var (id, text) in words) _ = string.Format(text, new object[10]); // no stray braces
             foreach (var (id, text) in words)
             {
                 Yes(english.ContainsKey(id), $"{locale}: {id} is not in the English catalog");

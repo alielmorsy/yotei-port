@@ -31,7 +31,7 @@ public partial class PicturePage : Page
     {
         var (m, before) = (M, M.S.Copy());
         Logic.Suggest(m.S, m.Info);
-        m.Toast(m.S is { Output: "3840x2160", Scale: "twothirds" } && m.UpscalerName == "FSR 4" ? "Set as it was tested on an RX 7900 XT." : Tr("picture.suggested"), Tr("message.undo"), () => { m.Use(before); m.Save(); });
+        m.Toast(Tr(m.S is { Output: "3840x2160", Scale: "twothirds" } && m.UpscalerName == "FSR 4" ? "picture.suggestedAmd" : "picture.suggested"), Tr("message.undo"), () => { m.Use(before); m.Save(); });
     }
 }
 
@@ -69,11 +69,11 @@ public sealed partial class Model
     public bool AsksDlss => !PicksUpscaler && Logic.IsNvidia(Info);
     public bool AsksFsr4 => !Info.FsrUpscales && Logic.IsAmd(Info);
     public bool OneUpscaler => !PicksUpscaler && !AsksDlss && !AsksFsr4;
-    public string? UpscalerWarn => AsksDlss ? Tr("picture.noDlss") : AsksFsr4 ? "FSR 4 is not here yet, so FSR 3 is used." : null;
-    public string UpscalerHelp => AsksDlss ? Tr("picture.dlssGet") : AsksFsr4 ? "Needs an AMD card. Comes from AMD, under AMD's licence."
-        : Upscalers.Contains(Dlss) ? Tr("picture.dlssHelp") : Upscalers.Contains(Fsr4) ? "FSR 4 needs an AMD card. FSR 3 is the game's own and runs on every card." : "FSR 3 is the game's own and runs on every card.";
+    public string? UpscalerWarn => AsksDlss ? Tr("picture.noDlss") : AsksFsr4 ? Tr("picture.noFsr4") : null;
+    public string UpscalerHelp => AsksDlss ? Tr("picture.dlssGet") : AsksFsr4 ? Tr("picture.fsr4Get")
+        : Upscalers.Contains(Dlss) ? Tr("picture.dlssHelp") : Upscalers.Contains(Fsr4) ? Tr("picture.fsr4Help") : Tr("picture.gameHelp");
     /// It needs sparse memory, which the emulator leaves off there: AMD's driver loses the card with it.
-    public string? TextureWarn => Logic.IsAmd(Info) ? "Has no effect on AMD cards yet." : null;
+    public string? TextureWarn => Logic.IsAmd(Info) ? Tr("picture.textureAmd") : null;
     public string? FrameGenWarn => HasFsr ? null : Tr("picture.noFsr");
     public string FrameGenHelp => HasFsr ? Tr("picture.framesHelp") : Tr("picture.framesGet");
 
@@ -84,7 +84,7 @@ public sealed partial class Model
         set { if (Upscalers.Any(u => Equals(u.Value, value))) S.Upscaler = value; }
     }
     public bool Even { get => S.MaxFps > 0; set { if (value) Logic.KeepEven(S, Info.Hz); else Logic.DropEven(S); } }
-    public string EvenHelp => Even ? $"Shows at most {S.MaxFps} frames per second, evenly spaced. Turn it off for more, but uneven ones." : "Fewer frames, but evenly spaced. Moves more calmly.";
+    public string EvenHelp => Even ? Tr("picture.evenOn", S.MaxFps) : Tr("picture.evenOff");
     public bool RealFrameGen { get => Generates; set { if (HasFsr) S.FrameGen = value; } }
 
     // ---- the stage ----

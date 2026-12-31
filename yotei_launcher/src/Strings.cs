@@ -13,14 +13,23 @@ public static class Strings
 
     public static string Tr(string id) => words.GetValueOrDefault(id) is { Length: > 0 } word ? word : english.GetValueOrDefault(id, id);
     /// With values for {0}, {1} and so on. Dates and numbers never follow the settings of Windows, only the format in the catalog.
-    public static string Tr(string id, params object?[] values) => string.Format(CultureInfo.InvariantCulture, Tr(id), values);
+    public static string Tr(string id, params object?[] values)
+    {
+        try { return string.Format(CultureInfo.InvariantCulture, Tr(id), values); }
+        catch (FormatException) { return string.Format(CultureInfo.InvariantCulture, english.GetValueOrDefault(id, id), values); } // a stray brace in a catalog
+    }
 
     internal static void Speak(string locale) => words = locale == Localization.English ? english : Catalog(locale);
+    /// A damaged catalog is an empty one: its words are then said in English.
     internal static Dictionary<string, string> Catalog(string locale)
     {
-        using var file = typeof(Strings).Assembly.GetManifestResourceStream(Folder + locale + ".json")!;
-        using var json = JsonDocument.Parse(file);
-        return json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString()!);
+        try
+        {
+            using var file = typeof(Strings).Assembly.GetManifestResourceStream(Folder + locale + ".json")!;
+            using var json = JsonDocument.Parse(file);
+            return json.RootElement.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetString()!);
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or ArgumentException) { return []; }
     }
 }
 

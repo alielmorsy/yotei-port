@@ -294,6 +294,9 @@ public partial class MainWindow : Window
         AutomationProperties.SetName(MaximizeButton, Tr("window.maximize"));
         AutomationProperties.SetName(CloseButton, Tr("window.close"));
         (DpadKey.Text, TabKey.Text, ScrollKey.Text) = (Tr("shortcuts.dpad"), Tr("shortcuts.tab"), Tr("shortcuts.scroll"));
+        UpdateTitle.Text = Tr("update.title");
+        AutomationProperties.SetName(UpdateDialog, UpdateTitle.Text);
+        (UpdateNotes.Content, UpdateLater.Content) = (Tr("update.notes"), Tr("update.later"));
         if (first) return;
         // Later: the list where the language was chosen is still busy with the click.
         Dispatcher.UIThread.Post(() => { if (!closed && loaded && page != null) Show(now, now == "system" ? "UiLanguage" : null); });
@@ -397,11 +400,9 @@ public partial class MainWindow : Window
     {
         if (closed || model.Game.Kind == GameKind.Running || model.HasJob) return;
         offeredUpdate = release;
-        UpdateText.Text = present == null
-            ? $"Version {release.Number} is out. Do you want to install it now?"
-            : $"Version {release.Number} is out. You have {present}. Do you want to update now?";
+        UpdateText.Text = present == null ? Tr("update.install", release.Number) : Tr("update.update", release.Number, present);
         UpdateMeta.Text = SaveLine.Megabytes(release.Package.Size);
-        UpdateAccept.Content = present == null ? "Install now" : "Update now";
+        UpdateAccept.Content = Tr(present == null ? "update.installNow" : "update.now");
         shortcutsArmed = Shortcuts.IsVisible = false;
         UpdateOverlay.IsVisible = true;
         UpdateLeaves.Start();

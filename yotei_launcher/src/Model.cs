@@ -187,7 +187,7 @@ public sealed partial class Model : INotifyPropertyChanged
     bool HasFsrUpscaler => Info.FsrUpscales && Exe is not { Version: "" };
     /// The upscaler that will really run.
     public string UpscalerName => RealUpscaler switch { "dlss" => "DLSS", "fsr4" => S.FsrModel == "fsr3" ? "FSR 3.1" : "FSR 4", _ => "FSR 3" };
-    public string? UpscalerTip => UpscalerName != "FSR 4" ? null : S.FsrModel switch { "int8-lite" => "FSR 4 Lite", "int8" => "FSR 4 INT8", "int8-rdna2" => "FSR 4 INT8 for RDNA 2", "fp8" => "FSR 4 FP8", _ => "FSR 4, the model AMD's library picks" };
+    public string? UpscalerTip => UpscalerName != "FSR 4" ? null : S.FsrModel switch { "int8-lite" => "FSR 4 Lite", "int8" => "FSR 4 INT8", "int8-rdna2" => Tr("picture.tipRdna2"), "fp8" => "FSR 4 FP8", _ => Tr("picture.tipLibrary") };
     public bool Generates => S.FrameGen && HasFsr;
     public Pixels OutputSize { get { var o = Logic.OutputOf(S); return new(o.W, o.H); } }
     public Pixels RenderSize => Logic.RenderSize(S);

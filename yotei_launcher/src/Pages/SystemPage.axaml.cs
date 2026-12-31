@@ -19,7 +19,7 @@ public partial class SystemPage : Page
     public static Choice[] Emitters => [new(0, Tr("system.off")), new(1, Tr("system.emittersProven")), new(3, Tr("system.emittersAll"))];
     public static Choice[] Outputs => [new("TV", Tr("system.audio.tv")), new("Headphones", Tr("system.audio.headphones")), new("SoundBar", Tr("system.audio.soundBar")), new("AVReceiver", Tr("system.audio.receiver"))];
     public static Choice[] Languages => Localization.ConsoleLanguages.Select(l => new Choice(l.Id, Tr("system.console." + l.Locale))).ToArray();
-    public static Choice[] PushModes => [new("off", Tr("system.off")), new("incremental", "Incremental"), new("verify", "Verify (slow check)")];
+    public static Choice[] PushModes => [new("off", Tr("system.off")), new("incremental", Tr("system.pushIncremental")), new("verify", Tr("system.pushVerify"))];
     public static readonly Choice[] PipeSizes = Enumerable.Range(0, 11).Select(i => new Choice((double)(1 << i), $"{1 << i} MiB")).ToArray();
     Info? known;
     string[] lines = [];
@@ -172,7 +172,7 @@ public sealed partial class Model
     public string AdvancedTitle => AdvancedChanged ? Tr("system.advancedChanged") : Tr("system.advancedStandard");
     public void StandardAdvanced() => Standardize(Settings.Advanced);
     public bool GpuBackendChanged => Differs(Settings.GpuBackend);
-    public string GpuBackendTitle => GpuBackendChanged ? "You changed GPU backend values" : "Features one by one";
+    public string GpuBackendTitle => GpuBackendChanged ? Tr("system.gpuBackendChanged") : Tr("system.gpuBackendStandard");
     public void StandardGpuBackend() => Standardize(Settings.GpuBackend);
     bool Differs(string[] keys) { var (now, standard) = (S.ToNode(), Standard.ToNode()); return keys.Any(k => !JsonNode.DeepEquals(now[k], standard[k])); }
     void Standardize(string[] keys)

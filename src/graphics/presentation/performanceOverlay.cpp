@@ -566,7 +566,7 @@ void DrawCompact(const Snapshot& shown) {
 	            Counter::TextureDownloadBytes);
 	TransferRow(shown, Translate("performance.buffer_transfers"), Counter::BufferUploadBytes,
 	            Counter::BufferDownloadBytes);
-	Row("Copies on the card", Throughput(Rate(shown, Counter::CardCopyBytes)));
+	Row(Translate("performance.card_copies"), Throughput(Rate(shown, Counter::CardCopyBytes)));
 	Row(Translate("performance.emulator_ram"), Bytes(host.process_memory));
 	if (host.system_memory_used && host.system_memory_total) {
 		Row(Translate("performance.system_ram"),
@@ -744,7 +744,7 @@ void DrawGpu(const Snapshot& shown, const GraphicContext& graphics) {
 		            Counter::BufferDownloadBytes);
 		Row(Translate("performance.buffer_evictions"),
 		    Fmt("%.0f/s", Rate(shown, Counter::BufferEvictions)));
-		Row("Copies on the card", Throughput(Rate(shown, Counter::CardCopyBytes)));
+		Row(Translate("performance.card_copies"), Throughput(Rate(shown, Counter::CardCopyBytes)));
 		ImGui::EndTable();
 	}
 }
