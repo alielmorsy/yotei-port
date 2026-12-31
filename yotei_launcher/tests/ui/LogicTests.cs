@@ -40,7 +40,7 @@ static class LogicTests
         foreach (var (path, value) in new[]
         {
             ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""),
-            ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "20"), ("graphics.skipTextureLevels", "1"), ("shaders.threads", "8"),
+            ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "20"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", "8"),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
             ("graphics.asyncCompute", "false"), ("graphics.tessellation", "false"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
@@ -59,7 +59,7 @@ static class LogicTests
         // Everything comes back as it was.
         var full = new Settings
         {
-            EmulatorExe = "versions/0.3.0/kyty_emulator.exe", GameDir = "F:\\Spiele\\Yōtei", UpdateDir = "F:\\Spiele\\new", DlssDir = "D:\\d", FsrDir = "mine/fsr", Output = "1920x1080", Scale = "balanced", Upscaler = "game", DlssPreset = "K", Fps = 30, FrameGen = false, FrameGenMax = 55,
+            EmulatorExe = "versions/0.3.0/kyty_emulator.exe", GameDir = "F:\\Spiele\\Yōtei", UpdateDir = "F:\\Spiele\\new", DlssDir = "D:\\d", FsrDir = "mine/fsr", Output = "1920x1080", Scale = "balanced", Upscaler = "game", DlssPreset = "K", Fps = 30, FrameGen = false, FrameGenMax = 55, FrameGenMethod = "dlss", FrameGenMultiplier = 3, StreamlineDir = "mine/sl",
             RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", FlipsWhenReady = true, MaxFps = 40, FsrModel = "int8", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
             Backup = false, Minimize = false, Language = 4, Audio = "Headphones", Audio3d = true, SkipIntro = false, Overlay = false, Logs = true, TrophyNotice = false, TrophySeconds = 9, Above = true, Compile = "never", ShaderThreads = 15, AmdCpu = true,
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
@@ -286,9 +286,40 @@ static class LogicTests
         Yes(own.FlipsWhenReady, "by hand it stays");
     }
 
+    // Who makes the generated frames, by card, files and what came along from another PC.
+    static void Generators()
+    {
+        static Info Pc(string gpu, string? lacks = null) => new() { Pc = new(gpu, "", 12, 32), FsrDir = "fsr", FsrUpscales = true, DlssDir = "dlss", StreamlineDir = "sl", StreamlineLacks = lacks };
+        static string Goes(string method, Info info)
+        {
+            File.WriteAllText(Emulator.ConfigFile, $$"""{"upscaling":{"frameGeneration":{{method}} },"launcher":{"suggested":true} }""");
+            var e = new Emulator();
+            var s = e.LoadSettings(out _)!;
+            return $"{Logic.RunningGenerator(s, info)}: {e.Fill(s, info, false)["upscaling"]!["frameGeneration"]!["method"]}";
+        }
+        const string chosen = """{"enabled":true,"method":"dlss","multiplier":4}""", before = """{"enabled":true}""", odd = """{"method":"amd","multiplier":9}""";
+        string[] able = ["NVIDIA GeForce RTX 4050 Laptop GPU", "NVIDIA GeForce RTX 4070 Ti SUPER", "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5060", "NVIDIA GeForce RTX 5090"];
+        string[] others = ["NVIDIA GeForce RTX 3070 Ti", "NVIDIA GeForce RTX 3090", "NVIDIA GeForce GTX 1050", "NVIDIA Quadro RTX 4000", "NVIDIA Quadro RTX 5000", "AMD Radeon RX 7900 XT", "Intel(R) Arc(TM) A770 Graphics", ""];
+        foreach (var gpu in able)
+        {
+            Same(Goes(before, Pc(gpu)), "fsr: fsr", "FSR unless chosen: " + gpu);
+            Same(Goes(chosen, Pc(gpu)), "dlss: dlss", gpu);
+            Same(Goes(chosen, Pc(gpu, "sl.pcl.dll")), "fsr: dlss", "a file is missing, and the choice stays: " + gpu);
+            Same(Goes(odd, Pc(gpu)), "fsr: fsr", "nonsense: " + gpu);
+        }
+        foreach (var gpu in others) foreach (var file in new[] { chosen, before }) Same(Goes(file, Pc(gpu)), "fsr: fsr", "from an RTX 40 PC to " + gpu);
+        Same(string.Join(" ", able.Concat(others).Select(g => Logic.MostFrames(Pc(g)))), "2 2 2 4 4 0 0 0 0 0 0 0 0");
+        File.Delete(Emulator.ConfigFile);
+        var suggested = With(x => x.FrameGenMethod = "dlss");
+        Logic.Suggest(suggested, Pc(able[1]));
+        Yes(suggested is { FrameGenMethod: "fsr", FrameGen: true }, "a suggestion takes what was tested");
+        Yes(Settings.Parse("""{"frameGenMultiplier":9}""").FrameGenMultiplier == 4 && Settings.Parse("""{"frameGenMultiplier":0}""").FrameGenMultiplier == 2, "within its limits");
+    }
+
     public static void Run()
     {
         Upscalers();
+        Generators();
         var s = With(_ => { });
         var facts = new LaunchFacts("F:\\game\\X", "", "p.json", "C:\\d l", "C:\\f", true, true);
 

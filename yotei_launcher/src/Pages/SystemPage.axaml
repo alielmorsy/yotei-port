@@ -27,6 +27,12 @@
             <Button Content="Choose" Tag="dlssDir" Click="OnChoose" AutomationProperties.Name="Choose the DLSS file"/>
           </StackPanel>
         </ui:Row>
+        <ui:Row x:Name="StreamlineDir" Title="DLSS frame generation" Help="{Binding StreamlinePlace}" Warn="{Binding StreamlineMissing}" IsVisible="{Binding OffersDlssFrames}">
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button Content="Automatic" Tag="streamlineDir" IsVisible="{Binding S.StreamlineDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Find NVIDIA's files for frame generation automatically"/>
+            <Button Content="Choose" Tag="streamlineDir" Click="OnChoose" AutomationProperties.Name="Choose NVIDIA's files for frame generation"/>
+          </StackPanel>
+        </ui:Row>
         <ui:Row x:Name="FsrDir" Classes="last" Title="Frame generation" Help="{Binding FsrPlace}" Warn="{Binding FsrMissing}">
           <StackPanel Orientation="Horizontal" Spacing="8">
             <Button Content="Automatic" Tag="fsrDir" IsVisible="{Binding S.FsrDir, Converter={x:Static StringConverters.IsNotNullOrEmpty}}" Click="OnAutomatic" AutomationProperties.Name="Find the FidelityFX files automatically"/>

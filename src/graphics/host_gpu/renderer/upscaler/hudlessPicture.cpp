@@ -118,7 +118,8 @@ void HudlessPicture::Configure(CommandScheduler& scheduler, uint32_t width, uint
 		     static_cast<int>(format));
 	}
 	m_view     = CreateView(m_graphics->device, m_image->image, format);
-	m_resource = {.image      = static_cast<VkImage>(m_image->image),
+	m_resource = {.view       = static_cast<VkImageView>(m_view),
+	              .image      = static_cast<VkImage>(m_image->image),
 	              .format     = static_cast<VkFormat>(format),
 	              .width      = width,
 	              .height     = height,

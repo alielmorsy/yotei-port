@@ -158,6 +158,34 @@ static class ClickTests
             Look();
             Yes(!m.S.GpuImageFills, "switched off, they stay off");
         });
+        // Frames made by DLSS, only for cards that can.
+        static bool Shows(MainWindow w, string row) => w.GetVisualDescendants().OfType<Row>().Single(r => r.Name == row).IsEffectivelyVisible;
+        foreach (var card in new[] { "nvidia", "amd", "intel" })
+            Page([card, "fsr", "dlss", "streamline", "dlssframes"], (w, m) => Yes(!Shows(w, "FrameGenMethod") && !Shows(w, "FrameGenTimes") && Shows(w, "FrameGenMax") && m is { DlssFrames: false, SyncWarn: null }, card + " sees nothing new"));
+        Page(["rtx40", "fsr", "dlss"], (w, m) => Yes(Shows(w, "FrameGenMethod") && Asks(w, "NVIDIA's page") && Shows(w, "FrameGenMax") && m is { DlssFrames: false, Generates: true, GeneratorWarn: null } && Updates.Streamline.All(m.GeneratorHelp.Contains), "RTX 40 without the files: which ones, and FSR runs"));
+        Page(["rtx40", "fsr", "dlss", "dlssframes"], (w, m) => Yes(m is { DlssFrames: false, RealGenerator: "fsr" } && m.GeneratorWarn!.Contains("FSR is used"), "chosen, but the files are gone"));
+        Page(["rtx40", "fsr", "dlss", "streamlinepart"], (w, m) => Yes(!m.PicksGenerator && m.GeneratorWarn!.Contains("sl.common.dll"), "the missing file has a name"));
+        Page(["rtx40", "fsr", "dlss", "streamline"], (w, m) =>
+        {
+            Yes(m is { PicksGenerator: true, RealGenerator: "fsr", DlssFrames: false }, "FSR is preselected");
+            ClickIn(w, RowOf(w, "FrameGenMethod"), c => c is ListBoxItem { DataContext: Choice { Name: "DLSS" } });
+            Yes(m is { DlssFrames: true, S.FrameGenMethod: "dlss", MadeShare: 1 } && !Shows(w, "FrameGenTimes") && !Shows(w, "FrameGenMax") && m.FramesText.Contains("80"), "RTX 40: always 2x");
+            m.S.FrameGenMultiplier = 4;
+            Yes(m.Multiplier == 2, "from an RTX 50 PC");
+            m.S.PresentMode = "Fifo";
+            Yes(m.SyncWarn != null, "V-Sync is not possible");
+        });
+        Page(["rtx50", "dlss", "streamline"], (w, m) =>
+        {
+            Yes(Asks(w, "Download") && !m.Generates, "without AMD's files FSR is offered");
+            ClickIn(w, RowOf(w, "FrameGenMethod"), c => c is ListBoxItem { DataContext: Choice { Name: "DLSS" } });
+            Yes(m.HasGenerator && Shows(w, "FrameGenTimes"), "DLSS does not need them");
+            m.S.FrameGen = true; Tests.Settle(w, 100);
+            ClickIn(w, RowOf(w, "FrameGenTimes"), c => c is ListBoxItem { DataContext: Choice { Name: "3x" } });
+            Yes(m is { S.FrameGenMultiplier: 3, MadeShare: 2 } && m.FramesText.Contains("120"), "3x");
+        });
+        Page(["rtx40", "fsr", "streamline", "old"], (w, m) => Yes(!Shows(w, "FrameGenMethod"), "an old emulator does not know it"));
+
         Directory.Delete(Emulator.GameFolder, true);
         Page(["nvidia"], (w, m) => { }); // the rest goes on with this card and without files
     }

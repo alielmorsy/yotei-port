@@ -125,9 +125,11 @@ static class Tests
 
     static Func<string[], Pc> Card(string maker)
     {
-        var (name, memory) = maker switch { "amd" => ("AMD Radeon RX 7900 XT", 20), "intel" => ("Intel(R) Arc(TM) A770 Graphics", 16), _ => ("NVIDIA GeForce RTX 3070 Ti", 8) };
+        var (name, memory) = maker switch { "amd" => ("AMD Radeon RX 7900 XT", 20), "intel" => ("Intel(R) Arc(TM) A770 Graphics", 16), "rtx40" => ("NVIDIA GeForce RTX 4070 Ti", 12), "rtx50" => ("NVIDIA GeForce RTX 5080", 16), _ => ("NVIDIA GeForce RTX 3070 Ti", 8) };
         return _ => new(name, "AMD Ryzen 7 9800X3D 8-Core Processor", memory, 32);
     }
+
+    static bool IsCard(string flag) => flag is "amd" or "nvidia" or "intel" or "rtx40" or "rtx50";
 
     public static MainWindow Open(int width, int height, params string[] flags)
     {
@@ -139,19 +141,22 @@ static class Tests
             var folder = Directory.CreateDirectory(Path.Combine(Emulator.Root, "game_patches")).FullName;
             foreach (var (file, name, at) in new[] { ("fog.json", "Less fog", "100"), ("no_fog.json", "No fog", "100"), ("lock.json", "Render at 1280x720", "D5E33C") }) File.WriteAllText(Path.Combine(folder, file), LogicTests.PatchFile(name, at, "0011"));
         }
-        foreach (var folder in new[] { "fsr", "dlss" }) if (Directory.Exists(Path.Combine(Emulator.Root, folder)) && flags.Any(f => f is "amd" or "nvidia" or "intel")) Directory.Delete(Path.Combine(Emulator.Root, folder), true);
+        foreach (var folder in new[] { "fsr", "dlss", "streamline" }) if (Directory.Exists(Path.Combine(Emulator.Root, folder)) && flags.Any(IsCard)) Directory.Delete(Path.Combine(Emulator.Root, folder), true);
         if (flags.Contains("game")) LogicTests.PutGame();
-        void Library(string file) => File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Emulator.Root, file.StartsWith("nv") ? "dlss" : "fsr")).FullName, file), "");
+        void Library(string file) => File.WriteAllText(Path.Combine(Directory.CreateDirectory(Path.Combine(Emulator.Root, file.StartsWith("sl.") || file.StartsWith("nvngx_dlssg") ? "streamline" : file.StartsWith("nv") ? "dlss" : "fsr")).FullName, file), "");
         if (flags.Contains("fsr") || flags.Contains("loader")) Library("amd_fidelityfx_loader_vk.dll");
         if (flags.Contains("fsr")) Library(Updates.FsrUpscaler);
         if (flags.Contains("dlss")) Library("nvngx_dlss.dll");
-        if (flags.FirstOrDefault(f => f is "amd" or "nvidia" or "intel") is { } maker) Emulator.PcOf = Card(maker);
+        if (flags.Contains("streamline")) foreach (var file in Updates.Streamline) Library(file);
+        if (flags.Contains("streamlinepart")) Library(Updates.Streamline[0]);
+        if (flags.FirstOrDefault(IsCard) is { } maker) Emulator.PcOf = Card(maker);
         var model = new Model();
         if (!flags.Contains("empty") && !flags.Contains("fresh") && File.Exists(mine)) model.Use(Settings.Parse(File.ReadAllText(mine)));
         if (flags.Contains("patches")) model.S.Patches = ["fog.json", "lock.json"];
         model.Info = model.Emulator.Look(model.S);
         model.Info.Screen = new(2560, 1440);
         if (flags.Contains("amd")) { (model.Info.Screen, model.Info.Hz) = (new(3840, 2160), 240); Logic.Suggest(model.S, model.Info); }
+        if (flags.Contains("dlssframes")) model.S.FrameGenMethod = "dlss";
         if (flags.Contains("newer")) (model.Info.GameOk, model.Info.GameVersion) = (true, Logic.NewerVersion);
         if (flags.Contains("pad")) model.Pad = new("DualSense", 82, false, true, true, true);
         if (flags.Contains("running")) model.Game = new(GameKind.Running, DateTime.Now.AddMinutes(-12));

@@ -114,6 +114,7 @@ public static class Logic
         s.TextureSkip = vram >= 12 ? 0 : strong ? 1 : 2;
         s.FrameGen = info.FsrDir != "";
         s.FrameGenMax = 20;
+        s.FrameGenMethod = "fsr"; // The one that was tested.
         s.Fps = 60;
         s.ShaderThreads = Math.Max(1, info.Threads / 2);
         if (s.MaxFps > 0) DropEven(s); // from another PC's card
@@ -140,6 +141,12 @@ public static class Logic
     /// What really runs: that choice, once its files are there.
     public static string RunningUpscaler(Settings s, Info info) =>
         ChosenUpscaler(s, info) switch { "dlss" when info.DlssDir != "" => "dlss", "fsr4" when info.FsrUpscales => "fsr4", _ => "game" };
+
+    /// Frames that DLSS can show for each real one on this card: up to 4 on a GeForce RTX 50, 2 on an RTX 40, and 0 on others, which cannot do it.
+    public static int MostFrames(Info info) => Regex.Match(info.Pc.Gpu, @"\bGeForce RTX\s?([45])0[5-9]0\b", RegexOptions.IgnoreCase).Groups[1].Value switch { "5" => 4, "4" => 2, _ => 0 };
+    public static string ChosenGenerator(Settings s, Info info) => s.FrameGenMethod == "dlss" && MostFrames(info) > 0 ? "dlss" : "fsr";
+    /// What really runs: that choice, once its files are there.
+    public static string RunningGenerator(Settings s, Info info) => ChosenGenerator(s, info) == "dlss" && info.StreamlineLacks == null ? "dlss" : "fsr";
 
     // ---- game patch ----
     static string U32(int n) => Convert.ToHexString(BitConverter.GetBytes(n));

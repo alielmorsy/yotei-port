@@ -3,7 +3,7 @@
 Starts your own copy of Ghost of Yōtei (PPSA26344, version 1.512 or 2.002) in the KytyPS5 emulator. No typing.
 
 - **Play** shows the picture settings and input device. Click an underlined value to change it. The launcher backs up your save before each start unless you turn that off.
-- **Picture**: a suggestion for your PC, output resolution, render size, upscaler (DLSS or FSR 3 with an NVIDIA card, FSR 4 or FSR 3 with an AMD one, FSR 3 with all others), even frame times, frame generation (on/off and how many), ray tracing, detail, HDR, full screen.
+- **Picture**: a suggestion for your PC, output resolution, render size, upscaler (DLSS or FSR 3 with an NVIDIA card, FSR 4 or FSR 3 with an AMD one, FSR 3 with all others), even frame times, frame generation (on/off, how many, and on a GeForce RTX 40 or 50 whether FSR or DLSS makes them), ray tracing, detail, HDR, full screen.
 - **Controls**: the controller with every button's job around it. Click one and press the key, mouse button or controller button you want. Ready layouts, mouse camera, light bar colour, vibration, speaker, battery, button test.
 - **Trophies**: the game's list with what you have unlocked. Hidden ones stay hidden until you click them.
 - **Saves**: copies, and bringing one back. Nothing is ever deleted.
@@ -34,7 +34,7 @@ Launcher and emulator share one folder. The launcher makes the folder `game` in 
 | `game_patches/` | Extra game patches. System switches them on. Those for resolution, frame limit or world detail are not listed: Picture sets that. Two that change the same place cannot be on together. |
 | the update folder | Optional, anywhere: chosen under System. Files of a game update, laid out like the game; they are read in place of the game's own, `eboot.bin` too. |
 | `game_patch.json` | Written by the launcher together with config.json: size, frame limit, world detail and the extra patches. |
-| `dlss/`, `fsr/` | Found by themselves, also right in the folder. A folder you choose wins, "Automatic" goes back. |
+| `dlss/`, `fsr/`, `streamline/` | Found by themselves, also right in the folder. The last one is for frames made by DLSS; the files come from NVIDIA by hand. A folder you choose wins, "Automatic" goes back. |
 | `versions/<version>/` | Other emulator versions. All use the same saves, shader list and pipeline cache. |
 | `_SaveData/`, `_SaveBackups/` | Your save and its copies. |
 

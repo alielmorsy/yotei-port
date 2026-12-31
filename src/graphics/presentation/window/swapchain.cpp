@@ -13,6 +13,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
+#include "graphics/host_gpu/renderer/upscaler/streamlineFrames.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/framePacing.h"
 #include "graphics/presentation/openxrHeadset.h"
@@ -52,6 +53,7 @@ struct Presenter::Frame {
 	Frame*   generated     = nullptr; // The picture between the frame before and this one.
 	bool     storage       = false;   // Is such a picture, written by a shader.
 	uint64_t recorded_tick = 0;       // Of the render scheduler, when it was last written.
+	Streamline::Frame streamline;     // Of NVIDIA's frame generation.
 
 	void Configure(GraphicContext& graphics, vk::Extent2D extent, vk::Format format);
 	void Transit(vk::CommandBuffer command, vk::ImageLayout layout, vk::AccessFlags2 access);
@@ -114,9 +116,10 @@ public:
 			*compatible = m_free.back();
 		}
 		m_free.pop_back();
-		frame->busy      = true;
-		frame->presented = false;
-		frame->paced     = false;
+		frame->busy       = true;
+		frame->presented  = false;
+		frame->paced      = false;
+		frame->streamline = {};
 		m_mutex.Unlock();
 
 		const PerfDiag::ScopedWaitReason scope(PerfDiag::WaitReason::Present);
@@ -370,6 +373,7 @@ struct Presenter::Impl {
 	void Present();
 	// Records the picture between the last frame and this one, if it is one of those to show.
 	void Generate(FrameGenerator& generator, Frame& frame);
+	void Generate(StreamlineFrames& frames, Frame& frame);
 	void Release(Frame* frame);
 	void Show(const Layer& layer);
 	void ShowDue(std::chrono::steady_clock::time_point now);
@@ -492,7 +496,14 @@ void Swapchain::Create() {
 	create_info.imageSharingMode = vk::SharingMode::eExclusive;
 	create_info.preTransform     = transform;
 	create_info.compositeAlpha   = composite;
-	switch (Config::GetPresentMode()) {
+	auto mode = Config::GetPresentMode();
+	if (auto* frames = GetStreamlineFrames(); frames != nullptr) {
+		frames->SetWindow(m_extent);
+		if (mode == Config::PresentMode::Fifo) {
+			mode = Config::PresentMode::Immediate; // On Vulkan it cannot wait for the screen.
+		}
+	}
+	switch (mode) {
 		case Config::PresentMode::Mailbox:
 			create_info.presentMode = vk::PresentModeKHR::eMailbox;
 			break;
@@ -563,6 +574,7 @@ void Swapchain::Destroy() {
 	}
 	auto& graphics = m_window.graphic_ctx;
 
+	Streamline::StopGenerating();
 	{
 		Common::LockGuard queue_lock(graphics.queue_mutex);
 		RequireVulkanSuccess(graphics.queue.waitIdle(), "wait for swapchain queue");
@@ -1051,6 +1063,8 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 		Vr::OpenXrQueueEyeSource(buffer, frame->image);
 	} else if (auto* generator = GetFrameGenerator(); generator != nullptr) {
 		m_impl->Generate(*generator, *frame);
+	} else if (auto* frames = GetStreamlineFrames(); frames != nullptr) {
+		m_impl->Generate(*frames, *frame);
 	}
 	return *frame;
 }
@@ -1082,7 +1096,10 @@ bool Presenter::PresentLastFrame() {
 	if (m_impl->layers[0].frame == nullptr && m_impl->layers[1].frame == nullptr) {
 		return false;
 	}
-	m_impl->Present();
+	// The overlay can wait for the next real frame, which would otherwise lose its generated ones.
+	if (!Streamline::Generating()) {
+		m_impl->Present();
+	}
 	return true;
 }
 
@@ -1249,6 +1266,18 @@ void Presenter::Impl::Generate(FrameGenerator& generator, Frame& frame) {
 	}
 }
 
+void Presenter::Impl::Generate(StreamlineFrames& frames, Frame& frame) {
+	auto& scheduler = renderer.GetCommandScheduler();
+	frame.Transit(scheduler.Current().Handle(), vk::ImageLayout::eGeneral,
+	              vk::AccessFlagBits2::eMemoryRead | vk::AccessFlagBits2::eMemoryWrite);
+	frame.streamline = frames.Flip(scheduler,
+	                               {.image  = static_cast<VkImage>(frame.image.image),
+	                                .format = static_cast<VkFormat>(frame.image.format),
+	                                .width  = frame.image.extent.width,
+	                                .height = frame.image.extent.height},
+	                               frame.source_flags == 0);
+}
+
 void Presenter::ClearLayer(int bus) {
 	if (static_cast<size_t>(bus) >= m_impl->layers.size()) {
 		return;
@@ -1313,6 +1342,9 @@ void Presenter::Impl::Present() {
 		const bool new_picture = std::ranges::any_of(layers, [](const Layer& layer) {
 			return layer.frame != nullptr && !layer.frame->presented;
 		});
+		const auto generated_from = main_frame != nullptr && !main_frame->presented
+		                                ? main_frame->streamline
+		                                : Streamline::Frame {};
 		const auto tick = swapchain.Submit(present_scheduler, new_picture);
 		for (const auto& layer: layers) {
 			if (layer.frame != nullptr) {
@@ -1320,7 +1352,16 @@ void Presenter::Impl::Present() {
 				layer.frame->presented    = true;
 			}
 		}
+		if (Streamline::Enabled()) {
+			Streamline::BeforePresent(generated_from);
+		}
 		status = swapchain.Present();
+		if (Streamline::Enabled()) {
+			const auto generated = Streamline::AfterPresent(generated_from);
+			window.loop.generated_frames.fetch_add(generated, std::memory_order_relaxed);
+			window.loop.presented_frames.fetch_add(generated, std::memory_order_relaxed);
+			PerformanceOverlayRecordGenerated(generated);
+		}
 		if (status != Swapchain::Status::Success) {
 			RecoverSwapchain(status);
 			continue;

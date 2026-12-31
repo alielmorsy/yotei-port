@@ -768,10 +768,10 @@ void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) n
 	g_frames.guest_height = guest_height;
 }
 
-void PerformanceOverlayRecordGenerated() noexcept {
+void PerformanceOverlayRecordGenerated(uint32_t count) noexcept {
 	if (Common::DebugCounters::Enabled()) {
 		std::scoped_lock lock(g_frame_mutex);
-		g_frames.generated++;
+		g_frames.generated += count;
 	}
 }
 

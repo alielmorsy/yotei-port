@@ -18,6 +18,7 @@
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
+#include "graphics/host_gpu/renderer/upscaler/streamlineFrames.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
@@ -854,6 +855,7 @@ static void WindowCreate(WindowContext& context) {
 	}
 #endif
 	WindowContext::KeepDriverDiskCache();
+	Streamline::Load();
 	context.window = SDL_CreateWindow(KYTY_SDL_WINDOW_CAPTION, width, height, window_flags);
 
 	if (context.window == nullptr) {
@@ -925,6 +927,9 @@ void WindowRun() {
 	g_window->render_context->GetRenderExecutor().GetUpscaleGuard().Print();
 	if (const auto* generator = GetFrameGenerator(); generator != nullptr) {
 		generator->Print();
+	}
+	if (const auto* frames = GetStreamlineFrames(); frames != nullptr) {
+		frames->Print();
 	}
 	g_window->render_context->PrintTrims();
 	g_window->render_context->GetTextureCache().PrintCreatedTextures();

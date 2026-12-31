@@ -12,8 +12,8 @@ struct GraphicContext;
 // Called for each main-bus guest flip, with the guest's video-out size.
 void PerformanceOverlayRecordFlip(uint32_t guest_width, uint32_t guest_height) noexcept;
 
-// Called for each generated picture shown.
-void PerformanceOverlayRecordGenerated() noexcept;
+// Called when generated pictures were shown.
+void PerformanceOverlayRecordGenerated(uint32_t count = 1) noexcept;
 
 [[nodiscard]] bool PerformanceOverlayEnabled() noexcept;
 void               TogglePerformanceOverlay() noexcept;

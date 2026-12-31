@@ -42,17 +42,26 @@
         </ui:Row>
         <ui:Row x:Name="FrameGen" Title="Frame generation" Help="{Binding FrameGenHelp}" Warn="{Binding FrameGenWarn}">
           <Panel>
-            <CheckBox IsVisible="{Binding HasFsr}" AutomationProperties.Name="Frame generation" IsChecked="{Binding RealFrameGen}"/>
-            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding !HasFsr}">
+            <CheckBox IsVisible="{Binding HasGenerator}" AutomationProperties.Name="Frame generation" IsChecked="{Binding RealFrameGen}"/>
+            <StackPanel Orientation="Horizontal" Spacing="16" IsVisible="{Binding !HasGenerator}">
               <Button Classes="link" Content="Licence" FontSize="13.5" VerticalAlignment="Center" Tag="{x:Static ui:Updates.Fsr}" Click="OnLicence" AutomationProperties.Name="AMD's licence"/>
               <Button x:Name="GetFsr" Classes="ink" Content="{Binding GetFsrText}" IsEnabled="{Binding MayFetch}" Click="OnGetFsr"/>
             </StackPanel>
           </Panel>
         </ui:Row>
-        <ui:Row x:Name="FrameGenMax" Title="How many" Help="Generated frames for every 100 real ones, at most." Usable="{Binding Generates}">
+        <ui:Row x:Name="FrameGenMethod" Title="Made by" Help="{Binding GeneratorHelp}" Warn="{Binding GeneratorWarn}" IsVisible="{Binding OffersDlssFrames}">
+          <Panel>
+            <ListBox Classes="seg" IsVisible="{Binding PicksGenerator}" ItemsSource="{x:Static ui:PicturePage.Generators}" ui:Pick.Value="{Binding RealGenerator}" AutomationProperties.Name="Frames made by"/>
+            <Button x:Name="GetStreamline" Content="NVIDIA's page" IsVisible="{Binding !PicksGenerator}" VerticalAlignment="Center" Click="OnStreamline" AutomationProperties.Name="Open NVIDIA's page with the files"/>
+          </Panel>
+        </ui:Row>
+        <ui:Row x:Name="FrameGenTimes" Title="How many" Help="Frames on the screen for each real one." IsVisible="{Binding PicksMultiplier}" Usable="{Binding Generates}">
+          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Multipliers}" ui:Pick.Value="{Binding S.FrameGenMultiplier}"/>
+        </ui:Row>
+        <ui:Row x:Name="FrameGenMax" Title="How many" Help="Generated frames for every 100 real ones, at most." IsVisible="{Binding !DlssFrames}" Usable="{Binding Generates}">
           <ui:Slide Minimum="1" Maximum="100" Unit=" %" Value="{Binding S.FrameGenMax}" AutomationProperties.Name="Generated frames for every 100 real ones"/>
         </ui:Row>
-        <ui:Row x:Name="PresentMode" Classes="last" Title="Screen sync" Help="Mailbox: no tearing, low delay. Fifo: classic V-Sync. Immediate: lowest delay, can tear.">
+        <ui:Row x:Name="PresentMode" Classes="last" Title="Screen sync" Help="Mailbox: no tearing, low delay. Fifo: classic V-Sync. Immediate: lowest delay, can tear." Warn="{Binding SyncWarn}">
           <ComboBox ItemsSource="{x:Static ui:PicturePage.Syncs}" ui:Pick.Value="{Binding S.PresentMode}"/>
         </ui:Row>
       </StackPanel>

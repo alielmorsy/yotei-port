@@ -1117,7 +1117,7 @@ private:
 		// 1 TiB when the device is created. Keep one free, above what games have been seen to map.
 		constexpr uint64_t CUDA_WINDOW_MIN = 0xdc00000000ull;
 		constexpr uint64_t CUDA_WINDOW_END = 0xec00000000ull;
-		const bool         cuda_window     = Config::DlssEnabled();
+		const bool         cuda_window     = Config::DlssEnabled() || Config::DlssFrameGenerationEnabled();
 		const std::array<std::pair<uint64_t, uint64_t>, 4> regions {{
 		    {HOST_SYSTEM_MANAGED_MIN, HOST_SYSTEM_RESERVED_MAX + 1u},
 		    {HOST_USER_MIN, cuda_window ? CUDA_WINDOW_MIN : HOST_USER_MAX + 1u},

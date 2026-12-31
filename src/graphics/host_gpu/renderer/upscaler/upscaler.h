@@ -19,6 +19,10 @@ public:
 [[nodiscard]] bool                          Enabled();
 [[nodiscard]] std::optional<Dlss::Creation> Choose(const Pssr::Request& request,
                                                    const Dlss::Inputs&  inputs);
+// Around a library that does not tell the stages and accesses of its first and last commands. What it reads may come
+// from draws, dispatches or copies, so neither side can be narrower.
+void MemoryBarrier(vk::CommandBuffer command);
+
 // Null when the upscaler refuses the creation.
 [[nodiscard]] std::unique_ptr<Feature> Create(vk::CommandBuffer     command,
                                               const Dlss::Creation& creation);

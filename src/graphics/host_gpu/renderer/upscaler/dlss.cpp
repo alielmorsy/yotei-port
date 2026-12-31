@@ -31,7 +31,6 @@ using Result = int;
 constexpr int         SDK_VERSION    = 0x15;
 constexpr int         ENGINE_CUSTOM  = 0;
 constexpr int         SUPER_SAMPLING = 1;
-constexpr const char* PROJECT_ID     = "a10e2777-9818-4681-b625-25d71ae45d72";
 
 constexpr int PERFORMANCE       = 0;
 constexpr int ULTRA_PERFORMANCE = 3;
@@ -102,19 +101,6 @@ void Warn(std::string_view text) {
 	                                                                  : "PSSR scales linearly"));
 }
 
-// Falls back to <executable-dir>/dlss when no --dlss-folder is set, so DLSS works with just
-// --trinity --pssr-upscaler DLSS once nvngx_dlss.dll is placed in that folder next to the exe.
-std::filesystem::path DlssFolder() {
-	const auto& configured = Config::GetDlssFolder();
-	if (!configured.empty()) {
-		return configured;
-	}
-	if (const char* base = SDL_GetBasePath(); base != nullptr) {
-		return std::filesystem::path(base) / "dlss";
-	}
-	return {};
-}
-
 void OpenCore() {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	// The driver's service install records its folder.
@@ -126,7 +112,7 @@ void OpenCore() {
 		g_module = SDL_LoadObject(
 		    Common::PathToString(std::filesystem::path(folder) / L"_nvngx.dll").c_str());
 	}
-	if (auto folder = DlssFolder(); g_module == nullptr && !folder.empty()) {
+	if (auto folder = Folder(); g_module == nullptr && !folder.empty()) {
 		g_module = SDL_LoadObject(Common::PathToString(folder / L"_nvngx.dll").c_str());
 	}
 	if (g_module == nullptr) {
@@ -152,6 +138,19 @@ bool Bind(Function& function, const char* name) {
 
 } // namespace
 
+// Falls back to <executable-dir>/dlss when no --dlss-folder is set, so DLSS works with just
+// --trinity --pssr-upscaler DLSS once nvngx_dlss.dll is placed in that folder next to the exe.
+std::filesystem::path Folder() {
+	const auto& configured = Config::GetDlssFolder();
+	if (!configured.empty()) {
+		return configured;
+	}
+	if (const char* base = SDL_GetBasePath(); base != nullptr) {
+		return std::filesystem::path(base) / "dlss";
+	}
+	return {};
+}
+
 bool Accepts(const Pssr::Request& request) {
 	ShaderTextureResource depth {}, motion {};
 	std::copy_n(request.depth, 8, depth.fields);
@@ -165,6 +164,41 @@ bool Takes(const Creation& creation, const Pssr::Request& request, const Inputs&
 	       creation.flags == (request.flags & FIXED_FLAGS) && request.width >= creation.min_width &&
 	       request.width <= creation.max_width && request.height >= creation.min_height &&
 	       request.height <= creation.max_height;
+}
+
+std::optional<Creation> ChooseMode(const Pssr::Request& request, const Inputs& inputs,
+                                   const std::function<std::optional<ModeSizes>(int)>& sizes) {
+	std::optional<Creation> best;
+	uint32_t                best_distance = 0;
+	const uint32_t          flags         = request.flags & FIXED_FLAGS;
+	for (int mode = 0; mode <= DLAA; ++mode) {
+		const auto found = sizes(mode);
+		if (!found || found->optimal_width == 0 || found->optimal_height == 0) {
+			continue; // the model lacks the mode
+		}
+		const auto either = [](uint32_t value, uint32_t fallback) {
+			return value != 0 ? value : fallback;
+		};
+		Creation creation {
+		    inputs.output.width,  inputs.output.height,
+		    flags,                mode,
+		    either(found->min_width, found->optimal_width),
+		    either(found->min_height, found->optimal_height),
+		    either(found->max_width, found->optimal_width),
+		    either(found->max_height, found->optimal_height),
+		    found->optimal_width, found->optimal_height};
+		if (mode == DLAA) {
+			creation.min_width = creation.max_width = inputs.output.width;
+			creation.min_height = creation.max_height = inputs.output.height;
+		}
+		const auto distance = std::max(found->optimal_width, request.width) -
+		                      std::min(found->optimal_width, request.width);
+		if (Takes(creation, request, inputs) && (!best || distance < best_distance)) {
+			best          = creation;
+			best_distance = distance;
+		}
+	}
+	return best;
 }
 
 std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& request,
@@ -181,46 +215,23 @@ std::optional<Creation> Choose(Parameter& capabilities, const Pssr::Request& req
 			value = found;
 		}
 	};
-	std::optional<Creation> best;
-	uint32_t                best_distance = 0;
-	const uint32_t          flags         = request.flags & FIXED_FLAGS;
-	for (int mode = 0; mode <= DLAA; ++mode) {
+	return ChooseMode(request, inputs, [&](int mode) -> std::optional<ModeSizes> {
 		capabilities.Set("Width", inputs.output.width);
 		capabilities.Set("Height", inputs.output.height);
 		capabilities.Set("PerfQualityValue", mode);
 		capabilities.Set("RTXValue", 0);
-		uint32_t optimal_width  = 0;
-		uint32_t optimal_height = 0;
 		if (!Succeeded(settings(&capabilities))) {
-			continue;
+			return std::nullopt;
 		}
-		read("OutWidth", optimal_width);
-		read("OutHeight", optimal_height);
-		if (optimal_width == 0 || optimal_height == 0) {
-			continue; // the model lacks the mode
-		}
-		Creation creation {
-		    inputs.output.width, inputs.output.height, flags,         mode,
-		    optimal_width,       optimal_height,       optimal_width, optimal_height,
-		    optimal_width,       optimal_height};
-		if (mode == DLAA) {
-			creation.min_width = creation.max_width = inputs.output.width;
-			creation.min_height = creation.max_height = inputs.output.height;
-		} else {
-			// Without a dynamic range the mode takes its optimal size only.
-			read("DLSS.Get.Dynamic.Min.Render.Width", creation.min_width);
-			read("DLSS.Get.Dynamic.Min.Render.Height", creation.min_height);
-			read("DLSS.Get.Dynamic.Max.Render.Width", creation.max_width);
-			read("DLSS.Get.Dynamic.Max.Render.Height", creation.max_height);
-		}
-		const auto distance =
-		    std::max(optimal_width, request.width) - std::min(optimal_width, request.width);
-		if (Takes(creation, request, inputs) && (!best || distance < best_distance)) {
-			best          = creation;
-			best_distance = distance;
-		}
-	}
-	return best;
+		ModeSizes sizes;
+		read("OutWidth", sizes.optimal_width);
+		read("OutHeight", sizes.optimal_height);
+		read("DLSS.Get.Dynamic.Min.Render.Width", sizes.min_width);
+		read("DLSS.Get.Dynamic.Min.Render.Height", sizes.min_height);
+		read("DLSS.Get.Dynamic.Max.Render.Width", sizes.max_width);
+		read("DLSS.Get.Dynamic.Max.Render.Height", sizes.max_height);
+		return sizes;
+	});
 }
 
 void SetCreation(Parameter& parameters, const Creation& creation, uint32_t preset) {
@@ -279,7 +290,7 @@ void Load() {
 	if (!Config::DlssEnabled()) {
 		return;
 	}
-	if (DlssFolder().empty()) {
+	if (Folder().empty()) {
 		Warn("no model folder is set");
 		return;
 	}
@@ -334,7 +345,7 @@ void Init(const GraphicContext& graphics, PFN_vkGetInstanceProcAddr get_instance
 		return;
 	}
 	// Static, since NGX may keep these pointers.
-	const std::filesystem::path dlss_dir = DlssFolder();
+	const std::filesystem::path dlss_dir = Folder();
 	std::error_code             ec;
 	const std::filesystem::path data_dir = dlss_dir / L"ngx-data";
 	std::filesystem::create_directories(data_dir, ec);

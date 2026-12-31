@@ -31,7 +31,8 @@ These are the launcher's settings, not the built-in defaults.
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "enabled": false, "model": "", "folder": "" },
-    "frameGeneration": { "enabled": true, "maxPercent": 20, "overlayPercent": 50 }
+    "frameGeneration": { "enabled": true, "method": "fsr", "multiplier": 2, "maxPercent": 20, "overlayPercent": 50 },
+    "streamline": { "folder": "" }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
   "advanced": {
@@ -70,6 +71,10 @@ These are the launcher's settings, not the built-in defaults.
 | `upscaling.fsr.enabled` | Runs FSR 4 from AMD's library in place of the game's FSR3. Only with an AMD card; with any other the emulator prints a warning and the game's FSR3 runs, as it does when the library's `amd_fidelityfx_upscaler_vk.dll` is missing or fails. With `upscaling.dlss.enabled` on as well, this one does nothing. Frame generation works beside it. Tested only by iko14 on an RX 7900 XT. Off by default; also `KYTY_FSR4=1`. |
 | `upscaling.fsr.model` | The model of FSR 4. `int8-lite`: the fastest, and the launcher's. `int8` and `int8-rdna2`: larger and slower. `fp8`: only where the driver supports 8-bit floats. Not set: the library's choice for the card. The library has no setting for this: a named model answers in the library's place, in memory, whether it fits the card, also where the library would say no (not for `fp8`). `fsr3`: the library's FSR 3.1 instead, on every card. Also `KYTY_FSR_MODEL`. |
 | `upscaling.fsr.folder` | Folder with `amd_fidelityfx_loader_vk.dll`. Not set: `fsr`, then the folder of `config.json`, then `fsr` next to the program. |
+| `upscaling.frameGeneration.method` | `fsr`: AMD's frame generation, on every card. `dlss`: NVIDIA's, only on a GeForce RTX 40 or 50 with the files of `upscaling.streamline.folder`, and "Hardware-accelerated GPU scheduling" turned on in Windows. Where it cannot start, the emulator prints the reason and `fsr` runs. Not tested yet. `kyty_emulator --frame-generation-check` tells whether this PC can do it. Also `--frame-generation-method`. |
+| `upscaling.frameGeneration.multiplier` | Only for `dlss`: frames shown for each real one, `2` to `4`. More than `2` needs an RTX 50. With `dlss`, NVIDIA's library spaces the frames and `Fifo` becomes `Immediate`; `display.maxFps` still limits the real ones. |
+| `upscaling.frameGeneration.maxPercent` | Only for `fsr`: at most this many generated frames for 100 real ones. |
+| `upscaling.streamline.folder` | Folder with these files of NVIDIA Streamline 2.14.16: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`, and for DLSS beside it `sl.dlss.dll`. They are in `bin\x64` of `streamline-sdk-v2.14.16.zip` at https://github.com/NVIDIA-RTX/Streamline/releases. Not set: `streamline`, then the folder of `config.json`, then `streamline` next to the program. |
 | `upscaling.frameGeneration.overlayPercent` | The game draws dark rims and tints over the finished scene. If such an even layer hides at most this much of the scene, it moves along in generated frames; otherwise it is held still like the UI, and the scene under it shows double. `0`: always held still. Default `50`. |
 | `graphics.lastParticleCount` | Only Ghost of Yotei 1.512 and 2.002. The game reads how many particles are alive in each effect and waits for the graphics card to know. `true` gives it the last finished count plus what was added since, so it does not wait; some effects still make it wait. Particles then stop or start again a few frames late. Off by default; also `KYTY_LAST_PARTICLE_COUNT=1`, and `2` waits as usual and compares the counts in the performance log. |
 | `graphics.asyncCompute` | Runs the cloth work of Ghost of Yotei on a separate queue of the card, beside the picture. Off by default; also `KYTY_ASYNC_COMPUTE=1`. The V2 GPU backend does not read it: there it is `gpuBackend.asyncCompute`, on by default. |

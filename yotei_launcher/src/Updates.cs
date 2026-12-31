@@ -36,8 +36,12 @@ public static class Updates
         ],
         "amd_fidelityfx_framegeneration_vk.dll", "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/blob/main/docs/license.md", false);
 
+    /// What frame generation with DLSS needs. NVIDIA offers these only inside the archive of a whole SDK, so the player fetches them.
+    public static readonly string[] Streamline = ["sl.interposer.dll", "sl.common.dll", "sl.dlss.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll", "nvngx_dlssg.dll"];
+    public const string StreamlinePage = "https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16", StreamlineZip = "streamline-sdk-v2.14.16.zip";
+
     // What a package may never touch, besides every name with a _ in front.
-    static readonly string[] Players = ["game", "dlss", "versions", "config.json", "game_patch.json"];
+    static readonly string[] Players = ["game", "dlss", "streamline", "versions", "config.json", "game_patch.json"];
     const string Patches = "game_patches", Record = "_fetched.txt";
 
     // The tests put their own in here.

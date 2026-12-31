@@ -31,6 +31,8 @@ enum class PresentMode { Fifo, Mailbox, Immediate };
 
 enum class PssrUpscaler { Linear, DLSS, FSR };
 
+enum class FrameGenerationMethod { FSR, DLSS };
+
 // Values are the speaker types games read.
 enum class AudioOutput { TV, AVReceiver, SoundBar, Headphones };
 
@@ -94,7 +96,10 @@ struct ConfigOptions {
 	std::filesystem::path  fsr_folder;
 	bool                   fsr3_to_dlss                = false;
 	bool                   frame_generation            = false;
-	uint32_t               frame_generation_max        = 20; // Percent of the real frames.
+	uint32_t               frame_generation_max        = 20; // Percent of the real frames, with FSR.
+	FrameGenerationMethod  frame_generation_method     = FrameGenerationMethod::FSR;
+	uint32_t               frame_generation_multiplier = 2; // With DLSS.
+	std::filesystem::path  streamline_folder;
 	uint32_t               skip_texture_levels         = 1; // Of large compressed textures.
 	bool                   amd_cpu_enabled             = false;
 	bool                   guest_tsc_enabled           = false;
@@ -186,6 +191,9 @@ const std::filesystem::path& GetFsrFolder();
 bool     Fsr3ToDlssEnabled();
 bool     FrameGenerationEnabled();
 uint32_t GetFrameGenerationMax();
+bool     DlssFrameGenerationEnabled(); // Chosen, whether it can run or not; false before Initialize.
+uint32_t GetFrameGenerationMultiplier();
+const std::filesystem::path& GetStreamlineFolder();
 uint32_t GetSkippedTextureLevels();
 bool     DlssEnabled(); // for PSSR or FSR3; false before Initialize
 bool     AmdCpuEnabled();

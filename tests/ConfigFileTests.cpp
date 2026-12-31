@@ -112,7 +112,8 @@ TEST_F(ConfigFile, FullExample) {
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "enabled": true, "model": "int8-lite", "folder": "" },
-    "frameGeneration": { "enabled": true, "maxPercent": 20, "overlayPercent": 50 }
+    "frameGeneration": { "enabled": true, "method": "dlss", "multiplier": 3, "maxPercent": 20, "overlayPercent": 50 },
+    "streamline": { "folder": "nvidia" }
   },
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
   "advanced": {
@@ -152,6 +153,9 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(config.gpu_index, -1);
 	EXPECT_TRUE(config.fullscreen_enabled && config.fsr3_to_dlss && config.native_rt && config.flips_when_ready);
 	EXPECT_TRUE(config.skip_notice_screen && !config.splash_enabled && config.trophy_enabled);
+	EXPECT_EQ(config.frame_generation_method, Config::FrameGenerationMethod::DLSS);
+	EXPECT_EQ(config.frame_generation_multiplier, 3u);
+	EXPECT_EQ(config.streamline_folder, std::filesystem::current_path() / "nvidia");
 	EXPECT_TRUE(config.auto_pause_on_compile && !config.hdr_enabled);
 	EXPECT_EQ(config.keymap, (Config::Keymap {"Square=Mouse:Left", "Pad:Square=West", "MouseLook=On"}));
 	const auto& gpu = config.gpu_backend;
@@ -361,6 +365,7 @@ TEST_F(ConfigFile, RelativePathsCountFromTheFile) {
 	AddFile("there/games/yotei/eboot.bin");
 	AddFile("there/dlss/nvngx_dlss.dll");
 	AddFile("there/amd_fidelityfx_loader_vk.dll");
+	AddFile("there/streamline/sl.interposer.dll");
 	AddFile("there/settings.json", R"({ "game": { "folder": "games/yotei" },
 		"log": { "file": "logs/a.txt" }, "arguments": ["--shader-log-folder", "s"] })");
 	const std::vector<std::string> args {"--config", "there/settings.json"};
@@ -371,6 +376,7 @@ TEST_F(ConfigFile, RelativePathsCountFromTheFile) {
 	EXPECT_EQ(g_run->config.shader_log_folder, there / "s");
 	EXPECT_EQ(g_run->config.dlss_folder, there / "dlss");
 	EXPECT_EQ(g_run->config.fsr_folder, there);
+	EXPECT_EQ(g_run->config.streamline_folder, there / "streamline");
 
 	AddFile("there/settings.json", R"({ "upscaling": { "dlss": { "folder": "mine" } } })");
 	EXPECT_EQ(Launch(args), 1) << "no game beside that file";
@@ -380,10 +386,18 @@ TEST_F(ConfigFile, RelativePathsCountFromTheFile) {
 	EXPECT_EQ(g_run->config.dlss_folder, there / "mine");
 }
 
+TEST_F(ConfigFile, ChecksFrameGenerationWithoutAGame) {
+	std::filesystem::remove(m_root / "game/eboot.bin");
+	EXPECT_EQ(LaunchWith(R"({ "upscaling": { "streamline": { "folder": "sl" } } })", {"--frame-generation-check"}), 0);
+	ASSERT_TRUE(g_run.has_value());
+	EXPECT_EQ(g_run->config.streamline_folder, std::filesystem::current_path() / "sl");
+}
+
 TEST_F(ConfigFile, StartsWithoutArguments) {
 	EXPECT_EQ(Launch(), 0);
 	ASSERT_TRUE(g_run.has_value());
 	EXPECT_EQ(g_run->app0_dir, "game");
+	EXPECT_EQ(g_run->config.frame_generation_method, Config::FrameGenerationMethod::FSR);
 	std::filesystem::remove(m_root / "game/eboot.bin");
 	EXPECT_EQ(Launch(), 0);
 	EXPECT_FALSE(g_run.has_value());
@@ -447,6 +461,8 @@ TEST_F(ConfigFile, WrongValuesNameTheKey) {
 	    {R"({ "display": 5 })", "display must"},
 	    {R"({ "game": { "patch": "gone.json" } })", "game.patch"},
 	    {R"({ "upscaling": { "dlss": { "preset": "Z" } } })", "upscaling.dlss.preset"},
+	    {R"({ "upscaling": { "frameGeneration": { "method": "amd" } } })", "upscaling.frameGeneration.method"},
+	    {R"({ "upscaling": { "frameGeneration": { "multiplier": 5 } } })", "upscaling.frameGeneration.multiplier"},
 	    {R"({ "shaders": { "threads": -1 } })", "shaders.threads"},
 	    {R"({ "gpuBackend": { "deviceBlockMb": -1 } })", "gpuBackend.deviceBlockMb"},
 	    {R"({ "gpuBackend": { "pushDescriptorMode": "on" } })", "gpuBackend.pushDescriptorMode"},
@@ -495,6 +511,10 @@ TEST_F(ConfigFile, PauseOnCompile) {
 namespace Emulator {
 void Run(const RunOptions& options) {
 	g_run = options;
+}
+int CheckFrameGeneration(const Config::ConfigOptions& config) {
+	g_run.emplace().config = config;
+	return 0;
 }
 } // namespace Emulator
 

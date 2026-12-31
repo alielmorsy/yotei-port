@@ -10,6 +10,8 @@ public partial class PicturePage : Page
     public static readonly Choice[] Scales = Logic.Scales.Select(x => new Choice(x.Id, x.Name)).ToArray();
     public static readonly Choice[] Limits = [new(30, "30"), new(60, "60")];
     public static readonly Choice[] Syncs = [new("Mailbox", "Mailbox"), new("Fifo", "Fifo (V-Sync)"), new("Immediate", "Immediate")];
+    public static readonly Choice[] Generators = [new("fsr", "FSR"), new("dlss", "DLSS")];
+    public static readonly Choice[] Multipliers = [new(2, "2x"), new(3, "3x"), new(4, "4x")];
     public static readonly Choice[] Details = Logic.Details.Select(d => new Choice(d.Id, d.Name)).ToArray();
     public static readonly Choice[] Textures = [new(0, "Full"), new(1, "Sharp (standard)"), new(2, "Medium"), new(3, "Soft"), new(4, "Very soft")];
 
@@ -25,6 +27,7 @@ public partial class PicturePage : Page
     async void OnGetDlss(object? sender, RoutedEventArgs e) => await M.GetDlss();
     async void OnGetFsr4(object? sender, RoutedEventArgs e) => await M.GetFsr4();
     async void OnGetFsr(object? sender, RoutedEventArgs e) => await M.GetFsr();
+    async void OnStreamline(object? sender, RoutedEventArgs e) => await M.Browse(Updates.StreamlinePage);
     async void OnLicence(object? sender, RoutedEventArgs e) { if ((sender as Avalonia.Controls.Control)?.Tag is Kit kit) await M.Browse(kit.Licence); }
 
     void OnSuggest(object? sender, RoutedEventArgs e)
@@ -74,8 +77,16 @@ public sealed partial class Model
         : (Upscalers.Contains(Dlss) ? "DLSS needs an NVIDIA RTX card. " : Upscalers.Contains(Fsr4) ? "FSR 4 needs an AMD card. " : "") + "FSR 3 is the game's own and runs on every card.";
     /// It needs sparse memory, which the emulator leaves off there: AMD's driver loses the card with it.
     public string? TextureWarn => Logic.IsAmd(Info) ? "Has no effect on AMD cards yet." : null;
-    public string? FrameGenWarn => HasFsr ? null : "Its files from AMD are not here yet.";
-    public string FrameGenHelp => HasFsr ? "Puts calculated frames between real ones. Looks smoother, but input reacts half a frame later." : "Puts calculated frames between real ones. Comes from AMD, under AMD's licence.";
+    public string? FrameGenWarn => HasGenerator ? null : "Its files from AMD are not here yet.";
+    public string FrameGenHelp => HasGenerator ? "Puts calculated frames between real ones. Looks smoother, but input reacts half a frame later." : "Puts calculated frames between real ones. Comes from AMD, under AMD's licence.";
+
+    public bool PicksGenerator => OffersDlssFrames && Info.StreamlineLacks == null;
+    public bool PicksMultiplier => DlssFrames && Logic.MostFrames(Info) > 2;
+    public string? GeneratorWarn => PicksGenerator ? null : Info.StreamlineDir != "" ? $"{Info.StreamlineLacks} is missing in {Info.StreamlineDir}, so FSR is used."
+        : S.FrameGenMethod == "dlss" ? "NVIDIA's files are not here, so FSR is used." : null;
+    public string GeneratorHelp => PicksGenerator ? "FSR runs on every card. DLSS is NVIDIA's, and nobody has tested it here yet. It needs \"Hardware-accelerated GPU scheduling\" turned on in Windows, and where it cannot start, FSR is used."
+        : $"Your card can also do it with DLSS. For that, get {Updates.StreamlineZip} from NVIDIA. Its folder bin\\x64 has {string.Join(", ", Updates.Streamline[..^1])} and {Updates.Streamline[^1]}. They belong into\n{Path.Combine(Emulator.Root, "streamline")}";
+    public string? SyncWarn => S.PresentMode == "Fifo" && Generates && DlssFrames ? "DLSS frame generation cannot wait for the screen, so Immediate is used." : null;
 
     // What really runs is shown. The player's own choice stays saved for the day the files are there.
     public string RealUpscaler
@@ -83,15 +94,16 @@ public sealed partial class Model
         get => Logic.RunningUpscaler(S, Info) is var runs && runs == "fsr4" && !HasFsrUpscaler ? "game" : runs;
         set { if (Upscalers.Any(u => Equals(u.Value, value))) S.Upscaler = value; }
     }
+    public string RealGenerator { get => DlssFrames ? "dlss" : "fsr"; set { if (PicksGenerator) S.FrameGenMethod = value; } }
     public bool Even { get => S.MaxFps > 0; set { if (value) Logic.KeepEven(S, Info.Hz); else Logic.DropEven(S); } }
     public string EvenHelp => Even ? $"Shows at most {S.MaxFps} frames per second, evenly spaced. Turn it off for more, but uneven ones." : "Fewer frames, but evenly spaced. Moves more calmly.";
-    public bool RealFrameGen { get => Generates; set { if (HasFsr) S.FrameGen = value; } }
+    public bool RealFrameGen { get => Generates; set { if (HasGenerator) S.FrameGen = value; } }
 
     // ---- the stage ----
     bool Native => RenderSize == OutputSize;
     public string DrawnHead => Native ? "Every pixel is drawn" : $"{100.0 * RenderSize.W * RenderSize.H / (OutputSize.W * OutputSize.H):0}\u00a0% of the pixels are drawn";
     public string DrawnText => Native ? "The sharpest and the slowest choice." : $"{UpscalerName} works out the rest.";
-    public double MadeShare => Generates ? S.FrameGenMax / 100 : 0;
-    public string FramesText => Generates ? $"40 real frames can become up to {Math.Floor(40 + 0.4 * S.FrameGenMax)} on the screen." : "Only real frames.";
-    public string FramesNote => Generates ? "White frames are real, striped ones are generated." : HasFsr ? "Turn on frame generation for smoother motion." : "Generated ones need the FidelityFX files.";
+    public double MadeShare => !Generates ? 0 : DlssFrames ? Multiplier - 1 : S.FrameGenMax / 100;
+    public string FramesText => Generates && DlssFrames ? $"40 real frames become {40 * Multiplier} on the screen." : Generates ? $"40 real frames can become up to {Math.Floor(40 + 0.4 * S.FrameGenMax)} on the screen." : "Only real frames.";
+    public string FramesNote => Generates ? "White frames are real, striped ones are generated." : HasGenerator ? "Turn on frame generation for smoother motion." : "Generated ones need the FidelityFX files.";
 }

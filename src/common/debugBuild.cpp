@@ -194,6 +194,9 @@ void LogStart(const Config::ConfigOptions& options) {
 	KYTY_SHOW(fsr3_to_dlss);
 	KYTY_SHOW(frame_generation);
 	KYTY_SHOW(frame_generation_max);
+	KYTY_SHOW_ENUM(frame_generation_method);
+	KYTY_SHOW(frame_generation_multiplier);
+	KYTY_SHOW_GIVEN(streamline_folder);
 	KYTY_SHOW(skip_texture_levels);
 	KYTY_SHOW(amd_cpu_enabled);
 	KYTY_SHOW(guest_tsc_enabled);

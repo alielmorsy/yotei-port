@@ -14,6 +14,7 @@
 #include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr3Passes.h"
+#include "graphics/host_gpu/renderer/upscaler/streamlineFrames.h"
 #include "graphics/shader/shaderBindings.h"
 #include "kernel/memory.h"
 
@@ -32,17 +33,6 @@ struct PssrParameters {
 	uint32_t output_size[2];
 	uint32_t output_channels[4];
 };
-
-// Upscalers read and write with stages and accesses of their own.
-void MemoryBarrier(vk::CommandBuffer command) {
-	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
-	                                  .srcAccessMask = vk::AccessFlagBits2::eMemoryWrite,
-	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands,
-	                                  .dstAccessMask = vk::AccessFlagBits2::eMemoryRead |
-	                                                   vk::AccessFlagBits2::eMemoryWrite};
-	command.pipelineBarrier2(
-	    vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
-}
 
 } // namespace
 
@@ -91,13 +81,13 @@ bool RenderExecutor::Upscale(vk::CommandBuffer command, const Pssr::Request& req
 	if (context->feature == nullptr) {
 		return false;
 	}
-	MemoryBarrier(command);
+	Upscaler::MemoryBarrier(command);
 	CommandRecorder::DrainForDirect(command);
 	if (!context->feature->Evaluate(command, request, inputs, reset)) {
 		release(context->feature);
 		return false;
 	}
-	MemoryBarrier(command);
+	Upscaler::MemoryBarrier(command);
 	return true;
 }
 
@@ -390,15 +380,29 @@ bool RenderExecutor::RecordUpscale(CommandBuffer& buffer, const Pssr::Request& r
 
 void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::Request& request,
                                             const float (&device_to_view_depth)[4], float meters) {
-	auto*      generator = GetFrameGenerator();
-	const auto camera    = FrameGeneration::ReadCamera(device_to_view_depth, meters);
-	if (generator == nullptr || !camera ||
-	    !generator->Begin({.width        = request.width,
-	                       .height       = request.height,
-	                       .jitter       = {request.jitter[0], request.jitter[1]},
-	                       .motion_scale = {request.motion_scale[0], request.motion_scale[1]},
-	                       .camera       = *camera,
-	                       .cut          = (request.flags & Pssr::kReset) != 0})) {
+	auto*      generator  = GetFrameGenerator();
+	auto*      streamline = GetStreamlineFrames();
+	const auto camera     = FrameGeneration::ReadCamera(device_to_view_depth, meters);
+	if (streamline != nullptr) {
+		streamline->Skip();
+	}
+	if ((generator == nullptr && streamline == nullptr) || !camera) {
+		return;
+	}
+	FrameGeneration::Inputs inputs {
+	    .width        = request.width,
+	    .height       = request.height,
+	    .jitter       = {request.jitter[0], request.jitter[1]},
+	    .motion_scale = {request.motion_scale[0], request.motion_scale[1]},
+	    .camera       = *camera,
+	    .cut          = (request.flags & Pssr::kReset) != 0};
+	if (streamline != nullptr) {
+		// DLSS missed at least the last frame.
+		inputs.cut |= Streamline::Upscales() && !m_fsr3_replaced &&
+		              std::ranges::any_of(m_upscaler_contexts,
+		                                  [](const auto& context) { return context.feature != nullptr; });
+		streamline->Begin(inputs);
+	} else if (!generator->Begin(inputs)) {
 		return;
 	}
 	auto&      cache   = m_context.GetTextureCache();
@@ -452,6 +456,7 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		const bool depth = image.info.IsDepth();
 		image.stays      = true; // See BlockStay::Upscaler.
 		resources[i]     = {
+		        .view   = static_cast<VkImageView>(bindings[i].image_view),
 		        .image  = static_cast<VkImage>(image.backing.image),
 		        .format = static_cast<VkFormat>(depth ? image.backing.format : view.format),
 		        .width  = extent.width,
@@ -465,7 +470,12 @@ void RenderExecutor::PrepareFrameGeneration(CommandBuffer& buffer, const Pssr::R
 		m_upscale_guard.Check(m_context.GetCommandScheduler(), {&motion, 1}, request.motion_scale,
 		                      request.width, request.height, m_frame);
 		m_upscale_guard.NoteMotionChecked(motion, m_frame);
-		generator->Prepare(m_context.GetCommandScheduler(), resources[0], resources[1]);
+		auto& scheduler = m_context.GetCommandScheduler();
+		if (streamline != nullptr) {
+			streamline->Prepare(scheduler, resources[0], resources[1]);
+		} else {
+			generator->Prepare(scheduler, resources[0], resources[1]);
+		}
 	}
 	ResetBindings();
 }
@@ -488,16 +498,19 @@ void RenderExecutor::NoteFrameGenerationPass(const ShaderStageRuntime& pixel) {
 		}
 		return;
 	}
-	auto* generator = GetFrameGenerator();
-	if (generator == nullptr) {
-		return;
-	}
-	if (hash == HUDLESS_LAST_PASS) {
-		generator->NoteLastPass(pixel.resources->flattened_srt);
-	} else if (m_targets.color_count != 0 && m_targets.colors[0].image_id) {
-		generator->CopyPicture(m_context.GetCommandScheduler(),
-		                       m_context.GetTextureCache().GetImage(m_targets.colors[0].image_id));
-	}
+	const auto note = [&](auto* generator) {
+		if (generator == nullptr) {
+			return;
+		}
+		if (hash == HUDLESS_LAST_PASS) {
+			generator->NoteLastPass(pixel.resources->flattened_srt);
+		} else if (m_targets.color_count != 0 && m_targets.colors[0].image_id) {
+			generator->CopyPicture(m_context.GetCommandScheduler(),
+			                       m_context.GetTextureCache().GetImage(m_targets.colors[0].image_id));
+		}
+	};
+	note(GetFrameGenerator());
+	note(GetStreamlineFrames());
 }
 
 void RenderExecutor::KeepClearedInputs(const ShaderStageRuntime& stage) {
@@ -512,9 +525,11 @@ void RenderExecutor::KeepClearedInputs(const ShaderStageRuntime& stage) {
 bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuffer& buffer) {
 	const bool upscales =
 	    Fsr::ReplacesFsr3() ||
-	    (Config::Fsr3ToDlssEnabled() && Dlss::Capabilities() != nullptr && !Fsr::Enabled());
-	const auto& info = input.stage.module->info;
-	if (!upscales && (info.shader_hash != Fsr3::PREPARE_INPUTS || !FrameGeneration::Enabled())) {
+	    (Config::Fsr3ToDlssEnabled() && (Dlss::Capabilities() != nullptr || Streamline::Upscales()) &&
+	     !Fsr::Enabled());
+	const bool  generates = FrameGeneration::Enabled() || Streamline::Enabled();
+	const auto& info      = input.stage.module->info;
+	if (!upscales && (info.shader_hash != Fsr3::PREPARE_INPUTS || !generates)) {
 		return false;
 	}
 	const auto& resources = *input.stage.resources;
@@ -550,7 +565,7 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 				std::copy_n(image(3), 8, request.input);
 				request.context = info.shader_hash;
 				m_fsr3_request  = request;
-				if (FrameGeneration::Enabled()) {
+				if (generates) {
 					PrepareFrameGeneration(buffer, request, constants.device_to_view_depth,
 					                       constants.view_space_to_meters);
 				}
@@ -574,8 +589,10 @@ bool RenderExecutor::ReplaceFsr3(const ShaderComputeInputInfo& input, CommandBuf
 		case Fsr3::ACCUMULATE:
 		case Fsr3::ACCUMULATE_2_002: {
 			auto request = std::exchange(m_fsr3_request, std::nullopt);
+			// Streamline upscales only what it knows as a frame. One without is left to FSR3.
+			const bool known = !Streamline::Upscales() || GetStreamlineFrames()->Current().token != nullptr;
 			// Both passes read the color image, so their bindings are in the expected order.
-			if (request && std::equal(request->input, request->input + 8, image(6))) {
+			if (request && known && std::equal(request->input, request->input + 8, image(6))) {
 				std::copy_n(image(9), 8, request->output);
 				if (!m_fsr3_replaced) {
 					request->flags |= Pssr::kReset; // It missed at least the last frame.

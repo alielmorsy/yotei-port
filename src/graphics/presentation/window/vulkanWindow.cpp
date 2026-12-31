@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/upscaler/dlss.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/streamlineFrames.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/presentation/openxrHeadset.h"
 #include "graphics/presentation/presenter.h"
@@ -906,6 +907,11 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 #endif
 	vk::Device device = nullptr;
 	auto       result = physical_device.createDevice(&create.get(), nullptr, &device);
+	if (result != vk::Result::eSuccess && Streamline::Loaded()) {
+		Streamline::Leave(fmt::format("no Vulkan device with what it needs ({})", vk::to_string(result)),
+		                  graphics.instance, nullptr);
+		result = physical_device.createDevice(&create.get(), nullptr, &device);
+	}
 	if (result != vk::Result::eSuccess && extension_count > extensions_before_dlss) {
 		// VK_NVX_binary_import needs a CUDA address window; see ReserveGuestRegions.
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -1301,6 +1307,7 @@ void WindowContext::CreateVulkan() {
 	if (graphic_ctx.physical_device == nullptr) {
 		EXIT("Could not find suitable device:%s", rejected_devices.c_str());
 	}
+	Streamline::CheckCard(graphic_ctx.instance, graphic_ctx.physical_device);
 
 	graphic_ctx.physical_device.getMemoryProperties(&graphic_ctx.physical_device_memory_properties);
 	const vk::PhysicalDeviceImageFormatInfo2 block_texel_view_info {
@@ -1320,10 +1327,12 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.device =
 	    VulkanCreateDevice(graphic_ctx, std::move(device_extensions), used_extensions);
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+	const bool streamline = Streamline::Attach(graphic_ctx.instance, graphic_ctx.device);
 	DeviceLostDebug::Install(graphic_ctx, used_extensions, r.enable_validation_layers); // Below the recorder's hooks.
 #else
 	graphic_ctx.device = VulkanCreateDevice(graphic_ctx, std::move(device_extensions));
 	VULKAN_HPP_DEFAULT_DISPATCHER.init(graphic_ctx.device);
+	const bool streamline = Streamline::Attach(graphic_ctx.instance, graphic_ctx.device);
 #endif
 	CommandRecorder::Install();
 	graphic_ctx.device.getQueue(graphic_ctx.queue_family, 0, &graphic_ctx.queue);
@@ -1346,6 +1355,11 @@ void WindowContext::CreateVulkan() {
 			graphic_ctx.device.getQueue(graphic_ctx.transfer_queue_family, 1,
 			                            &graphic_ctx.ready_transfer_queue);
 		}
+	}
+	if (streamline) {
+		// They were loaded in case it could not run, and before the instance and the device, which they need.
+		Dlss::Shutdown();
+		FrameGeneration::Shutdown();
 	}
 	Dlss::Init(graphic_ctx, GraphicContext::UpscalerInstanceProcAddr, GraphicContext::UpscalerDeviceProcAddr);
 	Fsr::Init(graphic_ctx, GraphicContext::UpscalerDeviceProcAddr);
@@ -1436,9 +1450,13 @@ WindowContext::~WindowContext() {
 		generator->Release();
 	}
 	FrameGeneration::Shutdown();
+	if (auto* frames = GetStreamlineFrames(); frames != nullptr) {
+		frames->Release();
+	}
 
 	if (graphic_ctx.device != nullptr) {
 		RequireVulkanSuccess(graphic_ctx.device.waitIdle(), "wait for Vulkan device shutdown");
+		Streamline::Shutdown();
 		graphic_ctx.DestroyAllocator();
 		DeviceLostDebug::Shutdown();
 		graphic_ctx.device.destroy(nullptr);
