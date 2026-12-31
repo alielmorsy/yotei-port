@@ -1136,6 +1136,9 @@ void RenderContext::FinishFrame() {
 		m_block_mover.DumpDiagStats(out);
 #endif
 		g_fault_sites.Print(out, diag_sec);
+		if (PerfDiag::g_read_sites_on) [[unlikely]] {
+			g_read_sites.Print(out);
+		}
 		m_texture_cache.DumpDiagStats(out, diag_sec);
 		m_buffer_cache.DumpDiagStats(out);
 		m_image_heap.DumpDiagStats(out);

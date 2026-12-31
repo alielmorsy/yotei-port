@@ -18,11 +18,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <random>
 #include <semaphore>
+#include <span>
 #include <string>
 #include <thread>
 #include <utility>
@@ -2255,6 +2257,85 @@ void TestFaultSites() {
   Check(sites->Take().empty(), "faults were counted twice");
 }
 
+void TestReadSites() {
+  using Libs::Graphics::ReadSites;
+  using Libs::Graphics::ReadSiteScope;
+  namespace PerfDiag = Libs::Graphics::PerfDiag;
+  const auto describe = [](std::span<const uint8_t> code) { return Loader::X64InstructionEmulator::DescribeLoad(code); };
+  alignas(4096) static std::array<uint8_t, 4096> code{};
+  code[0] = 0x8b, code[1] = 0x01;                                      // mov eax, [rcx]
+  code[16] = 0xc5, code[17] = 0xfc, code[18] = 0x10, code[19] = 0x00; // vmovups ymm0, [rax]
+  code[32] = 0xa4;                                                     // movsb
+  code[48] = 0x8d, code[49] = 0x01;                                    // lea eax, [rcx]
+  code[4095] = 0x8b;                                                   // Goes on in the next page.
+  const auto load = [&](size_t at, size_t size) { return describe(std::span(code).subspan(at, size)); };
+  Check(load(0, 15).kind == std::string("mov") && load(0, 15).length == 2 && load(0, 15).bytes == 4 &&
+            load(16, 15).bytes == 32 && load(32, 15).bytes == 1 && load(48, 15).bytes == 0 &&
+            load(4095, 1).kind == std::string("?") && load(4095, 1).bytes == 0,
+        "a load is described wrong");
+
+  constexpr uint32_t Threads = 4, Rounds = 1000;
+  const auto base = reinterpret_cast<uint64_t>(code.data());
+  auto sites = std::make_unique<ReadSites>();
+  sites->SetProgram(base, 4095);
+  {
+    std::vector<std::jthread> threads;
+    for (uint32_t thread = 0; thread < Threads; ++thread) {
+      threads.emplace_back([&, thread] {
+        for (uint32_t round = 0; round < Rounds; ++round) {
+          // The first waits longest in all, the second on the game's frame thread.
+          sites->Note(base, 0x2002b10000 + 0x10000 * (round % 3), {.ns = 3000, .writer = 1 + round % 4 / 2}, false);
+          sites->Note(base + 16, 0x2016020000, {.ns = 1000 + round, .writer = 7}, thread == 0);
+          sites->Note(base + 4095, 0x2016020000, {.ns = 1}, false);
+        }
+      });
+    }
+  }
+  const auto found = sites->Sites();
+  Check(found.size() == 3 && found[0].pc == base + 16 && found[1].pc == base && found[2].pc == base + 4095,
+        "the loads that wait are not in order");
+  Check(found[0].waits == Threads * Rounds && found[0].game_waits == Rounds && found[0].longest_ns == 1999 &&
+            found[0].game_ns * Threads == found[0].ns && found[0].blocks == 1 && found[0].writers[0].shader == 7 &&
+            found[0].writers[0].ns == found[0].ns,
+        "a load that waits has wrong sums");
+  Check(found[1].ns == uint64_t{3000} * Threads * Rounds && found[1].game_ns == 0 && found[1].blocks == 3 &&
+            found[1].writers[0].ns * 2 == found[1].ns && found[1].writers[1].ns * 2 == found[1].ns &&
+            found[1].writers[2].shader == 0 && found[2].writers[0].shader == 0,
+        "the blocks or writers of a load are wrong");
+  const auto text = sites->Text(describe);
+  Check(text.find("0x10 vmovups") != std::string::npos && text.find("0000000000000007") != std::string::npos &&
+            text.find(std::format("@{:x} ?", base + 4095)) != std::string::npos,
+        "the table of the loads that wait lacks something");
+
+  // Writers beyond the room for them stay in the sums.
+  for (uint64_t writer = 1; writer <= ReadSites::MaxWriters + 2; ++writer) {
+    sites->Note(base + 32, 0x1000, {.ns = 10, .writer = writer}, true);
+  }
+  const auto all  = sites->Sites();
+  const auto many = std::ranges::find(all, base + 32, &ReadSites::Site::pc);
+  Check(many != all.end() && many->ns == 10 * (ReadSites::MaxWriters + 2) &&
+            std::ranges::all_of(many->writers, [](const auto &writer) { return writer.ns == 10; }),
+        "a load with many writers lost some of its waits");
+
+  // Only a wait inside a scope is noted, also without the performance log.
+  const bool enabled = std::exchange(PerfDiag::g_enabled, false);
+  auto waited = std::make_unique<ReadSites>();
+  { const ReadSiteScope scope(base, 0x1000, *waited); }
+  { const PerfDiag::ReadWait outside(0x1000, true); }
+  Check(waited->Sites().empty(), "a fault that did not wait was noted");
+  {
+    const ReadSiteScope scope(base, 0x1000, *waited);
+    PerfDiag::ReadWait wait(0x1000, true);
+    wait.Waits(PerfDiag::ReadWait::Submitted, 9);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  PerfDiag::g_enabled = enabled;
+  const auto one = waited->Sites();
+  Check(one.size() == 1 && one[0].waits == 1 && one[0].ns >= 1000000 && one[0].writers[0].shader == 9 &&
+            PerfDiag::t_fault_wait == nullptr,
+        "a wait inside a read fault was not noted");
+}
+
 void TestPageCounts() {
   constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
   constexpr uint64_t Base = 0x5001760000;
@@ -3228,6 +3309,7 @@ int main(int argc, char **argv) {
   TestUnlockedStoresAgainstUploads();
   TestPageCounts();
   TestFaultSites();
+  TestReadSites();
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   TestOpeningOutsideTheLock();
   TestOpeningsWhileUnmapping();

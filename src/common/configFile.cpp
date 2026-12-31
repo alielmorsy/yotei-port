@@ -111,6 +111,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.storeRuns", Kind::Number, "--gpu-store-runs"},
     {"gpuBackend.storeSites", Kind::Number, "--gpu-store-sites"},
     {"gpuBackend.storeSiteLimit", Kind::Number, "--gpu-store-site-limit"},
+    {"gpuBackend.readSites", Kind::Number, "--gpu-read-sites"},
     {"gpuBackend.bufferReservePercent", Kind::Number, "--gpu-buffer-reserve-percent"},
     {"gpuBackend.bufferGrowth", Kind::Number, "--gpu-buffer-growth"},
     {"gpuBackend.keptTexturesMb", Kind::Number, "--gpu-kept-textures-mb"},

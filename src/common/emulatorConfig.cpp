@@ -32,6 +32,7 @@ static void ClampGpuBackend(Kyty::GpuV2::GpuV2Config& gpu) {
 	gpu.store_runs        = std::min(gpu.store_runs, 2u);
 	gpu.store_sites       = std::min(gpu.store_sites, 3u);
 	gpu.store_site_limit  = std::clamp(gpu.store_site_limit, 1u, 4096u);
+	gpu.read_sites        = std::min(gpu.read_sites, 1u);
 	gpu.buffer_reserve_percent = std::min(gpu.buffer_reserve_percent, 100u);
 	gpu.buffer_growth          = std::min(gpu.buffer_growth, 1u);
 	gpu.kept_textures_mb  = std::min(gpu.kept_textures_mb, 4096u);

@@ -1764,7 +1764,7 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 					early->NoteWait(vaddr, size);
 				}
 				wait->recorded = recording;
-				wait->writer   = PerfDiag::g_enabled ? PerfDiag::LatestGpuWrite(vaddr, size).hash : 0u;
+				wait->writer   = PerfDiag::RemembersGpuWrites() ? PerfDiag::LatestGpuWrite(vaddr, size).hash : 0u;
 			}
 			if (recording) {
 				PerfDiag::GetStats().readbacks_recorded.fetch_add(1, std::memory_order_relaxed);

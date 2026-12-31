@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace Loader::X64InstructionEmulator {
@@ -45,6 +46,14 @@ enum class StoreRefusal : uint8_t { None, NotDecoded, Kind, Stack, Address };
 // Moves of registers and immediates only: no LOCK, XCHG, string, masked or streaming store, none relative to
 // the stack pointer, and no address with a segment or of 32 bits.
 [[nodiscard]] StoreRefusal DescribeStore(uint64_t pc, StoreForm& form);
+
+struct LoadForm {
+	const char* kind   = "?"; // The mnemonic.
+	uint32_t    length = 0;   // Of the instruction.
+	uint32_t    bytes  = 0;   // Read from memory at once.
+};
+// Of the instruction that the code begins with. All as above if it cannot be decoded.
+[[nodiscard]] LoadForm DescribeLoad(std::span<const uint8_t> code);
 
 struct GuestRegisters {
 	uint64_t gpr[16] {};

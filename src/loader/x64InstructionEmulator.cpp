@@ -1541,6 +1541,27 @@ StoreRefusal DescribeStore(uint64_t pc, StoreForm& form) {
 	return target.mem.base == ZYDIS_REGISTER_RSP ? StoreRefusal::Stack : StoreRefusal::None;
 }
 
+LoadForm DescribeLoad(std::span<const uint8_t> code) {
+	LoadForm                form;
+	ZydisDecoder            decoder {};
+	ZydisDecodedInstruction instruction {};
+	ZydisDecodedOperand     operands[ZYDIS_MAX_OPERAND_COUNT] {};
+	if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64)) ||
+	    !ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, code.data(), code.size(), &instruction, operands))) {
+		return form;
+	}
+	form.kind   = ZydisMnemonicGetString(instruction.mnemonic);
+	form.length = instruction.length;
+	for (const auto& operand: std::span(operands).first(instruction.operand_count)) {
+		if (operand.type == ZYDIS_OPERAND_TYPE_MEMORY && operand.mem.type == ZYDIS_MEMOP_TYPE_MEM &&
+		    (operand.actions & ZYDIS_OPERAND_ACTION_MASK_READ) != 0) {
+			form.bytes = operand.size / 8u;
+			break;
+		}
+	}
+	return form;
+}
+
 bool HasRegisters(void* native_context, const GuestRegisters& registers) {
 	const Context context {static_cast<decltype(Context::native)>(native_context)};
 	// CF, PF, AF, ZF, SF, DF and OF.

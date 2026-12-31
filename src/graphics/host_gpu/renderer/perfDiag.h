@@ -678,8 +678,19 @@ struct ScopedWriter {
 	}
 };
 
+// gpuBackend.readSites, see ReadSites. Set before the game runs.
+inline bool g_read_sites_on = false;
+// What the read fault that this thread handles waited for, or null.
+struct FaultWait {
+	uint64_t ns     = 0;
+	uint64_t writer = 0; // Shader, or 0 if unknown.
+};
+inline thread_local FaultWait* t_fault_wait = nullptr;
+
+[[nodiscard]] inline bool RemembersGpuWrites() noexcept { return g_enabled || g_read_sites_on; }
+
 inline void RecordGpuWrite(uint64_t vaddr, uint64_t size) noexcept {
-	if (!g_enabled) {
+	if (!RemembersGpuWrites()) {
 		return;
 	}
 	auto& history = GetWriteHistory();
@@ -871,14 +882,23 @@ public:
 		return sites;
 	}
 
-	ReadWait(uint64_t address, bool counts) noexcept: m_address(address), m_counts(g_enabled && counts) {
+	ReadWait(uint64_t address, bool counts) noexcept
+	    : m_address(address), m_fault(counts ? t_fault_wait : nullptr),
+	      m_counts(counts && (g_enabled || m_fault != nullptr)) {
 		if (m_counts) m_start = std::chrono::steady_clock::now();
 	}
 	~ReadWait() {
 		if (!m_counts) [[likely]] {
 			return;
 		}
-		const auto ns   = Since(m_start);
+		const auto ns = Since(m_start);
+		if (m_fault != nullptr) [[unlikely]] {
+			m_fault->ns += ns;
+			m_fault->writer = m_writer != 0 ? m_writer : m_fault->writer;
+		}
+		if (!g_enabled) {
+			return;
+		}
 		const bool game = Common::LongFrames::IsWatched(Common::LongFrames::Who::Game);
 		if (game) {
 			Common::LongFrames::NoteGameReadback(m_address, m_writer, ns);
@@ -914,6 +934,7 @@ private:
 	}
 
 	uint64_t                              m_address;
+	FaultWait*                            m_fault;
 	bool                                  m_counts;
 	Kind                                  m_kind     = Request;
 	uint64_t                              m_writer   = 0;

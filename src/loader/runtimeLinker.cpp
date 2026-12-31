@@ -43,7 +43,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fmt/format.h>
+#include <fstream>
 #include <magic_enum.hpp>
 #include <memory>
 #include <optional>
@@ -844,6 +846,34 @@ static StoreSites::CodeReader UnpatchedCode(const std::filesystem::path& file, u
 	};
 }
 
+// gpuBackend.readSites: the table of the loads that waited is written once, at the end of the process.
+static void NoteReadSites([[maybe_unused]] const Program& program) {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (Config::GetGpuBackendConfig().read_sites == 0) {
+		return;
+	}
+	static const std::filesystem::path file = [] {
+		std::string title_id, version;
+		(void)SystemContentParamSfoGetString("TITLE_ID", &title_id);
+		(void)SystemContentParamSfoGetString("APP_VER", &version);
+		auto name = std::filesystem::path("_PipelineCache") / StoreSites::FileName(title_id, version);
+		return name.has_filename() ? name.replace_extension(".reads.txt") : name / "unknown.reads.txt";
+	}();
+	Libs::Graphics::g_read_sites.SetProgram(program.base_vaddr, program.base_size);
+	Libs::Graphics::PerfDiag::g_read_sites_on = true;
+	static const bool at_exit = std::at_quick_exit([] {
+		const auto      text = Libs::Graphics::g_read_sites.Text(X64InstructionEmulator::DescribeLoad);
+		std::error_code error;
+		std::filesystem::create_directories(file.parent_path(), error);
+		std::ofstream(file, std::ios::binary | std::ios::trunc) << text;
+		Log::WriteToConsoleAndLog(text);
+	}) == 0;
+	Log::WriteToConsoleAndLog(fmt::format("Read sites: notes the loads that wait for the card, {} {}\n",
+	                                      at_exit ? "at the end in" : "but cannot write",
+	                                      Common::PathToString(file)));
+#endif
+}
+
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
@@ -892,6 +922,7 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 		std::optional<Libs::Graphics::PerfDiag::WriteFaultTimer> timed;
 		std::optional<Libs::Graphics::FaultSiteScope>            site;
 		std::optional<StoreSites::FaultScope>                    store_site;
+		std::optional<Libs::Graphics::ReadSiteScope>             read_site;
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address)) {
 			// Walkers ask before they load, so this is unmapped memory, a page that closed in
@@ -915,6 +946,9 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			return true;
 		}
 		if (access == GpuAccess::Read) {
+			if (Libs::Graphics::PerfDiag::g_read_sites_on) [[unlikely]] {
+				read_site.emplace(info->exception_address, info->access_violation_vaddr);
+			}
 			if (const auto place = g_cpu_only_loads.Place(info->exception_address);
 			    place != CpuOnlyLoads::Count && ServeCpuOnlyLoad(*info, place)) [[unlikely]] {
 				return true;
@@ -2328,6 +2362,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	if (!is_shared) {
 		g_tls_main_program = program;
 		Libs::Graphics::g_fault_sites.SetProgram(program->base_vaddr);
+		NoteReadSites(*program);
 	}
 
 	LOGF("entry = 0x%016" PRIx64 "\n", program->elf->GetEntry() + program->base_vaddr);

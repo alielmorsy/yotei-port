@@ -402,6 +402,7 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-store-runs", &GpuV2Config::store_runs},
     {"--gpu-store-sites", &GpuV2Config::store_sites},
     {"--gpu-store-site-limit", &GpuV2Config::store_site_limit},
+    {"--gpu-read-sites", &GpuV2Config::read_sites},
     {"--gpu-buffer-reserve-percent", &GpuV2Config::buffer_reserve_percent},
     {"--gpu-buffer-growth", &GpuV2Config::buffer_growth},
     {"--gpu-kept-textures-mb", &GpuV2Config::kept_textures_mb},

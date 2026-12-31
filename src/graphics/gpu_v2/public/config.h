@@ -96,6 +96,8 @@ struct GpuV2Config {
 	// passed the check. At most so many, 1..4096.
 	uint32_t store_sites                = 0;
 	uint32_t store_site_limit           = 400;
+	// Loads of the game that wait for data of the card: 1 notes which and for how long, and writes a table at the end.
+	uint32_t read_sites                 = 0;
 	// A buffer of 8 MB or more that has to grow gets so many percent of its size on top, 0..100. It is made anew
 	// and copied each time, and the old ones stay until the card is done with them.
 	uint32_t buffer_reserve_percent     = 25;
