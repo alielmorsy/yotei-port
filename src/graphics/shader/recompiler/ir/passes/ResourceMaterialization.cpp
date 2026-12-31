@@ -80,10 +80,10 @@ bool SpecializationFail(std::string_view message) {
 		return false;
 	}
 	if (t_srt_readbacks.missing != nullptr) return false; // A probe's zeros may make no sense.
-	if (Common::t_checks_throw) {
+	{
 		// The caller goes on, so the same may fail in every draw.
 		static std::atomic<uint32_t> lines {0};
-		if (lines.fetch_add(1, std::memory_order_relaxed) >= 16u) return false;
+		if (lines.fetch_add(1, std::memory_order_relaxed) >= 64u) return false;
 	}
 	std::fprintf(stderr, "shader resource specialization failed: %.*s\n",
 	             static_cast<int>(message.size()), message.data());
@@ -812,7 +812,7 @@ private:
 };
 
 template <typename Specialization, typename Normalize>
-bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
+bool MaterializeIndirectTable(const ResourcePlan&                         program,
                                    uint32_t source_index,
                                    uint32_t resource_index, uint32_t dword_count, uint32_t read_dwords,
                                    const SrtRuntime& runtime, ResourceSnapshot& snapshot,
@@ -1187,6 +1187,36 @@ bool MaterializeIndirectDescriptor(const ResourcePlan&                         p
 		root.indirect_mapping_offset = static_cast<uint32_t>(mapping_offset);
 		root.indirect_search_iterations = std::bit_width(key_count);
 	}
+	return true;
+}
+
+// A table that cannot be read is drawn without, as an empty one is, rather than end the emulator.
+template <typename Specialization, typename Normalize>
+bool MaterializeIndirectDescriptor(const ResourcePlan&                         program,
+                                   uint32_t source_index,
+                                   uint32_t resource_index, uint32_t dword_count, uint32_t read_dwords,
+                                   const SrtRuntime& runtime, ResourceSnapshot& snapshot,
+                                   std::vector<DescriptorValue>& descriptors,
+                                   std::vector<Specialization>&  specializations,
+                                   Normalize&& normalize, bool* validate_buffer_keys = nullptr) {
+	const auto descriptors_before     = descriptors.size();
+	const auto specializations_before = specializations.size();
+	const auto srt_before             = snapshot.flattened_srt.size();
+	const auto root_before            = specializations[resource_index];
+	const bool validate_before        = validate_buffer_keys != nullptr && *validate_buffer_keys;
+	if (MaterializeIndirectTable(program, source_index, resource_index, dword_count, read_dwords, runtime,
+	                             snapshot, descriptors, specializations, normalize, validate_buffer_keys)) {
+		return true;
+	}
+	if (t_offers_all_keys || t_srt_readbacks.missing != nullptr) return false;
+	SpecializationFail(fmt::format("indirect table resource={} source={} is drawn without",
+	                               resource_index, source_index));
+	descriptors.resize(descriptors_before);
+	descriptors[resource_index] = {.dword_count = dword_count};
+	specializations.resize(specializations_before);
+	specializations[resource_index] = root_before;
+	snapshot.flattened_srt.resize(srt_before);
+	if (validate_buffer_keys != nullptr) *validate_buffer_keys = validate_before;
 	return true;
 }
 
