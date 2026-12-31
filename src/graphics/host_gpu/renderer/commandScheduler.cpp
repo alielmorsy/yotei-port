@@ -556,6 +556,7 @@ void CommandScheduler::EndTrialFrame() {
 		}
 	}
 	m_pass_change_submits = 0;
+	m_hot_submits         = 0;
 	m_gpu_timer.EndGuestFrame();
 	if (g_submit_in_pass != 3) [[likely]] {
 		return;
@@ -579,22 +580,35 @@ void CommandScheduler::SubmitRecorded() {
 	if (g_lds_slices == 1 && (holds_lds(m_command) || (m_async_open && holds_lds(m_async_command)))) {
 		return;
 	}
-	// KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is ahead of it; CountWork submits it
-	// once the GPU gets there. In a heavy place of Ghost of Yotei that left 55 of 370 per frame, but the
-	// waits for the results got longer and the frames no shorter, so it is off.
-	static const bool fewer = ReadSchedulerEnvFlag("KYTY_FEWER_HOT_SUBMITS");
-	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork &&
-	    (!fewer || m_work_tick < 2 || IsFree(m_work_tick - 2))) {
-		// The dispatches of such a list mostly follow each other on the card, so a piece of it is done hardly sooner,
-		// and each costs a change of queue. CountWork still submits if the card runs dry, and so does who waits.
-		if (RecordsCompute() && m_guest_queue == m_async_queue) {
-			auto& stats = PerfDiag::GetStats();
-			(g_keeps_lists_whole ? stats.list_submits_left : stats.list_submits).fetch_add(1, std::memory_order_relaxed);
-			if (g_keeps_lists_whole) return;
-		}
-		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
-		Flush();
+	// So many in a frame go at once. In a fight of Ghost of Yotei the pages that the cloth solver
+	// writes can become such ones, and then each of its some 400 dispatches a frame got a
+	// submission of its own. Dispatches overlap within one only, so the card needed 60 ms for what
+	// takes it 5, and everything waited for it.
+	constexpr uint32_t AtOnce = 6;
+	// Past them, or for all with KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is
+	// ahead of it; CountWork submits it once the GPU gets there. With 0 all go at once. For all of
+	// them it left 55 of 370 per frame in a heavy place, but the waits for the results got longer
+	// and the frames no shorter.
+	static const uint32_t at_once = [] {
+		const char* value = std::getenv("KYTY_FEWER_HOT_SUBMITS");
+		return value == nullptr || value[0] == '\0' ? AtOnce : value[0] == '0' ? UINT32_MAX : 0u;
+	}();
+	if (!m_early_submit || m_work_tick != CurrentTick() || m_work < MinimumWork) {
+		return;
 	}
+	if (m_hot_submits >= at_once && m_work_tick >= 2 && !IsFree(m_work_tick - 2)) {
+		return;
+	}
+	// The dispatches of such a list mostly follow each other on the card, so a piece of it is done hardly sooner,
+	// and each costs a change of queue. CountWork still submits if the card runs dry, and so does who waits.
+	if (RecordsCompute() && m_guest_queue == m_async_queue) {
+		auto& stats = PerfDiag::GetStats();
+		(g_keeps_lists_whole ? stats.list_submits_left : stats.list_submits).fetch_add(1, std::memory_order_relaxed);
+		if (g_keeps_lists_whole) return;
+	}
+	m_hot_submits++;
+	PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
+	Flush();
 }
 
 void CommandScheduler::Finish() {
