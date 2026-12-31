@@ -462,8 +462,9 @@ void SetTouchPad(float x, bool down) {
 	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 0, down, x, 0.5f);
 }
 
+// Without a click: Ghost of Yotei takes no swipe from a pad that is pressed at the same time.
 void SetSwipeTouchPad(bool down, float x, float y) {
-	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, down, x, y);
+	Controller::SetTouchPad(Controller::HOST_INPUT_CONTROLLER_ID, 1, down, x, y, false);
 }
 
 // Moves the swipe finger across 60% of the pad without clicking it, then lifts it.
