@@ -177,17 +177,15 @@ The first builds it next to `kyty_emulator.exe`, the second builds both and star
 
 Thank you to everyone who made this port better:
 
-- [iko14](https://github.com/iko14): FSR 4, even frame times, and the fixes and tested setup for AMD cards
-- [WonderingViper](https://github.com/WonderingViper): fixes for crashes on the map and with two pictures at one address, and for RTX 50 cards
-- [havocrrr](https://github.com/havocrrr): faster GPU V2 code, and the push for NVIDIA Reflex
-- [GenePoz](https://github.com/GenePoz): fixes and particle counts for game version 02.002.000, and the bone matrix speedup with `--redzone`
-- [guoqingzeng9610-eng](https://github.com/guoqingzeng9610-eng) (Akira-zee): DLSS frame generation, and the game's language from the system
-- [selebate](https://github.com/selebate): the launcher and the panels in more than one language, with simplified Chinese as the first
-- [SAM33D](https://github.com/SAM33D): found the buffer that was never cleared
-- [burdukowsky](https://github.com/burdukowsky): shared a shader list
-- [Jackich2](https://github.com/Jackich2): found two of the endless loops behind the graphics card crashes (issue 15)
-
-And to everybody who opens issues, tests and sends logs. Pull requests are welcome; you keep the credit for your work.
+<a href="https://github.com/iko14" title="iko14"><img src="https://github.com/iko14.png?size=128" width="64" height="64" alt="iko14"></a>
+<a href="https://github.com/WonderingViper" title="WonderingViper"><img src="https://github.com/WonderingViper.png?size=128" width="64" height="64" alt="WonderingViper"></a>
+<a href="https://github.com/havocrrr" title="havocrrr"><img src="https://github.com/havocrrr.png?size=128" width="64" height="64" alt="havocrrr"></a>
+<a href="https://github.com/GenePoz" title="GenePoz"><img src="https://github.com/GenePoz.png?size=128" width="64" height="64" alt="GenePoz"></a>
+<a href="https://github.com/guoqingzeng9610-eng" title="guoqingzeng9610-eng"><img src="https://github.com/guoqingzeng9610-eng.png?size=128" width="64" height="64" alt="guoqingzeng9610-eng"></a>
+<a href="https://github.com/selebate" title="selebate"><img src="https://github.com/selebate.png?size=128" width="64" height="64" alt="selebate"></a>
+<a href="https://github.com/SAM33D" title="SAM33D"><img src="https://github.com/SAM33D.png?size=128" width="64" height="64" alt="SAM33D"></a>
+<a href="https://github.com/burdukowsky" title="burdukowsky"><img src="https://github.com/burdukowsky.png?size=128" width="64" height="64" alt="burdukowsky"></a>
+<a href="https://github.com/Jackich2" title="Jackich2"><img src="https://github.com/Jackich2.png?size=128" width="64" height="64" alt="Jackich2"></a>
 
 ## Credits and license
 
