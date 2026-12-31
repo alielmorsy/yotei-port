@@ -2084,16 +2084,25 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		                        snapshot.buffers[static_cast<size_t>(&resource - program.info.buffers.data())],
 		                        prepared.buffer_sources[resource.descriptor_index], nodes);
 	};
-	static std::vector<JoinedWrite> writes; // GPU thread, as the next one, which is by descriptor index.
-	static std::vector<Buffer*>     joined_buffers;
+	static std::vector<JoinedWrite>                        writes; // GPU thread, as the next one, which is by descriptor index.
+	static std::vector<Buffer*>                            joined_buffers;
+	static std::vector<BufferCache::Part>                  cached_nodes;
+	static std::vector<std::span<const BufferCache::Part>> cached_parts;
+	const auto buf_count = prepared.buffers.size();
 	writes.clear();
-	joined_buffers.assign(prepared.buffers.size(), nullptr);
+	joined_buffers.assign(buf_count, nullptr);
+	cached_nodes.resize(buf_count);
+	cached_parts.assign(buf_count, {});
 	for (const auto& resource: program.info.buffers) {
 		if (!resource.written || resource.descriptor_index == UINT32_MAX) continue;
-		const auto& [address, size, id] = prepared.buffer_sources[resource.descriptor_index];
-		BufferCache::Part nodes;
-		if (address != 0 && size != 0 && parts_of(resource, nodes).empty()) {
-			writes.push_back({address, size, resource.descriptor_index});
+		const auto idx = resource.descriptor_index;
+		const auto& [address, size, id] = prepared.buffer_sources[idx];
+		if (address != 0 && size != 0) {
+			const auto parts = parts_of(resource, cached_nodes[idx]);
+			cached_parts[idx] = parts;
+			if (parts.empty()) {
+				writes.push_back({address, size, idx});
+			}
 		}
 	}
 	if (writes.size() > 1) {
@@ -2128,10 +2137,9 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		uint32_t buffer_offset = 0;
 		std::span<const BufferCache::Part> written_parts;
-		BufferCache::Part                  nodes;
 		auto* const                        joined = joined_buffers[index];
 		if (resource.written && joined == nullptr) {
-			written_parts = parts_of(resource, nodes);
+			written_parts = cached_parts[index];
 		}
 		if (WrittenPartsMode() == 2 && resource.written) [[unlikely]] {
 			const auto& [address, size, id] = prepared.buffer_sources[index];
