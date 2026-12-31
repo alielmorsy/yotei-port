@@ -185,6 +185,7 @@ struct TableReadAhead::Shader {
 	std::atomic_bool                 back_half {false}; // s0:s1 hold the GS user data address.
 	std::atomic<uint32_t>            misses {0}; // Of the helper's results, up to MaxMisses.
 	std::atomic<uint32_t>            own_misses {0}; // Of what other threads read themselves.
+	std::atomic<uint32_t>            worker_misses {0}; // Of helper results that draw workers took and the GPU thread rejected.
 	std::atomic<uint32_t>            skips {0}; // Of the helpers.
 	// Flattened words the last materialization of the GPU thread left to the GPU, sorted; see LearnGpuWords.
 	std::atomic<const std::vector<uint32_t>*> gpu_words {nullptr};
@@ -661,15 +662,25 @@ bool TableReadAhead::Take(const ResourcePlan& plan, const SrtRuntime& runtime, S
 bool TableReadAhead::TakeAhead(const Place& place, Taker& taker, const ResourcePlan& plan,
                                const SrtRuntime& runtime, Snapshot& resources,
                                Specialization& specialization, Origin& read, uint64_t* hash) {
-	taker.rejected = nullptr;
-	return !m_check &&
-	       TakeResult<false>(place, taker, plan, runtime, resources, specialization, &read, hash);
+	taker.rejected       = nullptr;
+	taker.worker_skipped = false;
+	if (m_check) [[unlikely]] {
+		return false;
+	}
+	if (const auto* shader = FindShader(runtime.shader_base, false);
+	    shader != nullptr && shader->worker_misses.load(std::memory_order_relaxed) >= MaxMisses &&
+	    ++taker.worker_skips % RetryInterval != 0) [[unlikely]] {
+		// Leave the helper's slot intact for the GPU thread instead of clearing it as Why::Lost.
+		taker.worker_skipped = true;
+		return false;
+	}
+	return TakeResult<false>(place, taker, plan, runtime, resources, specialization, &read, hash);
 }
 
 bool TableReadAhead::ReadHere(Taker& taker, const ResourcePlan& plan, const SrtRuntime& runtime,
                               Snapshot& resources, Specialization& specialization, Origin& read,
                               uint64_t* hash) {
-	if (m_check) [[unlikely]] {
+	if (m_check || std::exchange(taker.worker_skipped, false)) [[unlikely]] {
 		return false;
 	}
 	auto* shader = FindShader(runtime.shader_base, false);
@@ -771,6 +782,7 @@ void TableReadAhead::LearnGpuWords(const ResourcePlan& plan, const SrtRuntime& r
 	shader->gpu_words.store(&*next, std::memory_order_release);
 	shader->misses.store(0, std::memory_order_relaxed);
 	shader->own_misses.store(0, std::memory_order_relaxed);
+	shader->worker_misses.store(0, std::memory_order_relaxed);
 }
 
 bool TableReadAhead::GpuWrote(std::span<const uint64_t> assumed, Counts& counts) const {
@@ -808,8 +820,12 @@ void TableReadAhead::NoteUse(Origin& read, bool used) {
 	const auto base = std::exchange(read.shader_base, 0);
 	if (auto* shader = std::exchange(read.shader, nullptr); shader != nullptr) {
 		if (used) shader->Fits();
-		// Whether the helper expected the right heaps was not known when its result was taken.
-		if (base == 0 && !read.heaps.empty()) used ? shader->Hit() : shader->Missed();
+		if (base == 0) {
+			// Back off draw workers when helper results consistently fail Holds() on the GPU thread.
+			used ? Shader::Hit(shader->worker_misses) : Shader::Missed(shader->worker_misses);
+			// Whether the helper expected the right heaps was not known when its result was taken.
+			if (!read.heaps.empty()) used ? shader->Hit() : shader->Missed();
+		}
 	}
 	if (base == 0) [[likely]] {
 		return; // The helper's, counted above or by TakeResult.

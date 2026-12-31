@@ -127,6 +127,8 @@ public:
 		uint64_t            known_base = 0;
 		std::shared_ptr<Reader> reader; // Scratch of ReadHere, from its first call on.
 		uint32_t                skips = 0; // Of ReadHere, for shaders with many misses.
+		uint32_t                worker_skips = 0; // Of TakeAhead, for shaders whose helper results fail Holds.
+		bool                    worker_skipped = false; // True if TakeAhead just skipped the current stage.
 		// Of the helper's result that the last TakeAhead turned down, if it did.
 		Shader*                 rejected = nullptr;
 	};
