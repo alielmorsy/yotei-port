@@ -87,13 +87,13 @@ public static class Updates
 
     public static async Task<KitNews> News(Kit kit, CancellationToken stop = default)
     {
-        var tag = (string?)(await Downloads.Ask($"repos/{kit.Repo}/releases/latest", stop))?["tag_name"] ?? throw new InvalidDataException($"No version of {kit.Name} was found.");
+        var tag = (string?)(await Downloads.Ask($"repos/{kit.Repo}/releases/latest", stop))?["tag_name"] ?? throw new InvalidDataException(Tr("fault.kitNoVersion", kit.Name));
         var files = new List<Remote>();
         foreach (var folder in kit.Files.GroupBy(f => Path.GetDirectoryName(f.From)!.Replace('\\', '/')))
         {
             var there = await Folder(kit.Repo, folder.Key, tag, stop);
             foreach (var (from, name) in folder)
-                files.Add((there.FirstOrDefault(f => f.Name == Path.GetFileName(from)) ?? throw new InvalidDataException($"{kit.Name} {tag} has no {Path.GetFileName(from)}.")) with { Name = name });
+                files.Add((there.FirstOrDefault(f => f.Name == Path.GetFileName(from)) ?? throw new InvalidDataException(Tr("fault.kitNoFile", kit.Name, tag, Path.GetFileName(from)))) with { Name = name });
         }
         return new(tag, files.ToArray());
     }
@@ -112,15 +112,15 @@ public static class Updates
     static string Work(string root) => Path.Combine(root, "_update");
     static string New(string root) => Path.Combine(root, "_update", "new");
     static string Ready(string root) => Path.Combine(root, "_update", "ready");
-    static void MustRest() { if (GameRuns()) throw new InvalidOperationException("Close the game first."); }
+    static void MustRest() { if (GameRuns()) throw new InvalidOperationException(Tr("fault.closeGame")); }
 
     /// One change of root from start to end: nothing in root has changed when it fails or is cancelled.
     static async Task Change(string root, Func<Task> prepare, CancellationToken stop, Action? swapping = null)
     {
         MustRest();
-        if (File.Exists(Ready(root))) throw new InvalidOperationException("An earlier update was cut off. Start the launcher again to finish it.");
+        if (File.Exists(Ready(root))) throw new InvalidOperationException(Tr("fault.updateCut"));
         Clean(root);
-        if (Directory.Exists(New(root))) throw new IOException("The folder _update is in use by another program.");
+        if (Directory.Exists(New(root))) throw new IOException(Tr("fault.updateFolderBusy"));
         try
         {
             Directory.CreateDirectory(New(root));
@@ -202,14 +202,14 @@ public static class Updates
     {
         long free;
         try { free = new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace; } catch (ArgumentException) { return; } // a network folder
-        if (free < bytes + (64 << 20)) throw new IOException($"Not enough room: this needs {(bytes >> 20) + 64} MB, {free >> 20} MB are free.");
+        if (free < bytes + (64 << 20)) throw new IOException(Tr("fault.noRoom", (bytes >> 20) + 64, free >> 20));
     }
 
     // ---- versions ----
     /// intoRoot: replaces the present version, which is kept in versions/. Otherwise the release is put into versions/ beside it.
     public static Task Install(string root, Release release, bool intoRoot, Action<long>? progress, Action? unpacking, CancellationToken stop) => Change(root, async () =>
     {
-        if (release.Package.Hash.Length != 64) throw new InvalidDataException("GitHub gives no checksum for this file, so it is not installed.");
+        if (release.Package.Hash.Length != 64) throw new InvalidDataException(Tr("fault.noChecksum"));
         Room(root, release.Package.Size * 2);
         var zip = Path.Combine(Work(root), "package.zip");
         await Downloads.Fetch(release.Package, zip, progress, stop);
@@ -223,7 +223,7 @@ public static class Updates
             if (!intoRoot)
             {
                 var place = Path.Combine(root, "versions", release.Number.ToString());
-                if (Directory.Exists(place)) throw new IOException($"There is already a folder versions\\{release.Number}.");
+                if (Directory.Exists(place)) throw new IOException(Tr("fault.folderThere", release.Number));
                 Directory.CreateDirectory(Path.GetDirectoryName(place)!);
                 Directory.Move(New(root), place);
                 Directory.CreateDirectory(New(root)); // nothing to change in root itself
@@ -248,17 +248,17 @@ public static class Updates
             stop.ThrowIfCancellationRequested();
             var name = entry.FullName.Replace('/', '\\');
             var file = Path.GetFullPath(Path.Combine(to, name));
-            if (!file.StartsWith(inside, StringComparison.OrdinalIgnoreCase) || name.Contains(':')) throw new InvalidDataException("The package wants to write outside its folder. Nothing was changed.");
+            if (!file.StartsWith(inside, StringComparison.OrdinalIgnoreCase) || name.Contains(':')) throw new InvalidDataException(Tr("fault.outside"));
             if (file.EndsWith('\\') || IsPlayers(file[inside.Length..].Split('\\')[0])) continue;
             Directory.CreateDirectory(Path.GetDirectoryName(file)!);
             using var from = entry.Open();
             using var disk = new FileStream(file, FileMode.CreateNew);
             from.CopyTo(disk);
-            if (disk.Length != entry.Length) throw new InvalidDataException("The package is damaged. Nothing was changed.");
+            if (disk.Length != entry.Length) throw new InvalidDataException(Tr("fault.packageDamaged"));
             disk.Flush(true);
         }
         foreach (var needed in new[] { EmulatorExe, LauncherExe })
-            if (!File.Exists(Path.Combine(to, needed))) throw new InvalidDataException($"The package has no {needed}. Nothing was changed.");
+            if (!File.Exists(Path.Combine(to, needed))) throw new InvalidDataException(Tr("fault.packageIncomplete", needed));
     }
 
     static bool IsPlayers(string top) => top.StartsWith('_') || Players.Contains(top, StringComparer.OrdinalIgnoreCase);
@@ -304,7 +304,7 @@ public static class Updates
             await Downloads.Fetch(file, to, n => progress?.Invoke(before + n), stop);
             before += file.Size;
             if (to.EndsWith(".dll") && await Task.Run(() => Downloads.Signer(to)) is var by && by?.StartsWith(kit.Maker, StringComparison.OrdinalIgnoreCase) != true)
-                throw new InvalidDataException($"{file.Name} is not signed by {kit.Maker}. Nothing was changed.");
+                throw new InvalidDataException(Tr("fault.notSigned", file.Name, kit.Maker));
         }
     }, stop);
 

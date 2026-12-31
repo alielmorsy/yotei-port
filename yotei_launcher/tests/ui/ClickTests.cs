@@ -169,8 +169,35 @@ static class ClickTests
         Directory.Delete(game, true);
     }
 
+    // Another language shows at once, without a restart, and no page shows an id in place of its words.
+    static void Languages()
+    {
+        var w = Tests.Open(1280, 800, "pad");
+        var m = (Model)w.DataContext!;
+        foreach (var locale in Localization.Locales.Append("")) // "" is English here
+        {
+            w.Show("system", null);
+            Tests.Settle(w, 60);
+            var list = (ComboBox)RowOf(w, "UiLanguage").Content!;
+            list.SelectedItem = list.ItemsSource!.OfType<Choice>().First(c => (string)c.Value == locale);
+            Tests.Settle(w, 200);
+            var words = Strings.Catalog(locale == "" ? Localization.English : locale);
+            Yes(m.S.UiLanguage == locale && Text(w).Contains(words["system.uiLanguage"]) && Find<Button>(w, b => b.Classes.Contains("here")).Content as string == words["nav.system"], "at once: " + locale);
+            foreach (var page in new[] { "play", "picture", "controls", "trophies", "saves", "versions", "system" })
+            {
+                w.Show(page, null);
+                Tests.Settle(w, 60);
+                var shown = w.GetVisualDescendants().OfType<Control>().SelectMany(c => new[] { (c as TextBlock)?.Text, (c as ContentControl)?.Content as string, (c as Row)?.Title, (c as Row)?.Help, Avalonia.Automation.AutomationProperties.GetName(c) });
+                var raw = shown.FirstOrDefault(t => t != null && Strings.Catalog(Localization.English).Keys.Any(t.Contains));
+                Yes(raw == null, $"{locale}, {page}: shows {raw}");
+            }
+        }
+        w.Close();
+    }
+
     public static void Run()
     {
+        Languages();
         foreach (var flags in new[] { new string[] { }, ["pad"], ["fresh"], ["empty"], ["old"], ["running"] })
         {
             var w = Tests.Open(1280, 800, flags);

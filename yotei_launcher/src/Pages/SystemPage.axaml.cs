@@ -12,16 +12,13 @@ namespace Yotei;
 
 public partial class SystemPage : Page
 {
-    public static readonly Choice[] Holds = [new("auto", "Hold only for big ones"), new("always", "Always hold"), new("never", "Never hold")];
-    public static readonly Choice[] Guards = [new(0, "Off"), new(1, "Motion only"), new(2, "Everything (slower)")];
-    public static readonly Choice[] Emitters = [new(0, "Off"), new(1, "Proven places"), new(3, "All places")];
-    public static readonly Choice[] Outputs = [new("TV", "TV or stereo speakers"), new("Headphones", "Headphones"), new("SoundBar", "Sound bar (5.1)"), new("AVReceiver", "Receiver (7.1)")];
-    public static readonly Choice[] Languages =
-    [
-        new(0, "Japanese"), new(1, "English (US)"), new(2, "French"), new(3, "Spanish"), new(4, "German"), new(5, "Italian"), new(6, "Dutch"), new(7, "Portuguese"), new(8, "Russian"),
-        new(9, "Korean"), new(10, "Chinese (traditional)"), new(11, "Chinese (simplified)"), new(16, "Polish"), new(17, "Portuguese (Brazil)"), new(18, "English (UK)"), new(19, "Turkish"),
-        new(20, "Spanish (Latin America)"), new(21, "Arabic"),
-    ];
+    /// "" follows Windows. Every language is listed by its own name.
+    public static Choice[] OwnLanguages => [new("", Tr("system.sameAsWindows")), .. Localization.Locales.Select(l => new Choice(l, Localization.NameOf(l)))];
+    public static Choice[] Holds => [new("auto", Tr("system.holdAuto")), new("always", Tr("system.holdAlways")), new("never", Tr("system.holdNever"))];
+    public static Choice[] Guards => [new(0, Tr("system.off")), new(1, Tr("system.guardMotion")), new(2, Tr("system.guardAll"))];
+    public static Choice[] Emitters => [new(0, Tr("system.off")), new(1, Tr("system.emittersProven")), new(3, Tr("system.emittersAll"))];
+    public static Choice[] Outputs => [new("TV", Tr("system.audio.tv")), new("Headphones", Tr("system.audio.headphones")), new("SoundBar", Tr("system.audio.soundBar")), new("AVReceiver", Tr("system.audio.receiver"))];
+    public static Choice[] Languages => Localization.ConsoleLanguages.Select(l => new Choice(l.Id, Tr("system.console." + l.Locale))).ToArray();
     Info? known;
     string[] lines = [];
     readonly Dictionary<string, (Row Row, CheckBox Box)> patches = [];
@@ -41,8 +38,8 @@ public partial class SystemPage : Page
         if (known != M.Info)
         {
             known = M.Info;
-            Versions.ItemsSource = known.Exes.Select(x => new Choice(x.Name, x.Label)).Prepend(new("", "Always the newest")).ToArray();
-            Cards.ItemsSource = known.Gpus.Select((name, i) => new Choice(i, $"{i}: {name}")).Prepend(new(-1, "Automatic")).ToArray();
+            Versions.ItemsSource = known.Exes.Select(x => new Choice(x.Name, x.Label)).Prepend(new("", Tr("system.newest"))).ToArray();
+            Cards.ItemsSource = known.Gpus.Select((name, i) => new Choice(i, $"{i}: {name}")).Prepend(new(-1, Tr("system.automatic"))).ToArray();
             MakePatches(known.Patches.Where(p => !p.Picture).ToArray());
         }
         var refused = M.Refused;
@@ -69,7 +66,7 @@ public partial class SystemPage : Page
             AutomationProperties.SetName(box, p.Title);
             PatchRows.Children.Add(patches[p.File].Row);
         }
-        if (files.Length == 0) PatchRows.Children.Add(new Row { Title = "None there", Help = "Put a .json file into game_patches and it appears here." });
+        if (files.Length == 0) PatchRows.Children.Add(new Row { Title = Tr("system.noPatches"), Help = Tr("system.noPatchesHelp") });
         PatchRows.Children[^1].Classes.Add("last");
     }
 
@@ -113,53 +110,53 @@ public partial class SystemPage : Page
     {
         var (m, before) = (M, M.S.Copy());
         m.StandardPause();
-        m.Toast("The standard values are back.", "Undo", () => { m.Use(before); m.Save(); });
+        m.Toast(Tr("message.standard"), Tr("message.undo"), () => { m.Use(before); m.Save(); });
     }
     void OnAdvanced(object? sender, RoutedEventArgs e)
     {
         AdvancedValues.IsVisible = !AdvancedValues.IsVisible;
-        AdvancedButton.Content = AdvancedValues.IsVisible ? "Hide" : "Show";
+        AdvancedButton.Content = AdvancedValues.IsVisible ? Tr("system.hide") : Tr("system.show");
     }
     void OnAdvancedReset(object? sender, RoutedEventArgs e)
     {
         var (m, before) = (M, M.S.Copy());
         m.StandardAdvanced();
-        m.Toast("The standard values are back.", "Undo", () => { m.Use(before); m.Save(); });
+        m.Toast(Tr("message.standard"), Tr("message.undo"), () => { m.Use(before); m.Save(); });
     }
     async void OnCopy(object? sender, RoutedEventArgs e) => await Clipboards.Put(this, M, M.CommandText);
 }
 
 public sealed partial class Model
 {
-    const string NotFound = "Not found";
-    public string EmulatorPlace => "Launcher, emulator, saves and settings (config.json) are in\n" + Emulator.Root;
-    public string? EmulatorMissing => Exe != null ? null : "There is no kyty_emulator.exe in it.";
-    public string VersionHelp => $"Saves and prepared effects are the same for all. This launcher is {Emulator.LauncherVersion}.";
-    public string GamePlace => Info.GameOk ? Info.GameDir : S.GameDir != "" ? Emulator.Full(S.GameDir) : "Belongs into " + Emulator.GameFolder;
+    static string NotFound => Tr("system.notFound");
+    public string EmulatorPlace => Tr("system.place", Emulator.Root);
+    public string? EmulatorMissing => Exe != null ? null : Tr("system.noEmulator");
+    public string VersionHelp => Tr("system.versionHelp", Emulator.LauncherVersion);
+    public string GamePlace => Info.GameOk ? Info.GameDir : S.GameDir != "" ? Emulator.Full(S.GameDir) : Tr("system.gameBelongs", Emulator.GameFolder);
     public string? GameMissing => Info.GameOk ? null : NotFound;
-    public string UpdatePlace => S.UpdateDir == "" ? "A folder with the files of an update, laid out like the game. They are read in place of the game's own, eboot.bin too. The game stays as it is. Needs an emulator newer than 0.4.0."
-        : Emulator.Full(S.UpdateDir) + (Info.UpdateDir != "" && Info.GameVersion != "" ? $"\nThe game is version {Info.GameVersion} with it." : "");
-    public string? UpdateMissing => S.UpdateDir == "" || Info.UpdateDir != "" ? null : Directory.Exists(Emulator.Full(S.UpdateDir)) ? "This is for another game." : NotFound;
-    public string DlssPlace => Place("NVIDIA's DLSS files", "dlss", S.DlssDir, Info.DlssDir);
+    public string UpdatePlace => S.UpdateDir == "" ? Tr("system.updateHelp")
+        : Emulator.Full(S.UpdateDir) + (Info.UpdateDir != "" && Info.GameVersion != "" ? "\n" + Tr("system.updateVersion", Info.GameVersion) : "");
+    public string? UpdateMissing => S.UpdateDir == "" || Info.UpdateDir != "" ? null : Directory.Exists(Emulator.Full(S.UpdateDir)) ? Tr("system.updateOther") : NotFound;
+    public string DlssPlace => Place(Tr("system.dlssFiles"), "dlss", S.DlssDir, Info.DlssDir);
     public string? DlssMissing => HasDlss ? null : NotFound;
-    public string FsrPlace => Place("AMD's FidelityFX files", "fsr", S.FsrDir, Info.FsrDir);
-    static string Place(string what, string folder, string chosen, string found) => chosen != "" ? $"{what} from the folder you chose.\n{Emulator.Full(chosen)}"
-        : found != "" ? $"{what}, found by itself.\n{found}" : $"Download them under Versions. Your own belong into {Path.Combine(Emulator.Root, folder)}, or choose their folder.";
+    public string FsrPlace => Place(Tr("system.fsrFiles"), "fsr", S.FsrDir, Info.FsrDir);
+    static string Place(string what, string folder, string chosen, string found) => chosen != "" ? Tr("system.filesChosen", what, Emulator.Full(chosen))
+        : found != "" ? Tr("system.filesFound", what, found) : Tr("system.filesMissing", Path.Combine(Emulator.Root, folder));
     public string? FsrMissing => HasFsr ? null : NotFound;
-    public string ThreadsHelp => $"Your processor has {Info.Threads}.";
-    public string CommandName => Modern ? "config.json" : "Command";
-    public string CommandHelp => (Modern ? "The emulator reads this file. An edit by hand counts too." : "The command, as this older emulator does not know config.json.") + " Render size, frame limit and world detail go into game_patch.json.";
+    public string ThreadsHelp => Tr("system.threads", Info.Threads);
+    public string CommandName => Modern ? "config.json" : Tr("system.command");
+    public string CommandHelp => Tr(Modern ? "system.commandNew" : "system.commandOld");
 
     // ---- the automatic pause ----
     public bool HoldsForBig => S.Compile == "auto";
     static readonly Settings Standard = new();
     public bool PauseChanged => (S.WaitWords, S.DrawWords, S.SumWords, S.LeaveOutDraws, S.SkipNonPausing) != (Standard.WaitWords, Standard.DrawWords, Standard.SumWords, Standard.LeaveOutDraws, Standard.SkipNonPausing);
-    public string PauseTitle => PauseChanged ? "You changed these values" : "These are the standard values";
+    public string PauseTitle => PauseChanged ? Tr("system.pauseChanged") : Tr("system.pauseStandard");
     public void StandardPause() => (S.WaitWords, S.DrawWords, S.SumWords, S.LeaveOutDraws, S.SkipNonPausing) = (Standard.WaitWords, Standard.DrawWords, Standard.SumWords, Standard.LeaveOutDraws, Standard.SkipNonPausing);
 
     // ---- the advanced settings ----
     public bool AdvancedChanged { get { var (now, standard) = (S.ToNode(), Standard.ToNode()); return Settings.Advanced.Any(k => !JsonNode.DeepEquals(now[k], standard[k])); } }
-    public string AdvancedTitle => AdvancedChanged ? "You changed advanced values" : "Speed and faults";
+    public string AdvancedTitle => AdvancedChanged ? Tr("system.advancedChanged") : Tr("system.advancedStandard");
     public void StandardAdvanced()
     {
         var (now, standard) = (S.ToNode(), Standard.ToNode());
@@ -178,7 +175,7 @@ public sealed partial class Model
         {
             var refused = Refused;
             var lost = Info.Patches.Where(p => !p.Picture && S.Patches.Contains(p.File) && refused.ContainsKey(p.File)).Select(p => $"“{p.Title}”").ToArray();
-            return lost.Length == 0 ? null : $"Without your game patch {string.Join(" and ", lost)}: it does not fit the present settings. System says why.";
+            return lost.Length == 0 ? null : Tr("play.patchesLeftOut", string.Join(Tr("list.and"), lost));
         }
     }
     /// Also when a card is set that is gone, so that it can be changed back.

@@ -8,7 +8,7 @@ Starts your own copy of Ghost of Yōtei (PPSA26344, version 1.512 or 2.002) in t
 - **Trophies**: the game's list with what you have unlocked. Hidden ones stay hidden until you click them.
 - **Saves**: copies, and bringing one back. Nothing is ever deleted.
 - **Versions**: new versions of launcher and emulator, older ones to play with, DLSS, FSR and game patches.
-- **System**: folders, emulator version, loading with the values of the automatic pause, language, extra game patches, advanced settings for speed and faults, and the config.json that Play uses.
+- **System**: the launcher's language, folders, emulator version, loading with the values of the automatic pause, the game's language, extra game patches, advanced settings for speed and faults, and the config.json that Play uses.
 
 ## Controller shortcuts
 
@@ -47,6 +47,16 @@ Settings of a launcher that did not live in the emulator's folder (`%LOCALAPPDAT
 - Mouse camera: F7 turns it on in the game. An emulator that knows `MouseLook=On` starts with it on.
 - The emulator reserves F1, F2, F7, F8 and F11.
 - Battery, light and button test work with a DualSense; buttons and vibration also with Xbox style controllers. Others play fine, but are only shown as "Controller" after you press a button on the Controls page.
+
+## Languages
+The launcher speaks the language of Windows when it has a catalog for it, otherwise English. System has the choice, which shows at once. The name of the game on Play is a logo and stays as it is.
+
+A catalog is `src/Localization/<locale>.json`, flat like those in `assets/localization` of the emulator. To add a language, copy `en-US.json` to a file with one of the names in `Localization.ConsoleLanguages` and translate the values; the build finds the file and System lists it.
+
+- `language.name` is what the language calls itself. `language.font` is a font of Windows for letters that the bundled fonts do not have, or `""`.
+- `{0}`, `{1:0.0}` and so on are values. They may change places, but all have to stay. Dates carry their format: `{0:d MMMM yyyy}`.
+- A text that is missing is shown in English, so an unfinished catalog works too.
+- `logic` checks the ids and values of every catalog, `clicks` goes through all pages in every language. Pictures of a page: `shots <folder> play+lang=zh-Hans`.
 
 ## Build and test
 C# with Avalonia 11.3, .NET SDK 8 or newer. The native build also needs the C++ tools of Visual Studio.

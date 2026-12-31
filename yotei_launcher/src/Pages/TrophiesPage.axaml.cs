@@ -11,9 +11,9 @@ namespace Yotei;
 /// One trophy in the list. A hidden one is masked until the player opens it.
 public sealed class Tile(Trophy trophy) : INotifyPropertyChanged
 {
-    static readonly Dictionary<string, (string Name, IBrush Colour)> Grades = new() { ["P"] = ("Platinum", Brush("#A9CBE6")), ["G"] = ("Gold", Brush("#E8B21C")), ["S"] = ("Silver", Brush("#C4C9CC")), ["B"] = ("Bronze", Brush("#A8673A")) };
+    static readonly Dictionary<string, (string Id, IBrush Colour)> Grades = new() { ["P"] = ("platinum", Brush("#A9CBE6")), ["G"] = ("gold", Brush("#E8B21C")), ["S"] = ("silver", Brush("#C4C9CC")), ["B"] = ("bronze", Brush("#A8673A")) };
     static IBrush Brush(string colour) => new SolidColorBrush(Color.Parse(colour)).ToImmutable();
-    public static string GradeName(string grade) => Grades.TryGetValue(grade, out var g) ? g.Name : "";
+    public static string GradeName(string grade) => Grades.TryGetValue(grade, out var g) ? Tr("trophies." + g.Id) : "";
     public static IBrush? GradeColour(string grade) => Grades.TryGetValue(grade, out var g) ? g.Colour : null;
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -21,9 +21,9 @@ public sealed class Tile(Trophy trophy) : INotifyPropertyChanged
     public Bitmap? Icon { get; private set; }
     public bool Chosen { get; private set; }
     public bool Masked { get; private set; } = trophy.Hidden && !trophy.Unlocked;
-    public string Name => Masked ? "Hidden trophy" : trophy.Name;
-    public string Line => GradeName(trophy.Grade) + (trophy.Unlocked ? ", unlocked" : "");
-    public string Spoken => $"{Name}, {Line}";
+    public string Name => Masked ? Tr("trophies.hidden") : trophy.Name;
+    public string Line => trophy.Unlocked ? Tr("trophies.gradeUnlocked", GradeName(trophy.Grade)) : GradeName(trophy.Grade);
+    public string Spoken => Name + Tr("list.comma") + Line;
     public IBrush? Colour => Grades.TryGetValue(trophy.Grade, out var g) ? g.Colour : null;
 
     public void Choose(bool on) { Chosen = on; if (on) Masked = false; Changed(); }
@@ -33,7 +33,7 @@ public sealed class Tile(Trophy trophy) : INotifyPropertyChanged
 
 public partial class TrophiesPage : Page
 {
-    public static readonly Choice[] Filters = [new("all", "All"), new("done", "Unlocked"), new("open", "Still to get")];
+    public static Choice[] Filters => [new("all", Tr("trophies.all")), new("done", Tr("trophies.unlocked")), new("open", Tr("trophies.open"))];
     Tile[] tiles = [];
     Tile? chosen;
     bool left;
@@ -66,10 +66,10 @@ public partial class TrophiesPage : Page
         var (game, emulator, language) = (m.Info.GameOk ? m.Info.GameFile("sce_sys", "trophy2", "trophy00.ucp") : "", Emulator.Root, m.S.Language);
         await m.Try(async () => tiles = (await Task.Run(() => m.Trophies.Load(game, emulator, language))).Select(t => new Tile(t)).ToArray());
         if (left) return;
-        Lead.Text = tiles.Length == 0 ? "No trophy list found. It comes from your game folder." : "Kept on this PC. No PlayStation account is involved.";
-        if (tiles.Length == 0) { Count.Text = "No list loaded"; StageEmpty.IsVisible = true; return; }
+        Lead.Text = tiles.Length == 0 ? Tr("trophies.noList") : Tr("trophies.local");
+        if (tiles.Length == 0) { Count.Text = Tr("trophies.notLoaded"); StageEmpty.IsVisible = true; return; }
         var done = tiles.Where(t => t.Trophy.Unlocked).ToArray();
-        Count.Text = $"{done.Length} of {tiles.Length}";
+        Count.Text = Tr("trophies.count", done.Length, tiles.Length);
         progress = tiles.Length > 0 ? (double)done.Length / tiles.Length : 0;
         BarTrack.IsVisible = true;
         UpdateBar(BarTrack.Bounds.Width);
@@ -123,8 +123,8 @@ public partial class TrophiesPage : Page
         One.IsVisible = true;
         OneName.Text = t.Name;
         OneText.Text = t.Detail;
-        OneState.Text = t.Unlocked ? "Unlocked" + t.At?.ToString(" d MMMM yyyy 'at' HH:mm", CultureInfo.InvariantCulture)
-            : t.Hidden ? "The game keeps this one hidden. You chose to look." : "Not unlocked yet";
+        OneState.Text = t.Unlocked ? t.At is { } at ? Tr("trophies.unlockedAt", at) : Tr("trophies.unlocked")
+            : t.Hidden ? Tr("trophies.peeked") : Tr("trophies.notYet");
         StatePill.Background = PaintStage(t.Unlocked ? "GoodBg" : "Raised");
         OneState.Foreground = PaintStage(t.Unlocked ? "Good" : "Soft");
         var picture = await Picture(t, 196);

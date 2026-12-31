@@ -92,6 +92,7 @@ public sealed partial class Model : INotifyPropertyChanged
     {
         S.PropertyChanged -= OnSetting;
         S = next;
+        Localization.Use(S.UiLanguage);
         S.PropertyChanged += OnSetting;
         Refresh();
     }
@@ -101,6 +102,7 @@ public sealed partial class Model : INotifyPropertyChanged
         saving.Start();
         if (e.PropertyName is nameof(Settings.LightMode) or nameof(Settings.LightColor)) SendLight();
         if (e.PropertyName == nameof(Settings.EmulatorExe)) _ = Try(Look); // what this version can do
+        if (e.PropertyName == nameof(Settings.UiLanguage)) Localization.Use(S.UiLanguage);
         Refresh();
     }
 
@@ -131,7 +133,7 @@ public sealed partial class Model : INotifyPropertyChanged
     Settings? Read()
     {
         var saved = Emulator.LoadSettings(out var broken);
-        if (broken) Toast("config.json has a mistake in it and was not read. A copy is in config.json.broken.");
+        if (broken) Toast(Tr("message.badConfig"));
         return saved;
     }
 
@@ -174,7 +176,7 @@ public sealed partial class Model : INotifyPropertyChanged
     public bool CanPlay => Ready && Still;
     /// No game runs and none is starting.
     public bool Still => !Busy && Game.Kind is GameKind.Idle or GameKind.Failed;
-    public string PlayText => Game.Kind == GameKind.Running ? "Playing" : "Play";
+    public string PlayText => Game.Kind == GameKind.Running ? Tr("play.playing") : Tr("play.play");
     public bool HasDlss => Info.DlssDir != "";
     public bool HasFsr => Info.FsrDir != "";
     /// The upscaler that will really run.
@@ -225,8 +227,8 @@ public sealed partial class Model : INotifyPropertyChanged
             TakeEdit();
             await Look(); // there may be a newer emulator by now
             if (closed) return;
-            if (!Ready) throw new InvalidOperationException("The emulator or the game is not in its folder any more.");
-            if (Emulator.AnyRunning()) throw new InvalidOperationException("The emulator is already running. Close it first.");
+            if (!Ready) throw new InvalidOperationException(Tr("fault.filesGone"));
+            if (Emulator.AnyRunning()) throw new InvalidOperationException(Tr("fault.running"));
             Write();
             if (S.Backup) await Task.Run(Emulator.Backup);
             if (closed) return;
@@ -251,7 +253,7 @@ public sealed partial class Model : INotifyPropertyChanged
     {
         get
         {
-            if (Exe == null) return "There is no emulator yet.";
+            if (Exe == null) return Tr("fault.noEmulator");
             if (Modern) return Config.Text(Emulator.Fill(S, Info, Pad != null)).Replace("\r", "");
             var (args, env) = Launch;
             return Exe.Name + string.Concat(args.Select(a => (a.StartsWith("--") ? "\n  " : " ") + Emulator.Quote(a))) + "\n\n" + string.Join("\n", env.Select(p => p.Key + "=" + p.Value));

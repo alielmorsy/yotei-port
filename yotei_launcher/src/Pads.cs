@@ -3,7 +3,13 @@ using System.Runtime.InteropServices;
 namespace Yotei;
 
 /// Battery null: this controller does not report it.
-public sealed record PadState(string Name, int? Battery, bool Charging, bool Wireless, bool HasLight, bool CanShake);
+public sealed record PadState(string Name, int? Battery, bool Charging, bool Wireless, bool HasLight, bool CanShake)
+{
+    public const string Xbox = "Xbox controller", Other = "Controller";
+    /// A DualSense has a name of its own, the others are only a kind.
+    public string Title => Name switch { Xbox => Tr("pad.xbox"), Other => Tr("pad.other"), _ => Name };
+    public string Power => Battery is { } battery ? Tr(Charging ? "pad.charging" : "pad.battery", battery) : "";
+}
 /// Sticks go from -1 to 1, down and right are positive.
 public sealed record PadInput(PadButtons Down, double LeftX, double LeftY, double RightX, double RightY, byte L2 = 0, byte R2 = 0)
 {
@@ -183,7 +189,7 @@ public sealed class Pads : IDisposable
             if (x.left > 100) down |= PadButtons.LeftTrigger;
             if (x.right > 100) down |= PadButtons.RightTrigger;
             static double Axis(int v) => Math.Round(v / 32768.0, 2);
-            return (new("Xbox controller", null, false, false, false, true), new(down, Axis(x.lx), -Axis(x.ly), Axis(x.rx), -Axis(x.ry), x.left, x.right));
+            return (new(PadState.Xbox, null, false, false, false, true), new(down, Axis(x.lx), -Axis(x.ly), Axis(x.rx), -Axis(x.ry), x.left, x.right));
         }
         return null;
     }
@@ -201,7 +207,7 @@ public sealed class Pads : IDisposable
             filled |= 1 << i;
             if (other != i && joy.buttons == 0) continue;
             other = i;
-            return (new("Controller", null, false, false, false, false), PadInput.Nothing);
+            return (new(PadState.Other, null, false, false, false, false), PadInput.Nothing);
         }
         return null;
     }

@@ -13,7 +13,7 @@ static class Folders
         var storage = TopLevel.GetTopLevel(from)!.StorageProvider;
         if (key == "updateDir")
         {
-            var chosen = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = "Choose the folder with the files of the update" });
+            var chosen = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions { Title = Tr("choose.update") });
             if (chosen.Count == 0 || chosen[0].TryGetLocalPath() is not { } update) return;
             m.S.UpdateDir = Emulator.Short(update);
             await m.Look();
@@ -22,9 +22,9 @@ static class Folders
         }
         var (title, name, pattern, missing) = key switch
         {
-            "gameDir" => ("Choose eboot.bin in the folder of your game", "Game", "eboot.bin", "No eboot.bin of Ghost of Yōtei in that folder."),
-            "dlssDir" => ("Choose nvngx_dlss.dll", "DLSS", "nvngx_dlss.dll", "No nvngx_dlss.dll in that folder."),
-            _ => ("Choose amd_fidelityfx_loader_vk.dll", "FidelityFX", "amd_fidelityfx_loader_vk.dll", "No FidelityFX files in that folder."),
+            "gameDir" => (Tr("choose.game"), Tr("choose.gameKind"), "eboot.bin", Tr("choose.gameWrong")),
+            "dlssDir" => (Tr("choose.file", "nvngx_dlss.dll"), "DLSS", "nvngx_dlss.dll", Tr("choose.dlssWrong")),
+            _ => (Tr("choose.file", "amd_fidelityfx_loader_vk.dll"), "FidelityFX", "amd_fidelityfx_loader_vk.dll", Tr("choose.fsrWrong")),
         };
         var start = key switch { "gameDir" => m.Info.GameDir, "dlssDir" => m.Info.DlssDir, _ => m.Info.FsrDir };
         var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions

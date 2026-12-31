@@ -37,7 +37,7 @@ public class FrameView : Cover
         base.OnPropertyChanged(change);
         if (change.Property != DrawnProperty && change.Property != WholeProperty || Whole.W == 0 || Drawn.W == 0) return;
         SetValue(RatioProperty, Math.Min(1, (double)Drawn.W / Whole.W));
-        AutomationProperties.SetName(this, $"{Drawn} inside {Whole}");
+        AutomationProperties.SetName(this, Tr("picture.inside", Drawn, Whole));
     }
 
     protected override Size MeasureOverride(Size room)

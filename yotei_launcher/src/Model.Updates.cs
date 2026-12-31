@@ -10,7 +10,7 @@ public sealed record VersionLine(string Name, bool Pre, string Note, string Do, 
     public string Spoken => $"{Name}: {Do}";
 }
 
-/// DLSS or FSR: what lies in root and what its maker offers.
+/// DLSS or FSR: what lies in root and what its maker offers. From: the id of the words that say who made it.
 public sealed class KitState(Kit kit, string from)
 {
     public Kit Kit { get; } = kit;
@@ -22,11 +22,12 @@ public sealed class KitState(Kit kit, string from)
     /// Reads the disk.
     public void Read(string root) { have = Updates.Have(root, Kit); newest = News != null && Updates.IsNewest(root, Kit, News); }
     public bool Wanted => !newest;
-    public string Do => newest ? "Installed" : have == null ? "Download" : "Update";
+    public string Do => newest ? Tr("versions.installed") : have == null ? Tr("versions.download") : Tr("versions.update");
     public string Help(string own)
     {
-        var state = have == null ? "Not installed." : newest ? $"Installed: {have}, the newest." : $"Installed: {have}." + (News == null ? "" : Kit.TagIsVersion ? $" {News.Tag.TrimStart('v')} is available." : " A newer one is available.");
-        return from + "\n" + state + (Fault == null ? "" : "\n" + Fault) + (own == "" ? "" : $"\nYou play with your own in {own}. It stays as it is, and this one is not used.");
+        var state = have == null ? Tr("versions.kitNone") : newest ? Tr("versions.kitNewest", have) : News == null ? Tr("versions.kitHave", have)
+            : Kit.TagIsVersion ? Tr("versions.kitOld", have, News.Tag.TrimStart('v')) : Tr("versions.kitOlder", have);
+        return Tr(from) + "\n" + state + (Fault == null ? "" : "\n" + Fault) + (own == "" ? "" : "\n" + Tr("versions.kitOwn", own));
     }
 }
 
@@ -41,7 +42,7 @@ public sealed partial class Model
     string jobName = "";
     long jobDone, jobSize;
     bool unpacking;
-    readonly KitState dlss = new(Updates.Dlss, "Comes from NVIDIA, under NVIDIA's licence."), fsr = new(Updates.Fsr, "Comes from AMD, under AMD's licence.");
+    readonly KitState dlss = new(Updates.Dlss, "versions.fromNvidia"), fsr = new(Updates.Fsr, "versions.fromAmd");
 
     public bool Checking { get; private set; }
     public bool MayCheck => !Checking && job == null;
@@ -50,12 +51,12 @@ public sealed partial class Model
     public string? JobFault { get; private set; }
 
     // ---- what the page shows ----
-    public string VersionHead => present == null ? "No emulator here yet" : $"You have {present}";
-    public string VersionNews => Checking ? "Asking GitHub"
-        : quiet ?? (releases == null ? "Not looked for new versions yet."
-        : releases.Length == 0 ? "Nothing published yet."
-        : Newer is { } n ? $"Version {n.Number} is out."
-        : "You have the newest version.");
+    public string VersionHead => present == null ? Tr("versions.noEmulator") : Tr("versions.have", present);
+    public string VersionNews => Checking ? Tr("versions.asking")
+        : quiet ?? (releases == null ? Tr("versions.notAsked")
+        : releases.Length == 0 ? Tr("versions.nothingPublished")
+        : Newer is { } n ? Tr("versions.isOut", n.Number)
+        : Tr("versions.newest"));
     Release? Newer => releases?.FirstOrDefault(r => !r.Pre && (present == null || r.Number > present));
 
     public VersionLine[] VersionLines
@@ -64,14 +65,14 @@ public sealed partial class Model
         {
             var used = Exe?.Name;
             var lines = new List<(Version Number, VersionLine Line)>();
-            string Day(Release? r) => r == null ? "" : r.Date.ToLocalTime().ToString("d MMMM yyyy", System.Globalization.CultureInfo.InvariantCulture) + ". ";
-            VersionLine Here(string name, Release? r, string place, string exe) => new(name, r?.Pre == true, Day(r) + place, used == exe ? "In use" : "Play with it", used != exe && job == null, r, exe);
+            string Dated(Release? r, string note) => r == null ? note : Tr("versions.dated", r.Date.ToLocalTime(), note);
+            VersionLine Here(string name, Release? r, string place, string exe) => new(name, r?.Pre == true, Dated(r, place), used == exe ? Tr("versions.inUse") : Tr("versions.use"), used != exe && job == null, r, exe);
             foreach (var r in releases ?? [])
                 if (r.Number != present && !(kept.Contains(r.Number.ToString()) && r.Number < present))
-                    lines.Add((r.Number, new(r.Number.ToString(), r.Pre, Day(r) + SaveLine.Megabytes(r.Package.Size), present == null ? "Install" : r.Number > present ? "Update" : "Install beside", job == null && Still, r, null)));
-            if (present != null) lines.Add((present, Here(present.ToString(), releases?.FirstOrDefault(r => r.Number == present), "In the launcher's folder.", Updates.EmulatorExe)));
+                    lines.Add((r.Number, new(r.Number.ToString(), r.Pre, Dated(r, SaveLine.Megabytes(r.Package.Size)), present == null ? Tr("versions.install") : r.Number > present ? Tr("versions.update") : Tr("versions.installBeside"), job == null && Still, r, null)));
+            if (present != null) lines.Add((present, Here(present.ToString(), releases?.FirstOrDefault(r => r.Number == present), Tr("versions.here"), Updates.EmulatorExe)));
             foreach (var name in kept)
-                lines.Add((Version.TryParse(name.Split('_')[0], out var v) ? v : new(), Here(name, releases?.FirstOrDefault(r => r.Number.ToString() == name), $"In versions/{name}.", $"versions/{name}/{Updates.EmulatorExe}")));
+                lines.Add((Version.TryParse(name.Split('_')[0], out var v) ? v : new(), Here(name, releases?.FirstOrDefault(r => r.Number.ToString() == name), Tr("versions.kept", name), $"versions/{name}/{Updates.EmulatorExe}")));
             return lines.OrderByDescending(l => l.Number).Select(l => l.Line).ToArray();
         }
     }
@@ -85,11 +86,11 @@ public sealed partial class Model
     public string FsrDo => fsr.Do;
     public bool FsrWanted => fsr.Wanted && job == null && Still;
     public bool MayFetch => job == null && Still;
-    public string PatchHelp => "The newest from yotei-port. A file you changed or added is never replaced.";
+    public string PatchHelp => Tr("versions.patchHelp");
 
     public bool HasJob => job != null;
     public bool JobStopping => job?.IsCancellationRequested == true;
-    public string JobText => JobStopping ? "Cancelling" : unpacking ? $"{jobName}: unpacking and checking" : jobSize == 0 ? jobName : $"{jobName}: {Interlocked.Read(ref jobDone) >> 20} of {jobSize >> 20} MB";
+    public string JobText => JobStopping ? Tr("versions.cancelling") : unpacking ? Tr("versions.unpacking", jobName) : jobSize == 0 ? jobName : Tr("versions.progress", jobName, Interlocked.Read(ref jobDone) >> 20, jobSize >> 20);
     public double JobPart => jobSize == 0 || unpacking ? 0 : 100.0 * Interlocked.Read(ref jobDone) / jobSize;
     public bool JobVague => job != null && (jobSize == 0 || unpacking);
 
@@ -102,15 +103,15 @@ public sealed partial class Model
             if (await Task.Run(() => Updates.Finish(Root)))
             {
                 NeedsRestart = true;
-                Toast("The update that was cut off is finished now.");
+                Toast(Tr("versions.finished"));
                 await Look();
             }
         }
-        catch (Exception e) { Toast("An update was cut off and could not be finished: " + e.Message); }
+        catch (Exception e) { Toast(Tr("versions.unfinished", e.Message)); }
         await ReadVersions();
         if (!S.CheckUpdates) return;
         await Check();
-        if (Newer is { } n && Game.Kind != GameKind.Running) Toast($"Version {n.Number} is out.", "Show", () => Go("versions"));
+        if (Newer is { } n && Game.Kind != GameKind.Running) Toast(Tr("versions.isOut", n.Number), Tr("versions.show"), () => Go("versions"));
     }
 
     /// What lies in root now.
@@ -154,7 +155,7 @@ public sealed partial class Model
         beat.Start();
         string? said = null;
         try { said = await Task.Run(() => work(stop.Token)); }
-        catch (OperationCanceledException) { said = "Cancelled. Nothing was changed."; }
+        catch (OperationCanceledException) { said = Tr("versions.cancelled"); }
         catch (Offline e) { said = quiet = e.Message; }
         catch (Exception e) { said = JobFault = e.Message; }
         beat.Stop();
@@ -171,11 +172,11 @@ public sealed partial class Model
     public Task Install(Release r)
     {
         var into = present == null || r.Number > present;
-        return Job("Version " + r.Number, r.Package.Size, async stop =>
+        return Job(Tr("versions.job", r.Number), r.Package.Size, async stop =>
         {
             await Updates.Install(Root, r, into, Count, () => unpacking = true, stop);
             if (into) NeedsRestart = true;
-            return into ? $"Version {r.Number} is in place." : $"Version {r.Number} is ready to play with.";
+            return into ? Tr("versions.inPlace", r.Number) : Tr("versions.ready", r.Number);
         });
     }
 
@@ -185,16 +186,16 @@ public sealed partial class Model
     {
         if (kit.News == null) await Learn(kit, stop);
         if (kit.News is not { } news) throw new InvalidDataException(kit.Fault);
-        if (Updates.IsNewest(Root, kit.Kit, news)) return $"You have the newest {kit.Kit.Name}.";
+        if (Updates.IsNewest(Root, kit.Kit, news)) return Tr("versions.kitIsNewest", kit.Kit.Name);
         jobSize = news.Files.Sum(f => f.Size);
         await Updates.Install(Root, kit.Kit, news, Count, stop);
-        return $"{kit.Kit.Name} is in the folder {kit.Kit.Folder}." + (own ? " You still play with your own." : "");
+        return Tr(own ? "versions.kitDoneOwn" : "versions.kitDone", kit.Kit.Name, kit.Kit.Folder);
     });
 
     // The same from the Picture page: asked for there, so it is used at once.
-    string Getting(KitState kit, string text) => job == null ? text : jobName == kit.Kit.Name ? jobSize == 0 ? "Downloading" : $"{Interlocked.Read(ref jobDone) >> 20} of {jobSize >> 20} MB" : text;
-    public string GetDlssText => Getting(dlss, "Download DLSS");
-    public string GetFsrText => Getting(fsr, "Download");
+    string Getting(KitState kit, string text) => job == null ? text : jobName == kit.Kit.Name ? jobSize == 0 ? Tr("versions.downloading") : Tr("versions.megabytes", Interlocked.Read(ref jobDone) >> 20, jobSize >> 20) : text;
+    public string GetDlssText => Getting(dlss, Tr("versions.downloadDlss"));
+    public string GetFsrText => Getting(fsr, Tr("versions.download"));
     public async Task GetDlss()
     {
         await FetchDlss();
@@ -210,11 +211,11 @@ public sealed partial class Model
 
     public Task Browse(string address) => Try(() => { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true })?.Dispose(); return Task.CompletedTask; });
 
-    public Task FetchPatches() => Job("Game patches", 0, async stop =>
+    public Task FetchPatches() => Job(Tr("versions.patches"), 0, async stop =>
     {
         var (added, changed, beside) = await Updates.FetchPatches(Root, stop);
-        return added + changed + beside == 0 ? "You have all game patches."
-            : $"Game patches: {added} new, {changed} changed." + (beside == 0 ? "" : $" {beside} beside a file of yours, with .new in the name.");
+        return added + changed + beside == 0 ? Tr("versions.patchesNewest")
+            : Tr(beside == 0 ? "versions.patchesDone" : "versions.patchesDoneBeside", added, changed, beside);
     });
 
     /// A second launcher only wakes the first, so the new one starts when this one is gone.

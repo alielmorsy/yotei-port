@@ -11,6 +11,6 @@ static class Clipboards
         var clipboard = TopLevel.GetTopLevel(from)!.Clipboard!;
         await clipboard.SetTextAsync(text);
         await clipboard.FlushAsync();
-        m.Toast("Copied.");
+        m.Toast(Tr("message.copied"));
     });
 }

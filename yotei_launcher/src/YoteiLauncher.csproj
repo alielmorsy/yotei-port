@@ -28,6 +28,7 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
     <AvaloniaResource Include="Assets/**" />
     <AvaloniaResource Include="launcher.ico" />
+    <EmbeddedResource Include="Localization/*.json" LogicalName="Localization/%(Filename)%(Extension)" />
     <InternalsVisibleTo Include="Tests" />
   </ItemGroup>
 </Project>
