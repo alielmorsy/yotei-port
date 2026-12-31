@@ -72,6 +72,8 @@ public sealed partial class Model
     public string? UpscalerWarn => AsksDlss ? "DLSS is not here yet, so FSR 3 is used." : AsksFsr4 ? "FSR 4 is not here yet, so FSR 3 is used." : null;
     public string UpscalerHelp => AsksDlss ? "Needs an NVIDIA RTX card. Comes from NVIDIA, under NVIDIA's licence." : AsksFsr4 ? "Needs an AMD card. Comes from AMD, under AMD's licence."
         : (Upscalers.Contains(Dlss) ? "DLSS needs an NVIDIA RTX card. " : Upscalers.Contains(Fsr4) ? "FSR 4 needs an AMD card. " : "") + "FSR 3 is the game's own and runs on every card.";
+    /// It needs sparse memory, which the emulator leaves off there: AMD's driver loses the card with it.
+    public string? TextureWarn => Logic.IsAmd(Info) ? "Has no effect on AMD cards yet." : null;
     public string? FrameGenWarn => HasFsr ? null : "Its files from AMD are not here yet.";
     public string FrameGenHelp => HasFsr ? "Puts calculated frames between real ones. Looks smoother, but input reacts half a frame later." : "Puts calculated frames between real ones. Comes from AMD, under AMD's licence.";
 

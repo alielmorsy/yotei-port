@@ -20817,6 +20817,36 @@ public:
     Require(name, "both kept", sample_array() == array && serials() == created,
             "alternating lookups made another image");
 
+    // A stencil plane and a chain of six levels in its memory, whose level 0 lies behind the small ones.
+    const auto byte_image = [&](BindingType type, uint32_t levels) {
+      auto image = MakeLinearDesc(base + 0xd00000u, 0, vk::Format::eR8Unorm,
+          Prospero::BufferFormat::k8UNorm, Prospero::ImageType::kColor2D, {1024, 1024, 1}, 1, 1, 1);
+      image.type = type;
+      image.info.resources.levels = levels;
+      image.info.tile_mode = Prospero::TileMode::kRenderTarget;
+      image.info.pitch = 0;
+      image.info.UpdateSize();
+      if (type == BindingType::RenderTarget) {
+        image.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+      }
+      return image;
+    };
+    auto plane = byte_image(BindingType::RenderTarget, 1);
+    auto chain = byte_image(BindingType::Texture, 6);
+    Require(name, "level 0 of the chain", chain.info.mip_layout[0].offset != plane.info.mip_layout[0].offset,
+            "both layouts start with level 0");
+    const auto plane_image = cache.FindImage(plane);
+    (void)cache.FindRenderTarget(plane_image, plane);
+    const auto chain_image = cache.FindImage(chain);
+    (void)cache.FindTexture(chain_image, chain);
+    const auto made = serials();
+    for (int i = 0; i < 3; ++i) {
+      Require(name, "plane and chain stay apart",
+              cache.FindImage(plane) == plane_image && cache.FindImage(chain) == chain_image &&
+                  plane_image != chain_image && serials() == made,
+              "the plane and the chain replaced each other");
+    }
+
     context.UnmapMemory(base, allocation_size);
     scheduler.Finish();
     LibKernel::Memory::InstallGpuResources(nullptr);

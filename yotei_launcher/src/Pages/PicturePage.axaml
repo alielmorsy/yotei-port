@@ -67,7 +67,7 @@
         <ui:Row x:Name="Detail" Title="World detail" Help="Lower means simpler models in the distance and fewer shadows." Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Details}" ui:Pick.Value="{Binding S.Detail}"/>
         </ui:Row>
-        <ui:Row x:Name="TextureSkip" Classes="last" Title="Texture sharpness" Help="Leaving out the finest level saves a lot of video memory. For 8 GB cards, stay at Sharp.">
+        <ui:Row x:Name="TextureSkip" Classes="last" Title="Texture sharpness" Help="Leaving out the finest level saves a lot of video memory. For 8 GB cards, stay at Sharp." Warn="{Binding TextureWarn}">
           <ComboBox ItemsSource="{x:Static ui:PicturePage.Textures}" ui:Pick.Value="{Binding S.TextureSkip}"/>
         </ui:Row>
       </StackPanel>
