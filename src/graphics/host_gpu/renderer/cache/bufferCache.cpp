@@ -1389,6 +1389,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
 	EXIT_IF(null_id != NULL_BUFFER_ID);
+	GetBuffer(null_id).Fill(0, 16, 0); // Vertex slots without data read it.
 	m_null_handle = GetBuffer(null_id).Handle();
 	SetVulkanObjectNameF(m_graphics.device, m_null_handle, "Kyty.NullBuffer");
 	ParseInPlaceRanges();
