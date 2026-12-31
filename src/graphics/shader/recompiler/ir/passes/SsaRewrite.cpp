@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/SsaRewrite.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -9,7 +10,7 @@
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
 
-// A variable's tag; the ones below Goto index Block::ssa_values, goto variable i is Goto + i.
+// A variable's tag; the ones below Goto index Pass::dense_values, goto variable i is Goto + i.
 enum Tag : uint32_t {
 	Sgpr      = 0,
 	ThreadBit = Sgpr + NumScalarRegs,
@@ -25,7 +26,7 @@ enum Tag : uint32_t {
 	M0,
 	Goto,
 };
-static_assert(std::tuple_size_v<decltype(Block::ssa_values)> == Goto);
+static constexpr uint32_t NumDenseTags = Goto;
 
 uint32_t RegisterTag(uint32_t base, uint32_t index, uint32_t count) {
 	if (index >= count) {
@@ -47,6 +48,13 @@ Value Zero(Type type) {
 
 class Pass {
 public:
+	explicit Pass(const BlockList& blocks): dense_values(blocks.size()) {
+		block_indices.reserve(blocks.size());
+		for (uint32_t index = 0; index < static_cast<uint32_t>(blocks.size()); ++index) {
+			block_indices.emplace(blocks[index], index);
+		}
+	}
+
 	void Write(uint32_t tag, Block* block, Value value) { Def(block, tag) = value; }
 
 	Value Read(uint32_t tag, Block* block) {
@@ -143,9 +151,12 @@ private:
 	};
 
 	Value& Def(Block* block, uint32_t tag) {
-		return tag < Goto ? block->ssa_values[tag] : goto_variables[tag][block];
+		return tag < NumDenseTags ? dense_values[block_indices.at(block)][tag]
+		                          : goto_variables[tag][block];
 	}
 
+	std::unordered_map<const Block*, uint32_t>                      block_indices;
+	std::vector<std::array<Value, NumDenseTags>>                    dense_values;
 	std::unordered_map<uint32_t, std::unordered_map<Block*, Value>> goto_variables;
 	std::vector<PendingPhi>                                         pending_phis;
 	std::vector<Block*>                                             chain;
@@ -228,7 +239,7 @@ BlockList ReversePostOrder(const BlockList& blocks) {
 } // namespace
 
 void RewriteToSsa(const BlockList& blocks) {
-	Pass pass;
+	Pass pass(blocks);
 	for (auto* block: ReversePostOrder(blocks)) {
 		for (auto inst = block->begin(); inst != block->end();) {
 			inst = VisitInstruction(pass, block, *inst) ? block->Instructions().erase(inst)

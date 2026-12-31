@@ -1786,21 +1786,36 @@ void TestShaderStageBarriers() {
       "SPIR-V barrier does not use workgroup acquire-release memory semantics");
   CheckSpirvBinaryValidates(result.spirv);
 
-  // s_barrier also acquires other waves' buffer and image stores.
-  const auto acquires = [](std::span<const uint32_t> code,
-                           const ShaderRecompiler::CompileOptions &options) {
+  // With KYTY_NARROW_BARRIERS (default), s_barrier only acquires buffer/image domains that
+  // are both written and read; KYTY_NARROW_BARRIERS=0 keeps the legacy full mask.
+  const auto barrier_mask = [](std::span<const uint32_t> code,
+                                 const ShaderRecompiler::CompileOptions &options,
+                                 uint32_t expected_mask) {
     const auto result = RecompileForTest(code, options);
     CheckSpirvBinaryValidates(result.spirv);
-    // AcquireRelease | UniformMemory | WorkgroupMemory | ImageMemory.
-    return DisassembleSpirvBinary(result.spirv).find(
-               "OpControlBarrier %uint_2 %uint_2 %uint_2376") != std::string::npos;
+    const auto needle = "OpControlBarrier %uint_2 %uint_2 %uint_" +
+                        std::to_string(expected_mask);
+    return DisassembleSpirvBinary(result.spirv).find(needle) !=
+           std::string::npos;
   };
   const uint32_t buffer_store[] = {
       EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 0, 0), // buffer_store_dword
       EncodeSopp(0x0a), EncodeSopp(0x01),
   };
-  Check(acquires(buffer_store, MakeCompileOptions(ShaderType::Compute)),
-        "s_barrier after buffer stores does not acquire buffer memory");
+  // AcquireRelease | WorkgroupMemory = 264 (write-only buffer: no Uniform/Image).
+  Check(barrier_mask(buffer_store, MakeCompileOptions(ShaderType::Compute), 264u),
+        "s_barrier after write-only buffer store should not acquire Uniform/Image memory");
+  const uint32_t buffer_store_read[] = {
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 0, 0),  // buffer_store_dword
+      EncodeSopp(0x0a),                                      // s_barrier
+      EncodeMubuf0(0x0c, 16, false), EncodeMubuf1(2, 0, 0), // buffer_load_dword
+      EncodeMubuf0(0x1c, 4, false), EncodeMubuf1(2, 0, 0),  // keep load live
+      EncodeSopp(0x01),
+  };
+  // AcquireRelease | UniformMemory | WorkgroupMemory = 328 (no Image).
+  Check(barrier_mask(buffer_store_read, MakeCompileOptions(ShaderType::Compute),
+                     328u),
+        "s_barrier with buffer write and read should acquire UniformMemory only");
   const uint32_t image_store[] = {
       EncodeMimg0(0x08, 0xf), EncodeMimg1(20, 0, 0, 4), // image_store
       EncodeSopp(0x0a), EncodeSopp(0x01),
@@ -1808,8 +1823,39 @@ void TestShaderStageBarriers() {
   const auto image_user_data = ImageTestUserData();
   auto image_options = MakeCompileOptions(ShaderType::Compute);
   image_options.user_data = image_user_data;
-  Check(acquires(image_store, image_options),
-        "s_barrier after image stores does not acquire image memory");
+  Check(barrier_mask(image_store, image_options, 264u),
+        "s_barrier after write-only image store should not acquire Uniform/Image memory");
+  {
+    const char *prev = std::getenv("KYTY_NARROW_BARRIERS");
+    const bool had = prev != nullptr;
+    const std::string saved = had ? prev : "";
+    struct Restore {
+      bool had;
+      std::string saved;
+      ~Restore() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+        _putenv_s("KYTY_NARROW_BARRIERS", had ? saved.c_str() : "");
+#else
+        if (had) {
+          setenv("KYTY_NARROW_BARRIERS", saved.c_str(), 1);
+        } else {
+          unsetenv("KYTY_NARROW_BARRIERS");
+        }
+#endif
+      }
+    } restore{had, saved};
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s("KYTY_NARROW_BARRIERS", "0");
+#else
+    setenv("KYTY_NARROW_BARRIERS", "0", 1);
+#endif
+    // Legacy: AcquireRelease | UniformMemory | WorkgroupMemory | ImageMemory = 2376.
+    Check(barrier_mask(buffer_store, MakeCompileOptions(ShaderType::Compute),
+                       2376u),
+          "KYTY_NARROW_BARRIERS=0 after buffer stores did not keep legacy barrier mask");
+    Check(barrier_mask(image_store, image_options, 2376u),
+          "KYTY_NARROW_BARRIERS=0 after image stores did not keep legacy barrier mask");
+  }
 
   const auto vertex_result =
       RecompileForTest(shader, MakeCompileOptions(ShaderType::Vertex));
@@ -2225,8 +2271,8 @@ void TestVectorBufferLoads() {
       vector = "OpPhi %v" + std::to_string(dwords) + "uint";
     }
     const auto check = text.find("OpUGreaterThan %bool");
-    Check(CountText(text, "OpUGreaterThan %bool") == 1 && CountText(text, vector) == 1,
-          "a robust vector load must have one check for all dwords");
+    Check(CountText(text, "OpUGreaterThan %bool") == 2 && CountText(text, vector) == 1,
+          "robust vector load and store must each have one check for all dwords");
     const auto own_checks = [&](const std::string &part) {
       return CountText(part, "OpUGreaterThanEqual %bool");
     };
@@ -2322,8 +2368,8 @@ void TestShaderPasses1228() {
     CheckSpirvBinaryValidates(spv);
     const auto text = DisassembleSpirvBinary(spv);
     Check(CountText(text, "OpGroupNonUniformShuffleXor") == 4u &&
-              CountText(text, "OpGroupNonUniformQuadBroadcast") == 2u &&
-              CountText(text, "OpGroupNonUniformShuffle ") == 2u &&
+              CountText(text, "OpGroupNonUniformQuadBroadcast") == 0u &&
+              CountText(text, "OpGroupNonUniformShuffle ") == 4u &&
               CountText(text, "OpGroupNonUniformBroadcast ") == 1u &&
               CountText(text, "OpGroupNonUniformBallot") == 0u,
           "Pass #1 subgroup op counts mismatch");
@@ -7890,6 +7936,9 @@ void TestNewShaderRecompilerBufferLoadsGuardedByExec() {
   };
 
   auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.thread_ids_num = 1;
+  options.input_info.compute = &compute;
   options.dump_ir = true;
 
   auto result = RecompileForTest(shader, options);
@@ -14528,6 +14577,1201 @@ void TestNewShaderRecompilerSpirvSizeBaselines() {
 
 #include "ShaderRayTracingTests.inc"
 
+void TestShaderOptCore() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+
+  const auto make_compute = [](Program &program,
+                               ShaderComputeInputInfo &compute_info) -> Block * {
+    compute_info = {};
+    compute_info.threads_num[0] = compute_info.wave_size = 64u;
+    compute_info.threads_num[1] = compute_info.threads_num[2] = 1u;
+    program = {};
+    program.stage = ShaderType::Compute;
+    program.wave_size = 64u;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+    return block;
+  };
+
+  const auto count_main_lines = [](const std::string &text) -> size_t {
+    const auto start = text.find("OpFunction ");
+    if (start == std::string::npos) {
+      return 0;
+    }
+    const auto end = text.find("OpFunctionEnd", start);
+    if (end == std::string::npos) {
+      return 0;
+    }
+    size_t lines = 0;
+    size_t pos = start;
+    while (pos < end) {
+      const auto nl = text.find('\n', pos);
+      const auto line_end = nl == std::string::npos ? end : std::min(nl, end);
+      if (line_end > pos) {
+        ++lines;
+      }
+      if (nl == std::string::npos || nl >= end) {
+        break;
+      }
+      pos = nl + 1;
+    }
+    return lines;
+  };
+
+  // (a) Constant-mask FPCmpClass32 (is_nan = 0x3u, is_finite = 0x1f8u)
+  for (const uint32_t mask : {0x3u, 0x1f8u}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    const auto tid_u = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    const auto x =
+        Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {tid_u}));
+    const auto cls =
+        Value(&block->AppendNewInst(ValueOpcode::FPCmpClass32, {x, Value(mask)}));
+    block->AppendNewInst(ValueOpcode::Reference, {cls});
+    CollectShaderInfo(program, {.compute = &compute_info});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute_info}, {},
+                                        Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(count_main_lines(text) < 25u,
+          "constant-mask FPCmpClass32 emitted too many instructions in main");
+  }
+
+  // (b) StoreBufferU32 predicated by Value(false) emits no branch or store
+  {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    program.info.buffers.resize(1);
+    program.info.buffers[0].packed_stride = 4u;
+    program.info.buffers[0].written = true;
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+    auto &buf = block->AppendNewInst(
+        ValueOpcode::GetBufferResource,
+        {Value(0u), Value(0u), Value(0u), Value(0u)});
+    auto &store = block->AppendNewInst(
+        ValueOpcode::StoreBufferU32,
+        {Value(&buf), Value(0u), Value(0u), Value(0u), Value(42u), Value(false)});
+    store.SetFlags(MemoryFlags{.index = 0});
+    CollectShaderInfo(program, {.compute = &compute_info});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute_info}, {},
+                                        Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "OpBranchConditional") == 0u &&
+              CountText(text, "OpStore") == 0u,
+          "StoreBufferU32 predicated by false emitted branch or store");
+  }
+
+  // (c) relaxed_float suppresses SignedZeroInfNanPreserve and NoContraction
+  for (const bool relaxed : {false, true}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    const auto load_f = [&](uint32_t comp) {
+      const auto u = Value(&block->AppendNewInst(
+          ValueOpcode::GetBuiltin,
+          {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+           Value(comp)}));
+      return Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {u}));
+    };
+    const auto a = load_f(0u);
+    const auto b = load_f(1u);
+    const auto c = load_f(2u);
+    const auto mad = Value(&block->AppendNewInst(ValueOpcode::FPMad32, {a, b, c}));
+    const auto fma = Value(&block->AppendNewInst(ValueOpcode::FPFma32, {a, c, b}));
+    block->AppendNewInst(
+        ValueOpcode::ReferenceU32,
+        {Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {mad}))});
+    block->AppendNewInst(
+        ValueOpcode::ReferenceU32,
+        {Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {fma}))});
+    CollectShaderInfo(program, {.compute = &compute_info});
+    Spirv::Profile profile{};
+    profile.relaxed_float = relaxed;
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    if (relaxed) {
+      Check(CountText(text, "SignedZeroInfNanPreserve") == 0u &&
+                CountText(text, "NoContraction") == 0u,
+            "relaxed_float should omit SignedZeroInfNanPreserve and NoContraction");
+    } else {
+      Check(CountText(text, "SignedZeroInfNanPreserve") > 0u &&
+                CountText(text, "NoContraction") > 0u,
+            "strict float should keep SignedZeroInfNanPreserve and NoContraction");
+    }
+  }
+
+  // (d) KYTY_SURGICAL_FMA=1 preserves NoContraction on floor-feeding MAD only
+  {
+    const auto set_env = [](const char *name, const char *value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      _putenv_s(name, value != nullptr ? value : "");
+#else
+      if (value != nullptr) {
+        setenv(name, value, 1);
+      } else {
+        unsetenv(name);
+      }
+#endif
+    };
+    const char *prev_surgical_ptr = std::getenv("KYTY_SURGICAL_FMA");
+    const bool had_surgical = prev_surgical_ptr != nullptr;
+    const std::string prev_surgical = had_surgical ? prev_surgical_ptr : "";
+    const char *prev_fuse_ptr = std::getenv("KYTY_FUSE_MAD");
+    const bool had_fuse = prev_fuse_ptr != nullptr;
+    const std::string prev_fuse = had_fuse ? prev_fuse_ptr : "";
+    struct EnvRestore {
+      const decltype(set_env) &fn;
+      bool had_s;
+      std::string s;
+      bool had_f;
+      std::string f;
+      ~EnvRestore() {
+        fn("KYTY_SURGICAL_FMA", had_s ? s.c_str() : nullptr);
+        fn("KYTY_FUSE_MAD", had_f ? f.c_str() : nullptr);
+      }
+    } restore{set_env, had_surgical, prev_surgical, had_fuse, prev_fuse};
+
+    set_env("KYTY_FUSE_MAD", "0");
+    set_env("KYTY_SURGICAL_FMA", "1");
+
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    program.info.buffers.resize(1);
+    program.info.buffers[0].packed_stride = 4u;
+    program.info.buffers[0].written = true;
+    program.memory_info.push_back({.kind = ResourceKind::Buffer, .resource = 0});
+    auto &buf = block->AppendNewInst(
+        ValueOpcode::GetBufferResource,
+        {Value(0u), Value(0u), Value(0u), Value(0u)});
+    const auto load_f = [&](uint32_t comp) {
+      const auto u = Value(&block->AppendNewInst(
+          ValueOpcode::GetBuiltin,
+          {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+           Value(comp)}));
+      return Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {u}));
+    };
+    const auto a = load_f(0u);
+    const auto b = load_f(1u);
+    const auto c = load_f(2u);
+    const auto mad_floor =
+        Value(&block->AppendNewInst(ValueOpcode::FPMad32, {a, b, c}));
+    const auto floored =
+        Value(&block->AppendNewInst(ValueOpcode::FPFloor32, {mad_floor}));
+    const auto floored_bits =
+        Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {floored}));
+    auto &store0 = block->AppendNewInst(
+        ValueOpcode::StoreBufferU32,
+        {Value(&buf), Value(0u), Value(0u), Value(0u), floored_bits, Value(true)});
+    store0.SetFlags(MemoryFlags{.index = 0});
+    const auto mad_direct =
+        Value(&block->AppendNewInst(ValueOpcode::FPMad32, {a, c, b}));
+    const auto direct_bits =
+        Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {mad_direct}));
+    auto &store1 = block->AppendNewInst(
+        ValueOpcode::StoreBufferU32,
+        {Value(&buf), Value(4u), Value(0u), Value(0u), direct_bits, Value(true)});
+    store1.SetFlags(MemoryFlags{.index = 0});
+    CollectShaderInfo(program, {.compute = &compute_info});
+    Spirv::Profile profile{};
+    profile.relaxed_float = false;
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "NoContraction") == 2u,
+          "KYTY_SURGICAL_FMA=1 should keep NoContraction only on floor-feeding MAD");
+  }
+}
+
+void TestShaderOptHardeningAndBarriers() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+
+  const auto set_env = [](const char *name, const char *value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+      setenv(name, value, 1);
+    } else {
+      unsetenv(name);
+    }
+#endif
+  };
+  struct EnvGuard {
+    const decltype(set_env) &fn;
+    const char *name;
+    bool had;
+    std::string saved;
+    EnvGuard(const decltype(set_env) &fn_, const char *name_, const char *val)
+        : fn(fn_), name(name_) {
+      const char *prev = std::getenv(name);
+      had = prev != nullptr;
+      saved = had ? prev : "";
+      fn(name, val);
+    }
+    ~EnvGuard() { fn(name, had ? saved.c_str() : nullptr); }
+  };
+
+  const auto make_cs = [](Program &program, ShaderComputeInputInfo &compute,
+                          uint32_t wave, uint32_t threads_x,
+                          uint32_t host_subgroup = 32u) -> Block * {
+    compute = {};
+    compute.threads_num[0] = threads_x;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    compute.wave_size = wave;
+    compute.host_subgroup_size = host_subgroup;
+    program = {};
+    program.stage = ShaderType::Compute;
+    program.wave_size = wave;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+    return block;
+  };
+
+  // D1: partial-wave32 CS (lane_count == 1, numthreads = {8,1,1}) must keep
+  // OpGroupNonUniformBallot when exec=true, fetch_inactive=false; wave64 elides it.
+  for (const bool wave64 : {false, true}) {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, wave64 ? 64u : 32u,
+                          wave64 ? 64u : 8u, 32u);
+    const auto src = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    auto &dpp = block->AppendNewInst(ValueOpcode::DppMoveU32, {src, Value(true)});
+    dpp.SetFlags(DppMoveFlags{.control = 0x4eu, .fetch_inactive = false});
+    auto &perm = block->AppendNewInst(
+        ValueOpcode::Permlane16U32,
+        {src, Value(0x76543210u), Value(0xfedcba98u), Value(true), Value(0u)});
+    perm.SetFlags(PermlaneFlags{.x16 = true, .fetch_inactive = false, .bound_control = true});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&dpp)});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&perm)});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                        Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    if (wave64) {
+      Check(CountText(text, "OpGroupNonUniformBallot") == 0u,
+            "D1: wave64 (lane_count == 2) with exec=true should elide Ballot");
+    } else {
+      Check(CountText(text, "OpGroupNonUniformBallot ") == 2u,
+            "D1: partial wave32 (lane_count == 1) DPP/Permlane16 must keep Ballot");
+    }
+  }
+
+  // D4: DPP quad_perm 0x00/0x55/0xaa/0xff must not emit OpGroupNonUniformQuadBroadcast.
+  for (const uint32_t ctrl : {0x00u, 0x55u, 0xaau, 0xffu}) {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 32u, 32u, 32u);
+    const auto src = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    auto &dpp = block->AppendNewInst(ValueOpcode::DppMoveU32, {src, Value(true)});
+    dpp.SetFlags(DppMoveFlags{.control = ctrl});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&dpp)});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                        Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "OpGroupNonUniformQuadBroadcast") == 0u &&
+              CountText(text, "OpGroupNonUniformShuffle ") == 1u,
+          "D4: DPP quad broadcast should use OpGroupNonUniformShuffle");
+  }
+
+  // D2: KYTY_FAST_FORMATTED=0 emits fallback-only SPIR-V with fewer branches.
+  {
+    const auto emit_indirect_formatted = [&]() {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      const auto tid = Value(&block->AppendNewInst(
+          ValueOpcode::GetBuiltin,
+          {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+           Value(0u)}));
+      auto &buf = block->AppendNewInst(
+          ValueOpcode::GetBufferResource, {tid, Value(0u), Value(0u), Value(0u)});
+      program.memory_info.push_back({.kind = ResourceKind::IndirectBuffer,
+                                     .resource = 0u,
+                                     .data_dwords = 4u,
+                                     .data_bits = 32u,
+                                     .component_count = 4u,
+                                     .formatted = true});
+      auto &load = block->AppendNewInst(
+          ValueOpcode::LoadBufferU32x4,
+          {Value(&buf), Value(0u), Value(0u), Value(0u), Value(true)});
+      load.SetFlags(MemoryFlags{.index = 0});
+      const auto x = Value(&block->AppendNewInst(
+          ValueOpcode::CompositeExtractU32x4, {Value(&load), Value(0u)}));
+      block->AppendNewInst(ValueOpcode::ReferenceU32, {x});
+      CollectShaderInfo(program, {.compute = &compute});
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    std::string fast_text;
+    std::string slow_text;
+    {
+      EnvGuard guard(set_env, "KYTY_FAST_FORMATTED", "1");
+      fast_text = emit_indirect_formatted();
+    }
+    {
+      EnvGuard guard(set_env, "KYTY_FAST_FORMATTED", "0");
+      slow_text = emit_indirect_formatted();
+    }
+    Check(CountText(slow_text, "OpBranchConditional") <
+              CountText(fast_text, "OpBranchConditional"),
+          "D2: KYTY_FAST_FORMATTED=0 must skip fast-path branches");
+    Check(CountText(slow_text, "UnpackHalf2x16") <
+              CountText(fast_text, "UnpackHalf2x16"),
+          "D2: KYTY_FAST_FORMATTED=0 must not emit fast_f16x4/fast_f16x2 paths");
+  }
+
+  // Narrow EmitBarrier: write-only buffer+LDS -> 264; buffer W+R -> 328; image W+R -> 2312.
+  {
+    auto emit_barrier = [&](bool write_buf, bool read_buf, bool write_img,
+                            bool read_img) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      program.info.uses_lds = true;
+      compute.lds_size_dwords = 16u;
+      if (write_buf || read_buf) {
+        program.info.buffers.resize(1);
+        program.info.buffers[0].packed_stride = 4u;
+        program.info.buffers[0].written = write_buf;
+        program.info.buffers[0].read = read_buf;
+      }
+      if (write_img || read_img) {
+        program.info.images.resize(1);
+        program.info.images[0].resource_class = ImageResourceClass::Storage;
+        program.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
+        program.info.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+        program.info.images[0].written = write_img;
+        program.info.images[0].read = read_img;
+      }
+      block->AppendNewInst(ValueOpcode::Barrier, {});
+      // Do not call CollectShaderInfo here so manual info.buffers/images flags stay exact.
+      program.shader_info_complete = true;
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    Check(emit_barrier(true, false, false, false).find(
+              "OpControlBarrier %uint_2 %uint_2 %uint_264") != std::string::npos,
+          "Narrow barrier: write-only buffer should omit Uniform/Image masks");
+    Check(emit_barrier(true, true, false, false).find(
+              "OpControlBarrier %uint_2 %uint_2 %uint_328") != std::string::npos,
+          "Narrow barrier: buffer W+R should keep UniformMemoryMask only");
+    Check(emit_barrier(false, false, true, true).find(
+              "OpControlBarrier %uint_2 %uint_2 %uint_2312") != std::string::npos,
+          "Narrow barrier: image W+R should keep ImageMemoryMask only");
+  }
+
+  // Image atomic trailing fence gated on AtomicNeedsBarrier.
+  {
+    auto emit_img_atomic = [&](bool follow_with_read) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      auto &img = block->AppendNewInst(
+          ValueOpcode::GetImageResource,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u)});
+      auto &addr = block->AppendNewInst(
+          ValueOpcode::MakeImageAddress,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u)});
+      MemoryInfo mem{};
+      mem.kind = ResourceKind::Image;
+      mem.resource = 0u;
+      mem.dmask = 1u;
+      mem.data_bits = 32u;
+      mem.image_dimension = Decoder::ImageDimension::Dim2D;
+      mem.image_address_components = 2u;
+      program.memory_info.push_back(mem);
+      auto &atom = block->AppendNewInst(
+          ValueOpcode::ImageAtomicIAdd32,
+          {Value(&img), Value(&addr), Value(1u), Value(true)});
+      atom.SetFlags(MemoryFlags{.index = 0});
+      if (follow_with_read) {
+        const auto data = Value(&block->AppendNewInst(
+            ValueOpcode::CompositeConstructU32x4,
+            {Value(&atom), Value(0u), Value(0u), Value(0u)}));
+        auto &write = block->AppendNewInst(
+            ValueOpcode::ImageWrite, {Value(&img), Value(&addr), data, Value(true)});
+        write.SetFlags(MemoryFlags{.index = 0});
+      }
+      program.info.images.resize(1);
+      program.info.images[0].resource_class = ImageResourceClass::Storage;
+      program.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
+      program.info.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+      program.info.images[0].atomic = true;
+      program.info.images[0].written = true;
+      CollectShaderInfo(program, {.compute = &compute});
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    Check(CountText(emit_img_atomic(false), "OpMemoryBarrier") == 0u,
+          "ImageAtomicIAdd32 at exit should emit 0 OpMemoryBarrier");
+    Check(CountText(emit_img_atomic(true), "OpMemoryBarrier") == 1u,
+          "ImageAtomicIAdd32 before ImageRead should emit 1 OpMemoryBarrier");
+  }
+
+  // 64-bit LDS atomic memory semantics gated on AtomicNeedsBarrier.
+  {
+    auto emit_lds64_atomic = [&](bool follow_with_read) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 64u, 32u);
+      compute.lds_size_dwords = 16u;
+      program.memory_info.push_back(
+          {.kind = ResourceKind::Lds, .resource = 0u, .data_dwords = 2u, .data_bits = 32u});
+      program.memory_info.push_back(
+          {.kind = ResourceKind::Lds, .resource = 0u, .data_dwords = 1u, .data_bits = 32u});
+      auto &atom = block->AppendNewInst(
+          ValueOpcode::SharedAtomicIAdd64,
+          {Value(0u), Value(uint64_t{1}), Value(true)});
+      atom.SetFlags(MemoryFlags{.index = 0});
+      if (follow_with_read) {
+        auto &load = block->AppendNewInst(ValueOpcode::LoadSharedU32,
+                                          {Value(0u), Value(true)});
+        load.SetFlags(MemoryFlags{.index = 1});
+        block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&load)});
+      }
+      CollectShaderInfo(program, {.compute = &compute});
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    const auto exit_text = emit_lds64_atomic(false);
+    Check(exit_text.find("OpAtomicIAdd %ulong %") != std::string::npos &&
+              exit_text.find(" %uint_2 %uint_0 ") != std::string::npos,
+          "SharedAtomicIAdd64 at exit should use MemorySemanticsMaskNone");
+    const auto read_text = emit_lds64_atomic(true);
+    Check(read_text.find("OpAtomicIAdd %ulong %") != std::string::npos &&
+              read_text.find(" %uint_2 %uint_264 ") != std::string::npos,
+          "SharedAtomicIAdd64 before LDS read should use AcquireRelease | WorkgroupMemory");
+  }
+
+  // Subgroup-coalesced RecordBdaFault inside get_bda_pointer.
+  {
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.wave_size = options.wave_size = 32u;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    options.input_info.compute = &compute;
+    const std::vector<uint32_t> code = {
+        EncodeFlat0(0x0c, 2, 0), EncodeFlat1(1, 0, 0, 2), // global_load_dword v1, v0, s[0:1]
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 12, 0),
+        EncodeSopp(0x01),
+    };
+    const auto result =
+        RecompileForTest(code, options, {.begin = IR::PushData::DwordCount});
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto text = DisassembleSpirvBinary(result.spirv);
+    Check(text.find("OpGroupNonUniformAllEqual") != std::string::npos &&
+              text.find("OpGroupNonUniformBitwiseOr") != std::string::npos &&
+              text.find("OpGroupNonUniformElect") != std::string::npos,
+          "RecordBdaFault should subgroup-coalesce uniform bitmap word updates");
+  }
+}
+
+void TestShaderOptMemoryAndImage() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+
+  const auto set_env = [](const char *name, const char *value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+    _putenv_s(name, value != nullptr ? value : "");
+#else
+    if (value != nullptr) {
+      setenv(name, value, 1);
+    } else {
+      unsetenv(name);
+    }
+#endif
+  };
+  struct EnvGuard {
+    const decltype(set_env) &fn;
+    const char *name;
+    bool had;
+    std::string saved;
+    EnvGuard(const decltype(set_env) &fn_, const char *name_, const char *val)
+        : fn(fn_), name(name_) {
+      const char *prev = std::getenv(name);
+      had = prev != nullptr;
+      saved = had ? prev : "";
+      fn(name, val);
+    }
+    ~EnvGuard() { fn(name, had ? saved.c_str() : nullptr); }
+  };
+
+  const auto make_cs = [](Program &program, ShaderComputeInputInfo &compute,
+                          uint32_t wave, uint32_t threads_x,
+                          uint32_t host_subgroup = 32u) -> Block * {
+    compute = {};
+    compute.threads_num[0] = threads_x;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    compute.wave_size = wave;
+    compute.host_subgroup_size = host_subgroup;
+    program = {};
+    program.stage = ShaderType::Compute;
+    program.wave_size = wave;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+    return block;
+  };
+
+  // 1. Coalesced StoreBufferU32x4 (raw and indexed structured) + KYTY_VECTOR_STORES kill switch.
+  {
+    const auto emit_store4 = [&](bool indexed) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      const auto tid = Value(&block->AppendNewInst(
+          ValueOpcode::GetBuiltin,
+          {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+           Value(0u)}));
+      auto &buf = block->AppendNewInst(
+          ValueOpcode::GetBufferResource,
+          {Value(0u), Value(0u), Value(0u), Value(0u)});
+      const auto data = Value(&block->AppendNewInst(
+          ValueOpcode::CompositeConstructU32x4,
+          {tid, Value(1u), Value(2u), Value(3u)}));
+      program.memory_info.push_back({.kind = ResourceKind::Buffer,
+                                     .resource = 0u,
+                                     .data_dwords = 4u,
+                                     .data_bits = 32u,
+                                     .component_count = 4u});
+      auto &store = block->AppendNewInst(
+          ValueOpcode::StoreBufferU32x4,
+          {Value(&buf), tid, Value(0u), Value(0u), data, Value(true)});
+      store.SetFlags(MemoryFlags{.index = 0});
+      if (indexed) {
+        DescriptorSource src{};
+        src.indirect_descriptor = DescriptorSource::IndirectDescriptor{};
+        src.indirect_descriptor->indexed = true;
+        program.descriptor_sources.push_back(src);
+      }
+      program.info.buffers.resize(1);
+      program.info.buffers[0].source = 0u;
+      program.info.buffers[0].packed_stride = indexed ? 32u : 0u;
+      program.info.buffers[0].written = true;
+      program.info.buffers[0].live = true;
+      CollectShaderInfo(program, {.compute = &compute});
+      if (indexed) {
+        program.descriptor_sources[0].indirect_descriptor->indexed = true;
+        program.info.buffers[0].packed_stride = 32u;
+      }
+      Spirv::Profile profile{};
+      profile.robust_buffer_access = true;
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {}, profile);
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    std::string fast_text;
+    std::string slow_text;
+    std::string indexed_text;
+    {
+      EnvGuard guard(set_env, "KYTY_VECTOR_STORES", "1");
+      fast_text = emit_store4(false);
+      indexed_text = emit_store4(true);
+    }
+    {
+      EnvGuard guard(set_env, "KYTY_VECTOR_STORES", "0");
+      slow_text = emit_store4(false);
+    }
+    // Fast path has 4 OpStores + fallback has 4 OpStores = 8; disabled has 4.
+    Check(CountText(fast_text, "OpStore ") == 8u,
+          "KYTY_VECTOR_STORES=1 should emit 4 fast OpStores + 4 fallback OpStores");
+    Check(CountText(slow_text, "OpStore ") == 4u,
+          "KYTY_VECTOR_STORES=0 should emit only 4 per-component OpStores");
+    Check(CountText(indexed_text, "OpStore ") == 8u,
+          "indexed StoreBufferU32x4 should emit coalesced fast path + fallback");
+    // Verify fast arm has 4 consecutive OpStores without intervening OpBranchConditional.
+    const auto first_store = fast_text.find("OpStore ");
+    Check(first_store != std::string::npos, "missing fast OpStore");
+    const auto fast_block_end = fast_text.find("OpBranch ", first_store);
+    Check(fast_block_end != std::string::npos &&
+              CountText(fast_text.substr(first_store, fast_block_end - first_store),
+                        "OpStore ") == 4u,
+          "fast StoreBufferU32x4 block must contain 4 consecutive OpStores");
+  }
+
+  // 2. Coalesced LoadSharedU32x4 & WriteSharedU32x4.
+  {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 32u, 32u, 32u);
+    compute.lds_size_dwords = 16u;
+    const auto tid = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    const auto addr = Value(&block->AppendNewInst(
+        ValueOpcode::ShiftLeftLogical32, {tid, Value(4u)}));
+    program.memory_info.push_back({.kind = ResourceKind::Lds,
+                                   .resource = 0u,
+                                   .data_dwords = 4u,
+                                   .data_bits = 32u,
+                                   .component_count = 4u});
+    auto &load = block->AppendNewInst(
+        ValueOpcode::LoadSharedU32x4, {addr, Value(true)});
+    load.SetFlags(MemoryFlags{.index = 0});
+    const auto x = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeExtractU32x4, {Value(&load), Value(0u)}));
+    const auto y = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeExtractU32x4, {Value(&load), Value(1u)}));
+    const auto z = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeExtractU32x4, {Value(&load), Value(2u)}));
+    const auto w = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeExtractU32x4, {Value(&load), Value(3u)}));
+    auto &store = block->AppendNewInst(
+        ValueOpcode::WriteSharedU32x4, {addr, x, y, z, w, Value(true)});
+    store.SetFlags(MemoryFlags{.index = 0});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                        Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    // Branchless LoadSharedU32x4 emits 4 loads with 0 branches; WriteSharedU32x4 emits 4 stores.
+    Check(CountText(text, "OpStore ") == 4u,
+          "WriteSharedU32x4 should emit 4 OpStores without duplicating stores");
+    Check(CountText(text, "OpBranchConditional ") == 4u,
+          "LoadSharedU32x4 should be branchless (only WriteSharedU32x4 bounds branches remain)");
+    Check(CountText(text, "OpSelect %uint ") >= 8u,
+          "LoadSharedU32x4 should clamp index and select result branchlessly");
+  }
+
+  // 3. DecodeSrgb uses %v3float (never %v4float) for sampled/read textures, %v4float for gather.
+  {
+    const auto emit_srgb = [&](Prospero::BufferFormat format, bool gather) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      auto &img = block->AppendNewInst(
+          ValueOpcode::GetImageResource,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u)});
+      auto &addr = block->AppendNewInst(
+          ValueOpcode::MakeImageAddress,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u)});
+      MemoryInfo mem{};
+      mem.kind = ResourceKind::Image;
+      mem.resource = 0u;
+      mem.dmask = gather ? 1u : 0xfu;
+      mem.data_bits = 32u;
+      mem.data_dwords = 4u;
+      mem.component_count = 4u;
+      mem.image_dimension = Decoder::ImageDimension::Dim2D;
+      mem.image_address_components = 2u;
+      program.memory_info.push_back(mem);
+      Inst *res = nullptr;
+      if (gather) {
+        auto &smp = block->AppendNewInst(
+            ValueOpcode::GetSamplerResource,
+            {Value(0u), Value(0u), Value(0u), Value(0u)});
+        res = &block->AppendNewInst(
+            ValueOpcode::ImageGatherRaw,
+            {Value(&img), Value(&smp), Value(&addr), Value(0u), Value(0u),
+             Value(0u), Value(0u), Value(true)});
+        program.info.samplers.resize(1);
+      } else {
+        res = &block->AppendNewInst(
+            ValueOpcode::ImageRead, {Value(&img), Value(&addr), Value(true)});
+      }
+      res->SetFlags(MemoryFlags{.index = 0});
+      const auto x = Value(&block->AppendNewInst(
+          ValueOpcode::CompositeExtractU32x4, {Value(res), Value(0u)}));
+      block->AppendNewInst(ValueOpcode::ReferenceU32, {x});
+      program.info.images.resize(1);
+      program.info.images[0].resource_class = ImageResourceClass::Sampled;
+      program.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
+      program.info.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+      program.info.images[0].srgb_decode = format;
+      program.info.images[0].read = true;
+      if (gather) {
+        program.info.sampled_pairs.push_back({.image = 0u, .sampler = 0u});
+      }
+      program.shader_info_complete = true;
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    for (const auto format : {Prospero::BufferFormat::k8Srgb,
+                              Prospero::BufferFormat::k8_8Srgb,
+                              Prospero::BufferFormat::k8_8_8_8Srgb}) {
+      const auto text = emit_srgb(format, false);
+      Check(text.find("= OpExtInst %v3float") != std::string::npos &&
+                text.find("Pow") != std::string::npos &&
+                text.find("= OpExtInst %v4float") == std::string::npos,
+            "DecodeSrgb on ImageRead must use %v3float and leave alpha untouched");
+    }
+    const auto gather_text = emit_srgb(Prospero::BufferFormat::k8Srgb, true);
+    Check(gather_text.find("= OpExtInst %v4float") != std::string::npos &&
+              gather_text.find("Pow") != std::string::npos,
+          "DecodeSrgb on ImageGatherRaw must decode all 4 gathered texels");
+  }
+
+  // 4. UnpackImageTexel dmask pruning on packed 3-component UNorm format (k11_11_10UNorm).
+  {
+    const auto emit_unpack = [&](uint32_t dmask) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      auto &img = block->AppendNewInst(
+          ValueOpcode::GetImageResource,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u)});
+      auto &addr = block->AppendNewInst(
+          ValueOpcode::MakeImageAddress,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u)});
+      MemoryInfo mem{};
+      mem.kind = ResourceKind::Image;
+      mem.resource = 0u;
+      mem.dmask = dmask;
+      mem.data_bits = 32u;
+      mem.data_dwords = 4u;
+      mem.component_count = 4u;
+      mem.image_dimension = Decoder::ImageDimension::Dim2D;
+      mem.image_address_components = 2u;
+      program.memory_info.push_back(mem);
+      auto &read = block->AppendNewInst(
+          ValueOpcode::ImageRead, {Value(&img), Value(&addr), Value(true)});
+      read.SetFlags(MemoryFlags{.index = 0});
+      const auto x = Value(&block->AppendNewInst(
+          ValueOpcode::CompositeExtractU32x4, {Value(&read), Value(0u)}));
+      block->AppendNewInst(ValueOpcode::ReferenceU32, {x});
+      program.info.images.resize(1);
+      program.info.images[0].resource_class = ImageResourceClass::Sampled;
+      program.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
+      program.info.images[0].numeric_class = Prospero::TextureNumericClass::Uint;
+      program.info.images[0].conversion_format = Prospero::BufferFormat::k11_11_10UNorm;
+      program.info.images[0].shader_swizzle = ShaderImageIdentitySwizzle;
+      program.info.images[0].read = true;
+      program.shader_info_complete = true;
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    const auto dmask1 = emit_unpack(0x1u);
+    const auto dmaskf = emit_unpack(0xfu);
+    Check(CountText(dmask1, "OpFDiv ") == 1u && CountText(dmaskf, "OpFDiv ") == 3u,
+          "UnpackImageTexel should prune unreferenced dmask channels");
+  }
+
+  // 5. EmitSwizzleU32 emits 0 scratch_u32_variable OpStore/OpLoad.
+  {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 32u, 32u, 32u);
+    const auto src = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    auto &swz = block->AppendNewInst(
+        ValueOpcode::SwizzleU32, {src, Value(0x004eu), Value(true)});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&swz)});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                        Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(text.find("OpVariable %_ptr_Function_uint Function") == std::string::npos &&
+              CountText(text, "OpStore ") == 0u,
+          "EmitSwizzleU32 must not allocate or round-trip scratch_u32_variable");
+  }
+
+  // 6. Block-local EmitImageHeapEntry cache deduplicates identical (mapping_offset, key).
+  {
+    const auto emit_heap_reads = [&](bool same_key) {
+      Program program;
+      ShaderComputeInputInfo compute;
+      auto *block = make_cs(program, compute, 32u, 32u, 32u);
+      const auto tid = Value(&block->AppendNewInst(
+          ValueOpcode::GetBuiltin,
+          {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+           Value(0u)}));
+      const auto key2 = same_key ? tid : Value(&block->AppendNewInst(
+          ValueOpcode::IAdd32, {tid, Value(4u)}));
+      auto &img1 = block->AppendNewInst(
+          ValueOpcode::GetImageResource,
+          {tid, Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u)});
+      auto &img2 = block->AppendNewInst(
+          ValueOpcode::GetImageResource,
+          {key2, Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u)});
+      auto &addr = block->AppendNewInst(
+          ValueOpcode::MakeImageAddress,
+          {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0u),
+           Value(0u)});
+      MemoryInfo mem{};
+      mem.kind = ResourceKind::Image;
+      mem.resource = 0u;
+      mem.dmask = 0xfu;
+      mem.data_bits = 32u;
+      mem.data_dwords = 4u;
+      mem.component_count = 4u;
+      mem.image_dimension = Decoder::ImageDimension::Dim2D;
+      mem.image_address_components = 2u;
+      program.memory_info.push_back(mem);
+      auto &r1 = block->AppendNewInst(
+          ValueOpcode::ImageRead, {Value(&img1), Value(&addr), Value(true)});
+      r1.SetFlags(MemoryFlags{.index = 0});
+      auto &r2 = block->AppendNewInst(
+          ValueOpcode::ImageRead, {Value(&img2), Value(&addr), Value(true)});
+      r2.SetFlags(MemoryFlags{.index = 0});
+      const auto x1 = Value(&block->AppendNewInst(
+          ValueOpcode::CompositeExtractU32x4, {Value(&r1), Value(0u)}));
+      const auto x2 = Value(&block->AppendNewInst(
+          ValueOpcode::CompositeExtractU32x4, {Value(&r2), Value(0u)}));
+      const auto sum = Value(&block->AppendNewInst(ValueOpcode::IAdd32, {x1, x2}));
+      block->AppendNewInst(ValueOpcode::ReferenceU32, {sum});
+
+      DescriptorSource src{};
+      src.indirect_descriptor = DescriptorSource::IndirectDescriptor{};
+      program.descriptor_sources.push_back(src);
+
+      program.info.images.resize(2);
+      program.info.images[0].source = 0u;
+      program.info.images[0].resource_class = ImageResourceClass::Sampled;
+      program.info.images[0].dimension = Decoder::ImageDimension::Dim2D;
+      program.info.images[0].numeric_class = Prospero::TextureNumericClass::Float;
+      program.info.images[0].heap = true;
+      program.info.images[0].indirect_root = 0u;
+      program.info.images[0].indirect_resources = {0u, 1u};
+      program.info.images[0].read = true;
+      program.info.images[1].source = 0u;
+      program.info.images[1].resource_class = ImageResourceClass::Sampled;
+      program.info.images[1].dimension = Decoder::ImageDimension::Dim2D;
+      program.info.images[1].numeric_class = Prospero::TextureNumericClass::Float;
+      program.info.images[1].heap = true;
+      program.info.images[1].indirect_root = 0u;
+      program.info.images[1].read = true;
+      program.info.uses_flattened_srt = true;
+      program.info.uses_image_heap = true;
+      program.shader_info_complete = true;
+      const auto spv = Spirv::EmitProgram(program, {.compute = &compute}, {},
+                                          Spirv::Profile{});
+      CheckSpirvBinaryValidates(spv);
+      return DisassembleSpirvBinary(spv);
+    };
+    const auto same_text = emit_heap_reads(true);
+    const auto diff_text = emit_heap_reads(false);
+    Check(CountText(same_text, "Aligned 4") == 1u &&
+              CountText(diff_text, "Aligned 4") == 2u,
+          "EmitImageHeapEntry should cache identical (mapping_offset, key) within a block");
+  }
+}
+
+void TestWave64NativeGpuPath() {
+  using namespace ShaderRecompiler;
+  using namespace ShaderRecompiler::IR;
+
+  const auto make_cs = [](Program &program, ShaderComputeInputInfo &compute,
+                          uint32_t threads_x, uint32_t wave = 64u,
+                          uint32_t host_subgroup = 64u) -> Block * {
+    compute = {};
+    compute.threads_num[0] = threads_x;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    compute.wave_size = wave;
+    compute.host_subgroup_size = host_subgroup;
+    program = {};
+    program.stage = ShaderType::Compute;
+    program.wave_size = wave;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto *block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = CFG::TerminatorKind::Return;
+    return block;
+  };
+
+  // (a) & (b): Full-wave native 64-lane CS elides Ballot; partial-wave64 keeps Ballot.
+  for (const bool full_wave : {true, false}) {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, full_wave ? 64u : 32u, 64u, 64u);
+    const auto src = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    auto &dpp = block->AppendNewInst(ValueOpcode::DppMoveU32, {src, Value(true)});
+    dpp.SetFlags(DppMoveFlags{.control = 0x4eu, .fetch_inactive = false});
+    auto &perm = block->AppendNewInst(
+        ValueOpcode::Permlane16U32,
+        {src, Value(0x76543210u), Value(0xfedcba98u), Value(true), Value(0u)});
+    perm.SetFlags(
+        PermlaneFlags{.x16 = true, .fetch_inactive = false, .bound_control = true});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&dpp)});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&perm)});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute}, {}, Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    if (full_wave) {
+      Check(CountText(text, "OpGroupNonUniformBallot") == 0u,
+            "Wave64 native full-wave (64 threads) DPP/Permlane16 should elide Ballot");
+    } else {
+      Check(CountText(text, "OpGroupNonUniformBallot ") == 2u,
+            "Wave64 native partial-wave (32 threads) DPP/Permlane16 must keep Ballot");
+    }
+  }
+
+  // (c1): Native 64-lane ReadLane(37) emits valid single-half SPIR-V.
+  {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 64u, 64u, 64u);
+    const auto src = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    auto &rl = block->AppendNewInst(ValueOpcode::ReadLane, {src, Value(37u)});
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {Value(&rl)});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute}, {}, Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "OpGroupNonUniformBroadcast ") == 1u &&
+              CountText(text, "OpGroupNonUniformBallot") == 0u,
+          "Wave64 native ReadLane(37) should emit single OpGroupNonUniformBroadcast");
+  }
+
+  // (c2): Native 64-lane Wave64 FPMax32 reduction emits OpGroupNonUniformFMax.
+  {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 64u, 64u, 64u);
+    const auto seed_f32 = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastF32U32,
+        {Value(&block->AppendNewInst(
+            ValueOpcode::GetBuiltin,
+            {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+             Value(0u)}))}));
+    auto prefix = Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {seed_f32}));
+    for (const uint32_t shift : {1u, 2u, 4u, 8u}) {
+      DppMoveFlags flags{.control = 0x110u + shift};
+      auto &move = block->AppendNewInst(ValueOpcode::DppMoveU32, {prefix, Value(true)});
+      move.SetFlags(flags);
+      const auto move_f =
+          Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {Value(&move)}));
+      const auto prev_f =
+          Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {prefix}));
+      const auto comb_u = Value(&block->AppendNewInst(
+          ValueOpcode::BitCastU32F32,
+          {Value(&block->AppendNewInst(ValueOpcode::FPMax32, {move_f, prev_f}))}));
+      auto &upd = block->AppendNewInst(ValueOpcode::DppUpdateU32,
+                                       {comb_u, prefix, Value(true)});
+      upd.SetFlags(flags);
+      prefix = Value(&upd);
+    }
+    auto &cross = block->AppendNewInst(
+        ValueOpcode::Permlane16U32,
+        {prefix, Value(UINT32_MAX), Value(UINT32_MAX), Value(true), Value(0u)});
+    cross.SetFlags(PermlaneFlags{.x16 = true, .bound_control = true});
+    const auto cross_f =
+        Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {Value(&cross)}));
+    const auto pref_f =
+        Value(&block->AppendNewInst(ValueOpcode::BitCastF32U32, {prefix}));
+    const auto joined_u = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastU32F32,
+        {Value(&block->AppendNewInst(ValueOpcode::FPMax32, {pref_f, cross_f}))}));
+    const auto lo_f = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastF32U32,
+        {Value(&block->AppendNewInst(ValueOpcode::ReadLane, {joined_u, Value(31u)}))}));
+    const auto hi_f = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastF32U32,
+        {Value(&block->AppendNewInst(ValueOpcode::ReadLane, {joined_u, Value(63u)}))}));
+    const auto reduced_u = Value(&block->AppendNewInst(
+        ValueOpcode::BitCastU32F32,
+        {Value(&block->AppendNewInst(ValueOpcode::FPMax32, {lo_f, hi_f}))}));
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {reduced_u});
+
+    ConstantPropagationPass(program.blocks, 64u);
+    const auto stats = EliminateReadLane(program, 64u);
+    Check(stats.rewritten_reductions == 1u,
+          "Wave64 native FPMax32 reduction did not match");
+    RemoveIdentities(program);
+    EliminateDeadCode(program.blocks);
+    CollectShaderInfo(program, {.compute = &compute});
+    Spirv::Profile profile{};
+    profile.native_float_min_max = true;
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "OpGroupNonUniformFMax") == 1u,
+          "Wave64 native FPMax32 reduction missing OpGroupNonUniformFMax");
+  }
+
+  // (c3): Native 64-lane RecordBdaFault subgroup coalescing.
+  {
+    auto options = MakeCompileOptions(ShaderType::Compute);
+    ShaderComputeInputInfo compute{};
+    compute.threads_num[0] = compute.wave_size = options.wave_size = 64u;
+    compute.threads_num[1] = compute.threads_num[2] = 1u;
+    compute.host_subgroup_size = 64u;
+    options.input_info.compute = &compute;
+    const std::vector<uint32_t> code = {
+        EncodeFlat0(0x0c, 2, 0), EncodeFlat1(1, 0, 0, 2),
+        EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 12, 0),
+        EncodeSopp(0x01),
+    };
+    const auto result =
+        RecompileForTest(code, options, {.begin = IR::PushData::DwordCount});
+    CheckSpirvBinaryValidates(result.spirv);
+    const auto text = DisassembleSpirvBinary(result.spirv);
+    Check(text.find("OpGroupNonUniformAllEqual") != std::string::npos &&
+              text.find("OpGroupNonUniformBitwiseOr") != std::string::npos &&
+              text.find("OpGroupNonUniformElect") != std::string::npos,
+          "Wave64 native RecordBdaFault should subgroup-coalesce bitmap updates");
+  }
+
+  // (c4): Native 64-lane robust StoreBufferU32x4.
+  {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 64u, 64u, 64u);
+    const auto tid = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    auto &buf = block->AppendNewInst(
+        ValueOpcode::GetBufferResource,
+        {Value(0u), Value(0u), Value(0u), Value(0u)});
+    const auto data = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeConstructU32x4,
+        {tid, Value(1u), Value(2u), Value(3u)}));
+    program.memory_info.push_back({.kind = ResourceKind::Buffer,
+                                   .resource = 0u,
+                                   .data_dwords = 4u,
+                                   .data_bits = 32u,
+                                   .component_count = 4u});
+    auto &store = block->AppendNewInst(
+        ValueOpcode::StoreBufferU32x4,
+        {Value(&buf), tid, Value(0u), Value(0u), data, Value(true)});
+    store.SetFlags(MemoryFlags{.index = 0});
+    program.info.buffers.resize(1);
+    program.info.buffers[0].source = 0u;
+    program.info.buffers[0].packed_stride = 0u;
+    program.info.buffers[0].written = true;
+    program.info.buffers[0].live = true;
+    CollectShaderInfo(program, {.compute = &compute});
+    Spirv::Profile profile{};
+    profile.robust_buffer_access = true;
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+  }
+
+  // (c5): Native 64-lane branchless LoadSharedU32x4.
+  {
+    Program program;
+    ShaderComputeInputInfo compute;
+    auto *block = make_cs(program, compute, 64u, 64u, 64u);
+    compute.lds_size_dwords = 16u;
+    const auto tid = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)),
+         Value(0u)}));
+    const auto addr = Value(&block->AppendNewInst(
+        ValueOpcode::ShiftLeftLogical32, {tid, Value(4u)}));
+    program.memory_info.push_back({.kind = ResourceKind::Lds,
+                                   .resource = 0u,
+                                   .data_dwords = 4u,
+                                   .data_bits = 32u,
+                                   .component_count = 4u});
+    auto &load = block->AppendNewInst(
+        ValueOpcode::LoadSharedU32x4, {addr, Value(true)});
+    load.SetFlags(MemoryFlags{.index = 0});
+    const auto x = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeExtractU32x4, {Value(&load), Value(0u)}));
+    block->AppendNewInst(ValueOpcode::ReferenceU32, {x});
+    CollectShaderInfo(program, {.compute = &compute});
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute}, {}, Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "OpBranchConditional ") == 0u,
+          "Wave64 native LoadSharedU32x4 should remain branchless");
+  }
+
+  // ShaderListFilename encodes compute lane width (wave64 vs wave32).
+  {
+    const auto ver = std::to_string(kShaderListVersion);
+    Check(ShaderListFilename("PPSA26344", true) ==
+              "PPSA26344.v" + ver + ".wave64.shaderlist",
+          "ShaderListFilename wave64 mismatch");
+    Check(ShaderListFilename("PPSA26344", false) ==
+              "PPSA26344.v" + ver + ".wave32.shaderlist",
+          "ShaderListFilename wave32 mismatch");
+    GraphicContext wave64_ctx;
+    wave64_ctx.subgroup_size = 64u;
+    GraphicContext wave32_ctx;
+    wave32_ctx.subgroup_size = 32u;
+    Check(wave64_ctx.SupportsComputeWave64() && !wave32_ctx.SupportsComputeWave64(),
+          "GraphicContext::SupportsComputeWave64 lane-width mismatch");
+    const auto p64 = ShaderListPath(wave64_ctx);
+    const auto p32 = ShaderListPath(wave32_ctx);
+    Check(p64.empty() == p32.empty(),
+          "ShaderListPath(graphics) emptiness should not depend on wave width");
+    if (!p64.empty()) {
+      Check(Common::PathToString(p64.filename())
+                .ends_with(".v" + ver + ".wave64.shaderlist"),
+            "ShaderListPath(wave64_ctx) should end with .wave64.shaderlist");
+      Check(Common::PathToString(p32.filename())
+                .ends_with(".v" + ver + ".wave32.shaderlist"),
+            "ShaderListPath(wave32_ctx) should end with .wave32.shaderlist");
+    }
+  }
+}
+
 } // namespace
 } // namespace Libs::Graphics
 
@@ -14597,6 +15841,10 @@ int main() {
   TestVectorBufferLoads();
   TestAtomicBarriersNeedAFollower();
   TestShaderPasses1228();
+  TestShaderOptCore();
+  TestShaderOptHardeningAndBarriers();
+  TestShaderOptMemoryAndImage();
+  TestWave64NativeGpuPath();
   TestAlignedGlobalLoad();
   TestPixelLaneLds();
   TestNativeStoreCompletion();

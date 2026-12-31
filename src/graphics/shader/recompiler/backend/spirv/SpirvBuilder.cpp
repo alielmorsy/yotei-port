@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unordered_set>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv {
 
@@ -139,11 +140,12 @@ void Builder::AddEntryPoint(spv::ExecutionModel execution_model, uint32_t entry_
 	AppendString(operands, name);
 	operands.insert(operands.end(), interfaces.begin(), interfaces.end());
 	if (m_version >= 0x00010400u) {
+		const std::unordered_set<uint32_t> existing(interfaces.begin(), interfaces.end());
 		for (size_t offset = 0; offset < m_declarations.size();) {
 			const auto count = m_declarations[offset] >> spv::WordCountShift;
 			if ((m_declarations[offset] & spv::OpCodeMask) == spv::OpVariable) {
 				const auto id = m_declarations[offset + 2u];
-				if (std::find(interfaces.begin(), interfaces.end(), id) == interfaces.end()) {
+				if (!existing.contains(id)) {
 					operands.push_back(id);
 				}
 			}
@@ -171,20 +173,42 @@ void Builder::AddName(uint32_t target, const char* name) {
 }
 
 void Builder::AddFunction(std::span<const uint32_t> words) {
+	const auto offset = m_functions.size();
 	AppendInstructionWords(m_functions, words.data(), words.size());
+	if (words.size() >= 4u && (words[0] & spv::OpCodeMask) == spv::OpFunction) {
+		m_function_offsets[words[2]] = offset;
+	}
 }
 
 void Builder::SetFunctionControl(uint32_t function, uint32_t control) {
+	if (const auto it = m_function_offsets.find(function); it != m_function_offsets.end()) {
+		const auto at = it->second;
+		if (at + 3u < m_functions.size() &&
+		    (m_functions[at] & spv::OpCodeMask) == spv::OpFunction &&
+		    m_functions[at + 2u] == function) {
+			m_functions[at + 3u] = control;
+			return;
+		}
+	}
 	for (size_t at = 0; at < m_functions.size(); at += m_functions[at] >> spv::WordCountShift) {
 		if ((m_functions[at] & spv::OpCodeMask) == spv::OpFunction && m_functions[at + 2] == function) {
 			m_functions[at + 3] = control;
+			m_function_offsets[function] = at;
 			return;
 		}
 	}
 }
 
 void Builder::InsertFunctionWords(size_t at, std::span<const uint32_t> words) {
+	if (words.empty()) {
+		return;
+	}
 	m_functions.insert(m_functions.begin() + static_cast<ptrdiff_t>(at), words.begin(), words.end());
+	for (auto& [id, offset]: m_function_offsets) {
+		if (offset >= at) {
+			offset += words.size();
+		}
+	}
 }
 
 DeferredPhi Builder::AddDeferredPhi(uint32_t type, uint32_t result, size_t incoming_count) {

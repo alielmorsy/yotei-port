@@ -159,6 +159,75 @@ std::string FindHalvesFault(const IR::Program& program, const ShaderWorkgroupInp
 	return IR::WhyGroupingMatters(program.blocks, &program);
 }
 
+// PPSA26344 forward pixel shaders with over a thousand V_MAD/V_MAC each: letting the driver round
+// once saves an instruction per MAD and moves a color by one unit in the last place.
+bool ComputeFusesMad(const Emitter::EmitterState& state) {
+	if (state.profile.relaxed_float || state.program.shader_hash == 0x204adac3bdbeb616ull) {
+		return true;
+	}
+	const auto* env = std::getenv("KYTY_FUSE_MAD");
+	// Off by default: one unit in the last place already moved a floor() to another table row.
+	if (env == nullptr || std::strcmp(env, "0") == 0) {
+		return false;
+	}
+	const bool  fuse_compute = std::strcmp(env, "all") == 0 || std::strcmp(env, "2") == 0;
+	const auto& info         = state.program.info;
+	if (info.bvh || info.bvh8 || info.ray_query) {
+		return false;
+	}
+	if (state.program.stage == ShaderType::Compute) {
+		return fuse_compute;
+	}
+	if (state.program.stage == ShaderType::Pixel) {
+		const bool exports_depth =
+		    state.depth_variable != 0 ||
+		    std::ranges::any_of(info.outputs, [](const auto& output) {
+			    return output.kind == IR::StageOutputKind::Depth;
+		    });
+		return !exports_depth;
+	}
+	return false;
+}
+
+void CollectNoContractionInsts(Emitter::EmitterState& state) {
+	using Op = IR::ValueOpcode;
+	std::vector<const IR::Inst*> worklist;
+	const auto                   seed = [&](const IR::Inst* inst) {
+		if (inst != nullptr && state.no_contraction_insts.insert(inst).second) {
+			worklist.push_back(inst);
+		}
+	};
+	for (const auto* block: state.program.blocks) {
+		for (const auto& inst: *block) {
+			switch (inst.GetOpcode()) {
+				case Op::FPFloor32:
+				case Op::FPFloor64:
+				case Op::FPTrunc32:
+				case Op::FPTrunc64:
+				case Op::FPRoundEven32:
+				case Op::ConvertS32F32:
+				case Op::ConvertU32F32: seed(&inst); break;
+				case Op::SetAttribute: {
+					const auto index = inst.Flags<IR::ExportFlags>().index;
+					if (index < state.program.export_info.size() &&
+					    state.program.export_info[index].kind == IR::ExportTargetKind::MrtZ) {
+						seed(&inst);
+					}
+					break;
+				}
+				default: break;
+			}
+		}
+	}
+	while (!worklist.empty()) {
+		const auto* inst = worklist.back();
+		worklist.pop_back();
+		for (size_t i = 0; i < inst->NumArgs(); i++) {
+			seed(inst->Arg(i).Resolve().TryInstruction());
+		}
+	}
+}
+
 } // namespace
 
 std::string WhyWholeWaves(const IR::Program& program, const ShaderWorkgroupInputInfo* workgroup) {
@@ -253,7 +322,16 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	        program.wave_size) {
 		state.wave_barriers = IR::FindWaveBarriers(program);
 	}
+	state.share_uniform_half = EnvEnabledByDefault("KYTY_SHARE_UNIFORM_HALF");
 	DefineModule(state);
+	state.fuse_mad = ComputeFusesMad(state);
+	const auto* surgical_env = std::getenv("KYTY_SURGICAL_FMA");
+	state.surgical_fma = !state.fuse_mad && !program.info.bvh && !program.info.bvh8 &&
+	                     !program.info.ray_query && surgical_env != nullptr &&
+	                     std::strcmp(surgical_env, "1") == 0;
+	if (state.surgical_fma) {
+		CollectNoContractionInsts(state);
+	}
 	EmitProgram(state);
 	state.builder.AddEntryPoint(ExecutionModelForStage(state.program.stage), state.main_func,
 	                            "main", state.interface_variables);

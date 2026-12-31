@@ -743,8 +743,36 @@ void EmitBarrier(EmitterState& state) {
 	                  : spv::MemorySemanticsWorkgroupMemoryMask;
 	// Shaders read other waves' buffer and image stores with plain loads right after S_BARRIER.
 	const auto written = [](const auto& resource) { return resource.written; };
-	if (std::ranges::any_of(state.program.info.buffers, written) ||
-	    std::ranges::any_of(state.program.info.images, written)) {
+	if (EnvEnabledByDefault("KYTY_NARROW_BARRIERS")) {
+		bool buffer_written = std::ranges::any_of(
+		    state.program.info.buffers, [](const auto& r) { return r.written || r.atomic; });
+		bool buffer_read = std::ranges::any_of(
+		    state.program.info.buffers, [](const auto& r) { return r.read || r.atomic; });
+		if (!buffer_written || !buffer_read) {
+			for (const auto* block: state.program.blocks) {
+				for (const auto& inst: *block) {
+					const auto access = IR::AddressOpcodeInfoOf(inst.GetOpcode()).access;
+					if (access == IR::AddressAccess::Write) {
+						buffer_written = true;
+					} else if (access == IR::AddressAccess::Read) {
+						buffer_read = true;
+					}
+				}
+				if (buffer_written && buffer_read) break;
+			}
+		}
+		if (buffer_written && buffer_read) {
+			memory = memory | spv::MemorySemanticsUniformMemoryMask;
+		}
+		const bool image_written = std::ranges::any_of(
+		    state.program.info.images, [](const auto& r) { return r.written || r.atomic; });
+		const bool image_read = std::ranges::any_of(
+		    state.program.info.images, [](const auto& r) { return r.read || r.atomic; });
+		if (image_written && image_read) {
+			memory = memory | spv::MemorySemanticsImageMemoryMask;
+		}
+	} else if (std::ranges::any_of(state.program.info.buffers, written) ||
+	           std::ranges::any_of(state.program.info.images, written)) {
 		memory = memory | spv::MemorySemanticsUniformMemoryMask |
 		         spv::MemorySemanticsImageMemoryMask;
 	}
@@ -831,12 +859,29 @@ uint32_t EmitUndefU1(EmitterState& state, const IR::Inst& inst) {
 	return result;
 }
 
+bool AllSubgroupLanesExist(const EmitterState& state) {
+	if (state.lane_count == 2u) {
+		return true;
+	}
+	if (state.program.stage != ShaderType::Compute || state.input_info.compute == nullptr ||
+	    state.program.wave_size == 0u) {
+		return false;
+	}
+	const auto*    cs       = state.input_info.compute;
+	const uint32_t subgroup = std::max(state.program.wave_size, cs->host_subgroup_size);
+	const uint64_t total    = std::max<uint64_t>(cs->threads_num[0], 1u) *
+	                          std::max<uint64_t>(cs->threads_num[1], 1u) *
+	                          std::max<uint64_t>(cs->threads_num[2], 1u);
+	return total >= subgroup && (total % subgroup) == 0u;
+}
+
 uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state       = ctx.state;
 	const auto flags       = inst.Flags<IR::DppMoveFlags>();
 	const auto type        = TypeId(state, inst.Arg(0).GetType());
 	const auto scope       = ConstantU32(state, spv::ScopeSubgroup);
-	const bool full_exec   = flags.fetch_inactive || inst.Arg(1).Resolve() == IR::Value(true);
+	const bool full_exec = flags.fetch_inactive ||
+	                       (inst.Arg(1).Resolve() == IR::Value(true) && AllSubgroupLanesExist(state));
 	uint32_t   shuffled    = 0;
 	uint32_t   target_lane = 0;
 	uint32_t   valid       = ConstantBool(state, true);
@@ -848,11 +893,6 @@ uint32_t EmitDppMoveU32(ValueEmitContext& ctx, const IR::Inst& inst) {
 			state.builder.AddFunction(spv::OpGroupNonUniformShuffleXor, type, shuffled, scope,
 			                          ctx.Arg(inst, 0), ConstantU32(state, *xor_mask));
 		}
-	} else if (const auto quad_lane = DppQuadBroadcastLane(flags)) {
-		state.builder.RequireCapability(spv::CapabilityGroupNonUniformQuad);
-		shuffled = state.builder.AllocateId();
-		state.builder.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, shuffled, scope,
-		                          ctx.Arg(inst, 0), ConstantU32(state, *quad_lane));
 	} else {
 		const auto target = EmitDppTargetLane(state, flags);
 		target_lane       = target.lane;
@@ -1014,7 +1054,8 @@ uint32_t EmitWriteLane(ValueEmitContext& ctx, const IR::Inst& inst) {
 uint32_t EmitPermlane16U32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto&      state     = ctx.state;
 	const auto flags     = inst.Flags<IR::PermlaneFlags>();
-	const bool full_exec = flags.fetch_inactive || inst.Arg(3).Resolve() == IR::Value(true);
+	const bool full_exec = flags.fetch_inactive ||
+	                       (inst.Arg(3).Resolve() == IR::Value(true) && AllSubgroupLanesExist(state));
 	const auto lo        = inst.Arg(1).Resolve();
 	const auto hi        = inst.Arg(2).Resolve();
 	const bool identity =

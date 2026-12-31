@@ -544,23 +544,6 @@ bool IsValidTarget(uint32_t target, std::span<const Instruction> instructions, u
 	return target == end_pc || std::ranges::binary_search(instructions, target, {}, &Instruction::pc);
 }
 
-std::vector<uint32_t> AllBlockIds(uint32_t count) {
-	std::vector<uint32_t> ids;
-	ids.reserve(count);
-	for (uint32_t i = 0; i < count; i++) {
-		ids.push_back(i);
-	}
-	return ids;
-}
-
-std::vector<uint32_t> IntersectSorted(const std::vector<uint32_t>& a,
-                                      const std::vector<uint32_t>& b) {
-	std::vector<uint32_t> ret;
-	ret.reserve(std::min(a.size(), b.size()));
-	std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(ret));
-	return ret;
-}
-
 void SortUnique(std::vector<uint32_t>& values) {
 	std::sort(values.begin(), values.end());
 	values.erase(std::unique(values.begin(), values.end()), values.end());
@@ -647,35 +630,89 @@ void PruneUnreachableBlocks(Graph& graph) {
 
 void ComputeDominators(Graph& graph) {
 	const auto count = static_cast<uint32_t>(graph.blocks.size());
-	const auto all   = AllBlockIds(count);
-
-	for (auto& block: graph.blocks) {
-		block.dominators = (block.id == graph.entry_block ? std::vector<uint32_t> {block.id} : all);
+	if (count == 0) {
+		return;
 	}
+
+	// Iterative Cooper-Harvey-Kennedy over reachable blocks in reverse postorder.
+	std::vector<uint32_t> rpo;
+	rpo.reserve(count);
+	std::vector<uint32_t> post_num(count, UINT32_MAX);
+	std::vector<uint8_t>  visited(count, 0);
+	if (graph.entry_block < count) {
+		std::vector<std::pair<uint32_t, size_t>> stack;
+		visited[graph.entry_block] = 1;
+		stack.push_back({graph.entry_block, 0});
+		while (!stack.empty()) {
+			auto& [id, next_idx] = stack.back();
+			const auto& succs    = graph.blocks[id].successors;
+			if (next_idx < succs.size()) {
+				const auto succ = succs[next_idx++];
+				if (succ < count && !visited[succ]) {
+					visited[succ] = 1;
+					stack.push_back({succ, 0});
+				}
+				continue;
+			}
+			post_num[id] = static_cast<uint32_t>(rpo.size());
+			rpo.push_back(id);
+			stack.pop_back();
+		}
+		std::ranges::reverse(rpo);
+	}
+
+	std::vector<uint32_t> idom(count, UINT32_MAX);
+	if (graph.entry_block < count) {
+		idom[graph.entry_block] = graph.entry_block;
+	}
+	const auto intersect = [&](uint32_t a, uint32_t b) {
+		while (a != b) {
+			while (post_num[a] < post_num[b]) {
+				a = idom[a];
+			}
+			while (post_num[b] < post_num[a]) {
+				b = idom[b];
+			}
+		}
+		return a;
+	};
 
 	bool changed = true;
 	while (changed) {
 		changed = false;
-		for (auto& block: graph.blocks) {
-			if (block.id == graph.entry_block) {
+		for (const auto b: rpo) {
+			if (b == graph.entry_block) {
 				continue;
 			}
-			std::vector<uint32_t> next;
-			if (block.predecessors.empty()) {
-				next = {block.id};
-			} else {
-				next = graph.blocks[block.predecessors.front()].dominators;
-				for (uint32_t i = 1; i < block.predecessors.size(); i++) {
-					next = IntersectSorted(next, graph.blocks[block.predecessors[i]].dominators);
+			uint32_t new_idom = UINT32_MAX;
+			for (const auto pred: graph.blocks[b].predecessors) {
+				if (pred >= count || idom[pred] == UINT32_MAX) {
+					continue;
 				}
-				AddUnique(next, block.id);
-				SortUnique(next);
+				new_idom = new_idom == UINT32_MAX ? pred : intersect(pred, new_idom);
 			}
-			if (next != block.dominators) {
-				block.dominators = std::move(next);
-				changed          = true;
+			if (new_idom != UINT32_MAX && idom[b] != new_idom) {
+				idom[b] = new_idom;
+				changed = true;
 			}
 		}
+	}
+
+	for (auto& block: graph.blocks) {
+		if (block.id >= count || idom[block.id] == UINT32_MAX) {
+			block.dominators = {block.id};
+			continue;
+		}
+		block.dominators.clear();
+		uint32_t cur = block.id;
+		for (;;) {
+			block.dominators.push_back(cur);
+			if (cur == graph.entry_block) {
+				break;
+			}
+			cur = idom[cur];
+		}
+		std::ranges::sort(block.dominators);
 	}
 }
 
@@ -1234,6 +1271,7 @@ private:
 		BasicBlock block;
 		block.id = static_cast<uint32_t>(m_graph.blocks.size());
 		m_graph.blocks.push_back(std::move(block));
+		m_is_merge.push_back(0);
 		return m_graph.blocks.back().id;
 	}
 	void Place(uint32_t block) { m_order.push_back(block); }
@@ -1254,6 +1292,7 @@ private:
 		term.true_block = yes;
 		term.false_block = no;
 		term.merge_block = merge;
+		if (merge < m_is_merge.size()) m_is_merge[merge] = 1;
 		block.successors = {yes, no};
 	}
 	uint32_t Advance(uint32_t current) {
@@ -1359,14 +1398,13 @@ private:
 					Place(body);
 					auto repeat = Visit(node, body, merge);
 					// A construct merge belongs to the loop body, not its continue construct.
-					if (repeat == UINT32_MAX || std::ranges::any_of(m_graph.blocks, [&](const auto& block) {
-						    return block.terminator.merge_block == repeat;
-						})) {
+					if (repeat == UINT32_MAX || (repeat < m_is_merge.size() && m_is_merge[repeat] != 0)) {
 						repeat = Advance(repeat);
 					}
 					auto& term = m_graph.blocks[header].terminator;
 					term.loop_header = true;
 					term.merge_block = merge;
+					if (merge < m_is_merge.size()) m_is_merge[merge] = 1;
 					term.continue_block = repeat;
 					if (node->condition <= 1) Branch(repeat, node->condition ? header : merge);
 					else Conditional(repeat, node->condition, header, merge);
@@ -1412,6 +1450,7 @@ private:
 	std::vector<Node*> m_gotos;
 	std::vector<uint32_t> m_route_expressions;
 	std::vector<uint32_t> m_order;
+	std::vector<uint8_t>  m_is_merge;
 };
 
 } // namespace

@@ -24,7 +24,7 @@ FSR 4 needs an AMD card and was tested by one player only, iko14. With an AMD ca
 - On screens below 200 Hz the limit is 30 FPS. AMD cards slower than an RX 7900 or RX 9070 render at 1920x1080 for a 4K picture. Both are estimates, not tests.
 
 > [!INFO]
-> Help Needed, If you played long enough that made your shaderlist bigger be a good guy and open a PR for it to help new players with a smoother gameplay
+> Help Needed, If you played long enough that made your shaderlist bigger be a good guy and open a PR for it to help new players with a smoother gameplay. Shader lists are named by GPU lane width (`<title>.v1.wave32.shaderlist` on 32-lane cards, `<title>.v1.wave64.shaderlist` on 64-lane cards) and are automatically adapted across 32-lane and 64-lane GPUs.
 ## Features
 
 **Picture**
@@ -40,7 +40,8 @@ FSR 4 needs an AMD card and was tested by one player only, iko14. With an AMD ca
 
 **Shaders**
 - Shaders, pipelines and the driver's cache are kept between starts (`--shader-cache`)
-- A list of every shader met, which rebuilds missing ones before the game starts (`--shader-list`)
+- A list of every shader met, which rebuilds missing ones before the game starts (`--shader-list`), named by the GPU's compute lane width (`wave32` or `wave64`) and automatically adapted across 32-lane and 64-lane GPUs
+- Automatic 64-lane compute path on GPUs that support native 64-lane subgroups, falling back to two 32-lane halves on 32-lane GPUs
 - An automatic pause that holds the game only for large shaders (`--auto-pause-on-compile`)
 
 **Speed**
@@ -132,6 +133,10 @@ Most speed-ups are on by default. The launcher has the most useful switches unde
 | `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
 | `KYTY_SPARSE_BDA` | `1`, on AMD cards `0` | Gives memory only to the used parts of a table of addresses on the card. AMD's driver loses the device with it. `0` gives the whole table memory, 768 MB; `--skip-texture-levels` then does nothing. |
 | `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
+| `KYTY_FAST_FORMATTED=0` | on | Disables the fast grouped path for indirect formatted buffer loads. Try it if a formatted buffer shader hangs or renders wrong. |
+| `KYTY_NARROW_BARRIERS=0` | on | Restores full shader-barrier memory masks instead of narrowing `S_BARRIER` to accessed memory domains. |
+| `KYTY_VECTOR_STORES=0` | on | Disables coalescing multi-component raw buffer stores under robust buffer access. |
+| `KYTY_SURGICAL_FMA=1` | off | Opt-in taint-safe FMA fusion (applies `NoContraction` only to float ops feeding precision-sensitive consumers when full `KYTY_FUSE_MAD` is off; skipped for BVH/RayQuery shaders). |
 
 ### Known problems
 

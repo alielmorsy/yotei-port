@@ -89,12 +89,237 @@ static uint32_t EmitClassMaskBits(EmitterState& state, uint32_t bits, uint32_t m
 	    EmitClassMaskBitMatch(state, mask, 9, EmitLogicalAndBool(state, inf, positive)));
 }
 
+static uint32_t EmitClassMaskBitsConst(EmitterState& state, uint32_t bits, uint32_t raw_mask,
+                                       bool half) {
+	uint32_t mask = raw_mask & 0x3ffu;
+	if (mask == 0u) {
+		return ConstantBool(state, false);
+	}
+	if (mask == 0x3ffu) {
+		return ConstantBool(state, true);
+	}
+	const uint32_t sign_mask     = half ? 0x8000u : 0x80000000u;
+	const uint32_t exponent_mask = half ? 0x7c00u : 0x7f800000u;
+	const uint32_t mantissa_mask = half ? 0x03ffu : 0x007fffffu;
+	const uint32_t quiet_mask    = half ? 0x0200u : 0x00400000u;
+
+	uint32_t abs_bits_id = 0, exp_bits_id = 0, mant_bits_id = 0, quiet_bits_id = 0;
+	uint32_t sign_id = 0, pos_id = 0;
+	uint32_t exp_zero_id = 0, exp_nonzero_id = 0, exp_inf_id = 0, exp_finite_id = 0;
+	uint32_t mant_zero_id = 0, mant_nonzero_id = 0, quiet_id = 0, not_quiet_id = 0;
+	uint32_t abs_zero_id = 0, abs_nonzero_id = 0, is_nan_id = 0;
+
+	const auto get_abs = [&]() -> uint32_t {
+		if (abs_bits_id == 0) abs_bits_id = EmitAndConstant(state, bits, sign_mask - 1u);
+		return abs_bits_id;
+	};
+	const auto get_exp = [&]() -> uint32_t {
+		if (exp_bits_id == 0) exp_bits_id = EmitAndConstant(state, bits, exponent_mask);
+		return exp_bits_id;
+	};
+	const auto get_mant = [&]() -> uint32_t {
+		if (mant_bits_id == 0) mant_bits_id = EmitAndConstant(state, bits, mantissa_mask);
+		return mant_bits_id;
+	};
+	const auto get_quiet_bits = [&]() -> uint32_t {
+		if (quiet_bits_id == 0) quiet_bits_id = EmitAndConstant(state, bits, quiet_mask);
+		return quiet_bits_id;
+	};
+	const auto get_sign = [&]() -> uint32_t {
+		if (sign_id == 0) {
+			sign_id = EmitCompareU32Constant(state, spv::OpINotEqual,
+			                                 EmitAndConstant(state, bits, sign_mask), 0);
+		}
+		return sign_id;
+	};
+	const auto get_pos = [&]() -> uint32_t {
+		if (pos_id == 0) pos_id = EmitLogicalNotBool(state, get_sign());
+		return pos_id;
+	};
+	const auto get_exp_zero = [&]() -> uint32_t {
+		if (exp_zero_id == 0) {
+			exp_zero_id = EmitCompareU32Constant(state, spv::OpIEqual, get_exp(), 0);
+		}
+		return exp_zero_id;
+	};
+	const auto get_exp_nonzero = [&]() -> uint32_t {
+		if (exp_nonzero_id == 0) {
+			exp_nonzero_id = EmitCompareU32Constant(state, spv::OpINotEqual, get_exp(), 0);
+		}
+		return exp_nonzero_id;
+	};
+	const auto get_exp_inf = [&]() -> uint32_t {
+		if (exp_inf_id == 0) {
+			exp_inf_id = EmitCompareU32Constant(state, spv::OpIEqual, get_exp(), exponent_mask);
+		}
+		return exp_inf_id;
+	};
+	const auto get_exp_finite = [&]() -> uint32_t {
+		if (exp_finite_id == 0) {
+			exp_finite_id =
+			    EmitCompareU32Constant(state, spv::OpINotEqual, get_exp(), exponent_mask);
+		}
+		return exp_finite_id;
+	};
+	[[maybe_unused]] const auto get_mant_zero = [&]() -> uint32_t {
+		if (mant_zero_id == 0) {
+			mant_zero_id = EmitCompareU32Constant(state, spv::OpIEqual, get_mant(), 0);
+		}
+		return mant_zero_id;
+	};
+	const auto get_mant_nonzero = [&]() -> uint32_t {
+		if (mant_nonzero_id == 0) {
+			mant_nonzero_id = EmitCompareU32Constant(state, spv::OpINotEqual, get_mant(), 0);
+		}
+		return mant_nonzero_id;
+	};
+	const auto get_quiet = [&]() -> uint32_t {
+		if (quiet_id == 0) {
+			quiet_id = EmitCompareU32Constant(state, spv::OpINotEqual, get_quiet_bits(), 0);
+		}
+		return quiet_id;
+	};
+	const auto get_not_quiet = [&]() -> uint32_t {
+		if (not_quiet_id == 0) {
+			not_quiet_id = EmitCompareU32Constant(state, spv::OpIEqual, get_quiet_bits(), 0);
+		}
+		return not_quiet_id;
+	};
+	const auto get_abs_zero = [&]() -> uint32_t {
+		if (abs_zero_id == 0) {
+			abs_zero_id = EmitCompareU32Constant(state, spv::OpIEqual, get_abs(), 0);
+		}
+		return abs_zero_id;
+	};
+	const auto get_abs_nonzero = [&]() -> uint32_t {
+		if (abs_nonzero_id == 0) {
+			abs_nonzero_id = EmitCompareU32Constant(state, spv::OpINotEqual, get_abs(), 0);
+		}
+		return abs_nonzero_id;
+	};
+	const auto get_is_nan = [&]() -> uint32_t {
+		if (is_nan_id == 0) {
+			is_nan_id =
+			    EmitCompareU32Constant(state, spv::OpUGreaterThan, get_abs(), exponent_mask);
+		}
+		return is_nan_id;
+	};
+
+	uint32_t result = 0;
+	const auto add_term = [&](uint32_t term) {
+		result = result == 0 ? term : EmitLogicalOrBool(state, result, term);
+	};
+
+	// Combined sign-independent groups first for compact SPIR-V.
+	if ((mask & 0x207u) == 0x207u) {
+		add_term(get_exp_inf());
+		mask &= ~0x207u;
+	}
+	if ((mask & 0x1f8u) == 0x1f8u) {
+		add_term(get_exp_finite());
+		mask &= ~0x1f8u;
+	}
+	if ((mask & 0x003u) == 0x003u) {
+		add_term(get_is_nan());
+		mask &= ~0x003u;
+	}
+	if ((mask & 0x204u) == 0x204u) {
+		add_term(EmitCompareU32Constant(state, spv::OpIEqual, get_abs(), exponent_mask));
+		mask &= ~0x204u;
+	}
+	if ((mask & 0x0f0u) == 0x0f0u) {
+		add_term(get_exp_zero());
+		mask &= ~0x0f0u;
+	}
+	if ((mask & 0x060u) == 0x060u) {
+		add_term(get_abs_zero());
+		mask &= ~0x060u;
+	}
+	if ((mask & 0x108u) == 0x108u) {
+		add_term(EmitLogicalAndBool(state, get_exp_nonzero(), get_exp_finite()));
+		mask &= ~0x108u;
+	}
+	if ((mask & 0x090u) == 0x090u) {
+		add_term(EmitLogicalAndBool(state, get_exp_zero(), get_mant_nonzero()));
+		mask &= ~0x090u;
+	}
+	if ((mask & 0x198u) == 0x198u) {
+		add_term(EmitLogicalAndBool(state, get_exp_finite(), get_abs_nonzero()));
+		mask &= ~0x198u;
+	}
+	if ((mask & 0x038u) == 0x038u) {
+		add_term(EmitLogicalAndBool(state, get_sign(), get_exp_finite()));
+		mask &= ~0x038u;
+	}
+	if ((mask & 0x1c0u) == 0x1c0u) {
+		add_term(EmitLogicalAndBool(state, get_pos(), get_exp_finite()));
+		mask &= ~0x1c0u;
+	}
+
+	// Remaining individual class bits (0..9).
+	if (mask & (1u << 0)) {
+		add_term(EmitLogicalAndBool(state, get_is_nan(), get_not_quiet()));
+	}
+	if (mask & (1u << 1)) {
+		add_term(EmitLogicalAndBool(state, get_is_nan(), get_quiet()));
+	}
+	if (mask & (1u << 2)) {
+		add_term(EmitLogicalAndBool(
+		    state, get_sign(), EmitCompareU32Constant(state, spv::OpIEqual, get_abs(), exponent_mask)));
+	}
+	if (mask & (1u << 3)) {
+		add_term(EmitLogicalAndBool(
+		    state, get_sign(), EmitLogicalAndBool(state, get_exp_nonzero(), get_exp_finite())));
+	}
+	if (mask & (1u << 4)) {
+		add_term(EmitLogicalAndBool(
+		    state, get_sign(), EmitLogicalAndBool(state, get_exp_zero(), get_mant_nonzero())));
+	}
+	if (mask & (1u << 5)) {
+		add_term(EmitLogicalAndBool(state, get_sign(), get_abs_zero()));
+	}
+	if (mask & (1u << 6)) {
+		add_term(EmitLogicalAndBool(state, get_pos(), get_abs_zero()));
+	}
+	if (mask & (1u << 7)) {
+		add_term(EmitLogicalAndBool(
+		    state, get_pos(), EmitLogicalAndBool(state, get_exp_zero(), get_mant_nonzero())));
+	}
+	if (mask & (1u << 8)) {
+		add_term(EmitLogicalAndBool(
+		    state, get_pos(), EmitLogicalAndBool(state, get_exp_nonzero(), get_exp_finite())));
+	}
+	if (mask & (1u << 9)) {
+		add_term(EmitLogicalAndBool(
+		    state, get_pos(), EmitCompareU32Constant(state, spv::OpIEqual, get_abs(), exponent_mask)));
+	}
+	return result;
+}
+
 uint32_t EmitClassMaskF32(EmitterState& state, uint32_t value, uint32_t mask) {
 	return EmitClassMaskBits(state, EmitBitcastF32ToU32(state, value), mask, false);
 }
 
 uint32_t EmitClassMaskF16(EmitterState& state, uint32_t bits, uint32_t mask) {
 	return EmitClassMaskBits(state, bits, mask, true);
+}
+
+uint32_t EmitFPCmpClass32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto bits     = EmitBitcastF32ToU32(ctx.state, ctx.Def(inst.Arg(0)));
+	const auto mask_val = inst.Arg(1).Resolve();
+	if (mask_val.IsImmediate() && mask_val.GetType() == IR::Type::U32) {
+		return EmitClassMaskBitsConst(ctx.state, bits, mask_val.U32(), false);
+	}
+	return EmitClassMaskBits(ctx.state, bits, ctx.Def(inst.Arg(1)), false);
+}
+
+uint32_t EmitFPCmpClass16(ValueEmitContext& ctx, const IR::Inst& inst) {
+	const auto bits     = ctx.Def(inst.Arg(0));
+	const auto mask_val = inst.Arg(1).Resolve();
+	if (mask_val.IsImmediate() && mask_val.GetType() == IR::Type::U32) {
+		return EmitClassMaskBitsConst(ctx.state, bits, mask_val.U32(), true);
+	}
+	return EmitClassMaskBits(ctx.state, bits, ctx.Def(inst.Arg(1)), true);
 }
 
 static uint32_t EmitMinMaxF32(EmitterState& state, uint32_t lhs, uint32_t rhs, uint32_t lhs_bits,

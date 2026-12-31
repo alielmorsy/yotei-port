@@ -402,7 +402,8 @@ TEST(MappedOutput, HoldsWhatWasWrittenAndEndsWhereItIsCut) {
 	std::filesystem::remove(path);
 }
 
-uint64_t g_free_commit = 0;
+uint64_t g_free_commit    = 0;
+uint64_t g_process_commit = 0;
 
 TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 	using Common::CompileLimit;
@@ -464,6 +465,68 @@ TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 		game.Finish(Large);
 	}
 	EXPECT_FALSE(game.TryStart(Large));
+}
+
+TEST(CompileLimit, DoesNotDoubleCountConsumedCommit) {
+	using Common::CompileLimit;
+	constexpr uint64_t GB             = 1ull << 30u;
+	constexpr uint64_t Giant          = 700'000;
+	const uint64_t     giant_bytes    = CompileLimit::Bytes(Giant);
+	const auto         free_commit    = [] { return g_free_commit; };
+	const auto         process_commit = [] { return g_process_commit; };
+
+	CompileLimit limit(true, free_commit, process_commit);
+	g_free_commit    = 16 * GB;
+	g_process_commit = 2 * GB;
+	EXPECT_TRUE(limit.TryStart(Giant));
+
+	// Running giant already committed 3.5 GiB: free drops and process commit rises by 3.5 GiB.
+	const uint64_t consumed = (7 * GB) / 2;
+	g_free_commit -= consumed;
+	g_process_commit += consumed;
+	ASSERT_GT(CompileLimit::KeepFree + 2 * giant_bytes, g_free_commit);
+
+	EXPECT_TRUE(limit.TryStart(Giant));
+	EXPECT_FALSE(limit.TryStart(Giant));
+	limit.Finish(Giant);
+	limit.Finish(Giant);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	EXPECT_GT(Common::ProcessCommitBytes(), 0u);
+#endif
+}
+
+TEST(CompileLimit, HandlesNonMonotonicProcessCommitWithoutUnderflow) {
+	using Common::CompileLimit;
+	constexpr uint64_t GB             = 1ull << 30u;
+	constexpr uint64_t Giant          = 700'000;
+	const uint64_t     giant_bytes    = CompileLimit::Bytes(Giant);
+	const auto         free_commit    = [] { return g_free_commit; };
+	const auto         process_commit = [] { return g_process_commit; };
+
+	CompileLimit limit(true, free_commit, process_commit);
+
+	// process_commit drops below m_idle_commit: taken clamps to 0, full reservation stays enforced.
+	g_process_commit = 2 * GB;
+	g_free_commit    = CompileLimit::KeepFree + 2 * giant_bytes - 1;
+	EXPECT_TRUE(limit.TryStart(Giant));
+	g_process_commit = 1 * GB;
+	EXPECT_FALSE(limit.TryStart(Giant));
+	g_free_commit = CompileLimit::KeepFree + 2 * giant_bytes;
+	EXPECT_TRUE(limit.TryStart(Giant));
+	limit.Finish(Giant);
+	limit.Finish(Giant);
+
+	// process_commit rises above m_idle_commit + m_reserved: remaining clamps to 0, KeepFree + Bytes still enforced.
+	g_process_commit = 2 * GB;
+	g_free_commit    = CompileLimit::KeepFree + giant_bytes;
+	EXPECT_TRUE(limit.TryStart(Giant));
+	g_process_commit = 2 * GB + giant_bytes + 4 * GB;
+	g_free_commit    = CompileLimit::KeepFree + giant_bytes - 1;
+	EXPECT_FALSE(limit.TryStart(Giant));
+	g_free_commit = CompileLimit::KeepFree + giant_bytes;
+	EXPECT_TRUE(limit.TryStart(Giant));
+	limit.Finish(Giant);
+	limit.Finish(Giant);
 }
 
 using Common::LongFrames::Part;

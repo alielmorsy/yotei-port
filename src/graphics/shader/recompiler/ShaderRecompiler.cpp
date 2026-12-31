@@ -772,6 +772,8 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 
 	// Last, since the passes above match the selects this removes.
 	IR::ForwardActiveValues(ir);
+	IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+	IR::RemoveIdentities(ir);
 	IR::EliminateDeadCode(ir.blocks);
 	DropListedHalves(ir);
 	SplitListedLoops(ir);

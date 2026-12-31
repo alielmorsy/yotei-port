@@ -59,10 +59,30 @@ uint32_t EmitTableOffset(EmitterState& state, const void* root) {
 		table++;
 	});
 	EXIT_IF(found == IR::PushData::NoStart || bindings.table_offset_dword == IR::PushData::NoStart);
-	return EmitShaderDataDwordLoad(state, bindings.table_offset_dword + found);
+	if (state.current_label != state.heap_entry_cache_label) {
+		state.heap_entry_cache.clear();
+		state.heap_entry_cache_label = state.current_label;
+	}
+	const uint64_t cache_key = (uint64_t {1} << 63u) | found;
+	if (const auto it = state.heap_entry_cache.find(cache_key);
+	    it != state.heap_entry_cache.end()) {
+		return it->second;
+	}
+	const auto loaded = EmitShaderDataDwordLoad(state, bindings.table_offset_dword + found);
+	state.heap_entry_cache.emplace(cache_key, loaded);
+	return loaded;
 }
 
 uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_offset) {
+	if (state.current_label != state.heap_entry_cache_label) {
+		state.heap_entry_cache.clear();
+		state.heap_entry_cache_label = state.current_label;
+	}
+	const uint64_t cache_key = (uint64_t {mapping_offset} << 32u) | key;
+	if (const auto it = state.heap_entry_cache.find(cache_key);
+	    it != state.heap_entry_cache.end()) {
+		return it->second;
+	}
 	const auto Mapping = [&](uint32_t word) {
 		return LoadFlattenedSrt(state, EmitBinaryU32(state, spv::OpIAdd, mapping_offset,
 		                                             ConstantU32(state, word)));
@@ -80,6 +100,7 @@ uint32_t EmitImageHeapEntry(EmitterState& state, uint32_t key, uint32_t mapping_
 	const auto entry = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpLoad, TypeU32(state), entry, pointer,
 	                          spv::MemoryAccessAlignedMask, 4u);
+	state.heap_entry_cache.emplace(cache_key, entry);
 	return entry;
 }
 

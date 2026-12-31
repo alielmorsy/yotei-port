@@ -441,6 +441,23 @@ public:
 		[[nodiscard]] bool MapChanged() const;
 	};
 
+	struct CachedLayoutEntry {
+		vk::DescriptorSetLayout descriptor_set_layout = nullptr;
+		vk::PipelineLayout      pipeline_layout       = nullptr;
+	};
+	struct RectListModules {
+		vk::ShaderModule tcs = nullptr;
+		vk::ShaderModule tes = nullptr;
+	};
+	// Thread-safe caches for layouts and static helper shader modules owned by this PipelineCache.
+	CachedLayoutEntry GetOrCreateLayouts(GraphicContext& graphics, bool uses_push_descriptors,
+	                                     bool uses_image_heap, vk::ShaderStageFlags push_stages,
+	                                     std::span<const vk::DescriptorSetLayoutBinding> bindings) const;
+	vk::ShaderModule  GetOrCreateMeshTaskModule(GraphicContext& graphics) const;
+	RectListModules   GetOrCreateRectListModules(GraphicContext&                    graphics,
+	                                             std::span<const RectListParameter> parameters,
+	                                             uint32_t param_export_mask) const;
+
 	// Reads the shaders and registers bound in `command` into the state's shader stages.
 	// Uses the pixel stage of the tables, if there are any and it still holds.
 	void GetGraphicsPrograms(const CommandBuffer& command, DrawRenderState& state,
@@ -972,6 +989,96 @@ private:
 	std::atomic<bool>                       m_any_built {false};
 	std::unique_ptr<Renewal>                m_renewal; // Null without background work.
 	std::unique_ptr<OtherWork>              m_others;  // Null without a list of others.
+	struct CachedLayoutKey {
+		bool                                        uses_push_descriptors = false;
+		bool                                        uses_image_heap       = false;
+		uint32_t                                    push_stages           = 0;
+		std::vector<vk::DescriptorSetLayoutBinding> bindings;
+
+		bool operator==(const CachedLayoutKey& other) const {
+			if (uses_push_descriptors != other.uses_push_descriptors ||
+			    uses_image_heap != other.uses_image_heap ||
+			    push_stages != other.push_stages ||
+			    bindings.size() != other.bindings.size()) {
+				return false;
+			}
+			for (size_t i = 0; i < bindings.size(); i++) {
+				const auto& a = bindings[i];
+				const auto& b = other.bindings[i];
+				if (a.binding != b.binding || a.descriptorType != b.descriptorType ||
+				    a.descriptorCount != b.descriptorCount || a.stageFlags != b.stageFlags ||
+				    a.pImmutableSamplers != b.pImmutableSamplers) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+	struct CachedLayoutKeyHash {
+		size_t operator()(const CachedLayoutKey& key) const noexcept {
+			auto combine = [](size_t& h, uint64_t v) noexcept {
+				h ^= static_cast<size_t>(v) + static_cast<size_t>(0x9e3779b97f4a7c15ull) +
+				     (h << 6u) + (h >> 2u);
+			};
+			size_t h = 0;
+			combine(h, key.uses_push_descriptors ? 1u : 0u);
+			combine(h, key.uses_image_heap ? 1u : 0u);
+			combine(h, key.push_stages);
+			combine(h, key.bindings.size());
+			for (const auto& b: key.bindings) {
+				combine(h, b.binding);
+				combine(h, static_cast<uint32_t>(b.descriptorType));
+				combine(h, b.descriptorCount);
+				combine(h, static_cast<uint32_t>(b.stageFlags));
+				combine(h, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(b.pImmutableSamplers)));
+			}
+			return h;
+		}
+	};
+	struct RectListModuleKey {
+		uint32_t                       param_export_mask = 0;
+		std::vector<RectListParameter> parameters;
+
+		bool operator==(const RectListModuleKey& other) const {
+			if (param_export_mask != other.param_export_mask ||
+			    parameters.size() != other.parameters.size()) {
+				return false;
+			}
+			for (size_t i = 0; i < parameters.size(); i++) {
+				const auto& a = parameters[i];
+				const auto& b = other.parameters[i];
+				if (a.input_location != b.input_location ||
+				    a.output_location != b.output_location || a.flat != b.flat) {
+					return false;
+				}
+			}
+			return true;
+		}
+	};
+	struct RectListModuleKeyHash {
+		size_t operator()(const RectListModuleKey& key) const noexcept {
+			auto combine = [](size_t& h, uint64_t v) noexcept {
+				h ^= static_cast<size_t>(v) + static_cast<size_t>(0x9e3779b97f4a7c15ull) +
+				     (h << 6u) + (h >> 2u);
+			};
+			size_t h = 0;
+			combine(h, key.param_export_mask);
+			combine(h, key.parameters.size());
+			for (const auto& p: key.parameters) {
+				combine(h, p.input_location);
+				combine(h, p.output_location);
+				combine(h, p.flat ? 1u : 0u);
+			}
+			return h;
+		}
+	};
+	mutable std::mutex                                                                  m_layout_cache_mutex;
+	mutable std::unordered_map<CachedLayoutKey, CachedLayoutEntry, CachedLayoutKeyHash> m_layout_cache;
+	mutable std::mutex                                                                  m_static_modules_mutex;
+	mutable vk::ShaderModule                                                            m_mesh_task_module = nullptr;
+	mutable std::unordered_map<RectListModuleKey, RectListModules, RectListModuleKeyHash>
+	    m_rect_list_modules;
+
 	// Reads the plans of m_program_cache, so it goes first.
 	std::unique_ptr<TableReadAhead> m_read_ahead;
 
@@ -1013,6 +1120,9 @@ private:
 	                             const ShaderRecompiler::IR::ResourceSpecialization& specialization,
 	                             ShaderRecompiler::IR::PushData::Window              push_data,
 	                             std::span<const uint32_t> function_code) const;
+	// Adapts a listed module's host subgroup size to match this GPU when it came from another
+	// supported lane width (32 or 64). Returns true if inputs were changed.
+	bool AdaptInputsForHost(ModuleInputs& inputs) const;
 	// Compiles a listed module, on any thread; nothing if this build or host does not make the
 	// same module of it.
 	std::optional<RebuiltModule> RebuildModule(
@@ -1052,7 +1162,7 @@ private:
 	// Any thread, once the layouts exist. False only with only_cached.
 	bool CreatePipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
 	                    const std::array<const ShaderModule*, 4>& stages, bool only_cached) const;
-	void DestroyPipeline(const Pipeline& pipeline) const;
+	void DestroyPipeline(Pipeline& pipeline) const;
 	// Has the next starts load the pipeline. id: GraphicsPipelineKeyHash, or that of a compute module.
 	void NoteUse(Pipeline& pipeline, uint64_t id);
 	// Stores what the workers finished since the last call.
@@ -1196,8 +1306,13 @@ std::filesystem::path ShaderStorePath();
 // window and ResourceSpecialization in it, GraphicsPipelineKey, or the reflected
 // ShaderTessellationInputInfo. Changes to the recompiler alone do not need it.
 constexpr uint32_t kShaderListVersion = 1;
+// Shader list filename for the given title ID and compute wave width.
+std::string ShaderListFilename(std::string_view title_id, bool wave64);
+// Starts the list as a copy of the one from before lists were named by lane width. Keeps an existing one.
+void AdoptShaderList(const std::filesystem::path& old_list, const std::filesystem::path& list);
 // The shader list of the running title; empty unless --shader-list is on.
 std::filesystem::path ShaderListPath();
+std::filesystem::path ShaderListPath(const GraphicContext& graphics);
 
 ShaderManifestExportStats ExportShaderManifest(
     const std::filesystem::path& shader_list_path,
@@ -1212,12 +1327,14 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
 // Creates everything but the pipeline itself, for the stages that are not null.
-void CreatePipelineLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+void CreatePipelineLayouts(const PipelineCache& cache, GraphicContext& graphics,
+                           PipelineCache::Pipeline& pipeline,
                            std::span<const ShaderModule* const> stages);
 // Build and publish the pipeline once its layouts exist. Any thread may call these.
 // With only_cached they return false instead of compiling. That needs
 // GraphicContext::pipeline_cache_control_enabled.
-bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+bool CreatePipelineInternal(const PipelineCache& cache, GraphicContext& graphics,
+                            PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache driver_cache, bool only_cached = false);

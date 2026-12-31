@@ -58,9 +58,27 @@ bool IsPossibleToEliminate(Value source, uint32_t lane, uint32_t wave_size) {
 	return true;
 }
 
-using PhiMap = std::unordered_map<Inst*, Inst*>;
+using PhiMap     = std::unordered_map<Inst*, Inst*>;
+using PhiIterMap = std::unordered_map<const Inst*, Block::iterator>;
 
-Value GetRealValue(PhiMap& phi_map, Value source, uint32_t lane, uint32_t wave_size) {
+Block::iterator FindPhiIterator(PhiIterMap& phi_iters, std::unordered_set<Block*>& scanned_blocks,
+                                Inst* inst) {
+	auto* block = inst->Parent();
+	if (scanned_blocks.insert(block).second) {
+		for (auto it = block->begin(); it != block->end(); ++it) {
+			if (it->GetOpcode() == ValueOpcode::Phi) {
+				phi_iters.emplace(&*it, it);
+			}
+		}
+	}
+	const auto found = phi_iters.find(inst);
+	EXIT_IF(found == phi_iters.end());
+	return found->second;
+}
+
+Value GetRealValue(PhiMap& phi_map, PhiIterMap& phi_iters,
+                   std::unordered_set<Block*>& scanned_blocks, Value source, uint32_t lane,
+                   uint32_t wave_size) {
 	const auto chain = SearchChain(source, lane, wave_size);
 	if (chain.write != nullptr) {
 		return chain.write->Arg(1);
@@ -74,17 +92,16 @@ Value GetRealValue(PhiMap& phi_map, Value source, uint32_t lane, uint32_t wave_s
 	}
 
 	auto* block           = inst->Parent();
-	auto  insertion_point = std::find_if(block->begin(), block->end(),
-	                                     [&](const Inst& candidate) { return &candidate == inst; });
-	EXIT_IF(insertion_point == block->end());
-	auto& phi = *block->PrependNewInst(insertion_point, ValueOpcode::Phi);
+	auto  insertion_point = FindPhiIterator(phi_iters, scanned_blocks, inst);
+	auto& phi             = *block->PrependNewInst(insertion_point, ValueOpcode::Phi);
 	phi.SetFlags(Type::U32);
 	entry->second = &phi;
 
 	std::vector<Value> arguments;
 	arguments.reserve(inst->NumArgs());
 	for (size_t index = 0; index < inst->NumArgs(); index++) {
-		arguments.push_back(GetRealValue(phi_map, inst->Arg(index), lane, wave_size));
+		arguments.push_back(
+		    GetRealValue(phi_map, phi_iters, scanned_blocks, inst->Arg(index), lane, wave_size));
 	}
 	const auto first = arguments.front().Resolve();
 	if (std::ranges::all_of(arguments,
@@ -247,19 +264,20 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 		return stats;
 	}
 
+	PhiIterMap                 phi_iters;
+	std::unordered_set<Block*> scanned_blocks;
 	for (auto* block: program.blocks) {
-		for (auto& inst: *block) {
+		for (auto it = block->begin(); it != block->end(); ++it) {
+			auto&      inst   = *it;
 			const auto opcode = inst.GetOpcode();
 			if (IsWaveReduction(opcode)) {
 				const auto seed = WaveReductionMatcher(block, opcode).Match(inst, wave_size);
 				if (!seed.IsEmpty()) {
-					const auto position = std::find_if(block->begin(), block->end(),
-					                                  [&](const Inst& candidate) { return &candidate == &inst; });
-					auto&      reduction =
-					    *block->PrependNewInst(position, ValueOpcode::SubgroupReduceU32, {seed});
+					auto& reduction =
+					    *block->PrependNewInst(it, ValueOpcode::SubgroupReduceU32, {seed});
 					reduction.SetFlags(opcode);
 					if (IsFloatReduction(opcode)) {
-						auto& cast = *block->PrependNewInst(position, ValueOpcode::BitCastF32U32,
+						auto& cast = *block->PrependNewInst(it, ValueOpcode::BitCastF32U32,
 						                                    {Value(&reduction)});
 						inst.ReplaceUsesWith(Value(&cast));
 					} else {
@@ -291,7 +309,8 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 			}
 
 			PhiMap phi_map;
-			inst.ReplaceUsesWith(GetRealValue(phi_map, chain.value, lane, wave_size));
+			inst.ReplaceUsesWith(
+			    GetRealValue(phi_map, phi_iters, scanned_blocks, chain.value, lane, wave_size));
 			stats.rewritten_reads++;
 		}
 	}

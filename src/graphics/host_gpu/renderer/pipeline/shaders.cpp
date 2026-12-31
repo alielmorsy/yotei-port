@@ -2,7 +2,6 @@
 #include "common/common.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
-#include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -79,8 +78,9 @@ static void AddLayoutBindings(std::vector<vk::DescriptorSetLayoutBinding>& descr
 	}
 }
 
-// Creates the descriptor set layout and the pipeline layout that uses it.
-static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+// Creates or reuses the descriptor set layout and pipeline layout that uses it.
+static void CreateLayouts(const PipelineCache& cache, GraphicContext& graphics,
+                          PipelineCache::Pipeline& pipeline,
                           std::span<const vk::DescriptorSetLayoutBinding> bindings) {
 	const auto& limits = graphics.GetPhysicalDeviceProperties().limits;
 	uint64_t descriptor_count = 0;
@@ -130,30 +130,15 @@ static void CreateLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pip
 		pipeline.set_writes.push_back({binding.binding, binding.descriptorCount, binding.descriptorType});
 	}
 
-	vk::DescriptorSetLayoutCreateInfo create {};
-	create.flags        = pipeline.uses_push_descriptors
-	                          ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
-	                          : vk::DescriptorSetLayoutCreateFlags {};
-	create.bindingCount = static_cast<uint32_t>(bindings.size());
-	create.pBindings    = bindings.data();
-	EXIT_IF(graphics.device.createDescriptorSetLayout(
-	            &create, nullptr, &pipeline.descriptor_set_layout) != vk::Result::eSuccess);
-	const vk::PushConstantRange push_constants {pipeline.push_stages, 0,
-	                                            ShaderRecompiler::IR::NativePushConstantSize};
-	const std::array set_layouts {pipeline.descriptor_set_layout, graphics.image_heap_layout};
-
-	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
-	pipeline_layout_info.setLayoutCount         = pipeline.uses_image_heap ? 2u : 1u;
-	pipeline_layout_info.pSetLayouts            = set_layouts.data();
-	pipeline_layout_info.pushConstantRangeCount = 1;
-	pipeline_layout_info.pPushConstantRanges    = &push_constants;
-
-	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
-	                                                          &pipeline.pipeline_layout) !=
-	                     vk::Result::eSuccess);
+	const auto layouts = cache.GetOrCreateLayouts(graphics, pipeline.uses_push_descriptors,
+	                                              pipeline.uses_image_heap, pipeline.push_stages,
+	                                              bindings);
+	pipeline.descriptor_set_layout = layouts.descriptor_set_layout;
+	pipeline.pipeline_layout       = layouts.pipeline_layout;
 }
 
-void CreatePipelineLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+void CreatePipelineLayouts(const PipelineCache& cache, GraphicContext& graphics,
+                           PipelineCache::Pipeline& pipeline,
                            std::span<const ShaderModule* const> stages) {
 	std::vector<vk::DescriptorSetLayoutBinding> descriptor_bindings;
 	for (const auto* stage: stages) {
@@ -170,7 +155,7 @@ void CreatePipelineLayouts(GraphicContext& graphics, PipelineCache::Pipeline& pi
 			pipeline.push_stages |= vk::ShaderStageFlagBits::eTaskEXT;
 		}
 	}
-	CreateLayouts(graphics, pipeline, descriptor_bindings);
+	CreateLayouts(cache, graphics, pipeline, descriptor_bindings);
 }
 
 // Formats with a narrower host variant drop the components the shader does not read.
@@ -231,7 +216,8 @@ static vk::Format InputFormat(uint8_t raw_format, uint32_t used_components) {
 }
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
-bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,
+bool CreatePipelineInternal(const PipelineCache& cache, GraphicContext& graphics,
+                            PipelineCache::Pipeline& pipeline,
                             const GraphicsPipelineKey&                 key,
                             const std::array<const ShaderModule*, 4>& stages,
                             vk::PipelineCache driver_cache, bool only_cached) {
@@ -249,14 +235,15 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	vk::ShaderModule tess_control_shader_module = nullptr;
 	vk::ShaderModule tess_eval_shader_module    = nullptr;
 	const auto       task_module =
-	    vertex.mesh_task ? CompileSPV(GPU_MESH_INDIRECT_SPV, graphics.device) : vk::ShaderModule {};
+	    vertex.mesh_task ? cache.GetOrCreateMeshTaskModule(graphics) : vk::ShaderModule {};
 
 	if (rect_list) {
 		std::span<const RectListParameter> parameters;
 		if (pixel != nullptr) parameters = pixel->rect_parameters;
-		const auto shaders = BuildRectListShaders(parameters, vertex.info.param_export_mask);
-		tess_control_shader_module = CompileSPV(shaders.control, graphics.device);
-		tess_eval_shader_module    = CompileSPV(shaders.evaluation, graphics.device);
+		const auto modules =
+		    cache.GetOrCreateRectListModules(graphics, parameters, vertex.info.param_export_mask);
+		tess_control_shader_module = modules.tcs;
+		tess_eval_shader_module    = modules.tes;
 	}
 
 	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
@@ -453,9 +440,6 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		EXIT_NOT_IMPLEMENTED(true);
 	}
 
-	graphics.device.destroyShaderModule(tess_control_shader_module, nullptr);
-	graphics.device.destroyShaderModule(tess_eval_shader_module, nullptr);
-	graphics.device.destroyShaderModule(task_module, nullptr);
 	if (result != vk::Result::eSuccess) {
 		return false;
 	}

@@ -732,6 +732,8 @@ add_executable(active_value_forwarding_tests EXCLUDE_FROM_ALL
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/Value.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/opcodes/ValueOpcodes.cpp"
 	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ActiveValueForwarding.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/ConstantPropagation.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/shader/recompiler/ir/passes/DeadCodeElimination.cpp"
 )
 target_link_libraries(active_value_forwarding_tests common kyty_test_gtest xbyak::xbyak)
 target_include_directories(active_value_forwarding_tests PRIVATE ${inc_headers})

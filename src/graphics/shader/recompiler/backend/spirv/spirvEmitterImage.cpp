@@ -427,28 +427,47 @@ Format::BufferFormatInfo ImageConversionFormat(const EmitterState&   state,
 
 // 8 and 8_8 sRGB decode after filtering where the device has no sRGB view of them. Correctly
 // rounded multiplies keep 0 and 1, so the view's swizzle constants pass through.
-uint32_t DecodeSrgb(EmitterState& state, const IR::MemoryInfo& mem, uint32_t value) {
+// Hardware view mapping runs before the shader sees sampled texels and shader_swizzle is not
+// populated for direct sampled sRGB views, so R/G may be replicated across RGB (e.g. R,R,R,1).
+// Gather returns 4 samples of one channel and must decode all 4 components.
+uint32_t DecodeSrgb(EmitterState& state, const IR::MemoryInfo& mem, uint32_t value,
+                    bool gather = false) {
 	const auto format = state.program.info.images[mem.resource].srgb_decode;
 	if (format == Prospero::BufferFormat::kInvalid ||
 	    (format == Prospero::BufferFormat::k8Srgb ? state.profile.r8_srgb_views
 	                                              : state.profile.r8g8_srgb_views)) {
 		return value;
 	}
-	const auto type     = TypeF32Vector(state, 4);
-	const auto constant = [&](float scalar) {
+	const uint32_t channels = gather ? 4u : 3u;
+	const auto     type     = TypeF32Vector(state, channels);
+	const auto     constant = [&](float scalar) {
 		const auto id = ConstantF32Value(state, scalar);
+		if (channels == 3u) {
+			return state.builder.Constant(spv::OpConstantComposite, type, id, id, id);
+		}
 		return state.builder.Constant(spv::OpConstantComposite, type, id, id, id, id);
 	};
+	uint32_t input = value;
+	if (channels == 3u) {
+		input = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpVectorShuffle, type, input, value, value, 0u, 1u, 2u);
+	}
 	const auto curve = state.builder.AllocateId();
 	state.builder.AddFunction(
 	    spv::OpExtInst, type, curve, GlslStd450(state), GLSLstd450Pow,
 	    Binary(state, spv::OpFMul, type,
-	           Binary(state, spv::OpFAdd, type, value, constant(0.055f)), constant(1.0f / 1.055f)),
+	           Binary(state, spv::OpFAdd, type, input, constant(0.055f)), constant(1.0f / 1.055f)),
 	    constant(2.4f));
-	const auto low = Binary(state, spv::OpFOrdLessThanEqual, TypeBoolVector(state, 4), value,
+	const auto low = Binary(state, spv::OpFOrdLessThanEqual, TypeBoolVector(state, channels), input,
 	                        constant(0.04045f));
-	return Select(state, type, low,
-	              Binary(state, spv::OpFMul, type, value, constant(1.0f / 12.92f)), curve);
+	const auto decoded =
+	    Select(state, type, low, Binary(state, spv::OpFMul, type, input, constant(1.0f / 12.92f)),
+	           curve);
+	if (channels == 4u) return decoded;
+	const auto result = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpVectorShuffle, TypeF32Vector(state, 4), result, decoded, value,
+	                          0u, 1u, 2u, 6u);
+	return result;
 }
 
 uint32_t ExtractPackedImageComponent(EmitterState& state, const Format::BufferFormatInfo& info,
@@ -477,13 +496,27 @@ uint32_t UnpackImageTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint
 	const auto numeric_class = ctx.state.program.info.images[mem.resource].numeric_class;
 	const auto scalar_type   = ImageScalarType(ctx.state, numeric_class);
 	const bool integer       = info.packed_bitfield || info.type == Format::ComponentType::Uint;
-	uint32_t   packed        = 0;
-	if (info.packed_bitfield) {
+	const auto swizzle       = ctx.state.program.info.images[mem.resource].shader_swizzle;
+	const uint32_t out_mask  = mem.dmask != 0u ? (mem.dmask & 0xfu) : 0xfu;
+	uint32_t       source_mask = 0u;
+	for (uint32_t out_ch = 0; out_ch < 4u; out_ch++) {
+		if ((out_mask & (1u << out_ch)) == 0u) continue;
+		const auto selector = (swizzle >> (out_ch * 3u)) & 7u;
+		if (selector >= 4u) {
+			source_mask |= 1u << ((selector - 4u) % info.component_count);
+		}
+	}
+	uint32_t packed = 0;
+	if (info.packed_bitfield && source_mask != 0u) {
 		packed = ctx.state.builder.AllocateId();
 		ctx.state.builder.AddFunction(spv::OpCompositeExtract, scalar_type, packed, texel, 0u);
 	}
 	uint32_t components[4] {};
 	for (uint32_t component = 0; component < info.component_count; component++) {
+		if ((source_mask & (1u << component)) == 0u) {
+			components[component] = integer ? ConstantU32(ctx.state, 0u) : ZeroF32(ctx.state);
+			continue;
+		}
 		if (info.packed_bitfield) {
 			components[component] =
 			    ExtractPackedImageComponent(ctx.state, info, packed, scalar_type, component);
@@ -510,11 +543,12 @@ uint32_t UnpackImageTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint
 		components[component] = components[component % info.component_count];
 	}
 
-	const auto swizzle = ctx.state.program.info.images[mem.resource].shader_swizzle;
-	uint32_t   selected[4] {};
+	uint32_t selected[4] {};
 	for (uint32_t component = 0; component < 4u; component++) {
 		const auto selector = (swizzle >> (component * 3u)) & 7u;
-		if (selector == 1u) {
+		if ((out_mask & (1u << component)) == 0u) {
+			selected[component] = integer ? ConstantU32(ctx.state, 0u) : ZeroF32(ctx.state);
+		} else if (selector == 1u) {
 			selected[component] = integer
 			    ? ConstantU32(ctx.state, Format::FormattedConstantBits(info, Format::FormattedSourceKind::One))
 			    : ConstantF32Value(ctx.state, 1.0f);
@@ -535,7 +569,7 @@ uint32_t UnpackImageTexel(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint
 uint32_t UnpackImageGather(ValueEmitContext& ctx, const IR::MemoryInfo& mem, uint32_t gathered) {
 	const auto info = ImageConversionFormat(ctx.state, mem);
 	if (info.format == Prospero::BufferFormat::kInvalid) {
-		return DecodeSrgb(ctx.state, mem, gathered);
+		return DecodeSrgb(ctx.state, mem, gathered, true);
 	}
 
 	const auto component = ImageGatherComponent(mem.dmask);
@@ -1215,7 +1249,9 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 				                               });
 			           }
 			           const auto old = EmitAtomicOperation(ctx, inst, pointer, spv::ScopeDevice);
-			           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+			           if (AtomicNeedsBarrier(ctx, inst)) {
+				           EmitAtomicMemoryBarrier(state, IR::ResourceKind::Image);
+			           }
 			           return old;
 		           }));
 		return;

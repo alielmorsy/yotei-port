@@ -569,7 +569,10 @@ uint32_t ConstantU32CompositeZero(EmitterState& state, uint32_t components) {
 }
 
 uint32_t GlslStd450(EmitterState& state) {
-	return state.builder.Import("GLSL.std.450");
+	if (state.glsl_std_450_id == 0) {
+		state.glsl_std_450_id = state.builder.Import("GLSL.std.450");
+	}
+	return state.glsl_std_450_id;
 }
 
 Format::ComponentType VertexParameterScalarKind(const EmitterState& state, uint32_t location) {
@@ -923,7 +926,9 @@ void DefineModule(EmitterState& state) {
 	state.entry_label = state.builder.AllocateId();
 
 	state.builder.RequireCapability(spv::CapabilityShader);
-	state.builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
+	if (!state.profile.relaxed_float) {
+		state.builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
+	}
 	if (state.program.info.buffer_u8) {
 		state.builder.RequireExtension("SPV_KHR_8bit_storage");
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer8BitAccess);
@@ -1010,7 +1015,9 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireCapability(spv::CapabilityFragmentBarycentricKHR);
 		state.builder.RequireExtension("SPV_KHR_fragment_shader_barycentric");
 	}
-	state.builder.RequireExtension("SPV_KHR_float_controls");
+	if (!state.profile.relaxed_float) {
+		state.builder.RequireExtension("SPV_KHR_float_controls");
+	}
 	state.builder.AddMemoryModel(physical_addresses ? spv::AddressingModelPhysicalStorageBuffer64
 	                                                : spv::AddressingModelLogical,
 	                             state.workgroup_visibility ? spv::MemoryModelVulkan : spv::MemoryModelGLSL450);
@@ -1021,15 +1028,19 @@ void DefineModule(EmitterState& state) {
 	}
 	// GCN/RDNA arithmetic preserves 32-bit signed zero, infinity, and NaN. Declaring that
 	// contract prevents host compilers from treating synthesized IEEE values as finite.
-	state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
-	                               32u);
+	if (!state.profile.relaxed_float) {
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
+		                               32u);
+	}
 	if (state.program.info.float64) {
 		EXIT_NOT_IMPLEMENTED(state.program.stage == ShaderType::Compute &&
 		                     state.input_info.compute->float_mode != 0xc0);
 		// Use native rounding for MODE=0xc0, consistent with ordinary FP32 arithmetic.
 		state.builder.RequireCapability(spv::CapabilityFloat64);
-		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
-		                               64u);
+		if (!state.profile.relaxed_float) {
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
+			                               64u);
+		}
 		// FP64 denormal preservation is temporarily disabled.
 		// state.builder.RequireCapability(spv::CapabilityDenormPreserve);
 		// state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormPreserve, 64u);

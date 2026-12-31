@@ -11,6 +11,8 @@ namespace Common {
 uint64_t FreeCommitBytes();
 // The same, but not more than the free RAM.
 uint64_t FreeMemoryBytes();
+// Bytes currently committed (private usage) by this process, or 0 where unknown.
+uint64_t ProcessCommitBytes() noexcept;
 
 // Which driver compiles may run side by side. The driver takes memory by the size of the shader:
 // over 1 GB for the larger ones, and more than 10 GB for a few giants together. The caller holds
@@ -22,8 +24,12 @@ public:
 	// In the background, larger ones run one by one.
 	static constexpr uint64_t BackgroundWords = 64 * 1024;
 
-	explicit CompileLimit(bool enabled, uint64_t (*free_commit)() = FreeCommitBytes) noexcept
-	    : m_enabled(enabled), m_free_commit(free_commit) {}
+	explicit CompileLimit(bool enabled) noexcept
+	    : CompileLimit(enabled, FreeCommitBytes, ProcessCommitBytes) {}
+	CompileLimit(bool enabled, uint64_t (*free_commit)()) noexcept
+	    : CompileLimit(enabled, free_commit, nullptr) {}
+	CompileLimit(bool enabled, uint64_t (*free_commit)(), uint64_t (*process_commit)()) noexcept
+	    : m_enabled(enabled), m_free_commit(free_commit), m_process_commit(process_commit) {}
 
 	// A rough estimate, from a few large shaders.
 	[[nodiscard]] static constexpr uint64_t Bytes(uint64_t words) noexcept {
@@ -36,10 +42,16 @@ public:
 		if (!m_enabled || words == 0) {
 			return true;
 		}
+		if (m_small + m_large == 0) {
+			m_idle_commit = m_process_commit ? m_process_commit() : 0;
+		}
 		auto& running = words <= SmallWords ? m_small : m_large;
 		if (running != 0) {
 			// As if the memory of a compile in the background were free, or that one would hold up these.
-			const auto needed = KeepFree + m_reserved + Bytes(words);
+			const uint64_t current_commit = m_process_commit ? m_process_commit() : m_idle_commit;
+			const uint64_t taken          = current_commit > m_idle_commit ? current_commit - m_idle_commit : 0;
+			const uint64_t remaining      = m_reserved > taken ? m_reserved - taken : 0;
+			const uint64_t needed         = KeepFree + remaining + Bytes(words);
 			if (m_free_commit() < needed - std::min(needed, s_background.load(std::memory_order_relaxed))) {
 				return false;
 			}
@@ -52,6 +64,9 @@ public:
 		if (m_enabled && words != 0) {
 			(words <= SmallWords ? m_small : m_large)--;
 			m_reserved -= Bytes(words);
+			if (m_small + m_large == 0) {
+				m_idle_commit = 0;
+			}
 		}
 	}
 
@@ -84,9 +99,11 @@ private:
 
 	const bool m_enabled;
 	uint64_t (*const m_free_commit)();
-	uint32_t m_small    = 0;
-	uint32_t m_large    = 0;
-	uint64_t m_reserved = 0; // What the running ones may still take.
+	uint64_t (*const m_process_commit)();
+	uint32_t m_small       = 0;
+	uint32_t m_large       = 0;
+	uint64_t m_reserved    = 0; // What the running ones may still take.
+	uint64_t m_idle_commit = 0;
 };
 
 } // namespace Common

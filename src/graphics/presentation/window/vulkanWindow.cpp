@@ -1384,7 +1384,7 @@ void WindowContext::CreateVulkan() {
 	graphic_ctx.PrepareTextures(TextureLevelsPath(), ImageOps::UsualLargeTextures(graphic_ctx));
 
 	const auto shader_store = ShaderStorePath();
-	const auto shader_list  = ShaderListPath();
+	const auto shader_list  = ShaderListPath(graphic_ctx);
 	render_context =
 	    std::make_unique<RenderContext>(graphic_ctx, shader_store, false, shader_list);
 	LibKernel::Memory::InstallGpuResources(render_context.get());

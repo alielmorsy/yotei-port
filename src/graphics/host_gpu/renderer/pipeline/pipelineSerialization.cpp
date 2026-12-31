@@ -1163,7 +1163,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 			auto&      pipeline = job.kept != nullptr ? *job.kept : unused;
 			Stages     stages(*this, job.stages);
 			stages.Load();
-			CreatePipelineLayouts(m_graphics, pipeline, job.stages);
+			CreatePipelineLayouts(*this, m_graphics, pipeline, job.stages);
 			const bool cached = m_on_demand && !bake && !job.fresh;
 			if (!cached || !CreatePipeline(pipeline, job.key, stages.Get(), true)) {
 				missed += cached ? 1u : 0u;
@@ -1279,8 +1279,9 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	// Another build may give a listed module another id. The pipelines find it by what it was made of:
 	// the identity of each listed id, and the module that there is for each identity.
 	std::unordered_map<uint64_t, uint64_t>  identities, current;
+	std::unordered_set<uint64_t>            adapted_ids;
 	std::unordered_set<ProgramKey, ProgramKeyHash> sources;
-	uint32_t                                found = 0, cached = 0, skipped = 0;
+	uint32_t                                found = 0, cached = 0, skipped = 0, adapted = 0;
 	auto                                    records = std::span<const uint8_t>(bytes);
 	std::vector<uint8_t>                    raw;
 	while (const auto size = ReadFrame(records, raw)) {
@@ -1300,12 +1301,17 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 				ModuleInputs inputs;
 				IoInputs(reader, inputs);
 				UpdateSpecialization(inputs.specialization);
+				const bool was_adapted = complete() && AdaptInputsForHost(inputs);
 				ProgramKey key {.stage           = inputs.stage,
 				                .hash            = inputs.hash,
 				                .user_data_count = inputs.user_data_count};
 				const auto identity =
 				    complete() ? InputsIdentity(inputs, key.static_state) : std::nullopt;
 				if (identity) {
+					if (was_adapted) {
+						adapted++;
+						adapted_ids.insert(inputs.id);
+					}
 					identities.emplace(inputs.id, *identity);
 					if (const auto stored = m_stored.find(key); stored != m_stored.end()) {
 						stored->second.listed.emplace_back(offset, size);
@@ -1316,7 +1322,8 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 				}
 				if (!identity) {
 					skipped++;
-				} else if (loaded.contains(inputs.id) && !outdated_ids.contains(inputs.id)) {
+				} else if (!was_adapted && loaded.contains(inputs.id) &&
+				           !outdated_ids.contains(inputs.id)) {
 					m_listed.insert(inputs.id);
 					current.insert_or_assign(*identity, inputs.id);
 					cached++;
@@ -1540,7 +1547,8 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 				id = mapped->second;
 				continue;
 			}
-			const auto identity = (loaded.contains(id) && !outdated_ids.contains(id))
+			const auto identity = (loaded.contains(id) && !outdated_ids.contains(id) &&
+			                       !adapted_ids.contains(id))
 			                          ? identities.end()
 			                          : identities.find(id);
 			if (identity == identities.end()) continue;
@@ -1560,10 +1568,13 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 			cached++;
 		}
 	}
+	const auto host_lanes = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	const auto adapted_note =
+	    adapted != 0 ? fmt::format(" (adapted {} from other lane width)", adapted) : std::string {};
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader list: {} records in {}, {} already cached, {} shaders rebuilt ({} under a new id), {} "
-	    "skipped, {} pipelines to build, {} ms{}\n",
-	    found, name, cached, rebuilt, renamed, skipped, pipelines.size(),
+	    "Shader list: {} records in {} [host={}-lane{}], {} already cached, {} shaders rebuilt ({} "
+	    "under a new id), {} skipped, {} pipelines to build, {} ms{}\n",
+	    found, name, host_lanes, adapted_note, cached, rebuilt, renamed, skipped, pipelines.size(),
 	    std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
 	                                                          start)
 	        .count(),
@@ -1575,14 +1586,18 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 std::vector<std::filesystem::path> PipelineCache::OtherShaderLists() const {
 	const auto own  = Common::PathToString(m_shader_list_path.filename());
 	const auto stem = Common::PathToString(m_shader_list_path.stem()); // Title and version of the format.
+	std::string_view base = stem;
+	if (base.ends_with(".wave64") || base.ends_with(".wave32")) {
+		base.remove_suffix(7);
+	}
 	std::vector<std::filesystem::path> lists;
 	std::error_code                    error;
 	for (std::filesystem::directory_iterator entry(m_shader_list_path.parent_path(), error), end;
 	     !error && entry != end; entry.increment(error)) {
 		const auto name = Common::PathToString(entry->path().filename());
-		const auto at   = name.find(stem);
+		const auto at   = name.find(base);
 		if (name == own || !name.ends_with(".shaderlist") || at == std::string::npos ||
-		    (name[at + stem.size()] >= '0' && name[at + stem.size()] <= '9')) {
+		    (name[at + base.size()] >= '0' && name[at + base.size()] <= '9')) {
 			continue;
 		}
 		lists.push_back(entry->path());
@@ -1632,7 +1647,7 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 	constexpr uint32_t   LargestRecord = 4u << 20u; // Unpacked. The game's take up to 270 KB.
 	std::vector<Wanted>  wanted;
 	std::vector<uint8_t> raw;
-	size_t               unfit = 0;
+	size_t               unfit = 0, adapted = 0;
 	// What came from others and is not in the driver cache's file is stored, but has to be built again.
 	const auto is_built = [&](uint64_t id) { return !IsOthers(id) || m_others_file.saved.contains(id); };
 	const auto choose   = [&](std::span<const uint8_t> records, const std::string& name) {
@@ -1676,6 +1691,7 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 			if (!reader.ok || !reader.bytes.empty()) {
 				return false;
 			}
+			const bool was_adapted = AdaptInputsForHost(inputs);
 			ProgramKey key {.stage           = inputs.stage,
 			                .hash            = inputs.hash,
 			                .user_data_count = inputs.user_data_count};
@@ -1683,6 +1699,9 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 			    !InputsIdentity(inputs, key.static_state)) {
 				unfit++;
 				continue;
+			}
+			if (was_adapted) {
+				adapted++;
 			}
 			const Listed listed {
 			    .record = record,
@@ -1796,10 +1815,13 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 	// It took long, so a crash must not cost it. The end of the warm-up saves it: before that the store thread
 	// is waited for.
 	if (m_driver_cache_dirty) m_next_driver_cache_save = {};
+	const auto host_lanes = m_graphics.SupportsComputeWave64() ? 64u : 32u;
+	const auto adapted_note =
+	    adapted != 0 ? fmt::format(" (adapted {} from other lane width)", adapted) : std::string {};
 	Log::WriteToConsoleAndLog(fmt::format(
-	    "Shader list: {} lists of others, {} of {} shaders and pipelines that only they have built in {} ms, {} "
-	    "still run and {} are left for later; {} records do not fit\n",
-	    lists, m_others_built, total,
+	    "Shader list: {} lists of others [host={}-lane{}], {} of {} shaders and pipelines that only they "
+	    "have built in {} ms, {} still run and {} are left for later; {} records do not fit\n",
+	    lists, host_lanes, adapted_note, m_others_built, total,
 	    std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count(), running, left, unfit));
 }
 
@@ -1919,6 +1941,9 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 			IoAll(reader, type);
 			IoInputs(reader, inputs);
 			UpdateSpecialization(inputs.specialization);
+			if (reader.ok) {
+				(void)AdaptInputsForHost(inputs);
+			}
 			inputs.id    = 0; // Another build may give it another one.
 			auto rebuilt = reader.ok ? RebuildModule(std::move(inputs)) : std::nullopt;
 			if (!rebuilt) {
@@ -1956,7 +1981,7 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 		const auto start  = Clock::now();
 		const auto failed = Common::FailedCheck([&] {
 			std::this_thread::sleep_for(std::chrono::milliseconds {g_shader_build.pretend_slow_ms});
-			CreatePipelineLayouts(m_graphics, pipeline, stages);
+			CreatePipelineLayouts(*this, m_graphics, pipeline, stages);
 			(void)CreatePipeline(pipeline, result.key ? &*result.key : nullptr, stages, false);
 			if (g_shader_build.pretend_refused) [[unlikely]] EXIT("refused by a test\n");
 		});
@@ -2698,6 +2723,7 @@ PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader
 		IoAll(reader, type);
 		IoInputs(reader, inputs);
 		UpdateSpecialization(inputs.specialization);
+		(void)AdaptInputsForHost(inputs);
 		std::vector<uint32_t> static_state;
 		const auto            identity = InputsIdentity(inputs, static_state);
 		if (!identity) continue;
@@ -2862,8 +2888,8 @@ bool PipelineCache::RenewGraphicsPipelines(Renewal&                             
 				Pipeline pipeline;
 				if (BuildRenewed(renewal, pipeline, [&] {
 					    const auto start = std::chrono::steady_clock::now();
-					    CreatePipelineLayouts(m_graphics, pipeline, stages);
-					    CreatePipelineInternal(m_graphics, pipeline, key, stages, m_driver_cache);
+					    CreatePipelineLayouts(*this, m_graphics, pipeline, stages);
+					    CreatePipelineInternal(*this, m_graphics, pipeline, key, stages, m_driver_cache);
 					    LogSlowCompile(stages, start, "the renewal");
 				    })) {
 					missing--;
@@ -2887,7 +2913,7 @@ bool PipelineCache::RenewComputePipeline(Renewal& renewal, const ShaderModule& m
 	return BuildRenewed(renewal, pipeline, [&] {
 		const auto  start = std::chrono::steady_clock::now();
 		const auto* stage = &module;
-		CreatePipelineLayouts(m_graphics, pipeline, {&stage, 1});
+		CreatePipelineLayouts(*this, m_graphics, pipeline, {&stage, 1});
 		CreatePipelineInternal(m_graphics, pipeline, module, m_driver_cache);
 		LogSlowCompile({&stage, 1}, start, "the renewal");
 	});
@@ -3161,6 +3187,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderManifest(
 					break;
 				}
 				UpdateSpecialization(inputs.specialization);
+				const bool was_adapted = AdaptInputsForHost(inputs);
 				ProgramKey key {.stage           = inputs.stage,
 				                .hash            = inputs.hash,
 				                .user_data_count = inputs.user_data_count};
@@ -3169,7 +3196,7 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderManifest(
 					skipped++;
 					break;
 				}
-				if (loaded.contains(inputs.id)) {
+				if (!was_adapted && loaded.contains(inputs.id)) {
 					identities.emplace(inputs.id, *identity);
 					current.insert_or_assign(*identity, inputs.id);
 					current_ids.insert(inputs.id);

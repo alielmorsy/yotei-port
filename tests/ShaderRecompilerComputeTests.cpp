@@ -1094,8 +1094,8 @@ struct PipelineCacheTestAccess {
       // Test-owned modules are not in the cache.
       const auto stages = PipelineCache::FindStages(key, modules);
       if (!stages) continue;
-      CreatePipelineLayouts(cache.m_graphics, recreated, *stages);
-      CreatePipelineInternal(cache.m_graphics, recreated, key, *stages, cache.m_driver_cache);
+      CreatePipelineLayouts(cache, cache.m_graphics, recreated, *stages);
+      CreatePipelineInternal(cache, cache.m_graphics, recreated, key, *stages, cache.m_driver_cache);
       cache.DestroyPipeline(pipeline);
       pipeline = recreated;
       count++;
@@ -1115,8 +1115,8 @@ struct PipelineCacheTestAccess {
       key.rendering.color_formats[5] = vk::Format::eR16G16Sfloat;
       key.rendering.color_count = 6;
       key.static_params.color_mask[5] = 7;
-      CreatePipelineLayouts(cache.m_graphics, result, stages);
-      CreatePipelineInternal(cache.m_graphics, result, key, stages, cache.m_driver_cache);
+      CreatePipelineLayouts(cache, cache.m_graphics, result, stages);
+      CreatePipelineInternal(cache, cache.m_graphics, result, key, stages, cache.m_driver_cache);
       break;
     }
     return result;
@@ -1349,7 +1349,7 @@ struct PipelineCacheTestAccess {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       };
       PipelineCache::Pipeline pipeline;
-      CreatePipelineLayouts(cache.m_graphics, pipeline, stages);
+      CreatePipelineLayouts(cache, cache.m_graphics, pipeline, stages);
       const auto layout = passed();
       PipelineCache::Stages copies(cache, stages);
       copies.Load();
@@ -32138,8 +32138,6 @@ public:
                 "a target that is not bound changed the picture");
         scheduler.Finish();
         m_device.destroyPipeline(unused.pipeline, nullptr);
-        m_device.destroyPipelineLayout(unused.pipeline_layout, nullptr);
-        m_device.destroyDescriptorSetLayout(unused.descriptor_set_layout, nullptr);
       }
       draw(wireframe);
       const auto line_pixels = read_color();
@@ -65446,6 +65444,17 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     const auto write = [](const std::filesystem::path &path, std::string_view bytes) {
       std::ofstream(path, std::ios::binary).write(bytes.data(), std::ssize(bytes));
     };
+    {
+      const auto old_list = folder / "OLD00000.v1.shaderlist", list = folder / "OLD00000.v1.wave32.shaderlist";
+      AdoptShaderList(old_list, list);
+      Require(name, "adopted list, none", !std::filesystem::exists(list), "a list was made of nothing");
+      write(old_list, "old");
+      AdoptShaderList(old_list, list);
+      Require(name, "adopted list", read(list) == "old" && read(old_list) == "old", "the old list was not taken over");
+      write(list, "new");
+      AdoptShaderList(old_list, list);
+      Require(name, "adopted list, kept", read(list) == "new", "the list was overwritten by the old one");
+    }
     double start_seconds = 0; // Of the last start.
     uint64_t cache_limit = 0; // For the driver cache, 0 for the usual one.
     uint32_t enough = UINT32_MAX; // So many built in all are waited for.

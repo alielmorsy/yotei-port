@@ -242,8 +242,7 @@ bool ShouldShareUniformHalf(const ValueEmitContext& ctx, const IR::Inst& inst) {
 		const auto lane = inst.Arg(1).Resolve();
 		return lane.IsImmediate() && lane.GetType() == IR::Type::U32 && lane.U32() < 64u;
 	}
-	const auto* env = std::getenv("KYTY_SHARE_UNIFORM_HALF");
-	if (env != nullptr && std::strcmp(env, "0") == 0) {
+	if (!ctx.state.share_uniform_half) {
 		return false;
 	}
 	switch (op) {
@@ -446,7 +445,10 @@ void EmitHalfTurns(ValueEmitContext& ctx, std::span<const IR::Inst* const> all,
 }
 
 // How many of the instructions from the first one on are worth a loop of their own, or 0.
-size_t FindHalfTurns(const EmitterState& state, std::span<const IR::Inst* const> insts) {
+// When stopped by !RunsInTurns with count < half_turns_least, *out_short_run receives count + 1
+// so EmitBlock skips past the non-qualifying run in O(N) total.
+size_t FindHalfTurns(const EmitterState& state, std::span<const IR::Inst* const> insts,
+                     size_t* out_short_run = nullptr) {
 	// NVIDIA's driver goes by recursion through what a value in a loop is made of. A chain of about 6,000
 	// operations overflowed a stack of 1 MB, which ends the emulator, and one of 4,000 did not. An instruction
 	// makes up to about 15 of them. Chains through several loops do not add up, and without a loop there is
@@ -454,6 +456,7 @@ size_t FindHalfTurns(const EmitterState& state, std::span<const IR::Inst* const>
 	constexpr uint32_t                            MaxChain = 128;
 	std::unordered_map<const IR::Inst*, uint32_t> chains; // Instructions in a row that end here.
 	size_t                                        count = 0;
+	bool                                          capped_by_chain = false;
 	for (; count < insts.size() && RunsInTurns(state, *insts[count]); count++) {
 		const auto& inst  = *insts[count];
 		uint32_t    chain = 0;
@@ -461,10 +464,19 @@ size_t FindHalfTurns(const EmitterState& state, std::span<const IR::Inst* const>
 			const auto found = chains.find(inst.Arg(arg).Resolve().TryInstruction());
 			if (found != chains.end()) chain = std::max(chain, found->second);
 		}
-		if (++chain > MaxChain) break;
+		if (++chain > MaxChain) {
+			capped_by_chain = true;
+			break;
+		}
 		chains.emplace(&inst, chain);
 	}
-	return count >= state.half_turns_least ? count : 0;
+	if (count >= state.half_turns_least) {
+		return count;
+	}
+	if (!capped_by_chain && out_short_run != nullptr) {
+		*out_short_run = count + 1;
+	}
+	return 0;
 }
 
 template <typename EmitInstruction>
@@ -476,17 +488,21 @@ void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& 
 	if (ctx.state.half_turns_least != 0) {
 		for (const auto& inst: *block) in_turns.push_back(&inst);
 	}
-	size_t index = 0, skipped = 0;
+	size_t index = 0, skipped = 0, skip_turns_until = 0;
 	for (const auto& inst: *block) {
 		const auto at = index++;
 		if (at < skipped) continue;
-		if (!in_turns.empty()) {
+		if (!in_turns.empty() && at >= skip_turns_until) {
 			const auto rest = std::span<const IR::Inst* const>(in_turns).subspan(at);
-			if (const auto count = FindHalfTurns(ctx.state, rest); count != 0) {
+			size_t short_run = 0;
+			if (const auto count = FindHalfTurns(ctx.state, rest, &short_run); count != 0) {
 				EmitHalfTurns(ctx, rest.first(count), emit_instruction);
 				skipped         = at + count;
 				emitted_non_phi = true;
 				continue;
+			}
+			if (short_run != 0) {
+				skip_turns_until = at + short_run;
 			}
 		}
 		if (inst.GetOpcode() == IR::ValueOpcode::Phi) {
@@ -923,12 +939,6 @@ void EmitProgram(EmitterState& state) {
 	FindPageBases(ctx);
 	DefineBvhIntersect(state);
 	DefineTrinityFunctions(state);
-	if (program.info.uses_swizzle) {
-		ctx.scratch_u32_variable = state.builder.AllocateId();
-		if (state.lane_count == 2) {
-			high.scratch_u32_variable = state.builder.AllocateId();
-		}
-	}
 	state.builder.AddFunction(spv::OpFunction, TypeVoid(state),
 	                          state.mesh_guest_func != 0 ? state.mesh_guest_func : state.main_func,
 	                          spv::FunctionControlMaskNone, TypeFunction(state));
@@ -965,11 +975,6 @@ void EmitProgram(EmitterState& state) {
 					}
 				}
 			}
-		}
-		if (lane.scratch_u32_variable != 0) {
-			state.builder.AddFunction(spv::OpVariable,
-			                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
-			                          lane.scratch_u32_variable, spv::StorageClassFunction);
 		}
 	}
 	if (state.gds_variable != 0) {

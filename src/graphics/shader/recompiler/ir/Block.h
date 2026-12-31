@@ -75,10 +75,6 @@ public:
 	void                SetCondition(Value value);
 	void                SetIndirectTarget(Value value);
 
-	// The SSA pass's definitions of SGPRs, their thread-bit and mask-tag views, VGPRs, SCC, EXEC,
-	// EXEC_LO/HI, VCC, VCC_LO/HI and M0 in this block.
-	std::array<Value, 3 * NumScalarRegs + NumVectorRegs + 8> ssa_values {};
-
 private:
 	[[nodiscard]] Value BranchArg(ValueOpcode opcode) const;
 	void                SetBranch(ValueOpcode opcode, Value value);

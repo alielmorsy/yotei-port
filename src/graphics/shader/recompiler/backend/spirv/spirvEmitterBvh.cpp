@@ -66,7 +66,9 @@ uint32_t EmitBvhTriangle(EmitterState& s, const std::array<Vec3, 3>& positions,
 	const auto zero = ConstantF32Value(s, 0.0f);
 	const auto op = [&](spv::Op code, uint32_t x, uint32_t y) {
 		const auto value = Binary(s, code, f, x, y);
-		s.builder.AddAnnotation(spv::OpDecorate, value, spv::DecorationNoContraction);
+		if (!s.profile.relaxed_float) {
+			s.builder.AddAnnotation(spv::OpDecorate, value, spv::DecorationNoContraction);
+		}
 		return value;
 	};
 	const auto cmp = [&](spv::Op code, uint32_t x, uint32_t y) { return Binary(s, code, b, x, y); };
@@ -310,8 +312,17 @@ void DefineBvhIntersect(EmitterState& s) {
 	const auto invalid = Vector(s, vec4, invalid_words);
 	const auto result = EmitValueOrDefaultIfCondition(s, valid, vec4, invalid, [&] {
 		const auto first = GetBdaPointer(s, address);
-		const auto second  = EmitValueOrDefaultIfCondition(s, full, wide, ConstantU64(s, 0), [&] {
-			return GetBdaPointer(s, Binary(s, spv::OpIAdd, wide, address, ConstantU64(s, 64)));
+		const auto second = EmitValueOrDefaultIfCondition(s, full, wide, ConstantU64(s, 0), [&] {
+			const auto first_present = Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0));
+			return EmitValueOrDefaultIfCondition(s, first_present, wide, ConstantU64(s, 0), [&] {
+				// Require both 64B blocks ([address, address+64) and [address+64, address+128)) in the same 4 KB page.
+				const auto same_page = Binary(s, spv::OpULessThanEqual, b,
+				    Binary(s, spv::OpBitwiseAnd, wide, address, ConstantU64(s, 4095u)),
+				    ConstantU64(s, 3968u));
+				return EmitValueOrDefaultIfCondition(s, Unary(s, spv::OpLogicalNot, b, same_page),
+				    wide, Binary(s, spv::OpIAdd, wide, first, ConstantU64(s, 64)),
+				    [&] { return GetBdaPointer(s, Binary(s, spv::OpIAdd, wide, address, ConstantU64(s, 64))); });
+			});
 		});
 		const auto present = Binary(
 		    s, spv::OpLogicalAnd, b, Binary(s, spv::OpINotEqual, b, first, ConstantU64(s, 0)),

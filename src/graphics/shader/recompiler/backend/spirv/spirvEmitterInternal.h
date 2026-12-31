@@ -138,6 +138,15 @@ struct EmitterState {
 	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
 	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
 	const bool vector_loads    = EnvEnabledByDefault("KYTY_VECTOR_LOADS");
+	uint32_t   glsl_std_450_id = 0;
+	bool       fuse_mad        = false;
+	bool       surgical_fma    = false;
+	bool       share_uniform_half = true;
+	std::unordered_set<const IR::Inst*>    no_contraction_insts;
+	uint32_t                               ray_query_cache_label = 0;
+	std::unordered_map<uint64_t, uint32_t> ray_query_cache;
+	uint32_t                               heap_entry_cache_label = 0;
+	std::unordered_map<uint64_t, uint32_t> heap_entry_cache;
 	bool       helper_polls    = false; // LoadPolls for the helper function being emitted.
 	std::unordered_map<const IR::Block*, bool> unsynced_loops; // LoopsWithoutSync by block.
 	IR::PushData::Window                            push_data;
@@ -724,6 +733,7 @@ auto EmitIndexSwitch(EmitterState& state, uint32_t index, uint32_t count,
 
 template <typename Fn>
 void EmitIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
+	if (condition == ConstantBool(state, false)) return;
 	if (condition == ConstantBool(state, true)) {
 		fn();
 		return;
@@ -741,6 +751,7 @@ void EmitIfCondition(EmitterState& state, uint32_t condition, Fn&& fn) {
 template <typename Fn>
 uint32_t EmitValueOrDefaultIfCondition(EmitterState& state, uint32_t condition, uint32_t type,
                                        uint32_t default_value, Fn&& fn) {
+	if (condition == ConstantBool(state, false)) return default_value;
 	if (condition == ConstantBool(state, true)) return fn();
 	const auto then_label  = state.builder.AllocateId();
 	const auto header     = state.current_label;

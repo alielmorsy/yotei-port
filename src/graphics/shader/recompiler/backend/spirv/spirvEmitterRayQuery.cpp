@@ -17,10 +17,20 @@ uint32_t RayQuery(EmitterState& s) {
 	return variable;
 }
 
-// The context address the host writes into shader data; 0 when the dispatch has no context.
-uint32_t ContextAddress(EmitterState& s) {
-	const auto dword = s.program.bindings.ray_query_dword;
-	return PackU64(s, EmitShaderDataDwordLoad(s, dword), EmitShaderDataDwordLoad(s, dword + 1));
+void SyncRayQueryCache(EmitterState& s) {
+	if (s.current_label != s.ray_query_cache_label) {
+		s.ray_query_cache.clear();
+		s.ray_query_cache_label = s.current_label;
+	}
+}
+
+void InvalidateRayQueryCache(EmitterState& s) {
+	s.ray_query_cache.clear();
+	s.ray_query_cache_label = s.current_label;
+}
+
+uint64_t RayQueryCacheKey(const EmitterState& s, uint32_t slot, uint32_t byte_offset) {
+	return (uint64_t{s.lane_half} << 48) | (uint64_t{slot} << 16) | (byte_offset & 0xffffu);
 }
 
 uint32_t LoadContext(EmitterState& s, uint32_t address, uint32_t offset, uint32_t type,
@@ -34,6 +44,32 @@ uint32_t LoadContext(EmitterState& s, uint32_t address, uint32_t offset, uint32_
 	return value;
 }
 
+uint32_t LoadContextCached(EmitterState& s, uint32_t address, uint32_t slot, uint32_t offset,
+                           uint32_t type, uint32_t alignment) {
+	SyncRayQueryCache(s);
+	const uint64_t key = RayQueryCacheKey(s, slot, offset);
+	if (const auto it = s.ray_query_cache.find(key); it != s.ray_query_cache.end()) {
+		return it->second;
+	}
+	const auto value = LoadContext(s, address, offset, type, alignment);
+	s.ray_query_cache.emplace(key, value);
+	return value;
+}
+
+// The context address the host writes into shader data; 0 when the dispatch has no context.
+uint32_t ContextAddress(EmitterState& s) {
+	SyncRayQueryCache(s);
+	const uint64_t key = RayQueryCacheKey(s, 1u, 0u);
+	if (const auto it = s.ray_query_cache.find(key); it != s.ray_query_cache.end()) {
+		return it->second;
+	}
+	const auto dword   = s.program.bindings.ray_query_dword;
+	const auto address = PackU64(s, EmitShaderDataDwordLoad(s, dword),
+	                             EmitShaderDataDwordLoad(s, dword + 1));
+	s.ray_query_cache.emplace(key, address);
+	return address;
+}
+
 } // namespace
 
 uint32_t EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -41,7 +77,8 @@ uint32_t EmitRayQueryValid(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto address = ContextAddress(s);
 	const auto present = Binary(s, spv::OpINotEqual, TypeBool(s), address, ConstantU64(s, 0));
 	return EmitValueOrDefaultIfCondition(s, present, TypeBool(s), ConstantBool(s, false), [&] {
-		return Binary(s, spv::OpINotEqual, TypeBool(s), LoadContext(s, address, 0, TypeU32(s), 4),
+		return Binary(s, spv::OpINotEqual, TypeBool(s),
+		              LoadContextCached(s, address, 0u, 0u, TypeU32(s), 4),
 		              ConstantU32(s, 0));
 	});
 }
@@ -73,19 +110,22 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 		};
 		const auto structure = Unary(s, spv::OpConvertUToAccelerationStructureKHR,
 		                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
-		                             LoadContext(s, ContextAddress(s), 16, TypeU64(s), 8));
+		                             LoadContextCached(s, ContextAddress(s), 0u, 16u, TypeU64(s), 8));
 		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
 		                      ConstantU32(s, 0),
 		                      Select(s, TypeU32(s), traced, ctx.Arg(inst, 7), ConstantU32(s, 0)),
 		                      vector(0), zero, vector(3), ray[6]);
 	});
+	InvalidateRayQueryCache(s);
 }
 
 uint32_t EmitRayQueryProceed(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& s = ctx.state;
-	return EmitValueOrDefaultIfCondition(
+	const auto result = EmitValueOrDefaultIfCondition(
 	    s, ctx.Arg(inst, 0), TypeBool(s), ConstantBool(s, false),
 	    [&] { return Unary(s, spv::OpRayQueryProceedKHR, TypeBool(s), RayQuery(s)); });
+	InvalidateRayQueryCache(s);
+	return result;
 }
 
 // The mirror's SBT offset of an instance is its first prim record.
@@ -126,7 +166,7 @@ uint32_t EmitRayQueryCandidateInstance(ValueEmitContext& ctx, const IR::Inst& in
 		const auto offset = Binary(s, spv::OpShiftLeftLogical, TypeU64(s),
 		                           Unary(s, spv::OpUConvert, TypeU64(s), index), ConstantU32(s, 7));
 		return Binary(s, spv::OpIAdd, TypeU64(s),
-		              LoadContext(s, ContextAddress(s), 24, TypeU64(s), 8), offset);
+		              LoadContextCached(s, ContextAddress(s), 0u, 24u, TypeU64(s), 8), offset);
 	});
 }
 
@@ -146,7 +186,7 @@ uint32_t EmitRayQueryLeft(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto address = ContextAddress(s);
 	const auto present = Binary(s, spv::OpINotEqual, TypeBool(s), address, ConstantU64(s, 0));
 	return EmitValueOrDefaultIfCondition(s, present, TypeU32(s), none, [&] {
-		const auto left = LoadContext(s, address, 32, TypeU32(s), 4);
+		const auto left = LoadContextCached(s, address, 0u, 32u, TypeU32(s), 4);
 		return Select(s, TypeU32(s),
 		              Binary(s, spv::OpUGreaterThan, TypeBool(s), left, ConstantU32(s, MaxLeft)),
 		              none, left);
@@ -157,6 +197,11 @@ uint32_t EmitRayQueryLeftSlot(ValueEmitContext& ctx, const IR::Inst& inst) {
 	auto& s = ctx.state;
 	return EmitValueOrDefaultIfCondition(
 	    s, ctx.Arg(inst, 0), TypeU32(s), ConstantU32(s, 0), [&] {
+		    if (const auto slot_val = inst.Arg(1).Resolve(); slot_val.IsImmediate()) {
+			    const uint32_t masked = slot_val.U32() & (MaxLeft - 1);
+			    return LoadContextCached(s, ContextAddress(s), 0u, 48u + masked * 4u, TypeU32(s),
+			                             4);
+		    }
 		    const auto index  = Binary(s, spv::OpBitwiseAnd, TypeU32(s), ctx.Arg(inst, 1),
 			                           ConstantU32(s, MaxLeft - 1));
 		    const auto offset = Binary(s, spv::OpShiftLeftLogical, TypeU64(s),

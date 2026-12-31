@@ -11,6 +11,7 @@
 #include <spirv/unified1/spirv.hpp>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -80,7 +81,11 @@ public:
 
 	template <typename... Args>
 	void AddFunction(spv::Op opcode, const Args&... operands) {
+		const auto offset = m_functions.size();
 		AppendInstruction(m_functions, opcode, operands...);
+		if (opcode == spv::OpFunction && m_functions.size() - offset >= 4u) {
+			m_function_offsets[m_functions[offset + 2u]] = offset;
+		}
 	}
 
 	void        AddFunction(std::span<const uint32_t> words);
@@ -140,25 +145,42 @@ private:
 	uint32_t    DeclareConstant(spv::Op opcode);
 	static void AppendString(std::vector<uint32_t>& words, const char* text);
 
-	uint32_t                                  m_next_id = 1;
-	uint32_t                                  m_version = 0;
-	std::vector<uint32_t>                     m_capabilities;
-	std::vector<uint32_t>                     m_extensions;
-	std::vector<uint32_t>                     m_ext_inst_imports;
-	std::vector<uint32_t>                     m_memory_model;
-	std::vector<uint32_t>                     m_entry_points;
-	std::vector<uint32_t>                     m_execution_modes;
-	std::vector<uint32_t>                     m_debug;
-	std::vector<uint32_t>                     m_annotations;
-	std::vector<uint32_t>                     m_declarations;
-	std::vector<uint32_t>                     m_functions;
-	std::set<spv::Capability>                 m_required_capabilities;
-	std::set<std::string>                     m_required_extensions;
-	std::map<std::string, uint32_t>           m_import_ids;
-	std::map<std::vector<uint32_t>, uint32_t> m_declaration_ids;
-	std::vector<uint32_t>                     m_key; // Reused declaration lookup key.
-	size_t                                    m_unpatched_phi_incomings = 0;
-	bool                                      m_emit_names              = false;
+	struct WordVectorHash {
+		size_t operator()(const std::vector<uint32_t>& words) const noexcept {
+			uint64_t h = 0xcbf29ce484222325ull;
+			for (uint32_t w: words) {
+				h ^= w;
+				h *= 0x100000001b3ull;
+			}
+			h ^= h >> 30;
+			h *= 0xbf58476d1ce4e5b9ull;
+			h ^= h >> 27;
+			h *= 0x94d049bb133111ebull;
+			h ^= h >> 31;
+			return static_cast<size_t>(h);
+		}
+	};
+
+	uint32_t                                                    m_next_id = 1;
+	uint32_t                                                    m_version = 0;
+	std::vector<uint32_t>                                       m_capabilities;
+	std::vector<uint32_t>                                       m_extensions;
+	std::vector<uint32_t>                                       m_ext_inst_imports;
+	std::vector<uint32_t>                                       m_memory_model;
+	std::vector<uint32_t>                                       m_entry_points;
+	std::vector<uint32_t>                                       m_execution_modes;
+	std::vector<uint32_t>                                       m_debug;
+	std::vector<uint32_t>                                       m_annotations;
+	std::vector<uint32_t>                                       m_declarations;
+	std::vector<uint32_t>                                       m_functions;
+	std::set<spv::Capability>                                   m_required_capabilities;
+	std::set<std::string>                                       m_required_extensions;
+	std::map<std::string, uint32_t>                             m_import_ids;
+	std::unordered_map<std::vector<uint32_t>, uint32_t, WordVectorHash> m_declaration_ids;
+	std::unordered_map<uint32_t, size_t>                        m_function_offsets;
+	std::vector<uint32_t>                                       m_key; // Reused declaration lookup key.
+	size_t                                                      m_unpatched_phi_incomings = 0;
+	bool                                                        m_emit_names              = false;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

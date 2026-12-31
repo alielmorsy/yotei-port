@@ -1,4 +1,6 @@
 #include "graphics/shader/recompiler/ir/passes/ActiveValueForwarding.h"
+#include "graphics/shader/recompiler/ir/passes/ConstantPropagation.h"
+#include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 
 #include <functional>
 #include <gtest/gtest.h>
@@ -302,6 +304,154 @@ TEST(ActiveValueForwarding, KeepsValuesLiveAcrossABackEdge) {
 		// The back edge carries the value on for the lanes of `remaining`, which implies `exec`.
 		EXPECT_EQ(value_phi.Arg(1), used_after_loop ? written : next);
 	}
+}
+
+TEST(ConstantPropagation, ProjectsWave64LaneMaskBallot) {
+	// Positive: standard Translate.cpp wave64 ThreadBit shape.
+	{
+		Shader     s;
+		const auto pred   = s.Predicate(0);
+		const auto ballot = s.Emit(ValueOpcode::Ballot, {pred});
+		const auto lo     = s.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(0u)});
+		const auto hi     = s.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(1u)});
+		const auto lane   = s.Emit(ValueOpcode::LaneId);
+		const auto word   = s.Emit(ValueOpcode::SelectU32,
+		                           {s.Emit(ValueOpcode::ULessThan32, {lane, Value(32u)}), lo, hi});
+		const auto bit    = s.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)});
+		const auto test   = s.Emit(ValueOpcode::INotEqual32,
+		                           {s.Emit(ValueOpcode::BitwiseAnd32,
+		                                   {s.Emit(ValueOpcode::ShiftRightLogical32, {word, bit}),
+		                                    Value(1u)}),
+		                            Value(0u)});
+		auto&      store  = s.Store(Value(0u), s.Emit(ValueOpcode::SelectU32, {test, Value(1u), Value(0u)}),
+		                            Value(true));
+		ConstantPropagationPass(s.program.blocks, 64u);
+		EXPECT_EQ(test.Resolve(), pred.Resolve());
+		EXPECT_EQ(store.Arg(4).Resolve().TryInstruction()->Arg(0).Resolve(), pred.Resolve());
+	}
+	// Positive: swapped LaneId >= 32 selector.
+	{
+		Shader     s;
+		const auto pred   = s.Predicate(0);
+		const auto ballot = s.Emit(ValueOpcode::Ballot, {pred});
+		const auto lo     = s.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(0u)});
+		const auto hi     = s.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(1u)});
+		const auto lane   = s.Emit(ValueOpcode::LaneId);
+		const auto word   = s.Emit(ValueOpcode::SelectU32,
+		                           {s.Emit(ValueOpcode::UGreaterThanEqual32, {lane, Value(32u)}), hi, lo});
+		const auto bit    = s.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)});
+		const auto test   = s.Emit(ValueOpcode::INotEqual32,
+		                           {s.Emit(ValueOpcode::BitwiseAnd32,
+		                                   {s.Emit(ValueOpcode::ShiftRightLogical32, {word, bit}),
+		                                    Value(1u)}),
+		                            Value(0u)});
+		ConstantPropagationPass(s.program.blocks, 64u);
+		EXPECT_EQ(test.Resolve(), pred.Resolve());
+	}
+	// Positive: (LaneId >> 5) != 0 selector with matching BitwiseAnd32 of two ballots.
+	{
+		Shader     s;
+		const auto p1     = s.Predicate(0);
+		const auto p2     = s.Predicate(1);
+		const auto b1     = s.Emit(ValueOpcode::Ballot, {p1});
+		const auto b2     = s.Emit(ValueOpcode::Ballot, {p2});
+		const auto lo     = s.Emit(ValueOpcode::BitwiseAnd32,
+		                           {s.Emit(ValueOpcode::CompositeExtractU32x4, {b1, Value(0u)}),
+		                            s.Emit(ValueOpcode::CompositeExtractU32x4, {b2, Value(0u)})});
+		const auto hi     = s.Emit(ValueOpcode::BitwiseAnd32,
+		                           {s.Emit(ValueOpcode::CompositeExtractU32x4, {b1, Value(1u)}),
+		                            s.Emit(ValueOpcode::CompositeExtractU32x4, {b2, Value(1u)})});
+		const auto lane   = s.Emit(ValueOpcode::LaneId);
+		const auto high   = s.Emit(ValueOpcode::INotEqual32,
+		                           {s.Emit(ValueOpcode::ShiftRightLogical32, {lane, Value(5u)}),
+		                            Value(0u)});
+		const auto word   = s.Emit(ValueOpcode::SelectU32, {high, hi, lo});
+		const auto bit    = s.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)});
+		const auto test   = s.Emit(ValueOpcode::INotEqual32,
+		                           {s.Emit(ValueOpcode::BitwiseAnd32,
+		                                   {s.Emit(ValueOpcode::ShiftRightLogical32, {word, bit}),
+		                                    Value(1u)}),
+		                            Value(0u)});
+		ConstantPropagationPass(s.program.blocks, 64u);
+		const auto* resolved = test.Resolve().TryInstruction();
+		ASSERT_NE(resolved, nullptr);
+		EXPECT_EQ(resolved->GetOpcode(), ValueOpcode::LogicalAnd);
+		EXPECT_EQ(resolved->Arg(0).Resolve(), p1.Resolve());
+		EXPECT_EQ(resolved->Arg(1).Resolve(), p2.Resolve());
+	}
+	// Negative: lo and hi come from different Ballot instructions -> must NOT fold.
+	{
+		Shader     s;
+		const auto b_lo   = s.Emit(ValueOpcode::Ballot, {s.Predicate(0)});
+		const auto b_hi   = s.Emit(ValueOpcode::Ballot, {s.Predicate(1)});
+		const auto lo     = s.Emit(ValueOpcode::CompositeExtractU32x4, {b_lo, Value(0u)});
+		const auto hi     = s.Emit(ValueOpcode::CompositeExtractU32x4, {b_hi, Value(1u)});
+		const auto lane   = s.Emit(ValueOpcode::LaneId);
+		const auto word   = s.Emit(ValueOpcode::SelectU32,
+		                           {s.Emit(ValueOpcode::ULessThan32, {lane, Value(32u)}), lo, hi});
+		const auto bit    = s.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)});
+		const auto test   = s.Emit(ValueOpcode::INotEqual32,
+		                           {s.Emit(ValueOpcode::BitwiseAnd32,
+		                                   {s.Emit(ValueOpcode::ShiftRightLogical32, {word, bit}),
+		                                    Value(1u)}),
+		                            Value(0u)});
+		ConstantPropagationPass(s.program.blocks, 64u);
+		const auto* resolved = test.Resolve().TryInstruction();
+		ASSERT_NE(resolved, nullptr);
+		EXPECT_EQ(resolved->GetOpcode(), ValueOpcode::INotEqual32);
+	}
+	// Negative: swapped ballot word indices (lo reads word 1, hi reads word 0) -> must NOT fold.
+	{
+		Shader     s;
+		const auto ballot = s.Emit(ValueOpcode::Ballot, {s.Predicate(0)});
+		const auto lo     = s.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(1u)});
+		const auto hi     = s.Emit(ValueOpcode::CompositeExtractU32x4, {ballot, Value(0u)});
+		const auto lane   = s.Emit(ValueOpcode::LaneId);
+		const auto word   = s.Emit(ValueOpcode::SelectU32,
+		                           {s.Emit(ValueOpcode::ULessThan32, {lane, Value(32u)}), lo, hi});
+		const auto bit    = s.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)});
+		const auto test   = s.Emit(ValueOpcode::INotEqual32,
+		                           {s.Emit(ValueOpcode::BitwiseAnd32,
+		                                   {s.Emit(ValueOpcode::ShiftRightLogical32, {word, bit}),
+		                                    Value(1u)}),
+		                            Value(0u)});
+		ConstantPropagationPass(s.program.blocks, 64u);
+		const auto* resolved = test.Resolve().TryInstruction();
+		ASSERT_NE(resolved, nullptr);
+		EXPECT_EQ(resolved->GetOpcode(), ValueOpcode::INotEqual32);
+	}
+	// Negative: mismatched constants (0u vs UINT32_MAX) -> must NOT fold.
+	{
+		Shader     s;
+		const auto lane = s.Emit(ValueOpcode::LaneId);
+		const auto word = s.Emit(ValueOpcode::SelectU32,
+		                         {s.Emit(ValueOpcode::ULessThan32, {lane, Value(32u)}), Value(0u),
+		                          Value(UINT32_MAX)});
+		const auto bit  = s.Emit(ValueOpcode::BitwiseAnd32, {lane, Value(31u)});
+		const auto test = s.Emit(ValueOpcode::INotEqual32,
+		                         {s.Emit(ValueOpcode::BitwiseAnd32,
+		                                 {s.Emit(ValueOpcode::ShiftRightLogical32, {word, bit}),
+		                                  Value(1u)}),
+		                          Value(0u)});
+		ConstantPropagationPass(s.program.blocks, 64u);
+		const auto* resolved = test.Resolve().TryInstruction();
+		ASSERT_NE(resolved, nullptr);
+		EXPECT_EQ(resolved->GetOpcode(), ValueOpcode::INotEqual32);
+	}
+}
+
+TEST(ActiveValueForwarding, PostAvfConstantPropagationFoldsExposedConstant) {
+	Shader     s;
+	const auto exec    = s.Predicate(0);
+	const auto old     = s.Input(1);
+	const auto written = s.Write(exec, Value(7u), old);
+	const auto sum     = s.Emit(ValueOpcode::IAdd32, {written, Value(3u)});
+	auto&      store   = s.Store(Value(0u), sum, exec);
+	s.Run();
+	ConstantPropagationPass(s.program.blocks, 64u);
+	RemoveIdentities(s.program);
+	ASSERT_TRUE(store.Arg(4).Resolve().IsImmediate());
+	EXPECT_EQ(store.Arg(4).Resolve().U32(), 10u);
 }
 
 } // namespace

@@ -167,8 +167,8 @@ inline constexpr auto EmitFPOrdGreaterThanEqual32 = EmitFloatCompare32<spv::OpFO
 inline constexpr auto EmitFPUnordGreaterThanEqual32 = EmitFloatCompare32<spv::OpFUnordGreaterThanEqual>;
 EMIT_NATIVE(FPIsNan32, OpIsNan, U1, uint32_t)
 EMIT_NATIVE(FPIsNan64, OpIsNan, U1, uint32_t)
-inline constexpr auto EmitFPCmpClass32 = EmitClassMaskF32;
-inline constexpr auto EmitFPCmpClass16 = EmitClassMaskF16;
+uint32_t EmitFPCmpClass32(ValueEmitContext& ctx, const IR::Inst& inst);
+uint32_t EmitFPCmpClass16(ValueEmitContext& ctx, const IR::Inst& inst);
 EMIT_NATIVE(FPAdd32, OpFAdd, F32, uint32_t, uint32_t)
 EMIT_NATIVE(FPSub32, OpFSub, F32, uint32_t, uint32_t)
 EMIT_NATIVE(FPMul32, OpFMul, F32, uint32_t, uint32_t)
@@ -178,7 +178,7 @@ inline constexpr auto EmitFPFma64 =
     EmitGlsl<GLSLstd450Fma, IR::Type::F64, uint32_t, uint32_t, uint32_t>;
 uint32_t              EmitFPRecip64(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPFma32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
-uint32_t EmitFPMad32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
+uint32_t EmitFPMad32(ValueEmitContext& ctx, const IR::Inst& inst);
 uint32_t EmitFPMin32(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitFPMax32(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitHalfPkAdd(EmitterState& state, uint32_t arg0, uint32_t arg1);

@@ -12,6 +12,7 @@
 #include "common/parallelFor.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "gpu_blit_shaders/gpu_mesh_indirect_spv.h"
 #include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -585,6 +586,29 @@ std::filesystem::path ShaderStorePath() {
 	        (Config::NativeRtEnabled() ? ".rt" : "") + ".shaders");
 }
 
+std::string ShaderListFilename(std::string_view title_id, bool wave64) {
+	return fmt::format("{}.v{}.{}.shaderlist", title_id, kShaderListVersion,
+	                   wave64 ? "wave64" : "wave32");
+}
+
+void AdoptShaderList(const std::filesystem::path& old_list, const std::filesystem::path& list) {
+	std::error_code error;
+	if (std::filesystem::exists(list, error) || !std::filesystem::exists(old_list, error)) {
+		return;
+	}
+	// Under another name first, so that a copy cut short does not pass for the list.
+	auto part = list;
+	part += ".part";
+	if (std::filesystem::copy_file(old_list, part, std::filesystem::copy_options::overwrite_existing,
+	                               error)) {
+		std::filesystem::rename(part, list, error);
+	}
+	if (error) {
+		Log::WriteToConsoleAndLog(fmt::format("Shader list: cannot take over {}: {}\n",
+		                                      Common::PathToString(old_list), error.message()));
+	}
+}
+
 std::filesystem::path ShaderListPath() {
 	if (!Config::ShaderListEnabled()) {
 		return {};
@@ -595,6 +619,20 @@ std::filesystem::path ShaderListPath() {
 	}
 	return std::filesystem::path("_PipelineCache") /
 	       fmt::format("{}.v{}.shaderlist", title_id, kShaderListVersion);
+}
+
+std::filesystem::path ShaderListPath(const GraphicContext& graphics) {
+	if (!Config::ShaderListEnabled()) {
+		return {};
+	}
+	const auto title_id = PipelineCacheTitleId();
+	if (title_id.empty()) {
+		return {};
+	}
+	const auto path = std::filesystem::path("_PipelineCache") /
+	                  ShaderListFilename(title_id, graphics.SupportsComputeWave64());
+	AdoptShaderList(ShaderListPath(), path);
+	return path;
 }
 
 std::filesystem::path TextureLevelsPath() {
@@ -958,9 +996,34 @@ ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	return &module;
 }
 
+bool PipelineCache::AdaptInputsForHost(ModuleInputs& inputs) const {
+	switch (inputs.stage) {
+		case ShaderType::Compute: {
+			const auto host   = ComputeSubgroupSize(m_graphics);
+			const auto listed = inputs.compute.host_subgroup_size;
+			if ((listed == 32u || listed == 64u) && listed != host) {
+				inputs.compute.host_subgroup_size = host;
+				return true;
+			}
+			return false;
+		}
+		case ShaderType::Mesh: {
+			const auto host   = m_graphics.subgroup_size;
+			const auto listed = inputs.vertex.mesh.host_subgroup_size;
+			if ((listed == 32u || listed == 64u) && listed != host) {
+				inputs.vertex.mesh.host_subgroup_size = host;
+				return true;
+			}
+			return false;
+		}
+		default: return false;
+	}
+}
+
 std::optional<PipelineCache::RebuiltModule> PipelineCache::RebuildModule(ModuleInputs inputs,
                                                                          uint32_t half_turns) const {
 	using ShaderRecompiler::IR::PushData;
+	(void)AdaptInputsForHost(inputs);
 	// Compilation reads only the count of user data.
 	constexpr decltype(ShaderParams::user_data) user_data {};
 	auto&                                       mesh = inputs.vertex.mesh;
@@ -1420,12 +1483,32 @@ PipelineCache::~PipelineCache() {
 	Save();
 	DropOthers();
 	m_renewal.reset();
-	for (const auto& pipeline: m_graphics_pipelines | std::views::values) DestroyPipeline(pipeline);
-	for (const auto& pipeline: m_compute_pipelines | std::views::values) DestroyPipeline(pipeline);
+	for (auto& pipeline: m_graphics_pipelines | std::views::values) DestroyPipeline(pipeline);
+	for (auto& pipeline: m_compute_pipelines | std::views::values) DestroyPipeline(pipeline);
 	for (const auto& program: m_program_cache | std::views::values) {
 		for (const auto& module: program.modules) {
 			m_graphics.device.destroyShaderModule(module.module, nullptr);
 		}
+	}
+	{
+		const std::scoped_lock lock {m_static_modules_mutex};
+		if (m_mesh_task_module != nullptr) {
+			m_graphics.device.destroyShaderModule(m_mesh_task_module, nullptr);
+			m_mesh_task_module = nullptr;
+		}
+		for (const auto& modules: m_rect_list_modules | std::views::values) {
+			if (modules.tcs != nullptr) m_graphics.device.destroyShaderModule(modules.tcs, nullptr);
+			if (modules.tes != nullptr) m_graphics.device.destroyShaderModule(modules.tes, nullptr);
+		}
+		m_rect_list_modules.clear();
+	}
+	{
+		const std::scoped_lock lock {m_layout_cache_mutex};
+		for (const auto& entry: m_layout_cache | std::views::values) {
+			m_graphics.device.destroyPipelineLayout(entry.pipeline_layout, nullptr);
+			m_graphics.device.destroyDescriptorSetLayout(entry.descriptor_set_layout, nullptr);
+		}
+		m_layout_cache.clear();
 	}
 	m_graphics.device.destroyPipelineCache(m_driver_cache, nullptr);
 }
@@ -2975,6 +3058,85 @@ void PipelineCache::ReleaseStoredModules() {
 	}
 }
 
+PipelineCache::CachedLayoutEntry PipelineCache::GetOrCreateLayouts(
+    GraphicContext& graphics, bool uses_push_descriptors, bool uses_image_heap,
+    vk::ShaderStageFlags push_stages,
+    std::span<const vk::DescriptorSetLayoutBinding> bindings) const {
+	CachedLayoutKey key;
+	key.uses_push_descriptors = uses_push_descriptors;
+	key.uses_image_heap       = uses_image_heap;
+	key.push_stages           = static_cast<uint32_t>(push_stages);
+	key.bindings.assign(bindings.begin(), bindings.end());
+	std::ranges::sort(key.bindings, [](const auto& a, const auto& b) {
+		if (a.binding != b.binding) return a.binding < b.binding;
+		if (a.descriptorType != b.descriptorType) return a.descriptorType < b.descriptorType;
+		if (a.descriptorCount != b.descriptorCount) return a.descriptorCount < b.descriptorCount;
+		if (static_cast<uint32_t>(a.stageFlags) != static_cast<uint32_t>(b.stageFlags)) {
+			return static_cast<uint32_t>(a.stageFlags) < static_cast<uint32_t>(b.stageFlags);
+		}
+		return a.pImmutableSamplers < b.pImmutableSamplers;
+	});
+
+	const std::scoped_lock lock {m_layout_cache_mutex};
+	if (const auto it = m_layout_cache.find(key); it != m_layout_cache.end()) {
+		return it->second;
+	}
+
+	vk::DescriptorSetLayoutCreateInfo create {};
+	create.flags        = uses_push_descriptors
+	                          ? vk::DescriptorSetLayoutCreateFlagBits::ePushDescriptorKHR
+	                          : vk::DescriptorSetLayoutCreateFlags {};
+	create.bindingCount = static_cast<uint32_t>(key.bindings.size());
+	create.pBindings    = key.bindings.data();
+	CachedLayoutEntry entry;
+	EXIT_IF(graphics.device.createDescriptorSetLayout(
+	            &create, nullptr, &entry.descriptor_set_layout) != vk::Result::eSuccess);
+	const vk::PushConstantRange push_constants {push_stages, 0,
+	                                            ShaderRecompiler::IR::NativePushConstantSize};
+	const std::array set_layouts {entry.descriptor_set_layout, graphics.image_heap_layout};
+
+	vk::PipelineLayoutCreateInfo pipeline_layout_info {};
+	pipeline_layout_info.setLayoutCount         = uses_image_heap ? 2u : 1u;
+	pipeline_layout_info.pSetLayouts            = set_layouts.data();
+	pipeline_layout_info.pushConstantRangeCount = 1;
+	pipeline_layout_info.pPushConstantRanges    = &push_constants;
+
+	EXIT_NOT_IMPLEMENTED(graphics.device.createPipelineLayout(&pipeline_layout_info, nullptr,
+	                                                          &entry.pipeline_layout) !=
+	                     vk::Result::eSuccess);
+	m_layout_cache.emplace(std::move(key), entry);
+	return entry;
+}
+
+vk::ShaderModule PipelineCache::GetOrCreateMeshTaskModule(GraphicContext& graphics) const {
+	const std::scoped_lock lock {m_static_modules_mutex};
+	if (m_mesh_task_module == nullptr) {
+		m_mesh_task_module = CompileSPV(GPU_MESH_INDIRECT_SPV, graphics.device);
+	}
+	return m_mesh_task_module;
+}
+
+PipelineCache::RectListModules PipelineCache::GetOrCreateRectListModules(
+    GraphicContext& graphics, std::span<const RectListParameter> parameters,
+    uint32_t param_export_mask) const {
+	RectListModuleKey key;
+	key.param_export_mask = param_export_mask;
+	key.parameters.assign(parameters.begin(), parameters.end());
+
+	const std::scoped_lock lock {m_static_modules_mutex};
+	if (const auto it = m_rect_list_modules.find(key); it != m_rect_list_modules.end()) {
+		return it->second;
+	}
+
+	const auto shaders = BuildRectListShaders(parameters, param_export_mask);
+	RectListModules modules {
+	    .tcs = CompileSPV(shaders.control, graphics.device),
+	    .tes = CompileSPV(shaders.evaluation, graphics.device),
+	};
+	m_rect_list_modules.emplace(std::move(key), modules);
+	return modules;
+}
+
 bool PipelineCache::CreatePipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
                                    const std::array<const ShaderModule*, 4>& stages,
                                    bool                                      only_cached) const {
@@ -2982,14 +3144,16 @@ bool PipelineCache::CreatePipeline(Pipeline& pipeline, const GraphicsPipelineKey
 		return false;
 	}
 	return key != nullptr
-	           ? CreatePipelineInternal(m_graphics, pipeline, *key, stages, m_driver_cache, only_cached)
+	           ? CreatePipelineInternal(*this, m_graphics, pipeline, *key, stages, m_driver_cache,
+	                                    only_cached)
 	           : CreatePipelineInternal(m_graphics, pipeline, *stages[0], m_driver_cache, only_cached);
 }
 
-void PipelineCache::DestroyPipeline(const Pipeline& pipeline) const {
+void PipelineCache::DestroyPipeline(Pipeline& pipeline) const {
 	m_graphics.device.destroyPipeline(pipeline.pipeline, nullptr);
-	m_graphics.device.destroyPipelineLayout(pipeline.pipeline_layout, nullptr);
-	m_graphics.device.destroyDescriptorSetLayout(pipeline.descriptor_set_layout, nullptr);
+	pipeline.pipeline              = nullptr;
+	pipeline.pipeline_layout       = nullptr;
+	pipeline.descriptor_set_layout = nullptr;
 }
 
 void PipelineCache::NoteUse(Pipeline& pipeline, uint64_t id) {
@@ -3003,7 +3167,7 @@ void PipelineCache::NoteUse(Pipeline& pipeline, uint64_t id) {
 
 void PipelineCache::BuildPipeline(Pipeline& pipeline, const GraphicsPipelineKey* key,
                                   const std::array<const ShaderModule*, 4>& stages, bool known) {
-	CreatePipelineLayouts(m_graphics, pipeline, stages);
+	CreatePipelineLayouts(*this, m_graphics, pipeline, stages);
 	const auto threads = static_cast<uint32_t>(Common::PipelineBuildThreads());
 	if (m_build_pool == nullptr) {
 		m_build_pool = std::make_unique<ShaderCompilePool>(threads);

@@ -62,11 +62,85 @@ void TestTrinityBvhInstruction() {
   Check(CountSourceOccurrences(result.ir_dump, " = Bvh8Intersect ") == 1,
         "Trinity BVH8 result and ray writes duplicated the intersection");
   CheckSpirvBinaryValidates(result.spirv);
-  Check(SpirvInstructionOpcodeCount(result.spirv, 54u) == 6 &&
-            SpirvInstructionOpcodeCount(result.spirv, 246u) == 1,
-        "Trinity BVH8 duplicated helpers or unrolled its four-child loop");
+  Check(SpirvInstructionOpcodeCount(result.spirv, 54u) == 5 &&
+            SpirvInstructionOpcodeCount(result.spirv, 246u) == 0,
+        "Trinity BVH8 should have 5 functions (inlined shared_exponent) and unrolled 4-child boxes");
   Check(SpirvInstructionOpcodeCount(result.spirv, 254u) == 2,
         "a Trinity BVH8 helper besides get_bda_pointer returned its result by value");
+  {
+    const auto disasm = DisassembleSpirvBinary(result.spirv);
+    Check(CountSourceOccurrences(disasm, "OpVectorInsertDynamic") == 0,
+          "Trinity BVH8 still emitted OpVectorInsertDynamic");
+    Check(CountSourceOccurrences(disasm, "trinity_shared_exponent") == 0,
+          "Trinity BVH8 still emitted trinity_shared_exponent helper");
+    // Ensure no Trinity helper OpTypeFunction takes a %bool parameter.
+    std::unordered_map<std::string, std::string> fn_types;
+    std::unordered_map<std::string, std::string> names;
+    std::vector<std::pair<std::string, std::string>> fn_decls;
+    size_t pos = 0;
+    bool in_box_slot = false;
+    uint32_t box_slot_psb_loads = 0;
+    std::string box_slot_id;
+    while (pos < disasm.size()) {
+      const auto end = disasm.find('\n', pos);
+      auto line = disasm.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      pos = end == std::string::npos ? disasm.size() : end + 1;
+      if (line.find("OpName ") != std::string::npos) {
+        const auto id_pos = line.find('%');
+        const auto sp = line.find(' ', id_pos);
+        const auto q1 = line.find('"', sp);
+        const auto q2 = line.find('"', q1 + 1);
+        if (id_pos != std::string::npos && sp != std::string::npos &&
+            q1 != std::string::npos && q2 != std::string::npos) {
+          const auto id = line.substr(id_pos, sp - id_pos);
+          const auto name = line.substr(q1 + 1, q2 - q1 - 1);
+          names.emplace(id, name);
+          if (name == "trinity_box_slot") box_slot_id = id;
+        }
+      }
+      if (line.find("= OpTypeFunction ") != std::string::npos) {
+        const auto eq = line.find('=');
+        const auto id_start = line.find('%');
+        const auto id_end = line.find(' ', id_start);
+        if (id_start != std::string::npos && id_end < eq) {
+          fn_types.emplace(line.substr(id_start, id_end - id_start), line.substr(eq + 2));
+        }
+      }
+      if (line.find("= OpFunction ") != std::string::npos) {
+        const auto id_start = line.find('%');
+        const auto id_end = line.find(' ', id_start);
+        const auto last_sp = line.rfind(' ');
+        if (id_start != std::string::npos && id_end != std::string::npos &&
+            last_sp != std::string::npos) {
+          const auto id = line.substr(id_start, id_end - id_start);
+          const auto ty = line.substr(last_sp + 1);
+          fn_decls.emplace_back(id, ty);
+          if (!box_slot_id.empty() && id == box_slot_id) in_box_slot = true;
+        }
+      } else if (in_box_slot && line.find("OpFunctionEnd") != std::string::npos) {
+        in_box_slot = false;
+      } else if (in_box_slot && line.find("= OpLoad ") != std::string::npos) {
+        box_slot_psb_loads++;
+      }
+    }
+    for (const auto& [fn_id, ty_id] : fn_decls) {
+      const auto nit = names.find(fn_id);
+      if (nit == names.end() || !nit->second.starts_with("trinity_")) continue;
+      const auto tit = fn_types.find(ty_id);
+      Check(tit != fn_types.end(), "missing OpTypeFunction for Trinity helper");
+      const auto params_pos = tit->second.find("OpTypeFunction ");
+      const auto after_op = params_pos + std::string_view("OpTypeFunction ").size();
+      const auto after_ret = tit->second.find(' ', after_op);
+      if (after_ret != std::string::npos) {
+        const auto params = tit->second.substr(after_ret + 1);
+        Check(params.find("%bool") == std::string::npos,
+              "Trinity helper OpTypeFunction still has a bool parameter");
+      }
+    }
+    Check(!box_slot_id.empty() && box_slot_psb_loads <= 24u,
+          "trinity_box_slot exceeded PhysicalStorageBuffer load budget");
+  }
   CheckSpirvBinaryValidates(RecompileForTest(code, MakeCompileOptions(ShaderType::Pixel)).spirv);
   for (const auto words : {std::array{0xf1949f05u, 0x40010000u, 0x0a030201u, 0x0000040du},
                            std::array{0xf1949f05u, 0x0001f700u, 0x0a030201u, 0x0000040du},
@@ -80,9 +154,69 @@ void TestTrinityBvhInstruction() {
   }
 }
 
+void TestRayQueryContextLoadReuse() {
+  using namespace ShaderRecompiler::IR;
+  namespace Spirv = ShaderRecompiler::Spirv;
+  auto count_offset24_loads = [](const std::string& disasm) {
+    uint32_t count = 0;
+    size_t pos = 0;
+    while (pos < disasm.size()) {
+      const auto end = disasm.find('\n', pos);
+      auto line = disasm.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      pos = end == std::string::npos ? disasm.size() : end + 1;
+      if (line.find("= OpIAdd %ulong ") != std::string::npos &&
+          line.find("%ulong_24") != std::string::npos) {
+        count++;
+      }
+    }
+    return count;
+  };
+  auto emit_case = [&](bool proceed_between) {
+    Program program;
+    program.stage = ShaderType::Compute;
+    program.wave_size = 32u;
+    program.srt_plan_complete = true;
+    program.resource_tracking_complete = true;
+    program.block_storage.push_back(std::make_unique<Block>());
+    auto* block = program.block_storage.back().get();
+    program.blocks.push_back(block);
+    block->terminator.kind = Libs::Graphics::ShaderRecompiler::CFG::TerminatorKind::Return;
+
+    block->AppendNewInst(ValueOpcode::RayQueryInitialize,
+                         {Value(0u), Value(0u), Value(0u), Value(0u), Value(0u), Value(0x3f800000u),
+                          Value(0x3f800000u), Value(0xffu), Value(true)});
+    const auto inst1 = Value(&block->AppendNewInst(ValueOpcode::RayQueryCandidateInstance,
+                                                   {Value(true)}));
+    if (proceed_between) {
+      auto& proc = block->AppendNewInst(ValueOpcode::RayQueryProceed, {Value(true)});
+      block->AppendNewInst(ValueOpcode::Reference, {Value(&proc)});
+    }
+    const auto inst2 = Value(&block->AppendNewInst(ValueOpcode::RayQueryCandidateInstance,
+                                                   {Value(true)}));
+    const auto cmp1 = Value(&block->AppendNewInst(ValueOpcode::INotEqual64, {inst1, Value(uint64_t{0})}));
+    const auto cmp2 = Value(&block->AppendNewInst(ValueOpcode::INotEqual64, {inst2, Value(uint64_t{0})}));
+    block->AppendNewInst(ValueOpcode::Reference, {cmp1});
+    block->AppendNewInst(ValueOpcode::Reference, {cmp2});
+
+    ShaderComputeInputInfo compute_info{};
+    compute_info.threads_num[0] = compute_info.wave_size = 32u;
+    compute_info.threads_num[1] = compute_info.threads_num[2] = 1u;
+    CollectShaderInfo(program, {.compute = &compute_info});
+    const auto spv = Spirv::EmitProgram(program, {.compute = &compute_info}, {});
+    CheckSpirvBinaryValidates(spv);
+    return DisassembleSpirvBinary(spv);
+  };
+  Check(count_offset24_loads(emit_case(false)) == 1u,
+        "RayQueryCandidateInstance reloaded ContextAddress+24 in the same basic block");
+  Check(count_offset24_loads(emit_case(true)) == 2u,
+        "RayQueryProceed did not invalidate cached ContextAddress+24 load");
+}
+
 void TestRayTracingInstructions() {
   TestTrinityBvhInstruction();
   TestTrinityStackInstruction();
+  TestRayQueryContextLoadReuse();
   namespace D = ShaderRecompiler::Decoder;
   const std::array code{
       0xf1989f01u, 0x00081014u,

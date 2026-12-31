@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
 namespace {
@@ -832,8 +833,8 @@ void FoldInstruction(Block& block, Block::iterator instruction,
 	}
 }
 
-// Full and empty masks have a constant predicate in either wave size. In wave32,
-// ballot projection also survives scalar EXEC operations and loop-carried mask Phis.
+// Full and empty masks have a constant predicate in either wave size. Ballot projection
+// also survives scalar EXEC operations and loop-carried mask Phis in both wave32 and wave64.
 class LaneMaskProjection {
 public:
 	explicit LaneMaskProjection(FoldWorklist& worklist): m_worklist(worklist) {}
@@ -855,25 +856,155 @@ public:
 			Replace(inst, Value(mask.U32() != 0u));
 			return;
 		}
-		if (wave_size != 32u) return;
-		m_visited.clear();
+		if (wave_size == 32u) {
+			m_visited.clear();
+			m_grounded = false;
+			if (CanProject(mask) && m_grounded) Replace(inst, Project(mask));
+			return;
+		}
+		if (wave_size != 64u) return;
+		const auto* select = mask.TryInstruction();
+		if (select == nullptr || select->GetOpcode() != ValueOpcode::SelectU32) return;
+		const int order = HalfSelectOrder(Arg(*select, 0));
+		if (order == 0) return;
+		const auto lo = order > 0 ? Arg(*select, 1) : Arg(*select, 2);
+		const auto hi = order > 0 ? Arg(*select, 2) : Arg(*select, 1);
+		m_pair_visited.clear();
 		m_grounded = false;
-		if (CanProject(mask) && m_grounded) Replace(inst, Project(mask));
+		if (CanProjectPair(lo, hi) && m_grounded) Replace(inst, ProjectPair(lo, hi));
 	}
 
 private:
+	using InstPair = std::pair<const Inst*, const Inst*>;
+
+	struct InstPairHash {
+		size_t operator()(const InstPair& pair) const noexcept {
+			const auto a = std::hash<const Inst*> {}(pair.first);
+			const auto b = std::hash<const Inst*> {}(pair.second);
+			return a ^ (b + 0x9e3779b97f4a7c15ull + (a << 6u) + (a >> 2u));
+		}
+	};
+
 	static bool Immediate(Value value, uint32_t expected) {
 		return IsImmediate(value, Type::U32) && value.U32() == expected;
 	}
 
-	static Value BallotPredicate(const Inst& inst) {
+	static bool IsLaneId(Value value) {
+		const auto* inst = value.TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::LaneId;
+	}
+
+	static bool IsLaneShift5(Value value) {
+		const auto* inst = value.TryInstruction();
+		return inst != nullptr && inst->GetOpcode() == ValueOpcode::ShiftRightLogical32 &&
+		       IsLaneId(Arg(*inst, 0)) && Immediate(Arg(*inst, 1), 5u);
+	}
+
+	static bool IsLaneAnd32(Value value) {
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::BitwiseAnd32) return false;
+		return (IsLaneId(Arg(*inst, 0)) && Immediate(Arg(*inst, 1), 32u)) ||
+		       (IsLaneId(Arg(*inst, 1)) && Immediate(Arg(*inst, 0), 32u));
+	}
+
+	// Returns +1 if cond selects lanes 0..31, -1 if it selects lanes 32..63, 0 otherwise.
+	static int HalfSelectOrder(Value cond) {
+		const auto* inst = cond.TryInstruction();
+		if (inst == nullptr) return 0;
+		const auto op = inst->GetOpcode();
+		if (op == ValueOpcode::LogicalNot) return -HalfSelectOrder(Arg(*inst, 0));
+		if (inst->NumArgs() != 2) return 0;
+		const auto lhs = Arg(*inst, 0);
+		const auto rhs = Arg(*inst, 1);
+		switch (op) {
+			case ValueOpcode::ULessThan32:
+				if (IsLaneId(lhs) && Immediate(rhs, 32u)) return 1;
+				if (Immediate(lhs, 31u) && IsLaneId(rhs)) return -1;
+				return 0;
+			case ValueOpcode::ULessThanEqual32:
+				if (IsLaneId(lhs) && Immediate(rhs, 31u)) return 1;
+				if (Immediate(lhs, 32u) && IsLaneId(rhs)) return -1;
+				return 0;
+			case ValueOpcode::UGreaterThan32:
+				if (Immediate(lhs, 32u) && IsLaneId(rhs)) return 1;
+				if (IsLaneId(lhs) && Immediate(rhs, 31u)) return -1;
+				return 0;
+			case ValueOpcode::UGreaterThanEqual32:
+				if (Immediate(lhs, 31u) && IsLaneId(rhs)) return 1;
+				if (IsLaneId(lhs) && Immediate(rhs, 32u)) return -1;
+				return 0;
+			case ValueOpcode::IEqual32:
+				if ((IsLaneShift5(lhs) && Immediate(rhs, 0u)) ||
+				    (Immediate(lhs, 0u) && IsLaneShift5(rhs)) ||
+				    (IsLaneAnd32(lhs) && Immediate(rhs, 0u)) ||
+				    (Immediate(lhs, 0u) && IsLaneAnd32(rhs))) return 1;
+				if ((IsLaneShift5(lhs) && Immediate(rhs, 1u)) ||
+				    (Immediate(lhs, 1u) && IsLaneShift5(rhs)) ||
+				    (IsLaneAnd32(lhs) && Immediate(rhs, 32u)) ||
+				    (Immediate(lhs, 32u) && IsLaneAnd32(rhs))) return -1;
+				return 0;
+			case ValueOpcode::INotEqual32:
+				if ((IsLaneShift5(lhs) && Immediate(rhs, 0u)) ||
+				    (Immediate(lhs, 0u) && IsLaneShift5(rhs)) ||
+				    (IsLaneAnd32(lhs) && Immediate(rhs, 0u)) ||
+				    (Immediate(lhs, 0u) && IsLaneAnd32(rhs))) return -1;
+				return 0;
+			default: return 0;
+		}
+	}
+
+	static Value BallotPredicate(const Inst& inst, uint32_t word = 0u) {
 		if (inst.GetOpcode() != ValueOpcode::CompositeExtractU32x4 ||
-		    !Immediate(Arg(inst, 1), 0u)) return {};
+		    !Immediate(Arg(inst, 1), word)) return {};
 		const auto* source = Arg(inst, 0).TryInstruction();
 		if (source == nullptr) return {};
 		// Helper lanes keep the per-lane EXEC, so the live mask projects to true.
 		if (source->GetOpcode() == ValueOpcode::LiveMask) return Value(true);
 		return source->GetOpcode() == ValueOpcode::Ballot ? Arg(*source, 0) : Value {};
+	}
+
+	static Value BallotPredicatePair(const Inst& lo, const Inst& hi) {
+		const auto pred_lo = BallotPredicate(lo, 0u);
+		if (pred_lo.IsEmpty()) return {};
+		const auto pred_hi = BallotPredicate(hi, 1u);
+		if (pred_hi.IsEmpty()) return {};
+		return Arg(lo, 0).TryInstruction() == Arg(hi, 0).TryInstruction() ? pred_lo : Value {};
+	}
+
+	static bool IsProjectableOp(ValueOpcode op) {
+		return op == ValueOpcode::BitwiseAnd32 || op == ValueOpcode::BitwiseOr32 ||
+		       op == ValueOpcode::BitwiseNot32 || op == ValueOpcode::SelectU32 ||
+		       op == ValueOpcode::Phi;
+	}
+
+	static ValueOpcode ProjectedOp(ValueOpcode op) {
+		return op == ValueOpcode::BitwiseAnd32 ? ValueOpcode::LogicalAnd
+		     : op == ValueOpcode::BitwiseOr32  ? ValueOpcode::LogicalOr
+		     : op == ValueOpcode::BitwiseNot32 ? ValueOpcode::LogicalNot
+		     : op == ValueOpcode::SelectU32    ? ValueOpcode::SelectU1
+		                                       : ValueOpcode::Phi;
+	}
+
+	static size_t MatchingPhiArg(const Inst& hi, const Block* block, size_t hint) {
+		if (hint < hi.NumArgs() && hi.PhiBlock(hint) == block) return hint;
+		for (size_t i = 0; i < hi.NumArgs(); ++i) {
+			if (hi.PhiBlock(i) == block) return i;
+		}
+		return hi.NumArgs();
+	}
+
+	// Returns whichever of two iterators in the same block appears later.
+	static Block::iterator LaterOf(const Block& block, Block::iterator a, Block::iterator b) {
+		auto cur_a = a;
+		auto cur_b = b;
+		for (;;) {
+			if (cur_a == b) return b;
+			if (cur_b == a) return a;
+			if (cur_a == block.end()) return a;
+			if (cur_b == block.end()) return b;
+			++cur_a;
+			++cur_b;
+		}
 	}
 
 	bool CanProject(Value value) {
@@ -890,9 +1021,7 @@ private:
 		}
 		if (!m_visited.insert(inst).second) return true;
 		const auto op = inst->GetOpcode();
-		if (op != ValueOpcode::BitwiseAnd32 && op != ValueOpcode::BitwiseOr32 &&
-		    op != ValueOpcode::BitwiseNot32 && op != ValueOpcode::SelectU32 && op != ValueOpcode::Phi)
-			return false;
+		if (!IsProjectableOp(op)) return false;
 		for (size_t arg = op == ValueOpcode::SelectU32 ? 1u : 0u; arg < inst->NumArgs(); ++arg) {
 			if (!CanProject(Arg(*inst, arg))) return false;
 		}
@@ -906,11 +1035,7 @@ private:
 		if (const auto predicate = BallotPredicate(*source); !predicate.IsEmpty()) return predicate;
 		auto* block = source->Parent();
 		const auto where = m_worklist.locations.at(source).instruction;
-		const auto op = source->GetOpcode() == ValueOpcode::BitwiseAnd32 ? ValueOpcode::LogicalAnd
-		              : source->GetOpcode() == ValueOpcode::BitwiseOr32 ? ValueOpcode::LogicalOr
-		              : source->GetOpcode() == ValueOpcode::BitwiseNot32 ? ValueOpcode::LogicalNot
-		              : source->GetOpcode() == ValueOpcode::SelectU32 ? ValueOpcode::SelectU1
-		                                                               : ValueOpcode::Phi;
+		const auto op    = ProjectedOp(source->GetOpcode());
 		auto result = op == ValueOpcode::Phi ? m_worklist.Prepend(*block, where, op)
 		            : op == ValueOpcode::LogicalNot
 		                ? m_worklist.Prepend(*block, where, op, {Value(false)})
@@ -928,9 +1053,86 @@ private:
 		return Value(&*result).Resolve();
 	}
 
+	bool CanProjectPair(Value lo, Value hi) {
+		if (lo.IsImmediate() || hi.IsImmediate()) {
+			const bool supported = lo.IsImmediate() && hi.IsImmediate() &&
+			                       (Immediate(lo, 0u) || Immediate(lo, UINT32_MAX)) &&
+			                       Immediate(hi, lo.U32());
+			m_grounded |= supported;
+			return supported;
+		}
+		const auto* lo_inst = lo.TryInstruction();
+		const auto* hi_inst = hi.TryInstruction();
+		if (lo_inst == nullptr || hi_inst == nullptr) return false;
+		const InstPair key {lo_inst, hi_inst};
+		if (m_pair_values.contains(key) || !BallotPredicatePair(*lo_inst, *hi_inst).IsEmpty()) {
+			m_grounded = true;
+			return true;
+		}
+		if (!m_pair_visited.insert(key).second) return true;
+		const auto op = lo_inst->GetOpcode();
+		if (op != hi_inst->GetOpcode() || !IsProjectableOp(op) ||
+		    lo_inst->Parent() != hi_inst->Parent() || lo_inst->NumArgs() != hi_inst->NumArgs() ||
+		    lo_inst->NumArgs() == 0) return false;
+		if (op == ValueOpcode::SelectU32 && Arg(*lo_inst, 0) != Arg(*hi_inst, 0)) return false;
+		if (op == ValueOpcode::Phi) {
+			for (size_t arg = 0; arg < lo_inst->NumArgs(); ++arg) {
+				const auto hi_arg = MatchingPhiArg(*hi_inst, lo_inst->PhiBlock(arg), arg);
+				if (hi_arg == hi_inst->NumArgs() ||
+				    !CanProjectPair(Arg(*lo_inst, arg), Arg(*hi_inst, hi_arg))) return false;
+			}
+			return true;
+		}
+		for (size_t arg = op == ValueOpcode::SelectU32 ? 1u : 0u; arg < lo_inst->NumArgs(); ++arg) {
+			if (!CanProjectPair(Arg(*lo_inst, arg), Arg(*hi_inst, arg))) return false;
+		}
+		return true;
+	}
+
+	Value ProjectPair(Value lo, Value hi) {
+		if (lo.IsImmediate()) return Value(lo.U32() != 0u);
+		auto* lo_inst = lo.TryInstruction();
+		auto* hi_inst = hi.TryInstruction();
+		const InstPair key {lo_inst, hi_inst};
+		if (const auto found = m_pair_values.find(key); found != m_pair_values.end()) {
+			return found->second.Resolve();
+		}
+		if (const auto predicate = BallotPredicatePair(*lo_inst, *hi_inst); !predicate.IsEmpty()) {
+			return predicate;
+		}
+		auto* block = lo_inst->Parent();
+		const auto op = ProjectedOp(lo_inst->GetOpcode());
+		const auto lo_where = m_worklist.locations.at(lo_inst).instruction;
+		const auto hi_where = m_worklist.locations.at(hi_inst).instruction;
+		const auto where = op == ValueOpcode::Phi ? lo_where : LaterOf(*block, lo_where, hi_where);
+		auto result = op == ValueOpcode::Phi ? m_worklist.Prepend(*block, where, op)
+		            : op == ValueOpcode::LogicalNot
+		                ? m_worklist.Prepend(*block, where, op, {Value(false)})
+		            : op == ValueOpcode::SelectU1
+		                ? m_worklist.Prepend(*block, where, op, {Arg(*lo_inst, 0), Value(false), Value(false)})
+		                : m_worklist.Prepend(*block, where, op, {Value(false), Value(false)});
+		m_pair_values.emplace(key, Value(&*result));
+		if (op == ValueOpcode::Phi) {
+			result->SetFlags(Type::U1);
+			for (size_t arg = 0; arg < lo_inst->NumArgs(); ++arg) {
+				auto*      pred   = lo_inst->PhiBlock(arg);
+				const auto hi_arg = MatchingPhiArg(*hi_inst, pred, arg);
+				result->AddPhiOperand(pred, ProjectPair(Arg(*lo_inst, arg), Arg(*hi_inst, hi_arg)));
+			}
+		} else {
+			for (size_t arg = op == ValueOpcode::SelectU1 ? 1u : 0u; arg < lo_inst->NumArgs(); ++arg) {
+				result->SetArg(arg, ProjectPair(Arg(*lo_inst, arg), Arg(*hi_inst, arg)));
+			}
+		}
+		FoldInstruction(*block, result, m_worklist);
+		return Value(&*result).Resolve();
+	}
+
 	FoldWorklist& m_worklist;
 	std::unordered_set<const Inst*> m_visited;
 	std::unordered_map<const Inst*, Value> m_values;
+	std::unordered_set<InstPair, InstPairHash> m_pair_visited;
+	std::unordered_map<InstPair, Value, InstPairHash> m_pair_values;
 	bool m_grounded = false;
 };
 

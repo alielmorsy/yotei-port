@@ -85,11 +85,15 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 // denormal flush off for the whole module, and f16 denormals are kept without it.
 uint32_t HalvesOf(EmitterState& state, uint32_t bits) {
 	if (state.f16_pair_type == 0) {
+		state.builder.RequireExtension("SPV_KHR_float_controls");
 		state.builder.RequireCapability(spv::CapabilityFloat16);
 		state.builder.RequireCapability(spv::CapabilityRoundingModeRTE);
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRoundingModeRTE, 16u);
-		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
-		                               16u);
+		if (!state.profile.relaxed_float) {
+			state.builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
+			                               16u);
+		}
 		state.f16_pair_type =
 		    state.builder.Type(spv::OpTypeVector, state.builder.Type(spv::OpTypeFloat, 16u), 2u);
 	}
@@ -104,8 +108,10 @@ uint32_t EmitHalfPkExt(EmitterState& state, uint32_t opcode, std::initializer_li
 uint32_t EmitHalfPkBinary(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs) {
 	const auto a = HalvesOf(state, lhs), b = HalvesOf(state, rhs);
 	const auto result = Binary(state, opcode, state.f16_pair_type, a, b);
-	// The guest rounds a product to f16 before adding to it.
-	state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	if (!state.profile.relaxed_float) {
+		// The guest rounds a product to f16 before adding to it.
+		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	}
 	return Unary(state, spv::OpBitcast, TypeU32(state), result);
 }
 
@@ -173,57 +179,27 @@ uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits) {
 
 uint32_t EmitFPFma32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
 	const auto result = EmitGlsl<GLSLstd450Fma, IR::Type::F32>(state, a, b, c);
-	state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	if (!state.profile.relaxed_float) {
+		state.builder.AddAnnotation(spv::OpDecorate, result, spv::DecorationNoContraction);
+	}
 	return result;
 }
 
-// PPSA26344 forward pixel shaders with over a thousand V_MAD/V_MAC each: letting the driver round
-// once saves an instruction per MAD and moves a color by one unit in the last place.
-static bool FusesMad(const EmitterState& state) {
-	if (state.program.shader_hash == 0x204adac3bdbeb616ull) {
-		return true;
-	}
-	const auto* env = std::getenv("KYTY_FUSE_MAD");
-	// Off by default: one unit in the last place already moved a floor() to another table row.
-	if (env == nullptr || std::strcmp(env, "0") == 0) {
-		return false;
-	}
-	const bool fuse_compute = std::strcmp(env, "all") == 0 || std::strcmp(env, "2") == 0;
-	const auto& info = state.program.info;
-	if (info.bvh || info.bvh8 || info.ray_query) {
-		return false;
-	}
-	if (state.program.stage == ShaderType::Compute) {
-		return fuse_compute;
-	}
-	if (state.program.stage == ShaderType::Pixel) {
-		const bool exports_depth =
-		    state.depth_variable != 0 ||
-		    std::ranges::any_of(info.outputs, [](const auto& output) {
-			    return output.kind == IR::StageOutputKind::Depth;
-		    });
-		return !exports_depth;
-	}
-	return false;
-}
-
-uint32_t EmitFPMad32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
-	// Explicit denormal checks typically drop 3DMiniGolf menu FPS from 28-29 to 21-24
-	// on NVIDIA RTX 5080 Laptop GPU, so leave them disabled for this experiment.
-	// a = EmitFlushF32DenormToSignedZero(state, a);
-	// b = EmitFlushF32DenormToSignedZero(state, b);
-	// c = EmitFlushF32DenormToSignedZero(state, c);
+uint32_t EmitFPMad32(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto& state = ctx.state;
+	const auto a = ctx.Def(inst.Arg(0));
+	const auto b = ctx.Def(inst.Arg(1));
+	const auto c = ctx.Def(inst.Arg(2));
 	const auto product = EmitFPMul32(state, a, b);
-	const bool fused   = FusesMad(state);
-	if (!fused) {
+	const bool preserve =
+	    !state.fuse_mad && (!state.surgical_fma || state.no_contraction_insts.contains(&inst));
+	if (preserve) {
 		state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
 	}
-	// const auto sum = EmitFPAdd32(state, EmitFlushF32DenormToSignedZero(state, product), c);
 	const auto sum = EmitFPAdd32(state, product, c);
-	if (!fused) {
+	if (preserve) {
 		state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationNoContraction);
 	}
-	// return EmitFlushF32DenormToSignedZero(state, sum);
 	return sum;
 }
 
