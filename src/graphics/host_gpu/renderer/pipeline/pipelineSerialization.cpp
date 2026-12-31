@@ -286,6 +286,12 @@ void UpdateSpecialization(ShaderRecompiler::IR::ResourceSpecialization& speciali
 	}
 }
 
+const bool g_variant_pipelines = [] {
+	const char* value = std::getenv("KYTY_VARIANT_PIPELINES");
+	return value == nullptr || value[0] != '0';
+}();
+constexpr size_t PixelStage = 3; // In GraphicsPipelineKey::stage_ids.
+
 std::vector<uint8_t> PipelineRecord(const GraphicsPipelineKey& key) {
 	Writer record;
 	IoAll(record, Record::GraphicsPipeline);
@@ -1281,6 +1287,8 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	std::unordered_map<uint64_t, uint64_t>  identities, current;
 	std::unordered_set<uint64_t>            adapted_ids;
 	std::unordered_set<ProgramKey, ProgramKeyHash> sources;
+	// The listed pixel modules, and what is the same of those that can take each other's place in a pipeline.
+	std::unordered_map<uint64_t, uint64_t>  pixel_programs;
 	uint32_t                                found = 0, cached = 0, skipped = 0, adapted = 0;
 	auto                                    records = std::span<const uint8_t>(bytes);
 	std::vector<uint8_t>                    raw;
@@ -1313,6 +1321,11 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 						adapted_ids.insert(inputs.id);
 					}
 					identities.emplace(inputs.id, *identity);
+					if (inputs.stage == ShaderType::Pixel && g_variant_pipelines) {
+						Writer program;
+						IoAll(program, inputs.hash, inputs.user_data_count, key.static_state, inputs.push_data);
+						pixel_programs.emplace(inputs.id, XXH3_64bits(program.bytes.data(), program.bytes.size()));
+					}
 					if (const auto stored = m_stored.find(key); stored != m_stored.end()) {
 						stored->second.listed.emplace_back(offset, size);
 					}
@@ -1567,6 +1580,48 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 		} else {
 			cached++;
 		}
+	}
+	// Which of its textures a material has differs from one character to the next, and each mix is a variant of
+	// the pixel shader. The first enemy with a known variant on a known mesh made Ghost of Yotei stand still
+	// for the driver: 16 of 36 s in one session. So each mesh gets all known variants of its material here.
+	// KYTY_VARIANT_PIPELINES=0 leaves that to the game.
+	if (!pixel_programs.empty() && !stop.stop_requested()) {
+		constexpr uint32_t                                  MaxAdded = 2000;
+		std::unordered_map<uint64_t, uint64_t>              program_of; // By the ids that the pipelines have now.
+		std::unordered_map<uint64_t, std::vector<uint64_t>> variants;
+		for (const auto& [listed, program]: pixel_programs) {
+			auto id = listed;
+			if (const auto mapped = remapped.find(id); mapped != remapped.end()) {
+				id = mapped->second;
+			} else if (!loaded.contains(id) || outdated_ids.contains(id) || adapted_ids.contains(id)) {
+				const auto module = current.find(identities.at(id));
+				if (module == current.end()) continue; // Not made again.
+				id = module->second;
+			}
+			if (program_of.emplace(id, program).second) variants[program].push_back(id);
+		}
+		std::vector<GraphicsPipelineKey> wanted;
+		for (const auto& key: m_known_graphics) {
+			const auto program = program_of.find(key.stage_ids[PixelStage]);
+			if (program == program_of.end()) continue;
+			for (const auto id: variants[program->second]) {
+				if (id == key.stage_ids[PixelStage]) continue;
+				auto other                  = key;
+				other.stage_ids[PixelStage] = id;
+				if (!m_known_graphics.contains(other)) wanted.push_back(other);
+			}
+		}
+		uint32_t more = 0;
+		for (const auto& key: wanted) {
+			if (more == MaxAdded) break;
+			const auto [entry, inserted] = m_known_graphics.insert(key);
+			if (!inserted) continue;
+			pipelines.push_back(&*entry);
+			StorePipeline(*entry);
+			more++;
+		}
+		Log::WriteToConsoleAndLog(
+		    fmt::format("Shader list: {} more pipelines for known variants of their pixel shaders\n", more));
 	}
 	const auto host_lanes = m_graphics.SupportsComputeWave64() ? 64u : 32u;
 	const auto adapted_note =
