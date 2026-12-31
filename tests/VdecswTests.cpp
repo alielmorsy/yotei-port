@@ -341,15 +341,17 @@ void TestCombinedDecode() {
 	for (uint32_t packet = 0; packet < 6; ++packet) {
 		CHECK(Decoder::Decode(decoder, BackendInput(packet), {pixels.data, pixels.size}, &output) == Decoder::Result::Ok);
 		if (output.valid) CheckBackendPicture(output, frames++, pixels);
-		CHECK(Decoder::Flush(decoder, {pixels.data, pixels.size}, &output) == Decoder::Result::Ok);
-		CHECK(!output.valid); // Legacy Flush is receive-only; the next AU remains acceptable.
 	}
 	CHECK(frames == 4);
-	CHECK(Decoder::Finalize(decoder) == Decoder::Result::Ok);
+	// Flush ends the stream, so it also returns the pictures that FFmpeg holds back for reordering.
 	while (frames < 6) {
 		CHECK(Decoder::Flush(decoder, {pixels.data, pixels.size}, &output) == Decoder::Result::Ok);
 		CheckBackendPicture(output, frames++, pixels);
+		CHECK(output.last_frame == (frames == 6));
 	}
+	CHECK(Decoder::Flush(decoder, {pixels.data, pixels.size}, &output) == Decoder::Result::Ok);
+	CHECK(!output.valid);
+	CHECK(Decoder::Decode(decoder, BackendInput(0), {pixels.data, pixels.size}, &output) == Decoder::Result::Ok);
 	Decoder::Destroy(decoder);
 }
 
