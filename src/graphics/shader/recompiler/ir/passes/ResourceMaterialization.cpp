@@ -2514,7 +2514,11 @@ bool TakesEitherDimension(const ResourcePlan& program, uint32_t resource,
 bool ServesDirectImage(const ResourceSpecialization::Image& compiled,
                        const ResourceSpecialization::Image& wanted, uint32_t root,
                        const ResourceSnapshot* snapshot) {
-	if (compiled.indirect_root != root || compiled.heap || wanted.indirect_root != NoRoot) return false;
+	if (compiled.indirect_root != root || wanted.indirect_root != NoRoot) return false;
+	if (compiled.heap) {
+		return snapshot != nullptr && NullImageDescriptor(snapshot->images[root]) && !wanted.fmask &&
+		       g_null_heap_slot.load(std::memory_order_relaxed) != 0u;
+	}
 	auto shape = compiled;
 	if (EitherDimension(compiled) && wanted.dimension == Decoder::ImageDimension::Dim3D)
 		shape.dimension = wanted.dimension;
@@ -2965,7 +2969,10 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
 			snapshot.table_offsets.push_back(static_cast<uint32_t>(flat.size()));
 			const bool volume = table.kind == 1u && EitherDimension(compiled.images[table.root]) &&
 			                    wanted.images[table.root].dimension == Decoder::ImageDimension::Dim3D;
-			flat.insert(flat.end(), {volume ? 1u : 0u, 0u, 0u});
+			// Every key of an image heap without slots selects the word at its address.
+			const uint64_t slot = table.kind == 1u && compiled.images[table.root].heap
+			                          ? g_null_heap_slot.load(std::memory_order_relaxed) : 0u;
+			flat.insert(flat.end(), {volume ? 1u : 0u, static_cast<uint32_t>(slot), static_cast<uint32_t>(slot >> 32u)});
 			continue;
 		}
 		snapshot.table_offsets.push_back(keys->offset);
@@ -3019,7 +3026,10 @@ void MergeSpecializations(const ResourcePlan& program,
 		for (uint32_t root = 0; root < kinds.size(); ++root) {
 			auto& table = ours[root];
 			if constexpr (images) {
-				if (kinds[root].empty() && ServesDirectImage(theirs[root], table, root, snapshot)) table = theirs[root];
+				if (kinds[root].empty() && ServesDirectImage(theirs[root], table, root, snapshot)) {
+					table = theirs[root];
+					if (table.heap) kinds[root] = more[root];
+				}
 				if (more_kinds && table.heap && ServesShape(theirs[root], table) &&
 				    AddsHeapKinds(more[root], kinds[root])) kinds[root] = more[root];
 			}

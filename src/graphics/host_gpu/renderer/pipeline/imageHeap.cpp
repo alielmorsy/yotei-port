@@ -144,9 +144,19 @@ ImageHeap::ImageHeap(RenderContext& context, PageManager& page_manager)
 	m_elements.emplace_back();
 	m_writes.push_back({0u, {nullptr, nullptr, vk::ImageLayout::eShaderReadOnlyOptimal}});
 	WriteDescriptors();
+	if (const char* value = std::getenv("KYTY_HEAP_SERVES_NULL"); value == nullptr || value[0] != '0') {
+		m_null_slot = std::make_unique<Buffer>(graphics, context.GetCommandScheduler(), MemoryUsage::Upload, 0,
+		                                       vk::BufferUsageFlagBits::eStorageBuffer |
+		                                           vk::BufferUsageFlagBits::eShaderDeviceAddress,
+		                                       sizeof(uint32_t) * 4u);
+		std::ranges::fill(m_null_slot->Mapped(), uint8_t {0});
+		m_null_slot->Flush(0, m_null_slot->Size());
+		IR::g_null_heap_slot = m_null_slot->BufferDeviceAddress();
+	}
 }
 
 ImageHeap::~ImageHeap() {
+	IR::g_null_heap_slot = 0;
 	for (const auto& memory: m_memories) Unwatch(*memory);
 	auto& graphics             = m_context.GetGraphics();
 	graphics.image_heap_layout = nullptr;

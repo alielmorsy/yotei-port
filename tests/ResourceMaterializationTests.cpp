@@ -2595,6 +2595,37 @@ void TestHeapWithMoreKinds() {
              other = variant({Class::Uint}, snapshots[2]),
              swapped = variant({Class::Uint, Class::Float}, snapshots[3]);
   Check(!ServesSpecialization(plan, two, one, &snapshots[0]), "a heap with more kinds served without being asked");
+  {
+    // The table of the heap has no image, which materializes as a direct null one.
+    auto empty = one;
+    empty.images[0] = {.numeric_class = Class::Float};
+    empty.images[1].indirect_mapping_offset = 0u;
+    empty.images.erase(empty.images.begin() + 2);
+    ResourceSnapshot none{.flattened_srt = {1u, 5u, 1u}};
+    none.images = {{.dword_count = 8u}, {.dwords = {2u}, .dword_count = 8u}, {.dwords = {4u}, .dword_count = 8u}};
+    Check(!ServesSpecialization(plan, one, empty, &none), "a heap served an empty table without a null slot");
+    g_null_heap_slot = 0x123456789cull;
+    auto bound = none;
+    bound.images[0].dwords[0] = 7u;
+    Check(!ServesSpecialization(plan, one, empty, &bound) && !ServesSpecialization(plan, one, empty, nullptr),
+          "a heap served an image that it does not hold");
+    Check(ServesSpecialization(plan, one, empty, &none), "a heap did not serve an empty table");
+    Check(!ServesSpecialization(plan, empty, one, &snapshots[0]), "an empty table served a heap");
+    auto merged = empty;
+    const std::array known{&two};
+    MergeSpecializations(plan, known, &none, merged, true);
+    Check(merged.images[0].heap && ServesSpecialization(plan, merged, two, &snapshots[1], true) &&
+              ServesSpecialization(plan, merged, empty, &none, true),
+          "a module made for an empty table does not serve the known heap");
+    FitSnapshot(plan, one, empty, none);
+    const auto heap = none.table_offsets.at(0), table = none.table_offsets.at(1);
+    Check(none.flattened_srt[heap] == 0u && none.flattened_srt[heap + 1u] == 0x3456789cu &&
+              none.flattened_srt[heap + 2u] == 0x12u, "an empty table does not select the null image");
+    Check(none.flattened_srt[table] == 1u && none.flattened_srt[table + 1u] == 5u &&
+              none.images.size() == one.images.size() && none.images.back().dwords[0] == 4u &&
+              none.images[2].dwords[0] == 0u, "a table beside an empty one changed");
+    g_null_heap_slot = 0u;
+  }
   Check(ServesSpecialization(plan, two, one, &snapshots[0], true), "a heap with more kinds did not serve");
   Check(!ServesSpecialization(plan, one, two, &snapshots[1], true), "a heap with fewer kinds served");
   Check(!ServesSpecialization(plan, two, other, &snapshots[2], true) &&
