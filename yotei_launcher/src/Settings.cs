@@ -22,7 +22,7 @@ public sealed class Settings : INotifyPropertyChanged
     }
 
     string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", streamlineDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite", frameGenMethod = "fsr",
-        detail = "full", presentMode = "Mailbox", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
+        detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
         asyncCompute, tessellation, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
@@ -69,6 +69,8 @@ public sealed class Settings : INotifyPropertyChanged
     /// A late frame does not wait for the next 60th of a second. With the most frames per second (0: no limit) it keeps the time between frames even.
     public bool FlipsWhenReady { get => flipsWhenReady; set => Set(ref flipsWhenReady, value); }
     public int MaxFps { get => maxFps; set => Set(ref maxFps, value); }
+    /// NVIDIA Reflex: "off", "on" or "boost".
+    public string Reflex { get => reflex; set => Set(ref reflex, value ?? reflex); }
     public int Gpu { get => gpu; set => Set(ref gpu, value); }
     /// Control id -> key or controller button. Replace the whole table to change it, so that everybody hears of it.
     public Dictionary<string, string> Keys { get => keys; set => Set(ref keys, value); }
@@ -173,7 +175,7 @@ public sealed class Settings : INotifyPropertyChanged
     static readonly Dictionary<string, string[]> Allowed = new()
     {
         ["output"] = Logic.Outputs.Select(o => o.Id).ToArray(), ["scale"] = Logic.Scales.Select(o => o.Id).ToArray(), ["detail"] = Logic.Details.Select(o => o.Id).ToArray(),
-        ["upscaler"] = ["dlss", "fsr4", "game"], ["frameGenMethod"] = ["fsr", "dlss"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["mouseLook"] = ["auto", "always", "never"],
+        ["upscaler"] = ["dlss", "fsr4", "game"], ["frameGenMethod"] = ["fsr", "dlss"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["reflex"] = ["off", "on", "boost"], ["mouseLook"] = ["auto", "always", "never"],
         ["lightMode"] = ["game", "mine"], ["compile"] = ["auto", "always", "never"], ["audio"] = ["TV", "Headphones", "SoundBar", "AVReceiver"],
         ["gpuPushDescriptorMode"] = ["off", "incremental", "verify"],
     };

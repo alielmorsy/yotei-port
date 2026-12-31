@@ -10,6 +10,7 @@ public partial class PicturePage : Page
     public static readonly Choice[] Scales = Logic.Scales.Select(x => new Choice(x.Id, x.Name)).ToArray();
     public static readonly Choice[] Limits = [new(30, "30"), new(60, "60")];
     public static readonly Choice[] Syncs = [new("Mailbox", "Mailbox"), new("Fifo", "Fifo (V-Sync)"), new("Immediate", "Immediate")];
+    public static readonly Choice[] Reflexes = [new("off", "Off"), new("on", "On"), new("boost", "On + Boost")];
     public static readonly Choice[] Generators = [new("fsr", "FSR"), new("dlss", "DLSS")];
     public static readonly Choice[] Multipliers = [new(2, "2x"), new(3, "3x"), new(4, "4x")];
     public static readonly Choice[] Details = Logic.Details.Select(d => new Choice(d.Id, d.Name)).ToArray();
@@ -97,6 +98,7 @@ public sealed partial class Model
     public string RealGenerator { get => DlssFrames ? "dlss" : "fsr"; set { if (PicksGenerator) S.FrameGenMethod = value; } }
     public bool Even { get => S.MaxFps > 0; set { if (value) Logic.KeepEven(S, Info.Hz); else Logic.DropEven(S); } }
     public string EvenHelp => Even ? $"Shows at most {S.MaxFps} frames per second, evenly spaced. Turn it off for more, but uneven ones." : "Fewer frames, but evenly spaced. Moves more calmly.";
+    public string ReflexHelp => (S.Reflex == "boost" ? "Also keeps the card's clocks up, which takes more power. " : "Less delay between the controller and the picture where the card is the limit. ") + "Nobody has measured it in this game yet.";
     public bool RealFrameGen { get => Generates; set { if (HasGenerator) S.FrameGen = value; } }
 
     // ---- the stage ----

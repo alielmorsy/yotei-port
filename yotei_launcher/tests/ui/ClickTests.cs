@@ -186,6 +186,22 @@ static class ClickTests
         });
         Page(["rtx40", "fsr", "streamline", "old"], (w, m) => Yes(!Shows(w, "FrameGenMethod"), "an old emulator does not know it"));
 
+        // Reflex, only for NVIDIA cards.
+        foreach (var card in new[] { "amd", "intel" }) Page([card, "fsr", "dlss"], (w, m) => Yes(!Shows(w, "Reflex"), card + " has no Reflex"));
+        Page(["nvidia", "old"], (w, m) => Yes(!Shows(w, "Reflex"), "an old emulator does not know it"));
+        Page(["nvidia", "fsr", "dlss"], (w, m) =>
+        {
+            Yes(Shows(w, "Reflex") && m.S.Reflex == "off", "off unless chosen");
+            ClickIn(w, RowOf(w, "Reflex"), c => c is ListBoxItem { DataContext: Choice { Name: "On + Boost" } });
+            Yes(m.S.Reflex == "boost" && m.ReflexHelp.Contains("power"), "boost");
+            ClickIn(w, RowOf(w, "Reflex"), c => c is ListBoxItem { DataContext: Choice { Name: "On" } });
+            Yes(m.S.Reflex == "on", "on");
+            var suggest = Find<Button>(w, b => b.Content as string == "Suggest for this PC");
+            suggest.BringIntoView(); Tests.Settle(w, 60);
+            Click(w, suggest);
+            Yes(m.S.Reflex == "off", "a suggestion does not turn it on");
+        });
+
         Directory.Delete(Emulator.GameFolder, true);
         Page(["nvidia"], (w, m) => { }); // the rest goes on with this card and without files
     }

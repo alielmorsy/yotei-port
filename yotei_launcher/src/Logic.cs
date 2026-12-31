@@ -115,6 +115,7 @@ public static class Logic
         s.FrameGen = info.FsrDir != "";
         s.FrameGenMax = 20;
         s.FrameGenMethod = "fsr"; // The one that was tested.
+        s.Reflex = "off"; // Not measured yet.
         s.Fps = 60;
         s.ShaderThreads = Math.Max(1, info.Threads / 2);
         if (s.MaxFps > 0) DropEven(s); // from another PC's card

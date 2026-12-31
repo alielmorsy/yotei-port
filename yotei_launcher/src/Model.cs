@@ -187,6 +187,7 @@ public sealed partial class Model : INotifyPropertyChanged
     public string UpscalerName => RealUpscaler switch { "dlss" => "DLSS", "fsr4" => S.FsrModel == "fsr3" ? "FSR 3.1" : "FSR 4", _ => "FSR 3" };
     public string? UpscalerTip => UpscalerName != "FSR 4" ? null : S.FsrModel switch { "int8-lite" => "FSR 4 Lite", "int8" => "FSR 4 INT8", "int8-rdna2" => "FSR 4 INT8 for RDNA 2", "fp8" => "FSR 4 FP8", _ => "FSR 4, the model AMD's library picks" };
     /// The card can generate frames with DLSS, and the emulator knows how.
+    public bool OffersReflex => Logic.IsNvidia(Info) && Exe is not { Version: "" };
     public bool OffersDlssFrames => Logic.MostFrames(Info) > 0 && Exe is not { Version: "" };
     /// And will.
     public bool DlssFrames => OffersDlssFrames && Logic.RunningGenerator(S, Info) == "dlss";

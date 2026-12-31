@@ -115,6 +115,7 @@ namespace Yotei
             var fitting = s.Copy();
             fitting.Upscaler = Logic.ChosenUpscaler(s, info);
             fitting.FrameGenMethod = Logic.ChosenGenerator(s, info);
+            if (!Logic.IsNvidia(info)) fitting.Reflex = "off";
             Config.Write(next, fitting, info.AskedGame == s.GameDir ? Short(info.GameDir) : "", padConnected);
             // The emulator does not start with a patch for another version. Without one, an unknown version runs as it is.
             if (!Logic.Knows(info.PatchVersion)) next["game"]!["patch"] = "";

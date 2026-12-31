@@ -13,7 +13,7 @@ public static class Config
     static readonly (string Key, string Path)[] Places =
     [
         ("updateDir", "game.updateFolder"), ("language", "game.language"), ("skipIntro", "game.skipIntro"),
-        ("fullscreen", "display.fullscreen"), ("hdr", "display.hdr"), ("stretch", "display.stretch"), ("presentMode", "display.presentMode"), ("gpu", "display.gpu"), ("flipsWhenReady", "display.flipsWhenReady"), ("maxFps", "display.maxFps"), ("overlay", "display.overlay"),
+        ("fullscreen", "display.fullscreen"), ("hdr", "display.hdr"), ("stretch", "display.stretch"), ("presentMode", "display.presentMode"), ("gpu", "display.gpu"), ("flipsWhenReady", "display.flipsWhenReady"), ("maxFps", "display.maxFps"), ("reflex", "display.reflex"), ("overlay", "display.overlay"),
         ("dlssDir", "upscaling.dlss.folder"), ("dlssPreset", "upscaling.dlss.preset"), ("fsrDir", "upscaling.fsr.folder"), ("fsrModel", "upscaling.fsr.model"), ("streamlineDir", "upscaling.streamline.folder"),
         ("frameGen", "upscaling.frameGeneration.enabled"), ("frameGenMethod", "upscaling.frameGeneration.method"), ("frameGenMultiplier", "upscaling.frameGeneration.multiplier"), ("frameGenMax", "upscaling.frameGeneration.maxPercent"),
         ("rayTracing", "graphics.rayTracing"), ("textureSkip", "graphics.skipTextureLevels"),

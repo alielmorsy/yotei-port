@@ -39,7 +39,7 @@ static class LogicTests
         string At(JsonObject from, string path) => path.Split('.').Aggregate((JsonNode?)from, (at, part) => at?[part])?.ToJsonString() ?? "none";
         foreach (var (path, value) in new[]
         {
-            ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""),
+            ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""), ("display.reflex", "\"off\""),
             ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "20"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", "8"),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
@@ -60,7 +60,7 @@ static class LogicTests
         var full = new Settings
         {
             EmulatorExe = "versions/0.3.0/kyty_emulator.exe", GameDir = "F:\\Spiele\\Yōtei", UpdateDir = "F:\\Spiele\\new", DlssDir = "D:\\d", FsrDir = "mine/fsr", Output = "1920x1080", Scale = "balanced", Upscaler = "game", DlssPreset = "K", Fps = 30, FrameGen = false, FrameGenMax = 55, FrameGenMethod = "dlss", FrameGenMultiplier = 3, StreamlineDir = "mine/sl",
-            RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", FlipsWhenReady = true, MaxFps = 40, FsrModel = "int8", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
+            RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", Reflex = "boost", FlipsWhenReady = true, MaxFps = 40, FsrModel = "int8", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
             Backup = false, Minimize = false, Language = 4, Audio = "Headphones", Audio3d = true, SkipIntro = false, Overlay = false, Logs = true, TrophyNotice = false, TrophySeconds = 9, Above = true, Compile = "never", ShaderThreads = 15, AmdCpu = true,
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
             AsyncCompute = true, Tessellation = true, LastParticleCount = true, OcclusionQueries = false, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
@@ -286,6 +286,28 @@ static class LogicTests
         Yes(own.FlipsWhenReady, "by hand it stays");
     }
 
+    // Reflex reaches the emulator only with an NVIDIA card, also with a config.json from another PC.
+    static void Reflexes()
+    {
+        static string Goes(string display, string gpu)
+        {
+            File.WriteAllText(Emulator.ConfigFile, $$"""{"display":{{display}},"launcher":{"suggested":true} }""");
+            var e = new Emulator();
+            var s = e.LoadSettings(out _)!;
+            return $"{e.Fill(s, new() { Pc = new(gpu, "", 12, 32) }, false)["display"]!["reflex"]}";
+        }
+        const string nvidia = "NVIDIA GeForce RTX 3070 Ti", amd = "AMD Radeon RX 7900 XT";
+        Same(Goes("{}", nvidia), "off", "off unless chosen");
+        Same(Goes("""{"reflex":"on"}""", nvidia), "on");
+        Same(Goes("""{"reflex":"boost"}""", nvidia), "boost");
+        Same(Goes("""{"reflex":"fast"}""", nvidia), "off", "nonsense");
+        Same(Goes("""{"reflex":"boost"}""", amd), "off", "from an NVIDIA PC to an AMD one");
+        File.Delete(Emulator.ConfigFile);
+        var suggested = With(x => x.Reflex = "on");
+        Logic.Suggest(suggested, new() { Pc = new(nvidia, "", 8, 32) });
+        Yes(suggested.Reflex == "off", "a suggestion takes what was measured");
+    }
+
     // Who makes the generated frames, by card, files and what came along from another PC.
     static void Generators()
     {
@@ -320,6 +342,7 @@ static class LogicTests
     {
         Upscalers();
         Generators();
+        Reflexes();
         var s = With(_ => { });
         var facts = new LaunchFacts("F:\\game\\X", "", "p.json", "C:\\d l", "C:\\f", true, true);
 
