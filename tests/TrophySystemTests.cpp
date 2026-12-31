@@ -105,6 +105,21 @@ void TestLocalization() {
   Check(Common::Localization::Get(0, "missing.translation") ==
             "missing.translation",
         "unknown translation returns its key");
+
+  constexpr std::string_view cpu = "performance.cpu.value";
+  Check(Common::Localization::Format(1, cpu, {"12", "16"}) ==
+            "12%  of 16 threads",
+        "format places its values in the English text");
+  Check(Common::Localization::Format(11, cpu, {"12", "16"}) ==
+            "12%  (共 16 线程)",
+        "format places its values in the translation");
+  Check(Common::Localization::Format(2, cpu, {"12", "16"}) ==
+            "12%  of 16 threads",
+        "format falls back to English");
+  // An unknown key is its own text, which stands in for a faulty catalog here.
+  Check(Common::Localization::Format(1, "{1} {0} {0} {2} {x} {} %s {", {"a", "{0}"}) ==
+            "{0} a a {2} {x} {} %s {",
+        "format reorders values and keeps what it does not know");
 }
 
 class TempDirectory {
