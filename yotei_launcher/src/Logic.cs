@@ -22,6 +22,7 @@ public enum PadButtons
 {
     None = 0, South = 1, East = 2, West = 4, North = 8, LeftShoulder = 16, RightShoulder = 32, LeftTrigger = 64, RightTrigger = 128,
     Back = 256, Start = 512, LeftStick = 1024, RightStick = 2048, DpadUp = 4096, DpadDown = 8192, DpadLeft = 16384, DpadRight = 32768, Guide = 65536, Touchpad = 131072,
+    RightPaddle1 = 262144, LeftPaddle1 = 524288, RightPaddle2 = 1048576, LeftPaddle2 = 2097152,
 }
 
 /// Pure rules: settings in, game patch and the command line of older emulators out.
@@ -290,7 +291,7 @@ public static class Logic
         "Up" => "Arrow up", "Down" => "Arrow down", "Left" => "Arrow left", "Right" => "Arrow right",
         "South" => "Cross", "East" => "Circle", "West" => "Square", "North" => "Triangle", "LeftShoulder" => "L1", "RightShoulder" => "R1", "LeftTrigger" => "L2", "RightTrigger" => "R2",
         "Back" => "Create", "Start" => "Options", "LeftStick" => "L3", "RightStick" => "R3", "DpadUp" => "D-pad up", "DpadDown" => "D-pad down", "DpadLeft" => "D-pad left",
-        "DpadRight" => "D-pad right", "Guide" => "PS", _ => input,
+        "DpadRight" => "D-pad right", "Guide" => "PS", "RightPaddle1" => "R4", "LeftPaddle1" => "L4", "RightPaddle2" => "Right paddle 2", "LeftPaddle2" => "Left paddle 2", _ => input,
     };
 
     /// One key does one thing: the control that had it loses it. Returns the new table and that control's id or "".

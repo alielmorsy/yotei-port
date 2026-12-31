@@ -32,7 +32,7 @@ public partial class MainWindow : Window
     bool loaded, asked, closed, shortcutsArmed;
     Release? offeredUpdate;
 
-    bool RoomForHint => model.Pad?.CanShake == true &&
+    bool RoomForHint => model.Pad?.CanRead == true &&
         (now is "play" or "controls" ? ClientSize.Width >= 1040 : ClientSize.Width * (1 - Split) >= 555);
 
     public MainWindow() : this(new Model()) { }
@@ -235,7 +235,7 @@ public partial class MainWindow : Window
         var xbox = pad?.Name == "Xbox controller";
         ShortcutHint.Text = xbox ? "Hold Menu for shortcuts" : "Hold Options for shortcuts";
         ShortcutHint.IsVisible = RoomForHint;
-        var hint = pad?.CanShake == true ? ShortcutHint.Text : "Open Controls";
+        var hint = pad?.CanRead == true ? ShortcutHint.Text : "Open Controls";
         if (!Equals(ToolTip.GetTip(PadButton), hint)) ToolTip.SetTip(PadButton, hint);
         HomeKey.Text = xbox ? "B    Home" : "Circle    Home";
         LaunchKey.Text = xbox ? "A    Play" : "Cross    Play";

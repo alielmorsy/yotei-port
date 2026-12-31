@@ -140,7 +140,7 @@ public partial class ControlsPage : Page
         {
             null => keyboard ? "Click a key or a part, then press the new one." : "Press buttons to test. Click a part to remap it.",
             _ when !keyboard && M.Pad == null => "Connect a controller first.",
-            _ when !keyboard && !M.Pad!.CanShake => "The buttons of this controller cannot be read here.",
+            _ when !keyboard && !M.Pad!.CanRead => "The buttons of this controller cannot be read here.",
             _ => $"{chips.First(c => c.Control.Id == waiting).Control.Action} · Press a {(keyboard ? "key or mouse button" : "button")}."
         };
         Hint.Classes.Set("waiting", waiting != null);

@@ -3,7 +3,12 @@ using System.Runtime.InteropServices;
 namespace Yotei;
 
 /// Battery null: this controller does not report it.
-public sealed record PadState(string Name, int? Battery, bool Charging, bool Wireless, bool HasLight, bool CanShake);
+public sealed record PadState(string Name, int? Battery, bool Charging, bool Wireless, bool HasLight, bool CanShake)
+{
+    /// Some controllers can be read here without having rumble over their own reports.
+    public bool Readable { get; init; }
+    public bool CanRead => CanShake || Readable;
+}
 /// Sticks go from -1 to 1, down and right are positive.
 public sealed record PadInput(PadButtons Down, double LeftX, double LeftY, double RightX, double RightY, byte L2 = 0, byte R2 = 0)
 {
@@ -19,6 +24,7 @@ public sealed class Pads : IDisposable
     internal event Action<PadButtons, PadButtons>? ButtonsChanged;
     readonly object lifecycle = new();
     readonly DualSense sony = new();
+    readonly EightBitDo eight = new();
     readonly AutoResetEvent wake = new(false);
     Thread? thread;
     CancellationTokenSource? end;
@@ -94,9 +100,11 @@ public sealed class Pads : IDisposable
                     if (search) look = Environment.TickCount64 + 3000;
                     if (!sony.Open && search) sony.Find(() => over.IsCancellationRequested);
                     if (sony.Open && (now = sony.Read()) == null) sony.Close();
+                    if (!eight.Open && search) eight.Find(() => over.IsCancellationRequested);
+                    if (eight.Open && (now = eight.Read()) == null) eight.Close();
                     if (now == null) now = Xbox(search) ?? Other(search);
                 }
-                catch (Exception e) when (e is IOException or ObjectDisposedException) { sony.Close(); }
+                catch (Exception e) when (e is IOException or ObjectDisposedException) { sony.Close(); eight.Close(); }
                 if (over.IsCancellationRequested) break;
                 if (first || now?.State != state)
                 {
@@ -133,6 +141,7 @@ public sealed class Pads : IDisposable
             if (until > 0) Shake(0);
             pendingRumble = -1;
             sony.Close();
+            eight.Close();
             slot = None;
         }
     }
@@ -160,6 +169,7 @@ public sealed class Pads : IDisposable
     void Shake(double strength)
     {
         if (sony.Open) { sony.Shake(strength); return; }
+        if (eight.Open) return; // the 2C does not take rumble over its DInput reports
         var motors = new Motors { low = (ushort)(strength * 65535), high = (ushort)(strength * 65535) };
         if (slot != None) XInputSetState(slot, ref motors);
     }

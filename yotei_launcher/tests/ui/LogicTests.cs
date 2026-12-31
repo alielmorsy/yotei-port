@@ -316,6 +316,16 @@ static class LogicTests
             Yes(state is { Battery: 85, Charging: true } && state.Wireless == wireless, "battery");
             Yes(input.Down == (PadButtons.South | PadButtons.LeftShoulder | PadButtons.DpadRight) && input is { LeftY: -1, LeftX: 0 }, "buttons " + input);
         }
+
+        // 8BitDo Ultimate 2C in DInput mode: L4 and R4 are their own buttons, triggers are the last two bytes of the state.
+        var eight = new byte[64];
+        eight[0] = 1; eight[1] = 0x01 | 0x04 | 0x20; eight[2] = 0x04 | 0x08; eight[3] = 7; // A, L4, R4; Create, Options; left-up
+        eight[4] = 0; eight[5] = 0; eight[6] = 127; eight[7] = 255; eight[8] = 80; eight[9] = 40;
+        var (eState, eInput) = EightBitDo.Decode(eight, true, "8BitDo Ultimate 2C (2.4G)");
+        Yes(eInput.Down == (PadButtons.South | PadButtons.LeftPaddle1 | PadButtons.RightPaddle1 | PadButtons.Back | PadButtons.Start | PadButtons.DpadLeft | PadButtons.DpadUp), "8BitDo buttons " + eInput);
+        Yes(eInput is { LeftX: -1, LeftY: -1, RightX: 0, RightY: 1, L2: 40, R2: 80 }, "8BitDo axes " + eInput);
+        Yes(eState is { Battery: null, CanShake: false, CanRead: true, Wireless: true }, "8BitDo state");
+        Same(Logic.Label("LeftPaddle1"), "L4"); Same(Logic.Label("RightPaddle1"), "R4");
         Same(Emulator.Quote("a b\\"), "\"a b\\\\\""); Same(Emulator.Quote("a\"b"), "\"a\\\"b\"");
         Console.WriteLine("logic OK");
     }
