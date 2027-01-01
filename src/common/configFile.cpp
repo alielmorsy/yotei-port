@@ -44,6 +44,7 @@ constexpr Key KEYS[] = {
     {"display.vblankFrequency", Kind::Number, "--vblank-frequency"},
     {"display.flipsWhenReady", Kind::Flag, "--flips-when-ready"},
     {"display.maxFps", Kind::Number, "KYTY_MAX_FPS"},
+    {"cheats.menu", Kind::Flag, "KYTY_CHEAT_MENU"},
     {"display.reflex", Kind::Text, "--reflex"},
     {"display.overlay", Kind::Flag, "--perf-overlay"},
     {"upscaling.dlss.enabled", Kind::Flag, "--fsr3-to-dlss"},

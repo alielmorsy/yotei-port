@@ -39,6 +39,10 @@ void DrawProgress(ImDrawList* draw, ImVec2 position, float width, float height, 
 
 enum class PromptButtons : uint8_t { Keyboard, Xbox, PlayStation };
 
+// A button's symbol and name with their right edge at x. Returns the left edge.
+float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
+                       bool confirm, const std::string& text, float alpha);
+
 struct QuitMenuText {
 	std::string title;
 	std::string note;
