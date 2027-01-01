@@ -14,6 +14,9 @@ Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
 Work in progress, but playable. Tested on one PC: RTX 3070 Ti 8 GB, Ryzen 7 5700X3D, 32 GB RAM, Quality mode, rendered at 1792x1008, output 2560x1440, with ray tracing and DLSS.
 
+>[!info]
+> Looking for people to translate launcher for different languages 
+
 - Calm scenes: about 28 to 40 FPS
 - Busy scenes and fights: about 17 to 24 FPS
 - The first start and new areas stop or hitch while new shaders are built. They are kept, so it gets better the more you play.
