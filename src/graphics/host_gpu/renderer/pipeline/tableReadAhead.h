@@ -21,6 +21,8 @@
 
 namespace Libs::Graphics {
 
+class EarlyLook;
+
 // Materializes the resources of draws and dispatches on helper threads, ahead of the GPU thread.
 // A helper goes through a list as soon as the guest submits it. Queue 0 and the other queues have
 // one each, as the GPU thread puts compute lists between the parts of a long graphics list that its
@@ -99,6 +101,27 @@ public:
 		std::array<uint64_t, static_cast<size_t>(Why::Reasons)> by {}; // By Why.
 	};
 
+	// What became of a stage of a draw or dispatch whose list is not submitted yet.
+	enum class StageRead : uint8_t {
+		None, // It has no such stage.
+		Made, // Its tables are read.
+		NoRegisters, NoProgram, GaveUp, NoRoom,
+		Kinds
+	};
+
+	// What came of a stage's early result once its list was submitted. Held against the registers and words of then.
+	enum class Seen : uint8_t {
+		Same,        // As it was: the helper takes it over in place of reading the stage.
+		CardPage,    // The same as far as the helper can tell: some words lie on pages that the card wrote to.
+		Changed,     // A table word.
+		OtherInputs, // Another shader or other registers.
+		Nothing,     // There is none.
+		Instead,     // Another thread took it, as the helper had passed the stage or not come to it.
+		InsteadChanged, // It did not hold there.
+		Wrong,       // KYTY_EARLY_LOOK=2: reading again came to another outcome from the same words.
+		Kinds
+	};
+
 	static constexpr uint32_t QueueCount = 57;
 	static constexpr uint32_t MaxHelpers = 2;
 	// KYTY_READ_AHEAD_HELPERS=1: one helper reads the lists of all queues, as before.
@@ -107,6 +130,10 @@ public:
 	class List;
 	struct Reader;
 	struct Shader;
+	// A list that the game still records: the registers its packets set so far. What is inherited from the list before
+	// is not known, and a stage that needs such a register is not read.
+	struct EarlyList;
+	struct Scratch; // Of one thread.
 
 	// Where a draw or dispatch stands in the lists, which with the stage names its results.
 	struct Place {
@@ -254,6 +281,30 @@ public:
 	// few draws with another kind of table do not cost all others their results.
 	void LearnGpuWords(const ResourcePlan& plan, const SrtRuntime& runtime, const Snapshot& resources);
 
+	// A draw or dispatch of a list that is not submitted yet.
+	struct EarlyItem {
+		bool                     followed = false; // Else its packets made no sense, and the registers are forgotten.
+		std::array<StageRead, 2> stages {};
+		std::vector<Range>       lists; // The register lists that its packets name, without stamps.
+		uint64_t                 lists_hash = 0;
+	};
+	[[nodiscard]] static std::shared_ptr<EarlyList> NewEarlyList();
+	[[nodiscard]] std::shared_ptr<Scratch>          NewScratch() const;
+	// The game records another list, or began anew. Results of the old one may be replaced.
+	static void RestartEarly(EarlyList& early);
+	// Any thread, for a list one at a time: sets the registers of these packets, a copy of those at guest up to and with
+	// a draw or dispatch, and reads the tables of its stages. What it finds waits for the packet's turn.
+	void ReadEarly(EarlyList& early, Scratch& scratch, const uint32_t* guest, std::span<const uint32_t> words,
+	               EarlyItem& item);
+	// Any thread: how many since the log last took them.
+	[[nodiscard]] std::atomic<uint64_t>& EarlyCount(bool draw, Seen seen) noexcept {
+		return m_early_counts[draw ? 0u : 1u][static_cast<size_t>(seen)];
+	}
+	// Told of each draw and dispatch at its turn with KYTY_EARLY_LOOK=2. Only while the GPU thread does nothing.
+	void SetEarlyLook(EarlyLook* look) { m_early_look = look; }
+	// Any thread: copies packets or words, or returns false.
+	[[nodiscard]] bool ReadPackets(uint64_t address, void* data, uint64_t size) const;
+
 	[[nodiscard]] bool Checks() const { return m_check; }
 	// GPU thread: the counts since the last call.
 	Counts TakeCounts();
@@ -274,9 +325,11 @@ private:
 		TableReadAhead&                        owner;
 		ShaderRecompiler::IR::ImageHeapSource* source = nullptr;
 	};
+	struct Inputs;
 	struct Result;
 	struct Registers;
 	struct Log;
+	struct Reading;
 	struct Helper;
 	// Lists, CutLists and BusyNs are those of queue 0 only.
 	enum HelperCount { Read, Passed, NoProgram, NoRegisters, Skipped, GaveUp, FailedChecks, NoRoom,
@@ -298,7 +351,18 @@ private:
 	void    Run(Helper& helper, const std::stop_token& stop);
 	Helper& HelperOf(uint32_t queue) const;
 	bool    ReadList(List& list, Registers& registers, const std::stop_token& stop);
-	bool    ReadPackets(uint64_t address, void* data, uint64_t size) const;
+	enum class Did : uint8_t { Nothing, Set, NoList };
+	Did     SetRegisters(Registers& registers, uint32_t queue, const uint32_t* packet, uint32_t length,
+	                     std::vector<uint32_t>& pairs) const;
+	std::array<StageRead, 2> ReadItem(List& list, const Registers& registers, Scratch& scratch, const uint32_t* packet,
+	                                  const uint32_t* guest, uint32_t length, Near near_gpu);
+	// Helper: gives a submitted stage the result of an early look if that still holds. It is gone else.
+	bool    TakeOver(List& list, Scratch& scratch, const uint32_t* packet, uint64_t key, const Inputs& wanted, bool close);
+	Seen    Renew(Result& result);
+	const HeapView* LikeliestView(const HeapView& view) const;
+	// seen, or what else it is. reader is made if need be.
+	Seen    CheckHanded(const Result& early, std::shared_ptr<Reader>& reader, Seen seen);
+	static bool IsGood(Seen seen) noexcept { return seen == Seen::Same || seen == Seen::CardPage; }
 	// Counts the reason and returns false.
 	bool    Leave(Cut reason, uint64_t address = 0, uint32_t header = 0);
 	// Acquires the heaps only for the GPU thread; without, they are left to it in read.
@@ -308,9 +372,9 @@ private:
 	                   Origin* read, uint64_t* hash);
 	bool    ReadBuffer(List& list, Registers& registers, uint64_t address, uint32_t count,
 	                   uint32_t depth, const std::stop_token& stop);
-	void    ReadStage(List& list, const Registers& registers, const uint32_t* packet,
-	                  uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
-	                  const SrtRuntime& dispatch, Near near_gpu);
+	StageRead ReadStage(List& list, const Registers& registers, Scratch& scratch, const uint32_t* packet,
+	                    uint32_t address_register, uint32_t rsrc2_register, uint32_t user_data_register,
+	                    const SrtRuntime& dispatch, Near near_gpu);
 	bool    Materialize(Log& log, Result& result, const SrtRuntime& dispatch);
 	static bool AcquireHeaps(std::span<const ExpectedHeap> expected, const ResourcePlan& plan,
 	                         ShaderRecompiler::IR::ImageHeapSource* heaps, Snapshot& resources,
@@ -321,8 +385,10 @@ private:
 	void    Note(uint64_t key, Why why);
 	// GPU thread.
 	void    CountUnserved(const ResourcePlan& plan, uint64_t shader_base, Why why);
+	// The slot with this key, which is the caller's until it stores a key again; ResultSlots when there is none.
+	uint32_t Find(uint64_t key);
 	// Takes over the free or finished slot for a new result; ResultSlots when there is none.
-	uint32_t Claim(uint64_t key);
+	uint32_t Claim(uint64_t key, bool early);
 	void    Count(HelperCount what, uint64_t amount = 1) {
 		m_helper_counts[what].fetch_add(amount, std::memory_order_relaxed);
 	}
@@ -347,6 +413,7 @@ private:
 	Observer              m_observer {*this};
 
 	List*          m_list = nullptr;
+	EarlyLook*     m_early_look = nullptr;
 	Taker          m_taker;
 	Snapshot       m_check_resources;
 	Specialization m_check_specialization;
@@ -357,6 +424,7 @@ private:
 	std::vector<uint32_t>                                        m_learned_words; // Scratch.
 	std::shared_mutex* const                                     m_readers;
 	std::array<std::atomic<uint64_t>, HelperCounts> m_helper_counts {};
+	std::array<std::array<std::atomic<uint64_t>, static_cast<size_t>(Seen::Kinds)>, 2> m_early_counts {}; // Draws, dispatches.
 
 	std::array<std::atomic<uint64_t>, 7> m_cuts {};
 	std::atomic<uint32_t>        m_cuts_told {0};

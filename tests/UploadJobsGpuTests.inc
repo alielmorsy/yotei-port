@@ -204,6 +204,29 @@
                     stats.upload_queue_wrong.load() == wrong,
                 "uploads did not take the transfer queue, or the check found other bytes");
       }
+      // KYTY_UPLOAD_TURNS: the same bytes whichever way each upload of a submission goes.
+      const auto saved_turns = std::exchange(g_upload_turns, true);
+      with_context(0, [&](auto &, auto &cache, auto &&upload, auto &&read) {
+        const auto packages = [&] { return stats.upload_queue_packages.load(); };
+        for (const int64_t seconds : {0, 20, 40}) {
+          cache.NextFrame(seconds);
+          cache.InvalidateMemory(base, size);
+          fill(23 + static_cast<u32>(seconds));
+          const auto before = packages();
+          for (uint64_t i = 0; i < count; ++i) upload(i);
+          Require(name, "upload turns", equals_guest(read()) && (packages() != before) == (seconds != 20),
+                  "at " + std::to_string(seconds) + " s the uploads went the wrong way or lost bytes");
+        }
+        cache.InvalidateMemory(base, size);
+        fill(31);
+        for (uint64_t i = 0; i < count; ++i) {
+          cache.NextFrame(i % 2 == 0 ? 0 : 20);
+          upload(i);
+        }
+        Require(name, "mixed upload turns", equals_guest(read()), "uploads of both ways in one submission lost bytes");
+      });
+      g_upload_turns = saved_turns;
+      Require(name, "check of the upload turns", stats.upload_queue_wrong.load() == wrong, "the check found other bytes");
       UploadQueue::s_delay_us = 0;
       g_upload_queue = 0;
       g_front_copies = 0;

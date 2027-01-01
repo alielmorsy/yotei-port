@@ -670,13 +670,15 @@ void GpuTimer::PrintAsync(FILE* out, double frames) {
 	             "  ASYNC_COMPUTE per frame: submits=%.2f dispatches=%.1f busy=%.2f ms, %.2f of it beside "
 	             "graphics work | change of queue %.3f ms | graphics waited %.2f ms, asked by: page table "
 	             "%.2f, same guest queue %.2f, copy %.2f | signals held %.2f, %.2f ms each | waits made barriers %.2f, "
-	             "stores released early while idle %.2f\n",
+	             "stores released early while idle %.2f | submissions within a list for pages waited for once %.2f, "
+	             "left out %.2f\n",
 	             take(stats.async_submits), take(stats.async_dispatches), ms(m_async_busy),
 	             ms(m_async_beside), ms(m_async_change), ms(m_async_waited),
 	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Table)]),
 	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Queue)]),
 	             take(stats.async_waits[static_cast<size_t>(PerfDiag::AsyncWait::Copy)]), signals,
-	             signals != 0.0 ? held / signals : 0.0, passed, early);
+	             signals != 0.0 ? held / signals : 0.0, passed, early, take(stats.list_submits),
+	             take(stats.list_submits_left));
 	std::fprintf(out, "  COMPUTE_LISTS per frame, of the guest's compute queues: moved %.2f",
 	             take(stats.compute_lists[0]));
 	for (size_t i = 1; i < stats.compute_lists.size(); ++i) {

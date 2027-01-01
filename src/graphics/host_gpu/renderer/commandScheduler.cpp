@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/turns.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
 
 #include <algorithm>
@@ -546,6 +547,14 @@ void CommandScheduler::CountWork(uint32_t following, bool pass_change) {
 }
 
 void CommandScheduler::EndTrialFrame() {
+	if (g_whole_lists == 3) [[unlikely]] {
+		static const bool allowed = Turns::Allowed("KYTY_WHOLE_LISTS");
+		static Turns      turns;
+		if (allowed) {
+			g_keeps_lists_whole = turns.Next(std::chrono::duration_cast<std::chrono::seconds>(
+			                                     std::chrono::steady_clock::now().time_since_epoch()).count());
+		}
+	}
 	m_pass_change_submits = 0;
 	m_gpu_timer.EndGuestFrame();
 	if (g_submit_in_pass != 3) [[likely]] {
@@ -576,6 +585,13 @@ void CommandScheduler::SubmitRecorded() {
 	static const bool fewer = ReadSchedulerEnvFlag("KYTY_FEWER_HOT_SUBMITS");
 	if (m_early_submit && m_work_tick == CurrentTick() && m_work >= MinimumWork &&
 	    (!fewer || m_work_tick < 2 || IsFree(m_work_tick - 2))) {
+		// The dispatches of such a list mostly follow each other on the card, so a piece of it is done hardly sooner,
+		// and each costs a change of queue. CountWork still submits if the card runs dry, and so does who waits.
+		if (RecordsCompute() && m_guest_queue == m_async_queue) {
+			auto& stats = PerfDiag::GetStats();
+			(g_keeps_lists_whole ? stats.list_submits_left : stats.list_submits).fetch_add(1, std::memory_order_relaxed);
+			if (g_keeps_lists_whole) return;
+		}
 		PerfDiag::GetStats().hot_submits.fetch_add(1, std::memory_order_relaxed);
 		Flush();
 	}

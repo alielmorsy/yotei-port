@@ -1439,6 +1439,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 			                                               g_upload_queue == 2);
 			m_scheduler.SetUploadQueue(m_upload_queue.get());
 		}
+		if (g_upload_turns && m_upload_queue == nullptr) {
+			std::fprintf(stderr, "KYTY_UPLOAD_TURNS: ignored, as gpuBackend.uploadQueue is 0\n");
+		} else if (g_upload_turns && Turns::Allowed("KYTY_UPLOAD_TURNS")) {
+			m_upload_turns.emplace();
+		}
 	}
 	const auto null_id =
 	    m_slot_buffers.insert(m_graphics, m_scheduler, MemoryUsage::DeviceLocal, 0, AllFlags, 16);
@@ -2997,7 +3002,8 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	m_scheduler.NoteUpload();
 	const Buffer* from = source.first;
 	std::optional<std::pair<vk::Buffer, vk::BufferCopy>> check;
-	if (m_upload_queue != nullptr && total_size >= UploadQueue::MinBytes && from == &m_staging_buffer) [[unlikely]] {
+	if (m_upload_queue != nullptr && m_uploads_queued && total_size >= UploadQueue::MinBytes &&
+	    from == &m_staging_buffer) [[unlikely]] {
 		if (const auto place = m_upload_queue->Start(m_staging_buffer, source.second, total_size)) {
 			for (auto& copy: copies) {
 				copy.srcOffset = copy.srcOffset - source.second + *place;

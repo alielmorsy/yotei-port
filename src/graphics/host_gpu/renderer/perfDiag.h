@@ -126,6 +126,20 @@ inline constexpr std::array<const char*, static_cast<size_t>(ComputeBarrier::Cou
     kComputeBarrierNames {"access", "address", "gds",     "writer",
                           "alone",  "upload",  "command", "submit"};
 
+// Why dispatches that only PFP_SYNC_ME or an indirect dispatch parts stay in order with KYTY_DISPATCH_ORDER=1.
+enum class SoftOrder : uint8_t {
+	None,    // They do not.
+	Bytes,   // A descriptor of one writes bytes of a descriptor of the other, or the indirect arguments.
+	Images,  // One reads an image that only the other writes.
+	Heap,    // One may read any image, and the other writes one.
+	Address, // One reads by address, and the other writes bytes.
+	Gds,     // Both use GDS.
+	Count
+};
+
+inline constexpr std::array<const char*, static_cast<size_t>(SoftOrder::Count)>
+    kSoftOrderNames {"none", "bytes", "images", "image heap", "reads by address", "GDS"};
+
 // Why the graphics queue waited for the compute queue (KYTY_ASYNC_COMPUTE).
 enum class AsyncWait : uint8_t {
 	Table, // A buffer enters or leaves the page table, or takes over another's bytes.
@@ -342,6 +356,8 @@ struct Stats {
 	Counter                           readbacks_beside {0}; // Of other bytes' pages.
 	Counter                           readbacks_page_later {0}; // Waited for a later write to the page than to the bytes.
 	Counter                           hot_submits {0};
+	// Of them within a list of the compute queue, and those left out there, see KYTY_WHOLE_LISTS.
+	Counter                           list_submits {0}, list_submits_left {0};
 	Counter                           gpu_srt_words {0}; // Copied on the GPU.
 	Counter                           srt_load_calls {0}; // Of ServeSrtWalkerLoad.
 	Counter                           srt_load_exceptions {0};
@@ -369,6 +385,8 @@ struct Stats {
 	Counter                           compute_overlaps {0};
 	Counter                           compute_unordered {0}; // By the guest.
 	Counter                           compute_guest_overlaps {0}; // Only thanks to it.
+	Counter                           soft_overlaps {0}; // Only thanks to KYTY_DISPATCH_ORDER=1.
+	std::array<Counter, kSoftOrderNames.size()> soft_barriers {}; // That it left, by why.
 	// Of a dispatch that reads memory by address with one that writes images, whose texels are not there.
 	Counter                           compute_address_overlaps {0};
 	// Recorded while dispatches waited for a barrier; the next dispatch waits for them all the same.

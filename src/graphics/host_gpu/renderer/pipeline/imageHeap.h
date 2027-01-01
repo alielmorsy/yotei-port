@@ -83,6 +83,9 @@ public:
 	[[nodiscard]] uint64_t Work() const noexcept { return m_work; }
 	[[nodiscard]] uint64_t Stores() const noexcept;
 	[[nodiscard]] vk::DescriptorSet Set() const noexcept { return m_set; }
+	// For a guess, between draws: textures that a table names now, but not when it was read last. Changes nothing.
+	void CollectNew(const ShaderRecompiler::IR::ImageHeapRequest& request,
+	                std::vector<std::pair<ShaderRecompiler::IR::ImageResource, ShaderRecompiler::IR::DescriptorValue>>& found);
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.

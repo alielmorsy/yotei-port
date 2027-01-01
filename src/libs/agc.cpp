@@ -11,6 +11,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/renderer/earlyNotes.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -367,6 +368,10 @@ struct CommandBuffer {
 		return ret_ptr;
 	}
 };
+
+static void NoteEarly(EarlyNotes::Kind kind, const CommandBuffer* buf, const uint32_t* packet, uint32_t size_dw) {
+	EarlyNotes::Add(kind, buf, buf->bottom, packet, size_dw);
+}
 
 struct Label {
 	volatile uint64_t m_value;
@@ -1633,6 +1638,7 @@ int KYTY_SYSV_ABI AgcJumpPatchSetTarget(uint32_t* cmd, const volatile uint32_t* 
 int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
+	EarlyNotes::Add(EarlyNotes::Kind::AllDone, nullptr, nullptr, nullptr, 0);
 	g_renderer->GetGpu().SuspendPoint();
 
 	return OK;
@@ -1847,6 +1853,7 @@ uint32_t* KYTY_SYSV_ABI AgcCbDispatch(CommandBuffer* buf, uint32_t thread_group_
 	    (modifier & 0xa038u) | 0x41u,
 	};
 	WriteCmdDwords(cmd, pkt, 5);
+	NoteEarly(EarlyNotes::Kind::Dispatch, buf, cmd, 5u);
 
 	return cmd;
 }
@@ -2673,6 +2680,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndex(CommandBuffer* buf, uint32_t index_count
 	    decode_draw_index_initiator(modifier),
 	};
 	WriteCmdDwords(cmd, pkt, 6);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, cmd, 6u);
 
 	return cmd;
 }
@@ -2715,6 +2723,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexMultiInstanced(CommandBuffer* buf, uint32
 	draw[6] = static_cast<uint32_t>((index_vaddr >> 32u) & 0xffffffffu);
 	draw[7] = index_count;
 	draw[8] = decode_draw_index_initiator(modifier) | 0x80u;
+	NoteEarly(EarlyNotes::Kind::Draw, buf, draw, 9u);
 
 	return cmd;
 }
@@ -2776,6 +2785,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexAuto(CommandBuffer* buf, uint32_t index_c
 	    decode_draw_index_initiator(modifier) | 0x2u,
 	};
 	WriteCmdDwords(cmd, pkt, 3);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, cmd, 3u);
 
 	return cmd;
 }
@@ -2809,6 +2819,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexOffset(CommandBuffer* buf, uint32_t index
 	    decode_draw_index_initiator(modifier),
 	};
 	WriteCmdDwords(cmd, pkt, 5);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, cmd, 5u);
 
 	return cmd;
 }
@@ -2869,6 +2880,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirect(CommandBuffer* buf, uint32_t dat
 	    decode_draw_index_initiator(modifier),
 	};
 	WriteCmdDwords(cmd, pkt, 5);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, cmd, 5u);
 
 	return cmd;
 }
@@ -2901,6 +2913,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirect(CommandBuffer* buf, uint32_t data_off
 	    decode_indirect_draw_initiator(modifier),
 	};
 	WriteCmdDwords(cmd, pkt, 5);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, cmd, 5u);
 
 	return cmd;
 }
@@ -2951,6 +2964,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndirectMulti(CommandBuffer*       buf,
 	draw[7] = static_cast<uint32_t>(count_vaddr >> 32u);
 	draw[8] = stride_in_bytes;
 	draw[9] = decode_indirect_draw_initiator(modifier);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, draw, 10u);
 
 	return cmd;
 }
@@ -3006,6 +3020,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDrawIndexIndirectMulti(CommandBuffer*       buf,
 	draw[7] = static_cast<uint32_t>(count_vaddr >> 32u);
 	draw[8] = stride_in_bytes;
 	draw[9] = decode_draw_index_initiator(modifier);
+	NoteEarly(EarlyNotes::Kind::Draw, buf, draw, 10u);
 
 	return cmd;
 }
@@ -3040,6 +3055,7 @@ uint32_t* KYTY_SYSV_ABI AgcDcbDispatchIndirect(CommandBuffer* buf, uint32_t data
 	    (flags & 0xa038u) | 0x41u,
 	};
 	WriteCmdDwords(cmd, pkt, 3);
+	NoteEarly(EarlyNotes::Kind::Dispatch, buf, cmd, 3u);
 
 	return cmd;
 }
@@ -3466,6 +3482,7 @@ uint32_t* KYTY_SYSV_ABI AgcAcbDispatchIndirect(CommandBuffer*       buf,
 	    (modifier & 0xa038u) | 0x41u,
 	};
 	WriteCmdDwords(cmd, pkt, 4);
+	NoteEarly(EarlyNotes::Kind::Dispatch, buf, cmd, 4u);
 
 	return cmd;
 }

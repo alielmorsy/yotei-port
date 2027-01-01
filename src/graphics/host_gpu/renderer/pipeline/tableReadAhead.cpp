@@ -8,6 +8,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/earlyLook.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 
 #include <algorithm>
@@ -65,6 +66,9 @@ bool FreesRanges() {
 
 // Reading the clock costs about as much as a small comparison.
 constexpr uint32_t TimedInterval = 16;
+
+// Ticks, some 0.6 s: a list the game began anew may have been submitted before, and its results are still asked for.
+constexpr uint64_t KeptEarly = uint64_t {1} << 31u;
 
 constexpr uint64_t Busy = 1; // A result's key while one thread owns it.
 
@@ -158,6 +162,7 @@ public:
 	uint32_t                  queue  = 0;
 	uint64_t                  serial = 0;
 	std::span<const uint32_t> commands;
+	uint64_t                  submitted = 0; // Ticks.
 	// Draw and dispatch packets the helper and the GPU thread have come to.
 	std::atomic<uint32_t> seen {0};
 	std::atomic<uint32_t> current {0};
@@ -170,6 +175,9 @@ public:
 	uint32_t              buffers = 0;      // Helper.
 	// Stored last by the helper, which then does not touch the list again until it is resumed.
 	std::atomic_bool ended {false};
+	uint64_t         retired = 0; // Ticks, of an early one that is done.
+	// Whether it is that of an EarlyList.
+	[[nodiscard]] bool IsEarly() const noexcept { return serial == 0; }
 	// Written by the GPU thread while the helper is through with the list.
 	std::vector<std::span<const uint32_t>>     rest;
 	std::vector<std::pair<uint32_t, uint32_t>> rest_registers;
@@ -205,10 +213,8 @@ struct TableReadAhead::Shader {
 	void Fits() { misfits -= misfits != 0u ? 1u : 0u; }
 };
 
-struct TableReadAhead::Result {
-	// Helpers only, while they own the slot, which is free again once the list is done.
-	std::shared_ptr<List> list;
-
+// What a stage is read with. With these and the words read the outcome is settled, but for image heaps.
+struct TableReadAhead::Inputs {
 	const ResourcePlan*      plan   = nullptr;
 	Shader*                  shader = nullptr;
 	std::array<uint32_t, 40> user_data {};
@@ -216,6 +222,15 @@ struct TableReadAhead::Result {
 	uint64_t                 shader_base     = 0;
 	std::array<uint32_t, 3>  workgroup_counts {};
 	uint64_t                 indirect_args_address = 0;
+	std::array<uint32_t, 3>  indirect_group_size {1, 1, 1};
+	const std::vector<uint32_t>* gpu_words = nullptr; // Of the shader.
+
+	bool operator==(const Inputs&) const = default;
+};
+
+struct TableReadAhead::Result: Inputs {
+	// Helpers only, while they own the slot, which is free again once the list is done.
+	std::shared_ptr<List> list;
 
 	std::vector<ExpectedHeap> heaps;
 
@@ -348,13 +363,47 @@ struct TableReadAhead::Reader {
 	Result result;
 };
 
+// A thread reads with this log meanwhile. The helpers have theirs for good.
+struct TableReadAhead::Reading {
+	explicit Reading(Log& log)
+	    : plan(std::exchange(IR::t_scratch_plan, &log.scratch)),
+	      missing(std::exchange(IR::t_srt_readbacks.missing, &log.missing)), last(std::exchange(Log::t_current, &log)) {}
+	~Reading() {
+		Log::t_current              = last;
+		IR::t_srt_readbacks.missing = missing;
+		IR::t_scratch_plan          = plan;
+	}
+	KYTY_CLASS_NO_COPY(Reading);
+
+	decltype(IR::t_scratch_plan)          plan;
+	decltype(IR::t_srt_readbacks.missing) missing;
+	Log*                                  last;
+};
+
+struct TableReadAhead::Scratch {
+	explicit Scratch(const Memory& memory): log(memory) {}
+
+	Log                   log;
+	uint32_t              last_slot = 0;
+	std::vector<uint32_t> pairs; // Of the register list read last.
+	Inputs                  wanted; // Of the stage at hand.
+	std::shared_ptr<Reader> again;  // For CheckHanded.
+};
+
+struct TableReadAhead::EarlyList {
+	// Its results are those of no submitted list. There is one for each packet and stage at most.
+	static constexpr uint64_t Serial = 0;
+
+	std::shared_ptr<List> list;
+	Registers             registers;
+};
+
 struct TableReadAhead::Helper {
-	explicit Helper(const Memory& memory): log(memory) {}
+	explicit Helper(const Memory& memory): scratch(memory) {}
 
 	// Its thread only.
-	Log       log;
+	Scratch   scratch;
 	Registers resumed; // For resumed lists.
-	uint32_t  last_slot = 0;
 
 	std::deque<std::shared_ptr<List>> lists; // Under m_mutex, as is the wait.
 	std::condition_variable_any       ready;
@@ -409,8 +458,9 @@ TableReadAhead::Helper& TableReadAhead::HelperOf(uint32_t queue) const {
 std::shared_ptr<TableReadAhead::List> TableReadAhead::Submit(uint32_t                  queue,
                                                              std::span<const uint32_t> commands) {
 	auto list      = std::make_shared<List>();
-	list->queue    = queue;
-	list->commands = commands;
+	list->queue     = queue;
+	list->commands  = commands;
+	list->submitted = Common::LongFrames::Detail::Ticks();
 	{
 		std::scoped_lock lock(m_mutex);
 		if (m_stopped || queue >= QueueCount) {
@@ -515,6 +565,9 @@ bool TableReadAhead::NextPacket(const uint32_t* packet, uint32_t opcode) {
 	m_list->packet     = packet;
 	const auto current = m_list->current.fetch_add(1, std::memory_order_relaxed) + 1u;
 	m_list->number     = current;
+	if (m_early_look != nullptr && g_early_look == 2) [[unlikely]] {
+		m_early_look->OnTurn(packet, IsDraw(opcode), current, m_list->serial, m_list->submitted);
+	}
 	return g_resume && m_list->ended.load(std::memory_order_acquire) &&
 	       m_list->seen.load(std::memory_order_relaxed) < current && current >= m_list->resume_from;
 }
@@ -853,15 +906,16 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	if constexpr (GpuThread) {
 		list->reached.store(place.number, std::memory_order_relaxed);
 	}
-	const auto key  = ResultKey(place.packet, plan.stage, list->serial);
-	uint32_t   slot = ResultSlots;
-	for (uint32_t probe = 0; probe < ResultProbes && slot == ResultSlots; ++probe) {
-		const auto at       = static_cast<uint32_t>((key + probe) % ResultSlots);
-		auto       expected = key;
-		if (m_keys[at].load(std::memory_order_relaxed) == key &&
-		    m_keys[at].compare_exchange_strong(expected, Busy, std::memory_order_acquire)) [[likely]] {
-			slot = at;
-		}
+	auto key  = ResultKey(place.packet, plan.stage, list->serial);
+	auto slot = Find(key);
+	// What a look read while the game recorded the list, where the helper passed or has not come to. It has to hold as
+	// any other.
+	bool early = false;
+	if (slot == ResultSlots && EarlyNotes::g_on.load(std::memory_order_relaxed)) [[unlikely]] {
+		const auto other = ResultKey(place.packet, plan.stage, EarlyList::Serial);
+		slot             = Find(other);
+		early            = slot != ResultSlots;
+		key              = early ? other : key;
 	}
 	if (slot == ResultSlots) [[unlikely]] {
 		// The GPU thread looks for it again and counts it.
@@ -936,7 +990,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	const bool  timed  = taker.taken++ % TimedInterval == 0;
 	const auto  start  = timed ? Clock::now() : Clock::time_point {};
 	auto        why    = Why::Unknown;
-	const bool taken = [&] {
+	bool        taken  = [&] {
 		const auto same = result->plan != &plan ? m_same_plan.find(&plan) : m_same_plan.end();
 		if (result->plan != &plan && (same == m_same_plan.end() || same->second != result->plan)) [[unlikely]] {
 			counts.other_program++;
@@ -948,6 +1002,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		if (result->shader_base != runtime.shader_base ||
 		    result->indirect_args_address != runtime.indirect_args_address ||
 		    !std::ranges::equal(user_data, runtime.user_data) ||
+		    (early && result->indirect_args_address != 0 && result->indirect_group_size != runtime.indirect_group_size) ||
 		    (counted && !std::ranges::equal(result->workgroup_counts, runtime.workgroup_counts))) [[unlikely]] {
 			counts.other_inputs++;
 			why = Why::OtherInputs;
@@ -960,13 +1015,22 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		}
 		return now == Words::Same;
 	}();
+	if (early) [[unlikely]] {
+		const bool draw = plan.stage != ShaderType::Compute;
+		if (taken && g_early_look == 2) {
+			const auto seen = CheckHanded(*result, taker.reader, Seen::Same);
+			taken           = seen == Seen::Same;
+			if (seen == Seen::Wrong) EarlyCount(draw, seen).fetch_add(1, std::memory_order_relaxed);
+		}
+		EarlyCount(draw, taken ? Seen::Instead : Seen::InsteadChanged).fetch_add(1, std::memory_order_relaxed);
+	}
 	if (timed) [[unlikely]] {
 		counts.compare_ns += ElapsedNs(start) * TimedInterval;
 	}
 	if constexpr (!GpuThread) {
 		if (!taken) [[unlikely]] {
 			// The GPU thread comes to the same end, and counts it, unless ReadHere finds another result.
-			taker.rejected = result->shader;
+			taker.rejected = early ? nullptr : result->shader;
 			m_keys[slot].store(key, std::memory_order_release);
 			return false;
 		}
@@ -1021,7 +1085,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		taker.known_plan = &plan;
 		taker.known_base = runtime.shader_base;
 	} else {
-		result->shader->Missed();
+		if (!early) result->shader->Missed();
 		if constexpr (GpuThread) CountUnserved(plan, runtime.shader_base, why);
 	}
 	m_keys[slot].store(0, std::memory_order_release);
@@ -1189,9 +1253,9 @@ void TableReadAhead::Run(Helper& helper, const std::stop_token& stop) {
 	Common::Thread::SetCurrentPriorityBelowNormal();
 	// Nothing below may end the emulator.
 	Common::t_checks_throw      = true;
-	IR::t_scratch_plan          = &helper.log.scratch;
-	IR::t_srt_readbacks.missing = &helper.log.missing;
-	Log::t_current              = &helper.log;
+	IR::t_scratch_plan          = &helper.scratch.log.scratch;
+	IR::t_srt_readbacks.missing = &helper.scratch.log.missing;
+	Log::t_current              = &helper.scratch.log;
 	for (;;) {
 		std::shared_ptr<List> list;
 		{
@@ -1268,11 +1332,130 @@ bool TableReadAhead::Leave(Cut reason, uint64_t address, uint32_t header) {
 	return false;
 }
 
+// The registers and the base of indirect arguments that one packet sets. pairs receives what it reads of a register list.
+TableReadAhead::Did TableReadAhead::SetRegisters(Registers& registers, uint32_t queue, const uint32_t* packet,
+                                                 uint32_t length, std::vector<uint32_t>& pairs) const {
+	const auto  header  = packet[0];
+	const auto  opcode  = (header >> 8u) & 0xffu;
+	const auto* payload = packet + 1;
+	const auto  values  = length - 1u;
+	const auto  read_pairs = [&](auto&& set) {
+		const auto entries = values >= 4u ? payload[3] & 0x3fffu : 0u;
+		pairs.resize(size_t {entries} * 2u);
+		if (entries != 0 && !ReadPackets(Address(payload[0], payload[1]), pairs.data(),
+		                                 uint64_t {entries} * 8u)) {
+			return false;
+		}
+		for (uint32_t i = 0; i < entries; ++i) {
+			set(pairs[size_t {i} * 2u] & 0x8fffffffu, pairs[size_t {i} * 2u + 1u]);
+		}
+		return true;
+	};
+	switch (opcode) {
+		case Pm4::IT_SET_SH_REG:
+			for (uint32_t i = 1; i < values; ++i) registers.SetShader(payload[0] + i - 1u, payload[i]);
+			break;
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+			if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetShader(reg, data); }))
+				return Did::NoList;
+			break;
+		case Pm4::IT_SET_CONTEXT_REG:
+			for (uint32_t i = 1; i < values; ++i)
+				registers.SetContext((payload[0] & 0x8fffffffu) + i - 1u, payload[i]);
+			break;
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+			if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetContext(reg, data); }))
+				return Did::NoList;
+			break;
+		case Pm4::IT_CLEAR_STATE: registers.ForgetContext(); break;
+		case Pm4::IT_NOP:
+			if (KYTY_PM4_R(header) == Pm4::R_CONTEXT_STATE) registers.ForgetContext();
+			break;
+		case Pm4::IT_SET_UCONFIG_REG:
+		case Pm4::IT_SET_UCONFIG_REG_INDEX:
+			// As CpOpSetUconfigReg: only the reset of a queue changes registers.
+			if (values >= 2u && payload[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
+			    (KYTY_PM4_R(header) == 1u || queue != 0) &&
+			    (payload[1] & 0xff000000u) == Pm4::USERDATA_TAG_RESET_QUEUE) {
+				if ((payload[1] & Pm4::ResetQueueOp::ShState) != 0) {
+					registers.value.fill(0);
+					registers.known.set();
+				}
+				registers.ForgetContext();
+			}
+			break;
+		case Pm4::IT_SET_BASE:
+			if (values >= 3u && ((header >> 1u) & 3u) == 1u) {
+				registers.dispatch_base =
+				    (payload[1] & ~7u) | (uint64_t {payload[2] & 0xffffu} << 32u);
+			}
+			break;
+		default: return Did::Nothing;
+	}
+	return Did::Set;
+}
+
+// The stages of a draw or dispatch. packet: a copy of it, guest: where it lies.
+std::array<TableReadAhead::StageRead, 2> TableReadAhead::ReadItem(List& list, const Registers& registers, Scratch& scratch,
+                                                                  const uint32_t* packet, const uint32_t* guest,
+                                                                  uint32_t length, Near near_gpu) {
+	const auto               opcode  = (packet[0] >> 8u) & 0xffu;
+	const auto*              payload = packet + 1;
+	const auto               values  = length - 1u;
+	std::array<StageRead, 2> stages {};
+	if (IsDraw(opcode)) {
+		stages[0] = ReadStage(list, registers, scratch, guest, Pm4::SPI_SHADER_PGM_LO_ES,
+		                      Pm4::SPI_SHADER_PGM_RSRC2_GS, Pm4::SPI_SHADER_USER_DATA_GS_0, {}, near_gpu);
+		// Bits of DB_SHADER_CONTROL that run it without a color target: depth, kill,
+		// mask, dual export, execute on no-op.
+		constexpr uint32_t effects = 0x1u | 0x40u | 0x100u | 0x200u | 0x400u;
+		if ((registers.target_mask & registers.shader_mask) != 0 ||
+		    (registers.depth_control & effects) != 0) {
+			stages[1] = ReadStage(list, registers, scratch, guest, Pm4::SPI_SHADER_PGM_LO_PS,
+			                      Pm4::SPI_SHADER_PGM_RSRC2_PS, Pm4::SPI_SHADER_USER_DATA_PS_0, {}, near_gpu);
+		}
+	} else {
+		std::array<uint32_t, 3> groups {};
+		SrtRuntime              dispatch {.workgroup_counts = groups};
+		bool                    known = true;
+		if (opcode == Pm4::IT_DISPATCH_DIRECT && values >= 4u) {
+			const bool threads =
+			    (payload[3] & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
+			for (uint32_t axis = 0; axis < 3u; ++axis) {
+				const auto size = threads
+				    ? std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u) : 1u;
+				groups[axis] = payload[axis] / size + (payload[axis] % size != 0u ? 1u : 0u);
+			}
+		} else if (opcode == Pm4::IT_DISPATCH_INDIRECT) {
+			dispatch.indirect_args_address = length == 4u
+			    ? payload[0] | (uint64_t {payload[1]} << 32u)
+			    : registers.dispatch_base + payload[0];
+			const auto mode = payload[length == 4u ? 2u : 1u];
+			if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
+				// Take does not compare the sizes, so a guess would go unnoticed.
+				known = registers.Knows(Pm4::COMPUTE_NUM_THREAD_X, 3);
+				for (uint32_t axis = 0; axis < 3u; ++axis) {
+					dispatch.indirect_group_size[axis] =
+					    std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u);
+				}
+			}
+		}
+		if (known) [[likely]] {
+			stages[0] = ReadStage(list, registers, scratch, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
+			                      Pm4::COMPUTE_USER_DATA_0, dispatch, near_gpu);
+		} else {
+			if (!list.IsEarly()) Count(NoRegisters);
+			stages[0] = StageRead::NoRegisters;
+		}
+	}
+	return stages;
+}
+
 // Follows a command buffer and those it calls. False when the rest of the list is not read.
 bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t address, uint32_t count,
                                 uint32_t depth, const std::stop_token& stop) {
+	auto&                 scratch = HelperOf(list.queue).scratch;
 	std::vector<uint32_t> commands;
-	std::vector<uint32_t> pairs;
 	for (;;) {
 		list.dwords += count;
 		if (depth > MaxCallDepth || ++list.buffers > MaxListBuffers || list.dwords > MaxListDwords) {
@@ -1299,59 +1482,16 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 				return Leave(Cut::Packet, at, header);
 			}
 			const auto* payload = packet + 1;
-			const auto  values  = length - 1u;
 			const auto  opcode  = (header >> 8u) & 0xffu;
-			const auto  read_pairs = [&](auto&& set) {
-				const auto entries = values >= 4u ? payload[3] & 0x3fffu : 0u;
-				pairs.resize(size_t {entries} * 2u);
-				if (entries != 0 && !ReadPackets(Address(payload[0], payload[1]), pairs.data(),
-				                                 uint64_t {entries} * 8u)) {
-					return false;
-				}
-				for (uint32_t i = 0; i < entries; ++i) {
-					set(pairs[size_t {i} * 2u] & 0x8fffffffu, pairs[size_t {i} * 2u + 1u]);
-				}
-				return true;
-			};
+			const auto  did     = SetRegisters(registers, list.queue, packet, length, scratch.pairs);
+			if (did == Did::NoList) {
+				return Leave(Cut::RegisterList, at, header);
+			}
+			if (did == Did::Set) {
+				offset += length;
+				continue;
+			}
 			switch (opcode) {
-				case Pm4::IT_SET_SH_REG:
-					for (uint32_t i = 1; i < values; ++i) registers.SetShader(payload[0] + i - 1u, payload[i]);
-					break;
-				case Pm4::IT_SET_SH_REG_INDIRECT:
-					if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetShader(reg, data); }))
-						return Leave(Cut::RegisterList, at, header);
-					break;
-				case Pm4::IT_SET_CONTEXT_REG:
-					for (uint32_t i = 1; i < values; ++i)
-						registers.SetContext((payload[0] & 0x8fffffffu) + i - 1u, payload[i]);
-					break;
-				case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
-					if (!read_pairs([&](uint32_t reg, uint32_t data) { registers.SetContext(reg, data); }))
-						return Leave(Cut::RegisterList, at, header);
-					break;
-				case Pm4::IT_CLEAR_STATE: registers.ForgetContext(); break;
-				case Pm4::IT_NOP:
-					if (KYTY_PM4_R(header) == Pm4::R_CONTEXT_STATE) registers.ForgetContext();
-					break;
-				case Pm4::IT_SET_UCONFIG_REG:
-				case Pm4::IT_SET_UCONFIG_REG_INDEX:
-					// As CpOpSetUconfigReg: only the reset of a queue changes registers.
-					if (values >= 2u && payload[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2 &&
-					    (KYTY_PM4_R(header) == 1u || list.queue != 0) &&
-					    (payload[1] & 0xff000000u) == Pm4::USERDATA_TAG_RESET_QUEUE) {
-						if ((payload[1] & Pm4::ResetQueueOp::ShState) != 0) {
-							registers.value.fill(0);
-							registers.known.set();
-						}
-						registers.ForgetContext();
-					}
-					break;
-				case Pm4::IT_SET_BASE:
-					if (values >= 3u && ((header >> 1u) & 3u) == 1u) {
-						registers.dispatch_base =
-						    (payload[1] & ~7u) | (uint64_t {payload[2] & 0xffffu} << 32u);
-					}
-					break;
 				case Pm4::IT_INDIRECT_BUFFER: {
 					const auto* target = payload;
 					bool        chain  = length != 4u;
@@ -1395,50 +1535,7 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 					    current == 0 || seen > current + Lead ? Near::No
 					    : g_read_close && seen > list.reached.load(std::memory_order_relaxed) + ShortLead ? Near::Lead
 					                                                                                     : Near::Gone;
-					if (IsDraw(opcode)) {
-						ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_ES,
-						          Pm4::SPI_SHADER_PGM_RSRC2_GS, Pm4::SPI_SHADER_USER_DATA_GS_0, {}, near_gpu);
-						// Bits of DB_SHADER_CONTROL that run it without a color target: depth, kill,
-						// mask, dual export, execute on no-op.
-						constexpr uint32_t effects = 0x1u | 0x40u | 0x100u | 0x200u | 0x400u;
-						if ((registers.target_mask & registers.shader_mask) != 0 ||
-						    (registers.depth_control & effects) != 0) {
-							ReadStage(list, registers, guest, Pm4::SPI_SHADER_PGM_LO_PS,
-							          Pm4::SPI_SHADER_PGM_RSRC2_PS, Pm4::SPI_SHADER_USER_DATA_PS_0, {}, near_gpu);
-						}
-					} else {
-						std::array<uint32_t, 3> groups {};
-						SrtRuntime              dispatch {.workgroup_counts = groups};
-						bool                    known = true;
-						if (opcode == Pm4::IT_DISPATCH_DIRECT && values >= 4u) {
-							const bool threads =
-							    (payload[3] & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
-							for (uint32_t axis = 0; axis < 3u; ++axis) {
-								const auto size = threads
-								    ? std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u) : 1u;
-								groups[axis] = payload[axis] / size + (payload[axis] % size != 0u ? 1u : 0u);
-							}
-						} else if (opcode == Pm4::IT_DISPATCH_INDIRECT) {
-							dispatch.indirect_args_address = length == 4u
-							    ? payload[0] | (uint64_t {payload[1]} << 32u)
-							    : registers.dispatch_base + payload[0];
-							const auto mode = payload[length == 4u ? 2u : 1u];
-							if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
-								// Take does not compare the sizes, so a guess would go unnoticed.
-								known = registers.Knows(Pm4::COMPUTE_NUM_THREAD_X, 3);
-								for (uint32_t axis = 0; axis < 3u; ++axis) {
-									dispatch.indirect_group_size[axis] =
-									    std::max(registers.value[Pm4::COMPUTE_NUM_THREAD_X + axis], 1u);
-								}
-							}
-						}
-						if (known) [[likely]] {
-							ReadStage(list, registers, guest, Pm4::COMPUTE_PGM_LO, Pm4::COMPUTE_PGM_RSRC2,
-							          Pm4::COMPUTE_USER_DATA_0, dispatch, near_gpu);
-						} else {
-							Count(NoRegisters);
-						}
-					}
+					(void)ReadItem(list, registers, scratch, packet, guest, length, near_gpu);
 					list.seen.store(seen, std::memory_order_relaxed);
 					break;
 			}
@@ -1450,7 +1547,27 @@ bool TableReadAhead::ReadBuffer(List& list, Registers& registers, uint64_t addre
 	}
 }
 
-uint32_t TableReadAhead::Claim(uint64_t key) {
+uint32_t TableReadAhead::Find(uint64_t key) {
+	for (uint32_t probe = 0; probe < ResultProbes; ++probe) {
+		const auto at       = static_cast<uint32_t>((key + probe) % ResultSlots);
+		auto       expected = key;
+		if (m_keys[at].load(std::memory_order_relaxed) == key &&
+		    m_keys[at].compare_exchange_strong(expected, Busy, std::memory_order_acquire)) [[likely]] {
+			return at;
+		}
+	}
+	return ResultSlots;
+}
+
+uint32_t TableReadAhead::Claim(uint64_t key, bool early) {
+	const auto finished = [](const List& list) {
+		return list.done.load(std::memory_order_acquire) &&
+		       (!list.IsEarly() || Common::LongFrames::Detail::Ticks() - list.retired > KeptEarly);
+	};
+	// The same packet and stage again: a list recorded anew in the same memory. With a submitted list the key is new.
+	if (early) {
+		if (const auto slot = Find(key); slot != ResultSlots) return slot;
+	}
 	for (uint32_t probe = 0; probe < ResultProbes; ++probe) {
 		const auto slot  = static_cast<uint32_t>((key + probe) % ResultSlots);
 		auto       owned = m_keys[slot].load(std::memory_order_relaxed);
@@ -1459,46 +1576,64 @@ uint32_t TableReadAhead::Claim(uint64_t key) {
 		}
 		// Only the slot's owner may look at the list, which the other helper could be replacing. Untaken
 		// results of a finished list are free as well.
-		if (owned == 0 || m_results[slot].list->done.load(std::memory_order_acquire)) [[likely]] {
+		if (owned == 0 || finished(*m_results[slot].list)) [[likely]] {
 			return slot;
 		}
 		// Whoever looked for this result in between did not find it and does the work itself. That is
 		// rare: few slots are looked at here at all, each for the time of two loads.
 		m_keys[slot].store(owned, std::memory_order_release);
 	}
+	// What nobody may ever ask for gives way to a submitted list.
+	for (uint32_t probe = 0; probe < ResultProbes && !early && g_early_look != 0; ++probe) {
+		const auto slot  = static_cast<uint32_t>((key + probe) % ResultSlots);
+		auto       owned = m_keys[slot].load(std::memory_order_relaxed);
+		if (owned == Busy || !m_keys[slot].compare_exchange_strong(owned, Busy, std::memory_order_acquire)) {
+			continue;
+		}
+		if (owned == 0 || m_results[slot].list->IsEarly()) {
+			return slot;
+		}
+		m_keys[slot].store(owned, std::memory_order_release);
+	}
 	return ResultSlots;
 }
 
-void TableReadAhead::ReadStage(List& list, const Registers& registers, const uint32_t* packet,
-                               uint32_t address_register, uint32_t rsrc2_register,
-                               uint32_t user_data_register, const SrtRuntime& dispatch,
-                               Near near_gpu) {
+TableReadAhead::StageRead TableReadAhead::ReadStage(List& list, const Registers& registers, Scratch& scratch,
+                                                    const uint32_t* packet, uint32_t address_register,
+                                                    uint32_t rsrc2_register, uint32_t user_data_register,
+                                                    const SrtRuntime& dispatch, Near near_gpu) {
+	// The helper's counts, notes and misses are about submitted lists. An early result that nobody can use costs
+	// nothing but the look.
+	const bool early    = list.IsEarly();
+	const auto count_as = [&](HelperCount what) {
+		if (!early) Count(what);
+	};
 	if (!registers.Knows(address_register, 2) || !registers.Knows(rsrc2_register, 1)) {
-		Count(NoRegisters);
-		return;
+		count_as(NoRegisters);
+		return StageRead::NoRegisters;
 	}
 	const auto base = (uint64_t {registers.value[address_register]} << 8u) |
 	                  (uint64_t {registers.value[address_register + 1u] & 0xffu} << 40u);
 	if (base == 0) {
-		return;
+		return StageRead::None;
 	}
 	auto*       shader = FindShader(base, false);
 	const auto* plan   = shader != nullptr ? shader->plan.load(std::memory_order_acquire) : nullptr;
 	if (plan == nullptr) {
-		Count(NoProgram);
-		return;
+		count_as(NoProgram);
+		return StageRead::NoProgram;
 	}
 	const auto key = ResultKey(packet, plan->stage, list.serial);
 	if (near_gpu == Near::Gone ||
 	    (near_gpu == Near::Lead && dispatch.indirect_args_address == 0)) {
 		Note(key, Why::Passed);
 		Count(Passed);
-		return;
+		return StageRead::None;
 	}
-	if (shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++shader->skips % RetryInterval != 0) [[unlikely]] {
+	if (!early && shader->misses.load(std::memory_order_relaxed) >= MaxMisses && ++shader->skips % RetryInterval != 0) [[unlikely]] {
 		Note(key, Why::Skipped);
 		Count(Skipped);
-		return;
+		return StageRead::None;
 	}
 	const auto rsrc2 = registers.value[rsrc2_register];
 	auto       own   = (rsrc2 >> 1u) & 0x1fu;
@@ -1510,17 +1645,39 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	const auto prefix = count - own;
 	if ((prefix != 0u && prefix != 8u) || count > std::size(Result {}.user_data) ||
 	    !registers.Knows(user_data_register, own)) {
-		Count(NoRegisters);
-		return;
+		count_as(NoRegisters);
+		return StageRead::NoRegisters;
 	}
-	const auto slot = Claim(key);
+	auto& wanted           = scratch.wanted;
+	wanted.plan            = plan;
+	wanted.shader          = shader;
+	wanted.shader_base     = base;
+	wanted.user_data_count = count;
+	wanted.user_data.fill(0);
+	if (prefix != 0u && shader->back_half.load(std::memory_order_relaxed)) {
+		wanted.user_data[0] = registers.value[Pm4::SPI_SHADER_USER_DATA_ADDR_LO_GS];
+		wanted.user_data[1] = registers.value[Pm4::SPI_SHADER_USER_DATA_ADDR_HI_GS];
+	}
+	std::copy_n(registers.value.begin() + user_data_register, own, wanted.user_data.begin() + prefix);
+	wanted.workgroup_counts = {};
+	std::ranges::copy(dispatch.workgroup_counts, wanted.workgroup_counts.begin());
+	wanted.indirect_args_address = dispatch.indirect_args_address;
+	wanted.indirect_group_size   = dispatch.indirect_group_size;
+	wanted.gpu_words             = shader->gpu_words.load(std::memory_order_acquire);
+	const bool close             = near_gpu != Near::No;
+	if (!early && EarlyNotes::g_on.load(std::memory_order_relaxed) &&
+	    TakeOver(list, scratch, packet, key, wanted, close)) {
+		if (close) Count(ReadClose);
+		Count(Read);
+		return StageRead::Made;
+	}
+	const auto slot = Claim(key, early);
 	if (slot == ResultSlots) {
-		Note(key, Why::NoRoom);
-		Count(NoRoom);
-		return;
+		if (!early) Note(key, Why::NoRoom);
+		count_as(NoRoom);
+		return StageRead::NoRoom;
 	}
-	auto& helper = HelperOf(list.queue);
-	m_next[std::exchange(helper.last_slot, slot)].store(slot, std::memory_order_relaxed);
+	m_next[std::exchange(scratch.last_slot, slot)].store(slot, std::memory_order_relaxed);
 	auto* const result      = &m_results[slot];
 	// Else every place would in time keep the memory of the largest stage that ever used it.
 	if (result->words.capacity() > MaxKeptWords || result->resources.flattened_srt.capacity() > MaxKeptWords ||
@@ -1532,33 +1689,25 @@ void TableReadAhead::ReadStage(List& list, const Registers& registers, const uin
 	if (result->ranges.capacity() > MaxKeptRanges && FreesRanges()) [[unlikely]] {
 		std::vector<Range>().swap(result->ranges);
 	}
-	result->list            = list.shared_from_this();
-	result->plan            = plan;
-	result->shader          = shader;
-	result->close           = near_gpu != Near::No;
-	result->shader_base     = base;
-	result->user_data_count = count;
-	result->user_data.fill(0);
-	if (prefix != 0u && shader->back_half.load(std::memory_order_relaxed)) {
-		result->user_data[0] = registers.value[Pm4::SPI_SHADER_USER_DATA_ADDR_LO_GS];
-		result->user_data[1] = registers.value[Pm4::SPI_SHADER_USER_DATA_ADDR_HI_GS];
-	}
-	std::copy_n(registers.value.begin() + user_data_register, own, result->user_data.begin() + prefix);
-	result->workgroup_counts = {};
-	std::ranges::copy(dispatch.workgroup_counts, result->workgroup_counts.begin());
-	result->indirect_args_address = dispatch.indirect_args_address;
+	result->list                  = list.shared_from_this();
+	result->close                 = close;
+	static_cast<Inputs&>(*result) = wanted;
 
-	helper.log.gpu_words = shader->gpu_words.load(std::memory_order_acquire);
-	const bool good      = Materialize(helper.log, *result, dispatch);
-	if (!good) {
+	scratch.log.gpu_words = wanted.gpu_words;
+	const bool good       = Materialize(scratch.log, *result, dispatch);
+	if (!good && !early) {
 		// Counts as a miss, so that a shader the helper cannot do is soon left alone.
 		shader->Missed();
 		Note(key, Why::GaveUp);
-	} else if (result->close) {
+	} else if (result->close && !early) {
 		Count(ReadClose);
 	}
-	Count(good ? Read : GaveUp);
+	count_as(good ? Read : GaveUp);
+	if (early && good && m_early_look != nullptr) {
+		m_early_look->OnStage(*plan, result->resources, result->heaps);
+	}
 	m_keys[slot].store(good ? key : 0u, std::memory_order_release);
+	return good ? StageRead::Made : StageRead::GaveUp;
 }
 
 bool TableReadAhead::Materialize(Log& log, Result& result, const SrtRuntime& dispatch) {
@@ -1570,21 +1719,8 @@ bool TableReadAhead::Materialize(Log& log, Result& result, const SrtRuntime& dis
 			const auto& images = result.plan->info.images;
 			heap.image = static_cast<uint32_t>(request.root - images.data());
 			{
-				// The table itself, else likely an older copy of it: one as large, else any, and of
-				// those the one learned last.
 				std::scoped_lock lock {owner.m_heap_mutex};
-				const HeapView*  best      = nullptr;
-				uint32_t         best_rank = 0;
-				for (const auto& known: owner.m_heaps) {
-					if (!known.SamePlaces(heap.view)) continue;
-					const auto rank = known.base == heap.view.base   ? 3u
-					                  : known.size == heap.view.size ? 2u
-					                                                 : 1u;
-					if (rank >= best_rank) {
-						best      = &known;
-						best_rank = rank;
-					}
-				}
+				const auto*      best = owner.LikeliestView(heap.view);
 				if (best == nullptr) throw GiveUp {};
 				heap.view.kinds = best->kinds;
 			}
@@ -1629,6 +1765,198 @@ bool TableReadAhead::Materialize(Log& log, Result& result, const SrtRuntime& dis
 	} catch (const std::exception&) {
 	}
 	return false;
+}
+
+// ---- Lists that are not submitted yet
+
+std::shared_ptr<TableReadAhead::EarlyList> TableReadAhead::NewEarlyList() {
+	auto early = std::make_shared<EarlyList>();
+	RestartEarly(*early);
+	return early;
+}
+
+std::shared_ptr<TableReadAhead::Scratch> TableReadAhead::NewScratch() const {
+	return std::make_shared<Scratch>(m_memory);
+}
+
+void TableReadAhead::RestartEarly(EarlyList& early) {
+	if (early.list != nullptr) {
+		early.list->retired = Common::LongFrames::Detail::Ticks();
+		early.list->done.store(true, std::memory_order_release); // Frees what nobody takes in time.
+	}
+	early.list         = std::make_shared<List>();
+	early.list->serial = EarlyList::Serial;
+	early.list->queue  = 1; // As a compute queue takes the tags of both kinds of lists.
+	early.registers.Forget();
+}
+
+void TableReadAhead::ReadEarly(EarlyList& early, Scratch& scratch, const uint32_t* guest,
+                               std::span<const uint32_t> words, EarlyItem& item) {
+	item.followed   = false;
+	item.stages     = {};
+	item.lists_hash = 0;
+	item.lists.clear();
+	const Reading reading {scratch.log};
+	for (size_t offset = 0; offset < words.size();) {
+		const auto* packet = words.data() + offset;
+		const auto  header = packet[0];
+		const auto  length = Pm4::PacketSizeDw(header);
+		if (header == 0x80000000u || length == 1u) {
+			offset++;
+			continue;
+		}
+		if ((header >> 30u) != 3u || length > words.size() - offset) {
+			break;
+		}
+		const auto opcode = (header >> 8u) & 0xffu;
+		if (offset + length == words.size() && (IsDraw(opcode) || IsDispatch(opcode))) {
+			item.stages   = ReadItem(*early.list, early.registers, scratch, packet, guest + offset, length, Near::No);
+			item.followed = true;
+			return;
+		}
+		if (SetRegisters(early.registers, early.list->queue, packet, length, scratch.pairs) == Did::NoList) {
+			break;
+		}
+		if (length == 5u && (opcode == Pm4::IT_SET_SH_REG_INDIRECT || opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ||
+		                     opcode == Pm4::IT_SET_UCONFIG_REG_INDIRECT)) {
+			const auto address = Address(packet[1], packet[2]);
+			scratch.pairs.resize(size_t {packet[4] & 0x3fffu} * 2u);
+			// Nothing above reads those of the third kind, but the draw depends on them as well.
+			if (opcode == Pm4::IT_SET_UCONFIG_REG_INDIRECT && !scratch.pairs.empty() &&
+			    !ReadPackets(address, scratch.pairs.data(), scratch.pairs.size() * 4u)) {
+				break;
+			}
+			if (!scratch.pairs.empty()) {
+				item.lists.push_back({address, static_cast<uint32_t>(scratch.pairs.size()), 0u});
+				item.lists_hash = EarlyLook::HashWords(scratch.pairs, item.lists_hash);
+			}
+		}
+		offset += length;
+	}
+	// They did not lead to the draw, so registers may be missing or wrong from here on.
+	early.registers.Forget();
+}
+
+// What a look found is good for the submitted list if all it read is still there. Brings its stamps up to date.
+TableReadAhead::Seen TableReadAhead::Renew(Result& result) {
+	const auto mappings = m_memory.mappings();
+	const bool mapped   = result.mappings == mappings;
+	auto       seen     = Seen::Same;
+	std::span<const uint32_t> words {result.words};
+	for (auto& range: result.ranges) {
+		const auto known = words.first(range.count);
+		words            = words.subspan(range.count);
+		if (mapped && range.stamp != 0 && m_memory.holds(range.address, range.stamp)) [[likely]] {
+			continue;
+		}
+		// From before the comparison, and only for words of one page, as in TakeResult.
+		const auto last  = range.address + uint64_t {range.count} * 4u - 1u;
+		const auto stamp = range.address / TRACKER_PAGE_SIZE == last / TRACKER_PAGE_SIZE ? m_memory.stamp(range.address) : 0u;
+		const auto now   = m_memory.compare(range.address, known);
+		if (now == Words::Changed) {
+			return Seen::Changed;
+		}
+		// Only the GPU thread can tell which bytes the card wrote there. It compares them at their turn.
+		if (now == Words::GpuWritten) seen = Seen::CardPage;
+		range.stamp = now == Words::Same ? stamp : 0u;
+	}
+	result.mappings = mappings;
+	// The GPU thread may know a newer view since. With other kinds it could not use the result.
+	if (!result.heaps.empty()) [[unlikely]] {
+		const std::scoped_lock lock {m_heap_mutex};
+		if (!std::ranges::all_of(result.heaps, [&](const auto& heap) {
+			    const auto* known = LikeliestView(heap.view);
+			    return known != nullptr && std::ranges::equal(known->kinds, heap.view.kinds);
+		    })) {
+			return Seen::Changed;
+		}
+	}
+	return seen;
+}
+
+// The table itself, else likely an older copy of it: one as large, else any, and of those the one learned last. Under
+// m_heap_mutex.
+const TableReadAhead::HeapView* TableReadAhead::LikeliestView(const HeapView& view) const {
+	const HeapView* best      = nullptr;
+	uint32_t        best_rank = 0;
+	for (const auto& known: m_heaps) {
+		if (!known.SamePlaces(view)) continue;
+		const auto rank = known.base == view.base ? 3u : known.size == view.size ? 2u : 1u;
+		if (rank >= best_rank) {
+			best      = &known;
+			best_rank = rank;
+		}
+	}
+	return best;
+}
+
+bool TableReadAhead::TakeOver(List& list, Scratch& scratch, const uint32_t* packet, uint64_t key,
+                              const Inputs& wanted, bool close) {
+	const auto from  = Find(ResultKey(packet, wanted.plan->stage, EarlyList::Serial));
+	auto       seen  = Seen::Nothing;
+	bool       taken = false;
+	if (from != ResultSlots) [[likely]] {
+		auto& early = m_results[from];
+		seen        = static_cast<const Inputs&>(early) == wanted ? Renew(early) : Seen::OtherInputs;
+		if (g_early_look == 2 && IsGood(seen)) [[unlikely]] {
+			seen = CheckHanded(early, scratch.again, seen);
+		}
+		if (IsGood(seen)) [[likely]] {
+			// A key has its places near its own hash.
+			if (const auto slot = Claim(key, false); slot != ResultSlots) [[likely]] {
+				auto& result = m_results[slot];
+				std::swap(result, early);
+				result.list  = list.shared_from_this();
+				result.close = close;
+				m_next[std::exchange(scratch.last_slot, slot)].store(slot, std::memory_order_relaxed);
+				m_keys[slot].store(key, std::memory_order_release);
+				taken = true;
+			}
+		}
+		m_keys[from].store(0, std::memory_order_release);
+	}
+	EarlyCount(wanted.plan->stage != ShaderType::Compute, seen).fetch_add(1, std::memory_order_relaxed);
+	return taken;
+}
+
+// Reads the stage once more. All that comes out depends on the inputs and the words read, so only with the same words
+// is another outcome wrong.
+TableReadAhead::Seen TableReadAhead::CheckHanded(const Result& early, std::shared_ptr<Reader>& reader, Seen seen) {
+	if (reader == nullptr) {
+		reader = std::make_shared<Reader>(m_memory);
+	}
+	auto& [log, again]          = *reader;
+	static_cast<Inputs&>(again) = early;
+	log.gpu_words               = early.gpu_words;
+	SrtRuntime dispatch {.indirect_args_address = early.indirect_args_address,
+	                     .indirect_group_size   = early.indirect_group_size};
+	if (early.plan->stage == ShaderType::Compute) {
+		dispatch.workgroup_counts = early.workgroup_counts;
+	}
+	const auto throws      = std::exchange(Common::t_checks_throw, true); // The GPU thread's own checks end the emulator.
+	const bool good        = [&] {
+		const Reading reading {log};
+		return Materialize(log, again, dispatch);
+	}();
+	Common::t_checks_throw = throws;
+	// Other kinds in a heap: the GPU thread has told of a newer view since. It compares them itself.
+	if (!good || again.words != early.words ||
+	    !std::ranges::equal(again.heaps, early.heaps,
+	                        [](const auto& a, const auto& b) { return std::ranges::equal(a.view.kinds, b.view.kinds); })) {
+		return Seen::Changed;
+	}
+	const auto &a = early.resources, &b = again.resources;
+	if (a.buffers == b.buffers && a.images == b.images && a.samplers == b.samplers && a.flattened_srt == b.flattened_srt &&
+	    a.gpu_srt_words == b.gpu_srt_words && a.user_data == b.user_data && a.specialization_reads == b.specialization_reads &&
+	    a.uniform_fill == b.uniform_fill && early.assumed == again.assumed && early.specialization == again.specialization &&
+	    early.specialization_hash == again.specialization_hash) [[likely]] {
+		return seen;
+	}
+	if (static std::atomic<uint32_t> told {0}; told.fetch_add(1, std::memory_order_relaxed) < 16u) {
+		std::fprintf(stderr, "KYTY_EARLY_LOOK: wrong result, shader 0x%016llx\n",
+		             static_cast<unsigned long long>(early.plan->shader_hash));
+	}
+	return Seen::Wrong;
 }
 
 } // namespace Libs::Graphics

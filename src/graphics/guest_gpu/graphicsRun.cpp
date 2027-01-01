@@ -949,6 +949,7 @@ void GuestGpu::ThreadRun(void* data) {
 		bool                         should_stop       = false;
 		bool                         flush_before_wait = false;
 		bool                         evict_before_wait = false;
+		bool                         make_before_wait  = false;
 		uint32_t                     flush_queue       = 0;
 		uint64_t                     flush_tick        = 0;
 		{
@@ -962,6 +963,11 @@ void GuestGpu::ThreadRun(void* data) {
 					flush_before_wait = true;
 					flush_queue       = gpu->m_pending_flush_queue;
 					flush_tick        = gpu->m_pending_flush_tick;
+					break;
+				}
+				// What is recorded goes to the card first.
+				if (gpu->EarlyTexturesToMake() != nullptr) [[unlikely]] {
+					make_before_wait = true;
 					break;
 				}
 				if (g_async_order_labels >= 2 && gpu->ReleaseIdleLabels()) [[unlikely]] {
@@ -980,7 +986,7 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_work_available.Wait(&gpu->m_queue_mutex);
 				}
 			}
-			if (flush_before_wait || evict_before_wait) {
+			if (flush_before_wait || evict_before_wait || make_before_wait) {
 				gpu->m_processing = true;
 			} else if (gpu->m_stopping && gpu->m_commands.empty() &&
 			           gpu->m_submission_count == 0) {
@@ -1072,8 +1078,12 @@ void GuestGpu::ThreadRun(void* data) {
 				}
 			}
 		}
-		if (evict_before_wait) {
-			gpu->Evict();
+		if (evict_before_wait || make_before_wait) {
+			if (evict_before_wait) {
+				gpu->Evict();
+			} else {
+				gpu->MakeEarlyTexture();
+			}
 			Common::LockGuard lock(gpu->m_queue_mutex);
 			gpu->m_processing = false;
 			if (gpu->m_commands.empty() && gpu->m_submission_count == 0) {
@@ -1171,6 +1181,27 @@ void GuestGpu::ThreadRun(void* data) {
 	}
 }
 
+EarlyTextures* GuestGpu::EarlyTexturesToMake() const {
+	const auto* runs     = m_renderer.GetDrawRuns();
+	auto*       textures = runs != nullptr && runs->GetEarlyLook() != nullptr ? runs->GetEarlyLook()->Textures() : nullptr;
+	return textures != nullptr && textures->HasWork() ? textures : nullptr;
+}
+
+// A few at a time: a list that comes meanwhile waits for no more than these.
+void GuestGpu::MakeEarlyTexture() {
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	m_gfx_cp->BufferInit();
+	for (int i = 0; i < 8 && EarlyTexturesToMake() != nullptr; ++i) {
+		EarlyTexturesToMake()->DoOne();
+	}
+	if (scheduler.HoldsWork()) {
+		// Goes with the next list, or before the thread waits for one.
+		m_pending_flush       = true;
+		m_pending_flush_queue = 0;
+		m_pending_flush_tick  = scheduler.CurrentTick();
+	}
+}
+
 void GuestGpu::Evict() {
 	{
 		Common::LockGuard lock(m_queue_mutex);
@@ -1253,6 +1284,10 @@ bool GuestGpu::Process(Submission& submission) {
 			(void)CommandTimes::Enter(CommandTimes::Part::Frame);
 			m_renderer.EndFrame();
 			g_setter_counts.OnFrame();
+			if (auto* runs = m_renderer.GetDrawRuns();
+			    runs != nullptr && runs->GetEarlyLook() != nullptr && runs->GetEarlyLook()->Textures() != nullptr) [[unlikely]] {
+				runs->GetEarlyLook()->Textures()->EndFrame();
+			}
 			cp.BufferFlushFrame();
 			m_pending_flush = false;
 			cp.Reset();
@@ -2334,7 +2369,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			// A conditional branch reads memory, so the guest can signal with it that it stored something.
 			if (!g_cp_op_keeps_draw_window[opcode] ||
 			    (opcode == Pm4::IT_INDIRECT_BUFFER && KYTY_PM4_LEN(packet[0]) != 4u)) {
-				m_renderer.GetBufferCache().EndDrawWindow();
+				m_renderer.GetBufferCache().EndDrawWindow(opcode != Pm4::IT_PFP_SYNC_ME);
 				PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Packet, opcode);
 				if (ChunkTrace::g_enabled) [[unlikely]] {
 					ChunkTrace::Packet(opcode);

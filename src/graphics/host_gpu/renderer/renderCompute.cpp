@@ -540,6 +540,7 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 	}
 	static ComputeAccess access;
 	access.Clear();
+	access.shader    = program.shader_hash;
 	access.any_image = info.uses_image_heap;
 	access.gds       = info.uses_gds;
 	if (info.uses_dma) {
@@ -560,6 +561,22 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 		if (const auto id = bindings.images[i].image_id; id) {
 			const bool written = info.images[i].written || info.images[i].atomic;
 			(written ? access.images_written : access.images_read).push_back(id);
+		}
+	}
+	// A level or layer that it reads beside the one of the same image that it writes, as in a chain of mips, is no
+	// tile of that image.
+	for (uint32_t i = 0; DispatchOrder::s_mode != 0 && i < info.images.size(); ++i) {
+		const auto& read = bindings.images[i];
+		if (!read.image_id || info.images[i].written || info.images[i].atomic) continue;
+		for (uint32_t j = 0; j < info.images.size(); ++j) {
+			const auto& write = bindings.images[j];
+			if ((!info.images[j].written && !info.images[j].atomic) || write.image_id != read.image_id) continue;
+			const auto &from = read.desc.view_info, &to = write.desc.view_info;
+			if (from.base_level != to.base_level || from.level_count != to.level_count ||
+			    from.base_layer != to.base_layer || from.layer_count != to.layer_count) {
+				access.images_only_read.push_back(read.image_id);
+				break;
+			}
 		}
 	}
 	return &access;
@@ -1017,7 +1034,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// While the last dispatch is in the open group and its window goes on, its ranges are in there and were compared
 	// with the same earlier ones, so only the one that moved is left to look at.
 	const bool grouped = last != nullptr && target.ComputePending() && last->window == buffer_cache.DrawWindow() &&
-	                     DispatchTraceFile() == nullptr;
+	                     DispatchTraceFile() == nullptr && DispatchOrder::s_mode != 2;
 	const ComputeAccess* access = DescribeAccess(input_info, bindings, mode,
 	                                             grouped && !checks ? last->bindings : nullptr);
 	// An overlapping dispatch gets no GDS barrier, so GDS use needs the full barrier like a write.
@@ -1289,6 +1306,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	const bool counts_threads =
 	    (mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0;
 	const ChunkTrace::Work traced('i');
+	m_last_dispatch = {}; // What follows is compared with this one too, see ComputeGroup::Soften.
 	m_context.GetCommandScheduler().PopBeforeWork();
 	Common::LockGuard lock(m_context.GetMutex());
 	vk::DispatchIndirectCommand args {};

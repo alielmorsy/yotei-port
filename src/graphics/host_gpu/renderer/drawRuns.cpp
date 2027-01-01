@@ -115,6 +115,9 @@ DrawRuns::DrawRuns(RenderContext& context, uint32_t threads)
 	if (g_parallel_draws != 0) [[unlikely]] {
 		m_stream = std::make_unique<DrawStream>(context.GetGraphics(), context.GetCommandScheduler(), g_parallel_draws == 2);
 	}
+	if (g_early_look != 0) [[unlikely]] {
+		m_early_look = std::make_unique<EarlyLook>(*context.GetPipelineCache().GetReadAhead(), &context);
+	}
 	m_finders.reserve(threads);
 	m_writers.reserve(threads);
 	m_threads.reserve(threads);
@@ -133,8 +136,8 @@ DrawRuns::~DrawRuns() {
 	for (auto& thread: m_threads) {
 		thread.request_stop();
 	}
-	m_wake.fetch_add(1);
-	m_wake.notify_all();
+	EarlyNotes::g_wake.fetch_add(1);
+	EarlyNotes::g_wake.notify_all();
 	m_threads.clear();
 }
 
@@ -198,11 +201,11 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	m_added++;
 	// Sequentially consistent, as are the sleeper's accesses: either it sees the draw or this sees it.
 	m_published.store(m_added);
-	if (!m_waking && m_sleeping.load() != 0 && m_added - m_claimed.load(std::memory_order_relaxed) >= m_worth_waking)
+	if (!m_waking && EarlyNotes::g_sleeping.load() != 0 && m_added - m_claimed.load(std::memory_order_relaxed) >= m_worth_waking)
 	    [[unlikely]] {
 		m_waking = true;
-		m_wake.fetch_add(1);
-		m_wake.notify_all();
+		EarlyNotes::g_wake.fetch_add(1);
+		EarlyNotes::g_wake.notify_all();
 	}
 }
 
@@ -556,6 +559,7 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder, 
 			since = now;
 		}
 	};
+	auto early = m_early_look != nullptr ? m_early_look->NewWorker() : EarlyLook::Worker {};
 	while (!stop.stop_requested()) {
 		auto       first = m_claimed.load(std::memory_order_relaxed);
 		const auto end   = m_published.load(std::memory_order_acquire);
@@ -577,6 +581,14 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder, 
 			}
 			continue;
 		}
+		// It does not count as work: once it is done the thread sleeps as soon as without.
+		if (m_early_look != nullptr && m_early_look->DoSome(early, [&] {
+			    return m_claimed.load(std::memory_order_relaxed) < m_published.load(std::memory_order_acquire) ||
+			           stop.stop_requested();
+		    })) [[unlikely]] {
+			spend(m_working);
+			continue;
+		}
 		if (const auto waited = std::chrono::steady_clock::now() - idle; waited < m_spin_time) {
 			if (waited < ShortWait) {
 				for (int i = 0; i < 16; ++i) Pause();
@@ -585,14 +597,15 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder, 
 			}
 			continue;
 		}
-		const auto wake = m_wake.load();
-		m_sleeping.fetch_add(1);
-		if (m_claimed.load() >= m_published.load() && !stop.stop_requested()) {
+		const auto wake = EarlyNotes::g_wake.load();
+		EarlyNotes::g_sleeping.fetch_add(1);
+		if (m_claimed.load() >= m_published.load() && !stop.stop_requested() &&
+		    (m_early_look == nullptr || !m_early_look->HasWork())) {
 			spend(m_awake);
-			m_wake.wait(wake);
+			EarlyNotes::g_wake.wait(wake);
 			spend(m_asleep);
 		}
-		m_sleeping.fetch_sub(1);
+		EarlyNotes::g_sleeping.fetch_sub(1);
 		idle = std::chrono::steady_clock::now();
 	}
 }

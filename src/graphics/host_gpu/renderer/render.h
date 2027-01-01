@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/rangeSet.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/dispatchOrder.h"
 #include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/drawRecipe.h"
 #include "graphics/host_gpu/renderer/leaveOut.h"
@@ -166,23 +167,35 @@ struct ComputeAccesses {
 	Ranges               writes;
 	std::vector<ImageId> images_read;
 	std::vector<ImageId> images_written;
+	// Those that a dispatch reads and does not write too, or not the same levels and layers of it. With
+	// KYTY_DISPATCH_ORDER: of a single dispatch only the latter, ComputeGroup adds the others.
+	std::vector<ImageId> images_only_read;
 	// Hashes of shaders that read guest memory by address: any of it. They write by descriptor only.
 	std::vector<uint64_t> address_readers;
 	bool                  any_image = false; // Reads a resident image heap.
 	bool                  gds       = false;
+	uint64_t              shader    = 0; // Of a single dispatch: its hash.
 
 	// Goes through all ranges of other, and searches these for each.
 	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier>
 	     Conflict(const ComputeAccesses<RangeList>& other) const;
-	void Merge(const ComputeAccesses<RangeList>& other);
+	// The same for a later dispatch that the console would not hold back: why it has to wait all the same, or None.
+	// Two that write the same image do not, as with tiles that the game shares out among shaders, also if both read
+	// it. All else that Conflict asks for does, and one of them that only reads the image that the other writes.
+	[[nodiscard]] PerfDiag::SoftOrder SoftConflict(const ComputeAccesses<RangeList>& other) const;
+	template <typename Other>
+	void Merge(const ComputeAccesses<Other>& other);
+	void NoteOnlyRead(const ComputeAccesses<RangeList>& other);
 	// Keeps the memory: every dispatch and every barrier starts a new list.
 	void Clear() {
 		reads.Clear();
 		writes.Clear();
 		images_read.clear();
 		images_written.clear();
+		images_only_read.clear();
 		address_readers.clear();
 		any_image = gds = false;
+		shader          = 0;
 	}
 };
 using ComputeAccess = ComputeAccesses<RangeList>;
@@ -190,39 +203,83 @@ using ComputeAccess = ComputeAccesses<RangeList>;
 // The dispatches recorded since the last barrier. The guest orders dispatches with waits, flushes
 // and labels, and each ends its draw window (BufferCache::EndDrawWindow). Dispatches of one window
 // may overlap on the console whatever they access, so only those of earlier windows can conflict.
+// order: the window of what really orders them (BufferCache::OrderWindow). Where only the draw window has changed, or
+// after Soften, they are compared by SoftConflict. Without an order of its own every draw window is one.
 class ComputeGroup {
 public:
 	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier> Conflict(const ComputeAccess& access,
-	                                                               uint64_t             window) {
-		Enter(window);
-		return m_earlier.Conflict(access);
+	                                                               uint64_t window, uint64_t order) {
+		using Cause = PerfDiag::ComputeBarrier;
+		Enter(window, order);
+		if (const auto cause = m_earlier.Conflict(access); cause || !m_has_before) [[likely]] return cause;
+		switch (m_before.SoftConflict(access)) {
+			case PerfDiag::SoftOrder::None: return std::nullopt;
+			case PerfDiag::SoftOrder::Address: return Cause::Address;
+			case PerfDiag::SoftOrder::Gds: return Cause::Gds;
+			default: return Cause::Access;
+		}
 	}
-	void Add(const ComputeAccess& access, uint64_t window) {
-		Enter(window);
+	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier> Conflict(const ComputeAccess& access, uint64_t window) {
+		return Conflict(access, window, window);
+	}
+	void Add(const ComputeAccess& access, uint64_t window, uint64_t order) {
+		Enter(window, order);
 		m_current.Merge(access);
+		m_has_current = true;
+		if (DispatchOrder::s_mode != 0) [[unlikely]] m_current.NoteOnlyRead(access);
+	}
+	void Add(const ComputeAccess& access, uint64_t window) { Add(access, window, window); }
+	// Those that follow in this window are compared with what it has so far, as the last one was indirect.
+	void Soften() {
+		if (std::exchange(m_has_current, false)) {
+			m_before.Merge(m_current);
+			m_current.Clear();
+			m_has_before = true;
+		}
 	}
 	void Clear() {
 		m_earlier.Clear();
 		m_current.Clear();
+		m_has_current = false;
+		if (std::exchange(m_has_before, false)) [[unlikely]] m_before.Clear();
+	}
+	// Whether one of them writes any of the bytes by descriptor.
+	[[nodiscard]] bool Writes(uint64_t address, uint64_t size) const {
+		return m_earlier.writes.Intersects(address, size) || m_current.writes.Intersects(address, size) ||
+		       (m_has_before && m_before.writes.Intersects(address, size));
 	}
 	[[nodiscard]] uint64_t                         Window() const noexcept { return m_window; }
+	[[nodiscard]] bool                             HasBefore() const noexcept { return m_has_before; }
+	[[nodiscard]] const ComputeAccesses<RangeSet>& Before() const noexcept { return m_before; }
 	[[nodiscard]] const ComputeAccesses<RangeSet>& Earlier() const noexcept { return m_earlier; }
 	[[nodiscard]] const ComputeAccess&             Current() const noexcept { return m_current; }
 
 private:
-	void Enter(uint64_t window) {
+	void Enter(uint64_t window, uint64_t order) {
 		if (m_window != window) {
 			m_window = window;
+			if (std::exchange(m_order, order) == order) [[unlikely]] {
+				Soften();
+				return;
+			}
+			if (std::exchange(m_has_before, false)) [[unlikely]] {
+				m_earlier.Merge(m_before);
+				m_before.Clear();
+			}
 			m_earlier.Merge(m_current);
 			m_current.Clear();
+			m_has_current = false;
 		}
 	}
 
 	ComputeAccesses<RangeSet> m_earlier;
+	ComputeAccesses<RangeSet> m_before; // Nothing really orders them before those of m_current.
+	bool                      m_has_before = false, m_has_current = false;
 	// Of the dispatches in m_window, which no other one of it is compared with. Most groups end
 	// before their window does.
 	ComputeAccess m_current;
 	uint64_t      m_window = 0;
+	uint64_t      m_order  = 0;
 };
 
 class CommandBuffer {
@@ -258,8 +315,9 @@ public:
 		if (m_compute_pending) {
 			FlushCompute(cause);
 		}
-		m_synced       = false;
-		m_bda_followed = true;
+		m_synced        = false;
+		m_only_indirect = false;
+		m_bda_followed  = true;
 		m_touched      = true;
 		return m_buffer;
 	}
@@ -289,8 +347,7 @@ public:
 	// Whether a dispatch recorded since the last barrier writes any of the bytes by descriptor. Those that
 	// write by address do not stay pending.
 	[[nodiscard]] bool ComputeWrites(uint64_t address, uint64_t size) const {
-		return m_compute_pending && (m_compute_group.Earlier().writes.Intersects(address, size) ||
-		                             m_compute_group.Current().writes.Intersects(address, size));
+		return m_compute_pending && m_compute_group.Writes(address, size);
 	}
 	// Whether BeginCompute will put no barrier between the pending dispatches and this one.
 	[[nodiscard]] bool JoinsCompute(const ComputeAccess* access, bool storage_writes) const {
@@ -320,6 +377,10 @@ private:
 	void EndComputeGroup(PerfDiag::ComputeBarrier cause) const;
 	[[nodiscard]] std::optional<PerfDiag::ComputeBarrier>
 	ComputeBarrierCause(const ComputeAccess* access, bool storage_writes) const;
+	// BufferCache::OrderWindow if DispatchOrder is on, else the draw window.
+	[[nodiscard]] uint64_t OrderWindow() const;
+	// KYTY_DISPATCH_ORDER=2, before the dispatch: whether it would overlap all of m_wished with 1. Notes its pairs.
+	[[nodiscard]] bool NotePairs(const ComputeAccess* access, bool storage_writes) const;
 
 	RenderContext&      m_context;
 	GraphicContext&     m_graphics;
@@ -337,6 +398,17 @@ private:
 	mutable bool          m_compute_lds     = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
+	// For KYTY_DISPATCH_ORDER=2: m_synced is false for nothing but an indirect dispatch, and the dispatches since
+	// the last barrier that 1 would have left.
+	struct Wished {
+		ComputeAccess access;
+		uint64_t      window = 0, order = 0;
+		uint32_t      piece          = 0; // Counts up after each indirect dispatch.
+		uint64_t      image_barriers = 0; // PerfDiag's count behind it.
+	};
+	mutable bool                m_only_indirect = false;
+	mutable std::vector<Wished> m_wished;
+	mutable uint32_t            m_piece = 0;
 	// Whether anything was recorded since the scheduler began the buffer.
 	mutable bool          m_touched         = false;
 	static constexpr uint64_t NoWindow      = UINT64_MAX;

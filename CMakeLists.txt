@@ -1213,6 +1213,8 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
 	add_test(NAME buffer_cache_upload_jobs
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --upload-jobs-only)
+	add_test(NAME compute_dispatch_order
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --dispatch-order-only)
 
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests

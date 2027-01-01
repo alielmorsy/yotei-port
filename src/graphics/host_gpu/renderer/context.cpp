@@ -17,6 +17,8 @@
 
 #include <algorithm>
 #include <format>
+#include <functional>
+#include <span>
 #include <atomic>
 #include <bit>
 #include <cstdlib>
@@ -47,20 +49,25 @@ int ComputeOverlapLevel() {
 }
 
 template <typename Ranges>
+static bool AnyMeet(const Ranges& earlier, const RangeList& later) {
+	bool found = false;
+	if (!earlier.Empty()) {
+		later.ForEach([&](uint64_t begin, uint64_t end) {
+			found = found || earlier.Intersects(begin, end - begin);
+		});
+	}
+	return found;
+}
+
+static bool AnyMeet(const std::vector<ImageId>& some, const std::vector<ImageId>& others) {
+	return std::ranges::find_first_of(some, others) != some.end();
+}
+
+template <typename Ranges>
 std::optional<PerfDiag::ComputeBarrier>
 ComputeAccesses<Ranges>::Conflict(const ComputeAccesses<RangeList>& other) const {
-	const auto ranges = [](const Ranges& earlier, const RangeList& later) {
-		bool found = false;
-		if (!earlier.Empty()) {
-			later.ForEach([&](uint64_t begin, uint64_t end) {
-				found = found || earlier.Intersects(begin, end - begin);
-			});
-		}
-		return found;
-	};
-	const auto images = [](const std::vector<ImageId>& writes, const std::vector<ImageId>& accesses) {
-		return std::ranges::find_first_of(writes, accesses) != writes.end();
-	};
+	const auto ranges = [](const Ranges& earlier, const RangeList& later) { return AnyMeet(earlier, later); };
+	const auto images = [](const auto& some, const auto& others) { return AnyMeet(some, others); };
 	if (ranges(writes, other.writes) || ranges(writes, other.reads) || ranges(reads, other.writes) ||
 	    images(images_written, other.images_written) || images(images_written, other.images_read) ||
 	    images(other.images_written, images_read) || (any_image && !other.images_written.empty()) ||
@@ -78,12 +85,44 @@ ComputeAccesses<Ranges>::Conflict(const ComputeAccesses<RangeList>& other) const
 }
 
 template <typename Ranges>
-void ComputeAccesses<Ranges>::Merge(const ComputeAccesses<RangeList>& other) {
+PerfDiag::SoftOrder ComputeAccesses<Ranges>::SoftConflict(const ComputeAccesses<RangeList>& other) const {
+	using Why = PerfDiag::SoftOrder;
+	if (AnyMeet(writes, other.writes) || AnyMeet(writes, other.reads) || AnyMeet(reads, other.writes)) {
+		return Why::Bytes;
+	}
+	const auto writes_too = [&](ImageId id) { return std::ranges::find(other.images_written, id) != other.images_written.end(); };
+	if (AnyMeet(images_only_read, other.images_written) || AnyMeet(other.images_only_read, images_written) ||
+	    std::ranges::any_of(other.images_read, [&](ImageId id) {
+		    return !writes_too(id) && std::ranges::find(images_written, id) != images_written.end();
+	    })) {
+		return Why::Images;
+	}
+	if ((any_image && !other.images_written.empty()) || (other.any_image && !images_written.empty())) {
+		return Why::Heap;
+	}
+	// What is written to an image does not get to those bytes before a copy, which ends the group.
+	if ((!address_readers.empty() && !other.writes.Empty()) || (!other.address_readers.empty() && !writes.Empty())) {
+		return Why::Address;
+	}
+	return gds && other.gds ? Why::Gds : Why::None;
+}
+
+template <typename Ranges>
+void ComputeAccesses<Ranges>::NoteOnlyRead(const ComputeAccesses<RangeList>& other) {
+	for (const auto id: other.images_read) {
+		if (std::ranges::find(other.images_written, id) == other.images_written.end()) images_only_read.push_back(id);
+	}
+}
+
+template <typename Ranges>
+template <typename Other>
+void ComputeAccesses<Ranges>::Merge(const ComputeAccesses<Other>& other) {
 	other.reads.ForEach([&](uint64_t begin, uint64_t end) { reads.Add(begin, end - begin); });
 	other.writes.ForEach([&](uint64_t begin, uint64_t end) { writes.Add(begin, end - begin); });
 	images_read.insert(images_read.end(), other.images_read.begin(), other.images_read.end());
 	images_written.insert(images_written.end(), other.images_written.begin(),
 	                      other.images_written.end());
+	images_only_read.insert(images_only_read.end(), other.images_only_read.begin(), other.images_only_read.end());
 	address_readers.insert(address_readers.end(), other.address_readers.begin(),
 	                       other.address_readers.end());
 	any_image |= other.any_image;
@@ -92,6 +131,60 @@ void ComputeAccesses<Ranges>::Merge(const ComputeAccesses<RangeList>& other) {
 
 template struct ComputeAccesses<RangeList>;
 template struct ComputeAccesses<RangeSet>;
+template void ComputeAccesses<RangeList>::Merge(const ComputeAccesses<RangeList>&);
+template void ComputeAccesses<RangeSet>::Merge(const ComputeAccesses<RangeList>&);
+template void ComputeAccesses<RangeSet>::Merge(const ComputeAccesses<RangeSet>&);
+
+// For the list of KYTY_DISPATCH_ORDER=2.
+static uint32_t WhatMeets(const ComputeAccess& earlier, const ComputeAccess& later) {
+	using namespace DispatchOrder;
+	const auto bit = [](bool found, Meets what) { return found ? static_cast<uint32_t>(what) : 0u; };
+	return bit(AnyMeet(earlier.writes, later.writes), BytesWritten) |
+	       bit(AnyMeet(earlier.writes, later.reads), BytesReadAfter) |
+	       bit(AnyMeet(earlier.reads, later.writes), BytesWrittenAfter) |
+	       bit(AnyMeet(earlier.images_written, later.images_written), ImagesWritten) |
+	       bit(AnyMeet(earlier.images_written, later.images_read), ImagesReadAfter) |
+	       bit(AnyMeet(earlier.images_read, later.images_written), ImagesWrittenAfter) |
+	       bit(earlier.any_image || later.any_image, AnyImage) |
+	       bit(!earlier.address_readers.empty() || !later.address_readers.empty(), AddressReads) |
+	       bit(earlier.gds && later.gds, Gds);
+}
+
+void DispatchOrder::Print(std::FILE* out, double frames) {
+	auto& stats = PerfDiag::GetStats();
+	if (s_mode != 2) {
+		std::fprintf(out, "  DISPATCH_ORDER %s, per frame: overlapped behind PFP_SYNC_ME or an indirect one %.1f | kept apart for",
+		             s_on ? "on" : "off", stats.soft_overlaps.exchange(0) / frames);
+		for (size_t i = 1; i < stats.soft_barriers.size(); ++i) {
+			std::fprintf(out, " %s %.1f", PerfDiag::kSoftOrderNames[i], stats.soft_barriers[i].exchange(0) / frames);
+		}
+		std::fputc('\n', out);
+		return;
+	}
+	std::vector<std::pair<Pair, uint32_t>> pairs(g_pairs.begin(), g_pairs.end());
+	g_pairs.clear();
+	std::ranges::stable_sort(pairs, std::greater {}, &std::pair<Pair, uint32_t>::second);
+	double overlap = 0.0;
+	for (const auto& [pair, count]: pairs) overlap += pair.overlaps ? count / frames : 0.0;
+	std::fprintf(out, "  DISPATCH_ORDER pairs per frame that only PFP_SYNC_ME or an indirect dispatch parts: %zu kinds, "
+	             "%.1f would overlap\n", pairs.size(), overlap);
+	static constexpr std::array<const char*, 9> names {
+	    "bytes written by both", "bytes read after the write", "bytes written after the read", "images written by both",
+	    "images read after the write", "images written after the read", "an image heap", "reads by address", "GDS"};
+	constexpr size_t Most = 80;
+	for (const auto& [pair, count]: std::span(pairs).first(std::min(pairs.size(), Most))) {
+		std::fprintf(out, "    %016llx then %016llx x%.2f, %s: %s%s%s, known:", static_cast<unsigned long long>(pair.before),
+		             static_cast<unsigned long long>(pair.after), count / frames,
+		             pair.sync_me ? "PFP_SYNC_ME" : "indirect", pair.overlaps ? "would overlap" : "stay apart for ",
+		             pair.overlaps ? "" : pair.kept == PerfDiag::SoftOrder::None ? "another dispatch" : PerfDiag::kSoftOrderNames[static_cast<size_t>(pair.kept)],
+		             pair.image_barrier ? " (an image barrier is between)" : "");
+		for (size_t i = 0; i < names.size(); ++i) {
+			if ((pair.meets & 1u << i) != 0) std::fprintf(out, " [%s]", names[i]);
+		}
+		std::fputs(pair.meets == 0 ? " nothing in common\n" : "\n", out);
+	}
+	if (pairs.size() > Most) std::fprintf(out, "    and %zu more kinds\n", pairs.size() - Most);
+}
 
 void CommandBuffer::FlushCompute(PerfDiag::ComputeBarrier cause) const {
 	ShaderAccessBarrier(m_buffer, vk::PipelineStageFlagBits::eComputeShader, m_compute_writes);
@@ -120,6 +213,7 @@ void CommandBuffer::EndComputeGroup(PerfDiag::ComputeBarrier cause) const {
 	GpuTimer::NoteBarrier(cause);
 	if (PerfDiag::g_enabled) {
 		for (const auto* readers: {&m_compute_group.Earlier().address_readers,
+		                           &m_compute_group.Before().address_readers,
 		                           &m_compute_group.Current().address_readers}) {
 			for (const auto shader: *readers) {
 				PerfDiag::GetWriteHistory().address_readers[shader].barriers[static_cast<size_t>(cause)]++;
@@ -130,6 +224,7 @@ void CommandBuffer::EndComputeGroup(PerfDiag::ComputeBarrier cause) const {
 	m_compute_writes  = false;
 	m_compute_lds     = false;
 	m_compute_group.Clear();
+	m_wished.clear();
 	PerfDiag::GetStats().compute_barriers[static_cast<size_t>(cause)].fetch_add(
 	    1, std::memory_order_relaxed);
 }
@@ -144,7 +239,41 @@ CommandBuffer::ComputeBarrierCause(const ComputeAccess* access, bool storage_wri
 	if (storage_writes && !m_synced) {
 		return PerfDiag::ComputeBarrier::Writer;
 	}
-	return m_compute_group.Conflict(*access, m_context.GetBufferCache().DrawWindow());
+	return m_compute_group.Conflict(*access, m_context.GetBufferCache().DrawWindow(), OrderWindow());
+}
+
+uint64_t CommandBuffer::OrderWindow() const {
+	const auto& cache = m_context.GetBufferCache();
+	return DispatchOrder::s_on ? cache.OrderWindow() : cache.DrawWindow();
+}
+
+bool CommandBuffer::NotePairs(const ComputeAccess* access, bool storage_writes) const {
+	using Kept = PerfDiag::SoftOrder;
+	if (access == nullptr) {
+		return false; // Its accesses are not known.
+	}
+	const auto window = m_context.GetBufferCache().DrawWindow(), order = m_context.GetBufferCache().OrderWindow();
+	const auto is_soft = [&](const Wished& earlier) {
+		return earlier.order == order && (earlier.window != window || earlier.piece != m_piece);
+	};
+	bool overlaps = !storage_writes || m_synced || m_only_indirect;
+	for (const auto& earlier: m_wished) {
+		if (!overlaps) break;
+		overlaps = is_soft(earlier) ? earlier.access.SoftConflict(*access) == Kept::None
+		                            : earlier.order == order || !earlier.access.Conflict(*access);
+	}
+	const auto image_barriers = PerfDiag::GetStats().image_barriers.load(std::memory_order_relaxed);
+	for (const auto& earlier: m_wished) {
+		if (!is_soft(earlier)) continue;
+		DispatchOrder::g_pairs[{.before        = earlier.access.shader,
+		                        .after         = access->shader,
+		                        .sync_me       = earlier.window != window,
+		                        .overlaps      = overlaps,
+		                        .image_barrier = earlier.image_barriers != image_barriers,
+		                        .kept          = earlier.access.SoftConflict(*access),
+		                        .meets         = WhatMeets(earlier.access, *access)}]++;
+	}
+	return overlaps;
 }
 
 // For the list of groups: what an earlier dispatch wrote or read of the bytes and images of this one.
@@ -187,6 +316,9 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 		count(stats.compute_unordered);
 	}
 	const bool overlapped = m_compute_pending && joins;
+	if (!m_wished.empty() && !NotePairs(access, storage_writes)) [[unlikely]] {
+		m_wished.clear();
+	}
 	if (PerfDiag::g_enabled && access != nullptr) {
 		for (const auto shader: access->address_readers) {
 			auto& reader = PerfDiag::GetWriteHistory().address_readers[shader];
@@ -196,6 +328,7 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 	}
 	if (overlapped) [[likely]] {
 		count(stats.compute_overlaps);
+		if (m_compute_group.HasBefore()) [[unlikely]] count(stats.soft_overlaps);
 		// shortcut: one in 128 counts for all, as the number is only printed; count all to tell
 		// single dispatches apart.
 		static uint32_t overlaps = 0; // GPU thread.
@@ -214,8 +347,17 @@ void CommandBuffer::BeginCompute(const ComputeAccess* access, bool storage_write
 	if (m_compute_pending) {
 		if (GpuTimer::TimesGroups() && access != nullptr) [[unlikely]] {
 			DescribeConflict(m_compute_group.Earlier(), *access);
+			if (m_compute_group.HasBefore()) DescribeConflict(m_compute_group.Before(), *access);
 		}
+		if (m_compute_group.HasBefore() && access != nullptr && !m_compute_group.Earlier().Conflict(*access))
+		    [[unlikely]] {
+			const auto why = m_compute_group.Before().SoftConflict(*access);
+			if (why != PerfDiag::SoftOrder::None) count(stats.soft_barriers[static_cast<size_t>(why)]);
+		}
+		// With 1 this barrier would not be there, if any of them is left.
+		auto wished = std::move(m_wished);
 		FlushCompute(*ComputeBarrierCause(access, storage_writes));
+		m_wished = std::move(wished);
 	}
 	if (storage_writes && !m_synced) {
 		// Preserves read-before-write ordering against draws, copies and indirect arguments.
@@ -229,12 +371,26 @@ void CommandBuffer::EndCompute(const ComputeAccess* access, bool writes_memory,
                                bool indirect) const {
 	m_compute_pending = true;
 	m_compute_writes |= writes_memory;
-	// The deferred barrier's source is the compute stage, not the argument read.
-	m_synced &= !indirect;
+	// The deferred barrier's source is the compute stage, not the argument read. But the source of a barrier takes
+	// in the stages before it as well, and the arguments are among the reads of the access. So with DispatchOrder a
+	// later writer of them waits for that barrier, and no other one has to.
+	const bool softens = indirect && DispatchOrder::s_on;
+	if (indirect && !softens) {
+		m_only_indirect = m_synced || m_only_indirect;
+		m_synced        = false;
+	}
 	if (access == nullptr) {
 		FlushCompute(PerfDiag::ComputeBarrier::Alone);
-	} else {
-		m_compute_group.Add(*access, m_context.GetBufferCache().DrawWindow());
+		return;
+	}
+	const auto& cache = m_context.GetBufferCache();
+	m_compute_group.Add(*access, cache.DrawWindow(), OrderWindow());
+	if (softens) m_compute_group.Soften();
+	if (DispatchOrder::s_mode == 2) [[unlikely]] {
+		m_wished.push_back({*access, cache.DrawWindow(), cache.OrderWindow(), m_piece,
+		                    PerfDiag::GetStats().image_barriers.load(std::memory_order_relaxed)});
+		m_wished.back().access.NoteOnlyRead(*access);
+		m_piece += indirect ? 1u : 0u;
 	}
 }
 

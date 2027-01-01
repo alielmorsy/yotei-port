@@ -196,6 +196,139 @@ TEST(ComputeOverlap, OnlyEarlierWindowsConflict) {
 	EXPECT_FALSE(probe.Conflict(everything).has_value());
 }
 
+TEST(Turns, TwentySecondsEach) {
+	Turns turns;
+	for (const auto [seconds, on]: {std::pair {40, true}, {59, true}, {60, false}, {79, false}, {80, true}}) {
+		EXPECT_EQ(turns.Next(seconds), on) << seconds;
+	}
+}
+
+// What PFP_SYNC_ME and indirect dispatches leave between dispatches with KYTY_DISPATCH_ORDER=1.
+TEST(DispatchOrder, OnlyKnownDependencesKeepTheOrder) {
+	using Cause      = PerfDiag::ComputeBarrier;
+	using Why        = PerfDiag::SoftOrder;
+	const auto saved = std::exchange(DispatchOrder::s_mode, 1);
+	ComputeAccess reader, writer, address, gds, image_reader, image_writer, tile, heap;
+	reader.reads.Add(0x1000, 0x100);
+	writer.writes.Add(0x10ff, 1);
+	address.address_readers.push_back(1);
+	gds.gds = true;
+	image_reader.images_read.push_back(ImageId {7});
+	image_writer.images_written.push_back(ImageId {7});
+	tile.images_read.push_back(ImageId {7});
+	tile.images_written.push_back(ImageId {7});
+	heap.any_image  = true;
+	ComputeAccess mip = tile; // Writes one level of the image and reads another.
+	mip.images_only_read.push_back(ImageId {7});
+	for (const auto& [first, second, why]:
+	     {std::tuple {&mip, &mip, Why::Images}, std::tuple {&mip, &tile, Why::Images},
+	      std::tuple {&reader, &reader, Why::None}, std::tuple {&reader, &writer, Why::Bytes},
+	      std::tuple {&writer, &writer, Why::Bytes}, std::tuple {&address, &reader, Why::None},
+	      std::tuple {&address, &writer, Why::Address}, std::tuple {&address, &image_writer, Why::None},
+	      std::tuple {&gds, &gds, Why::Gds}, std::tuple {&gds, &writer, Why::None},
+	      std::tuple {&image_writer, &image_writer, Why::None}, std::tuple {&tile, &tile, Why::None},
+	      std::tuple {&tile, &image_writer, Why::None}, std::tuple {&image_reader, &image_writer, Why::Images},
+	      std::tuple {&image_reader, &tile, Why::Images}, std::tuple {&heap, &tile, Why::Heap},
+	      std::tuple {&heap, &image_reader, Why::None}}) {
+		for (const bool swapped: {false, true}) {
+			const auto&  before = swapped ? *second : *first;
+			const auto&  after  = swapped ? *first : *second;
+			ComputeGroup group;
+			group.Add(before, 1, 1);
+			EXPECT_FALSE(group.Conflict(after, 1, 1).has_value());
+			EXPECT_FALSE(group.HasBefore());
+			// Only the draw window ends.
+			EXPECT_EQ(group.Conflict(after, 2, 1).has_value(), why != Why::None);
+			EXPECT_TRUE(group.HasBefore() && group.Before().SoftConflict(after) == why);
+			// What orders them ends too.
+			EXPECT_TRUE(group.Conflict(after, 3, 2) == before.Conflict(after));
+			EXPECT_FALSE(group.HasBefore());
+			// Behind an indirect dispatch, in one window.
+			group.Clear();
+			group.Add(before, 4, 3);
+			group.Soften();
+			EXPECT_EQ(group.Conflict(after, 4, 3).has_value(), why != Why::None);
+		}
+	}
+
+	// In one window the guest lets a reader and a writer of an image run together. A later writer waits for the reader.
+	ComputeGroup group;
+	group.Add(image_reader, 1, 1);
+	group.Add(image_writer, 1, 1);
+	EXPECT_TRUE(group.Conflict(image_writer, 2, 1) == Cause::Access);
+	// Those behind an indirect dispatch are not compared with each other, and nothing of a cleared group is left.
+	group.Clear();
+	EXPECT_FALSE(group.Conflict(image_writer, 2, 1).has_value());
+	group.Add(reader, 2, 1);
+	group.Soften();
+	group.Add(gds, 2, 1);
+	EXPECT_FALSE(group.Conflict(gds, 2, 1).has_value());
+	EXPECT_TRUE(group.Conflict(writer, 2, 1) == Cause::Access);
+	EXPECT_FALSE(group.Writes(0x10ff, 1));
+	group.Add(writer, 2, 1);
+	EXPECT_TRUE(group.Writes(0x10ff, 1));
+	group.Soften();
+	EXPECT_TRUE(group.Writes(0x10ff, 1));
+	group.Clear();
+	EXPECT_FALSE(group.Writes(0x10ff, 1) || group.HasBefore());
+	group.Soften(); // Nothing to compare with.
+	EXPECT_FALSE(group.HasBefore());
+	DispatchOrder::s_mode = saved;
+}
+
+// Random dispatches: each pair by the window and the order between them.
+TEST(DispatchOrder, RandomDispatchesWaitAsOneByOne) {
+	struct Dispatch {
+		ComputeAccess access;
+		uint64_t      window = 0, order = 0;
+		uint32_t      piece  = 0;
+	};
+	const auto            saved = std::exchange(DispatchOrder::s_mode, 1);
+	std::mt19937          random(2);
+	std::vector<Dispatch> recorded;
+	ComputeGroup          group;
+	uint64_t              window = 1, order = 1;
+	uint32_t              piece = 0, waits = 0, joins = 0;
+	for (uint32_t step = 0; step < 6000; ++step) {
+		const auto end = random() % 6u;
+		window += end < 2u ? 1u : 0u;
+		order += end == 0u ? 1u : 0u;
+		Dispatch now {.window = window, .order = order, .piece = piece};
+		for (uint32_t i = 0, count = random() % 3u; i < count; ++i) {
+			(random() % 3u == 0 ? now.access.writes : now.access.reads).Add(random() % 0x4000u, 1u + random() % 0x40u);
+		}
+		for (uint32_t image = 0; image < 4; ++image) {
+			const auto use = random() % 8u;
+			if (use == 0 || use == 2) now.access.images_read.push_back(ImageId {image});
+			if (use == 1 || use == 2) now.access.images_written.push_back(ImageId {image});
+		}
+		now.access.any_image = random() % 16u == 0;
+		now.access.gds       = random() % 16u == 0;
+		if (random() % 16u == 0) now.access.address_readers.push_back(step);
+		const bool expected = std::ranges::any_of(recorded, [&](const Dispatch& earlier) {
+			if (earlier.order != order) return earlier.access.Conflict(now.access).has_value();
+			if (earlier.window == window && earlier.piece == piece) return false;
+			ComputeAccess one = earlier.access;
+			one.NoteOnlyRead(earlier.access);
+			return one.SoftConflict(now.access) != PerfDiag::SoftOrder::None;
+		});
+		ASSERT_EQ(group.Conflict(now.access, window, order).has_value(), expected) << step;
+		if (expected) {
+			group.Clear();
+			recorded.clear();
+		}
+		(expected ? waits : joins)++;
+		group.Add(now.access, window, order);
+		recorded.push_back(std::move(now));
+		if (random() % 8u == 0) {
+			group.Soften();
+			piece++;
+		}
+	}
+	EXPECT_TRUE(waits > 200 && joins > 200);
+	DispatchOrder::s_mode = saved;
+}
+
 // Every range of every dispatch of an earlier window, one by one.
 TEST(ComputeOverlap, RandomRangesConflictAsOneByOne) {
 	using Range = std::pair<uint64_t, uint64_t>;

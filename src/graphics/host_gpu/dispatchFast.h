@@ -164,6 +164,20 @@ inline int g_lds_slices = [] {
 	return value == nullptr ? 1 : std::atoi(value);
 }();
 
+// KYTY_WHOLE_LISTS: what a list of a guest compute queue puts on the card's compute queue is not submitted in pieces
+// for a page that the GPU thread has waited for (CommandScheduler::SubmitRecorded). Ghost of Yotei's cloth binds ranges
+// of 0.5 MB for writing in which other data lies. One read of that data while a write was under way, such as the
+// selector of a texture, made each run of the cloth a submission of its own for up to 256 frames: 20 to 36 per frame
+// instead of 5. 0 (default) submits, 1 does not, 3 takes turns of 20 s with 1 and 0 (see Turns). Nothing but the time of
+// the submission differs. What it may cost: a GPU thread that waits for such a page again finds it still recorded, see
+// "drain" in the line READBACK_PATHS of the log.
+// Not constant for the tests.
+inline int  g_whole_lists = [] {
+	const char* value = std::getenv("KYTY_WHOLE_LISTS");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
+inline bool g_keeps_lists_whole = g_whole_lists == 1; // GPU thread: now.
+
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
 // of being detiled and loaded whole. KYTY_IMAGE_FILLS: 0 loads it, 1 clears, 2 also compares the memory
 // with the fill and counts what differs, 3 clears only by DCC and to NaN, as Ghost of Yotei does with its
@@ -350,6 +364,12 @@ inline UploadQueueSetting g_upload_queue;
 #else
 inline int g_upload_queue = 0;
 #endif
+// Temporary, for measuring. KYTY_UPLOAD_TURNS=1: with upload_queue set, uploads take it for 20 s, then go as with 0 for
+// 20 s, and so on (see Turns). The ring, its thread and the sharing of the staging memory stay as with 1.
+inline bool g_upload_turns = [] {
+	const char* value = std::getenv("KYTY_UPLOAD_TURNS");
+	return value != nullptr && std::atoi(value) == 1;
+}();
 
 // See early_results in gpu_v2/public/config.h. Read when the device and a renderer are created. Tests may assign it.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2

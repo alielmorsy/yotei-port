@@ -25,6 +25,7 @@
 namespace Libs::Graphics {
 
 class DrawPipe;
+class EarlyTextures;
 class RenderContext;
 
 class GuestGpu final {
@@ -118,6 +119,9 @@ private:
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
 	void              Evict(); // GPU thread, between lists. See m_evict_due.
+	// Null if none waits. See EarlyTextures.
+	[[nodiscard]] EarlyTextures* EarlyTexturesToMake() const;
+	void                         MakeEarlyTexture();
 	[[nodiscard]] bool HasPendingCommands() const noexcept {
 		return m_pending_commands.load(std::memory_order_acquire) != 0;
 	}

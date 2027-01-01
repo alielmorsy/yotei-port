@@ -1770,6 +1770,7 @@ void TestMissesAndLoad() {
 }
 
 } // namespace
+#include "EarlyLookTests.inc"
 
 int main() {
 	for (const bool check: {false, true}) TestUsedAndRejected(check);
@@ -1796,6 +1797,7 @@ int main() {
 	for (const bool check: {false, true}) TestImageHeaps(check);
 	TestRoom();
 	TestMissesAndLoad();
+	TestEarlyLook();
 	std::puts("TableReadAheadTests: all cases passed");
 	return 0;
 }

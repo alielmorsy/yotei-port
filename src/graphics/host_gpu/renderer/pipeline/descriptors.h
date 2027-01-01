@@ -157,6 +157,11 @@ template <typename T>
 	return result;
 }
 
+// Any thread: what a texture's descriptor describes, for a guess. False for one that is null, is stored to, or makes no
+// sense. Nobody has looked whether its memory is mapped.
+[[nodiscard]] bool DescribeForGuess(const RenderContext& context, const ShaderRecompiler::IR::ImageResource& resource,
+                                    const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc);
+
 // Reports a descriptor that ResolveTexture refused. now is what guest memory holds in its place, if known.
 void ReportBadTexture(uint64_t shader, std::string_view place, std::string_view reader,
                       const ShaderRecompiler::IR::DescriptorValue& used, const Common::CheckFailed& check,

@@ -2819,6 +2819,25 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 	return result;
 }
 
+ImageId TextureCache::MakeAhead(ImageDesc& desc) {
+	const auto& info = desc.info;
+	// A sparse one may take the native image of an idle texture, see InsertImage.
+	if (MayConcern(info.data.address, info.data.size) || !CanCreate(info, false) ||
+	    m_total_used_memory + info.data.size >= m_critical_gc_memory ||
+	    (ImageOps::FirstLoadedLevel(m_graphics, info) != 0 &&
+	     !m_graphics.OverlaysLevels(info.pixel_format, info.extent, info.resources.levels))) {
+		return {};
+	}
+	if (Common::FailedCheck([&] { ValidateImageDesc(desc); })) {
+		return {};
+	}
+	const auto id = FindImage(desc);
+	if (id) {
+		UpdateImage(id);
+	}
+	return id;
+}
+
 void TextureCache::UpdateImage(ImageId id) {
 	std::scoped_lock lock {m_lock};
 	m_lock.HoldFor(LockUse::LoadImage);

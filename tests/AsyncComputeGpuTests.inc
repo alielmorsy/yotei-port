@@ -319,6 +319,52 @@
       Require(name, "mixed list", stats.async_dispatches.load() == before + (async ? 1 : 0),
               "the queue did not move again");
     }
+    if (async && m_transfer_queue != nullptr) {
+      // KYTY_WHOLE_LISTS: a page that the GPU thread had to wait for once makes it submit within each later list that
+      // writes there, or not. The results, their order and the label are the same.
+      const auto old_whole = std::exchange(g_whole_lists, 0);
+      const auto old_keeps = std::exchange(g_keeps_lists_whole, false);
+      store(1, 30);
+      List first;
+      dispatch(first, cloth, 1, 11);
+      close();
+      gpu.SubmitCompute(queue, first);
+      {
+        const std::jthread opener([&] {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          open();
+        });
+        gpu.SendCommandSync([&] { cache.ReadMemory(slot(11), sizeof(u32)); });
+      }
+      check(11, 40, "page waited for");
+      finish();
+      for (const int whole : {0, 1, 0}) {
+        g_whole_lists = whole;
+        g_keeps_lists_whole = whole == 1;
+        volatile u32 done = 0;
+        store(1, 31 + whole);
+        List list;
+        dispatch(list, cloth, 1, 11);
+        flush(list);
+        dispatch(list, cloth, 11, 12);
+        flush(list);
+        dispatch(list, cloth, 12, 11);
+        release(list, &done, 1);
+        const auto made = stats.list_submits.load(), left = stats.list_submits_left.load(), hot = stats.hot_submits.load();
+        gpu.SubmitCompute(queue, list);
+        Require(name, "label of a whole list", reaches(done, 1, Long), "a label was lost");
+        check(12, 51 + whole, "first part of a whole list");
+        check(11, 61 + whole, "whole list");
+        finish();
+        const auto pieces = stats.list_submits.load() - made, kept = stats.list_submits_left.load() - left;
+        Require(name, "submissions within a list",
+                whole == 1 ? pieces == 0 && kept != 0 : pieces != 0 && kept == 0 && stats.hot_submits.load() >= hot + pieces,
+                std::to_string(pieces) + " were made and " + std::to_string(kept) + " left out with KYTY_WHOLE_LISTS=" +
+                    std::to_string(whole));
+      }
+      g_whole_lists = old_whole;
+      g_keeps_lists_whole = old_keeps;
+    }
     {
       // A thread reads what the compute queue still has to write, without any label.
       volatile u32 returned = 0;

@@ -1021,6 +1021,21 @@ static bool DescribeTexture(const RenderContext&                       context,
 	return true;
 }
 
+bool DescribeForGuess(const RenderContext& context, const ShaderRecompiler::IR::ImageResource& resource,
+                      const ShaderRecompiler::IR::DescriptorValue& value, TextureCache::ImageDesc& desc) {
+	TextureDescription texture;
+	bool               used   = false;
+	const auto         failed = Common::FailedCheck([&] {
+		const auto descriptor = DecodeNativeDescriptor<ShaderTextureResource>(value);
+		used = !resource.written && !descriptor.IsNull() && DescribeTexture(context, resource, descriptor, false, texture);
+	});
+	if (failed || !used) {
+		return false;
+	}
+	desc = std::move(texture.desc);
+	return true;
+}
+
 TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                               const ShaderRecompiler::IR::DescriptorValue& value,
                                               bool stencil_clear) {

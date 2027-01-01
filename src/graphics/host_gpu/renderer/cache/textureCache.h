@@ -88,6 +88,14 @@ public:
 
 	[[nodiscard]] ImageId       FindImage(ImageDesc& desc, bool exact_format = false);
 	void                        UpdateImage(ImageId id);
+	// For a guess: makes and loads a texture, or returns none if anything else may lie in its memory, or another one
+	// would have to give way.
+	[[nodiscard]] ImageId       MakeAhead(ImageDesc& desc);
+	// Whether the image is still the same and was used after this tick.
+	[[nodiscard]] bool WasUsedSince(ImageId id, uint64_t serial, uint64_t tick) const {
+		return m_slot_images.is_allocated(id) && m_slot_images[id].serial == serial &&
+		       m_slot_images[id].tick_accessed_last > tick;
+	}
 	[[nodiscard]] ImageId       FindImageFromRange(uint64_t address, uint64_t size,
 	                                               bool ensure_valid = true);
 	[[nodiscard]] vk::ImageView FindTexture(ImageId id, const ImageDesc& desc);

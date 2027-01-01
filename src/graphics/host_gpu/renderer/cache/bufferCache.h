@@ -19,6 +19,7 @@
 #include "graphics/host_gpu/renderer/cache/uploadCheck.h"
 #include "graphics/host_gpu/renderer/cache/uploadJobs.h"
 #include "graphics/host_gpu/renderer/cache/uploadQueue.h"
+#include "graphics/host_gpu/renderer/turns.h"
 
 #include <array>
 #include <atomic>
@@ -126,8 +127,18 @@ public:
 	}
 	void                   PublishHotCopies();
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
-	void                   EndDrawWindow() noexcept { m_draw_window++; }
+	// orders: whether what ends it also orders the dispatches around it on the console, see DispatchOrder.
+	void                   EndDrawWindow(bool orders = true) noexcept {
+		m_draw_window++;
+		m_order_window += orders ? 1u : 0u;
+	}
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
+	// Ends only with what orders dispatches. Never the number of a draw window.
+	[[nodiscard]] uint64_t OrderWindow() const noexcept { return m_order_window; }
+	// Between two frames, and so between two uploads: whose turn it is with KYTY_UPLOAD_TURNS.
+	void               NextFrame(int64_t seconds) {
+		if (m_upload_turns) m_uploads_queued = m_upload_turns->Next(seconds);
+	}
 	// How often buffers entered or left the page table of shaders that read by address.
 	[[nodiscard]] uint64_t PageTableChanges() const noexcept {
 		return m_page_table_changes.load(std::memory_order_acquire);
@@ -695,6 +706,8 @@ private:
 	// After the staging buffer it writes to. Null with KYTY_UPLOAD_JOBS=0.
 	std::unique_ptr<UploadJobs>                       m_upload_jobs;
 	std::unique_ptr<UploadQueue>                      m_upload_queue; // After the jobs. Null with uploadQueue 0.
+	std::optional<Turns>                              m_upload_turns; // See g_upload_turns.
+	bool                                              m_uploads_queued = true; // Whether they take it now.
 	std::unique_ptr<UploadCheck>                      m_upload_check; // KYTY_UPLOAD_JOBS=2.
 	uint64_t                                          m_upload_check_printed = 0; // At this m_gc_tick.
 	TransferStats                                     m_transfer_stats;
@@ -724,6 +737,7 @@ private:
 	uint64_t                                          m_lookups_done  = 0;
 	uint64_t                                          m_lookups_taken = 0;
 	uint64_t                                          m_draw_window = 0;
+	uint64_t                                          m_order_window = uint64_t {1} << 63u;
 	std::atomic<uint64_t>                             m_page_table_changes {1};
 	WorkCounts                                        m_work_counts;
 	RangeSet                                          m_gpu_closes; // Of the tick, for diagnostics.

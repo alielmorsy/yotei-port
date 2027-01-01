@@ -1025,9 +1025,13 @@ void RenderContext::EndFrame() {
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.NextFrame();
 	m_graphics.NoteFrame();
-	if (m_old_results != nullptr) [[unlikely]] {
-		m_old_results->NextFrame(std::chrono::duration_cast<std::chrono::seconds>(
-		                             std::chrono::steady_clock::now().time_since_epoch()).count());
+	if (m_old_results != nullptr || g_upload_turns || DispatchOrder::s_mode == 3 || g_early_look == 3) [[unlikely]] {
+		const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+		                         std::chrono::steady_clock::now().time_since_epoch()).count();
+		if (m_old_results != nullptr) m_old_results->NextFrame(seconds);
+		m_buffer_cache.NextFrame(seconds);
+		if (DispatchOrder::s_mode == 3) DispatchOrder::NextFrame(seconds);
+		if (g_early_look == 3) EarlyLook::NextFrame(seconds);
 	}
 }
 
@@ -1090,6 +1094,9 @@ void RenderContext::FinishFrame() {
 		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
 		if (m_old_results != nullptr) [[unlikely]] {
 			m_old_results->Print(out, std::max(static_cast<double>(diag_frames), 1.0));
+		}
+		if (DispatchOrder::s_mode != 0) [[unlikely]] {
+			DispatchOrder::Print(out, std::max(static_cast<double>(diag_frames), 1.0));
 		}
 		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
 		             Common::LongFrames::TakeGameParts().c_str());
@@ -1168,6 +1175,9 @@ void RenderContext::FinishFrame() {
 		m_buffer_cache.DumpDiagStats(out);
 		m_image_heap.DumpDiagStats(out);
 		if (auto* ahead = m_pipeline_cache.GetReadAhead()) ahead->DumpDiagStats(out, diag_sec);
+		if (m_draw_runs != nullptr && m_draw_runs->GetEarlyLook() != nullptr) [[unlikely]] {
+			m_draw_runs->GetEarlyLook()->Print(out, std::max(static_cast<double>(diag_frames), 1.0));
+		}
 		PerfLog::EndPage(out);
 	}
 }

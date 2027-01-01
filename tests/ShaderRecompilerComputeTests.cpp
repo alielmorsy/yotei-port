@@ -35933,6 +35933,7 @@ public:
 #include "HugeTextureGpuTests.inc"
 #include "ParticleCountGpuTests.inc"
 #include "UploadJobsGpuTests.inc"
+#include "DispatchOrderGpuTests.inc"
 #include "OptBufferTests.inc"
 
 private:
@@ -74582,6 +74583,11 @@ int main(int argc, char **argv) {
     vulkan.CheckResidentImageHeap();
     vulkan.CheckImageHeapChanges();
     vulkan.CheckHugeTextureLayer();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dispatch-order-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDispatchOrder();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--upload-jobs-only") == 0) {

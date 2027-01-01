@@ -7,6 +7,7 @@
 #include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/drawRecipe.h"
 #include "graphics/host_gpu/renderer/drawStream.h"
+#include "graphics/host_gpu/renderer/earlyLook.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
@@ -234,6 +235,8 @@ public:
 	[[nodiscard]] DrawCount::ThreadTimes TakeTimes() noexcept;
 	// Where the recipes' copies are. Null without gpuBackend.parallelDraws.
 	[[nodiscard]] DrawStream* Stream() const noexcept { return m_stream.get(); }
+	// Null without KYTY_EARLY_LOOK.
+	[[nodiscard]] EarlyLook* GetEarlyLook() const noexcept { return m_early_look.get(); }
 
 private:
 	friend struct DrawRunsTestAccess;
@@ -265,6 +268,8 @@ private:
 	std::unique_ptr<DrawStream>                         m_stream;
 	std::vector<std::unique_ptr<DrawStream::Writer>>    m_writers;
 	uint64_t                                            m_drops = 0; // See NotedDraw::copies.
+	// For what the game has not submitted yet, when nothing that it has is left to do.
+	std::unique_ptr<EarlyLook>                          m_early_look;
 	// Tests, for the check mode: 1 the draw call of recipes is wrong, 2 a word to push.
 	uint32_t                                            m_plants_recipe = 0;
 	// Draws are counted from the start. Those before m_claimed belong to one thread each.
@@ -296,9 +301,7 @@ private:
 	int                                                 m_priority     = 1;
 	alignas(64) std::atomic<uint64_t> m_published {0};
 	alignas(64) std::atomic<uint64_t> m_claimed {0};
-	alignas(64) std::atomic<uint32_t> m_wake {0};
-	std::atomic<uint32_t>             m_sleeping {0};
-	std::atomic<uint64_t>             m_closed_before {0}; // Windows from here on have to be closed for.
+	alignas(64) std::atomic<uint64_t> m_closed_before {0}; // Windows from here on have to be closed for.
 	alignas(64) std::atomic<uint64_t> m_at {0}; // The draw the GPU thread is at.
 	alignas(64) std::atomic<uint64_t> m_working {0}, m_awake {0}, m_asleep {0}; // See TakeTimes.
 	alignas(64) std::vector<std::jthread> m_threads;

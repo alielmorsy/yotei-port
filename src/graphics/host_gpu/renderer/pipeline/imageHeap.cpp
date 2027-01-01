@@ -436,6 +436,45 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 	return true;
 }
 
+void ImageHeap::CollectNew(const IR::ImageHeapRequest&                                   request,
+                           std::vector<std::pair<IR::ImageResource, IR::DescriptorValue>>& found) {
+	const auto size = request.size & ~uint64_t {3};
+	if (request.count == 0u || request.step == 0u || request.root->depth_compare ||
+	    ((request.base | request.first | request.step) & 3u) != 0u) {
+		return;
+	}
+	const auto    known  = std::ranges::find_if(m_memories, [&](const auto& memory) { return memory->base == request.base; });
+	const Memory* memory = known != m_memories.end() ? known->get() : FindMovable(size);
+	if (memory == nullptr) {
+		return; // All of it is new, which is for the draw.
+	}
+	if (memory->base == request.base && memory->size == size) {
+		const std::scoped_lock lock {m_mutex};
+		if (std::ranges::none_of(memory->dirty_pages, [](uint8_t dirty) { return dirty != 0u; })) return;
+	}
+	m_scratch.resize(size / 4u);
+	if (!LibKernel::Memory::TryReadBacking(request.base, m_scratch.data(), size)) {
+		return;
+	}
+	const auto   root         = IR::ImageHeapResource(*request.root, 0u);
+	const size_t words        = root.r128 ? 4u : 8u;
+	const auto [first, limit] = Lattice(request);
+	const auto   count        = std::min(limit, Probes(size, first, request.step));
+	for (uint64_t probe = 0; probe < count; ++probe) {
+		const auto offset = (first + probe * request.step) / 4u;
+		if (offset + words > m_scratch.size()) break;
+		const auto* now = m_scratch.data() + offset;
+		if (offset + words <= memory->words.size() && std::memcmp(now, &memory->words[offset], words * 4u) == 0) [[likely]] {
+			continue;
+		}
+		IR::DescriptorValue value {.dword_count = 8u};
+		std::copy_n(now, words, value.dwords.begin());
+		if (const auto kind = IR::ImageHeapKind(root, value); kind != 0u) {
+			found.emplace_back(IR::ImageHeapResource({.dimension = root.dimension, .r128 = root.r128}, kind), value);
+		}
+	}
+}
+
 bool ImageHeap::Refresh(Memory& memory) {
 	// GPU writes leave no fault; reading the table downloads them.
 	const bool gpu_dirty = m_context.GetBufferCache().HasGpuDirtyBytes(memory.base, memory.size);
