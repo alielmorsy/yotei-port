@@ -49,6 +49,10 @@ struct GraphicContext {
 	bool                               pipeline_cache_control_enabled        = false;
 	bool                               provoking_vertex_last_enabled         = false;
 	bool                               maintenance8_enabled                  = false;
+	// A pass can take draws and secondary command buffers in turn, see CommandScheduler::RunInPass.
+	bool                               maintenance7_enabled                  = false;
+	// An occlusion query can be open around those buffers.
+	bool                               inherited_queries_enabled             = false;
 	bool                               robust_buffer_access_enabled          = false;
 	bool                               native_f16_enabled                    = false;
 	bool                               vulkan_memory_model_enabled           = false;

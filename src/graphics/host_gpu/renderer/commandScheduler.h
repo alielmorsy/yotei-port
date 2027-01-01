@@ -67,6 +67,11 @@ public:
 	// through Buffer(). Where this thread's own commands, those through Current(), meet them, a full
 	// barrier is put in.
 	void           PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffers);
+	// Runs finished secondary buffers of ChunkBuffers in this order, after all that was recorded in the open
+	// pass, which has to be a mixed one (CommandBuffer::BeginRendering). Vulkan then forgets all that was
+	// bound or set here, so the next draw has to bind and set everything; GetDynamicState() knows. What the
+	// buffers use is the caller's to note, as for its own draws.
+	void           RunInPass(std::span<const ChunkBuffers::Buffer> buffers);
 	// Command buffers that the next submission takes beside the open one.
 	[[nodiscard]] size_t PendingBuffers() const noexcept { return m_pending_buffers.size(); }
 	// Whether a submission now would carry or finish anything: commands, a draw or dispatch that was begun,
@@ -405,6 +410,8 @@ private:
 	DynamicState                         m_dynamic_state;
 	std::vector<vk::CommandBuffer>       m_pending_buffers;
 	std::vector<ChunkBuffers::Buffer>    m_placed; // Those of m_pending_buffers that workers recorded.
+	std::vector<ChunkBuffers::Buffer>    m_in_passes; // Those of RunInPass since the last submission.
+	std::vector<vk::CommandBuffer>       m_run_scratch;
 	bool                                 m_foreign = false; // Placed, and Current() has not been called since.
 	bool                                 m_own     = false; // Current() was called since the last placing.
 	SubmitScratch                        m_submit_scratch;

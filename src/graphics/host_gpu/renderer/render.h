@@ -224,7 +224,9 @@ public:
 
 	[[nodiscard]] bool IsInvalid() const noexcept { return m_buffer == nullptr; }
 
-	void BeginRendering(const RenderState& state) const;
+	// mixed: the pass also takes the buffers of CommandScheduler::RunInPass between the draws recorded here,
+	// for which the device needs maintenance7_enabled. An open one goes on for who does not ask for it.
+	void BeginRendering(const RenderState& state, bool mixed = false) const;
 	void EndRendering() const;
 	// The number of the pass being recorded, which no other pass has, or 0.
 	[[nodiscard]] uint64_t OpenPass() const noexcept { return m_rendering ? m_pass : 0; }
@@ -298,6 +300,7 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
+	mutable bool        m_mixed       = false; // The open pass, see BeginRendering.
 	mutable uint64_t    m_pass        = 0;
 	static inline uint64_t s_passes   = 0; // GPU thread.
 	// Dispatches recorded since the last barrier.

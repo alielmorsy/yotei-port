@@ -857,6 +857,27 @@ void CommandScheduler::PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffer
 	m_foreign = true;
 }
 
+void CommandScheduler::RunInPass(std::span<const ChunkBuffers::Buffer> buffers) {
+	CheckActive();
+	EXIT_IF(m_command.OpenPass() == 0 || !m_command.m_mixed);
+	if (buffers.empty()) {
+		return;
+	}
+	m_run_scratch.clear();
+	for (const auto& buffer: buffers) {
+		m_run_scratch.push_back(buffer.command);
+		m_in_passes.push_back(buffer);
+	}
+	m_command.Handle().executeCommands(static_cast<uint32_t>(m_run_scratch.size()), m_run_scratch.data());
+	// All else that draws need they bind each time.
+	m_dynamic_state.Invalidate();
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	if (auto* v2 = V2()) {
+		v2->InvalidatePushState(static_cast<VkCommandBuffer>(m_command.m_buffer), false);
+	}
+#endif
+}
+
 CommandBuffer& CommandScheduler::Buffer() {
 	EXIT_IF(m_command.IsInvalid());
 	return m_command;
@@ -1211,6 +1232,10 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		ChunkBuffers::Release(buffer, tick);
 	}
 	m_placed.clear();
+	for (const auto& buffer: m_in_passes) {
+		ChunkBuffers::Release(buffer, tick);
+	}
+	m_in_passes.clear();
 	m_command_pool.MaybeAdvanceSlot(tick);
 	if (async) {
 		m_async_pool->MaybeAdvanceSlot(tick);

@@ -2023,6 +2023,27 @@ static std::vector<GpuProfile::TargetLoad> DescribeTargetLoads(TextureCache& cac
 	return loads;
 }
 
+// Temporary, for measuring: with KYTY_MIXED_PASSES=1 the passes of draws are begun as mixed ones, which could
+// also run secondary buffers, for 20 s, then as plain ones for 20 s, and so on. 2: always mixed.
+static bool TriesMixedPass(const GraphicContext& graphics) {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_MIXED_PASSES");
+		return value == nullptr ? 0 : std::atoi(value);
+	}();
+	if (mode == 0 || !graphics.maintenance7_enabled) [[likely]] {
+		return false;
+	}
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+	                         std::chrono::steady_clock::now().time_since_epoch()).count();
+	const bool mixed   = mode == 2 || seconds / 20 % 2 == 0;
+	static int last    = -1; // GPU thread.
+	if (last != static_cast<int>(mixed)) [[unlikely]] {
+		last = static_cast<int>(mixed);
+		std::fprintf(stderr, "MIXED_PASSES %s\n", mixed ? "on" : "off");
+	}
+	return mixed;
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -2340,7 +2361,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 			    draw.indexed, args_buffer, count_buffer);
 		}
 	}
-	buffer.BeginRendering(rendering);
+	buffer.BeginRendering(rendering, TriesMixedPass(m_context.GetGraphics()));
 	CommandTimes::Lap(CommandTimes::Step::Pass);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(2);

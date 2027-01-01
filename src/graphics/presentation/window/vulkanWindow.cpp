@@ -469,13 +469,14 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceMemoryPriorityFeaturesEXT,
 	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
 	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT,
-	                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR>
+	                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
+	                   vk::PhysicalDeviceMaintenance7FeaturesKHR>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority,
-	       unused_attachments, depth_bias_control, maximal_reconvergence] = supported;
+	       unused_attachments, depth_bias_control, maximal_reconvergence, maintenance7] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	if (const char* in_place = std::getenv("KYTY_IN_PLACE");
@@ -505,6 +506,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!add(VK_KHR_MAINTENANCE_8_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+	}
+	if (!add(VK_KHR_MAINTENANCE_7_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceMaintenance7FeaturesKHR>();
 	}
 	if (!add(VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
@@ -637,6 +641,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    depth_bias_control.leastRepresentableValueForceUnormRepresentation &&
 	    depth_bias_control.depthBiasExact;
 	graphics.maintenance8_enabled             = maintenance8.maintenance8;
+	graphics.maintenance7_enabled             = maintenance7.maintenance7;
+	graphics.inherited_queries_enabled        = supported2.features.inheritedQueries;
 	graphics.ray_query_enabled                = ray_query_enabled;
 	// A coarser alignment rounds the range up past the guest's last byte.
 	graphics.robust_buffer_access_enabled =
@@ -669,6 +675,9 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	     graphics.memory_priority_enabled ? "true" : "false");
 	LOGF("Vulkan maintenance8 support: %s\n",
 	     graphics.maintenance8_enabled ? "true" : "false");
+	LOGF("Vulkan maintenance7 support: %s, inherited queries: %s\n",
+	     graphics.maintenance7_enabled ? "true" : "false",
+	     graphics.inherited_queries_enabled ? "true" : "false");
 	LOGF("Vulkan depth bias control support: %s\n",
 	     graphics.depth_bias_control_enabled ? "true" : "false");
 	LOGF("Vulkan depth feedback support: %s\n",
@@ -710,6 +719,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.multiViewport                        = VK_TRUE;
 	device_features.fillModeNonSolid                      = VK_TRUE;
 	device_features.vertexPipelineStoresAndAtomics       = VK_TRUE;
+	device_features.inheritedQueries                     = graphics.inherited_queries_enabled;
 	GpuTimer::s_counts_stages =
 	    GpuTimer::Setting() == GpuTimer::Mode::Groups && supported2.features.pipelineStatisticsQuery &&
 	    supported2.features.occlusionQueryPrecise;
@@ -849,7 +859,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    shader_clock, conditional_rendering, compute_derivatives,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
-	    memory_priority, unused_attachments, depth_bias_control, maximal_reconvergence,
+	    memory_priority, unused_attachments, depth_bias_control, maximal_reconvergence, maintenance7,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -881,6 +891,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 		create.unlink<vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT>();
 	}
 	if (!graphics.maintenance8_enabled) create.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
+	if (!graphics.maintenance7_enabled) create.unlink<vk::PhysicalDeviceMaintenance7FeaturesKHR>();
 	if (graphics.device_clock_period_ps == 0u) {
 		create.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
 	}

@@ -561,6 +561,7 @@ template <typename T>
 	X(vkCmdUpdateBuffer)                                                                           \
 	X(vkCmdBindVertexBuffers2)                                                                     \
 	X(vkCmdBeginRendering)                                                                         \
+	X(vkCmdExecuteCommands)                                                                        \
 	X(vkCmdCopyBuffer)                                                                             \
 	X(vkCmdCopyImage)                                                                              \
 	X(vkCmdCopyBufferToImage)                                                                      \
@@ -992,6 +993,24 @@ void VKAPI_PTR Hook_vkCmdBeginRendering(VkCommandBuffer buffer, const VkRenderin
 		Unsupported();
 	}
 	g_real.vkCmdBeginRendering(buffer, info);
+}
+
+// Other threads recorded and ended the buffers, straight with the driver. They hold many draws, so this
+// ends a batch.
+void VKAPI_PTR Hook_vkCmdExecuteCommands(VkCommandBuffer buffer, uint32_t count,
+                                         const VkCommandBuffer* buffers) {
+	if (IsRouted(buffer)) {
+		const size_t bytes = ArrayBytes<VkCommandBuffer>(count);
+		if (Fits(bytes)) {
+			Packet      packet(bytes);
+			const auto* b = packet.Copy(buffers, count);
+			packet.Commit([=] { g_real.vkCmdExecuteCommands(buffer, count, b); });
+			PublishBatch();
+			return;
+		}
+		Unsupported();
+	}
+	g_real.vkCmdExecuteCommands(buffer, count, buffers);
 }
 
 void VKAPI_PTR Hook_vkCmdBeginConditionalRenderingEXT(

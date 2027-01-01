@@ -21,8 +21,11 @@ struct ChunkBuffers::Pool {
 	std::atomic<uint64_t>                         tick {0}; // Of the last submission that took one.
 };
 
-ChunkBuffers::ChunkBuffers(GraphicContext& graphics, MasterSemaphore& master, uint32_t workers)
-    : m_graphics(graphics), m_master(master), m_workers(workers) {}
+ChunkBuffers::ChunkBuffers(GraphicContext& graphics, MasterSemaphore& master, uint32_t workers,
+                           vk::CommandBufferLevel level)
+    : m_graphics(graphics), m_master(master), m_level(level), m_workers(workers) {
+	EXIT_IF(level == vk::CommandBufferLevel::eSecondary && !graphics.maintenance7_enabled);
+}
 
 ChunkBuffers::~ChunkBuffers() {
 	const CommandRecorder::OwnPools own;
@@ -35,14 +38,38 @@ ChunkBuffers::~ChunkBuffers() {
 }
 
 vk::CommandBuffer ChunkBuffers::Begin(uint32_t worker) {
+	EXIT_IF(m_level != vk::CommandBufferLevel::ePrimary);
+	return Open(worker, {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+}
+
+vk::CommandBuffer ChunkBuffers::BeginInPass(uint32_t worker, const PassFormats& pass) {
+	EXIT_IF(m_level != vk::CommandBufferLevel::eSecondary);
+	EXIT_IF(pass.open_query && !m_graphics.inherited_queries_enabled);
+	// The flags are those of a mixed pass but for the bit of secondary buffers, as Vulkan wants it. No pass
+	// of CommandBuffer::BeginRendering has a view mask.
+	const vk::CommandBufferInheritanceRenderingInfo rendering {
+	    .flags                   = vk::RenderingFlagBits::eContentsInlineKHR,
+	    .colorAttachmentCount    = pass.color_count,
+	    .pColorAttachmentFormats = pass.colors.data(),
+	    .depthAttachmentFormat   = pass.depth,
+	    .stencilAttachmentFormat = pass.stencil,
+	    .rasterizationSamples    = pass.samples};
+	const vk::CommandBufferInheritanceInfo inheritance {
+	    .pNext                = &rendering,
+	    .occlusionQueryEnable = pass.open_query.has_value(),
+	    .queryFlags           = pass.open_query.value_or(vk::QueryControlFlags {})};
+	return Open(worker, {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit |
+	                              vk::CommandBufferUsageFlagBits::eRenderPassContinue,
+	                     .pInheritanceInfo = &inheritance});
+}
+
+vk::CommandBuffer ChunkBuffers::Open(uint32_t worker, const vk::CommandBufferBeginInfo& begin) {
 	auto& own = m_workers[worker];
 	if (own.pools.empty() || own.pools[own.active]->used == BuffersPerPool) [[unlikely]] {
 		NextPool(own);
 	}
 	auto&      pool    = *own.pools[own.active];
 	const auto command = pool.buffers[pool.used++];
-
-	const vk::CommandBufferBeginInfo begin {.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit};
 	RequireVulkanSuccess(command.begin(&begin), "begin chunk commands");
 	return command;
 }
@@ -94,7 +121,7 @@ void ChunkBuffers::NextPool(Worker& worker) {
 	RequireVulkanSuccess(m_graphics.device.createCommandPool(&create, nullptr, &pool->pool),
 	                     "create chunk command pool");
 	const vk::CommandBufferAllocateInfo allocate {.commandPool = pool->pool,
-	                                              .level = vk::CommandBufferLevel::ePrimary,
+	                                              .level = m_level,
 	                                              .commandBufferCount = BuffersPerPool};
 	RequireVulkanSuccess(m_graphics.device.allocateCommandBuffers(&allocate, pool->buffers.data()),
 	                     "allocate chunk command buffers");

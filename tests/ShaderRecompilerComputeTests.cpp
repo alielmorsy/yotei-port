@@ -35788,6 +35788,8 @@ public:
 
 private:
   bool m_unused_attachments = false;
+  bool m_maintenance7 = false;
+  bool m_inherited_queries = false;
   bool m_memory_budget = false;
   bool m_depth_bias_control = false;
   bool m_pipeline_cache_control = false;
@@ -35830,6 +35832,8 @@ private:
     m_runtime_context.sparse_buffers_enabled = m_sparse_buffers;
     m_runtime_context.shader_image_int64_atomics_enabled = true;
     m_runtime_context.maintenance8_enabled = true;
+    m_runtime_context.maintenance7_enabled = m_maintenance7;
+    m_runtime_context.inherited_queries_enabled = m_inherited_queries;
     m_runtime_context.vulkan_memory_model_enabled = true;
     m_runtime_context.native_f16_enabled = IsNvidia();
     m_runtime_context.r8_srgb_views = m_runtime_context.SamplesFiltered(vk::Format::eR8Srgb);
@@ -36266,6 +36270,8 @@ private:
     device_features.vertexPipelineStoresAndAtomics = m_rasterization_supported;
     m_counts_samples_exactly = available_features.occlusionQueryPrecise;
     device_features.occlusionQueryPrecise = m_counts_samples_exactly;
+    m_inherited_queries = available_features.inheritedQueries;
+    device_features.inheritedQueries = m_inherited_queries;
     device_info.pEnabledFeatures = &device_features;
     std::vector<const char *> device_extensions{
         VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
@@ -36321,6 +36327,20 @@ private:
       device_extensions.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
       maximal_reconvergence.pNext = &ray_query;
       device_info.pNext = &maximal_reconvergence;
+    }
+    vk::PhysicalDeviceMaintenance7FeaturesKHR maintenance7{};
+    if (std::ranges::any_of(extensions, [](const auto &extension) {
+          return std::strcmp(extension.extensionName.data(), VK_KHR_MAINTENANCE_7_EXTENSION_NAME) == 0;
+        })) {
+      vk::PhysicalDeviceFeatures2 query{};
+      query.pNext = &maintenance7;
+      m_physical_device.getFeatures2(&query);
+      m_maintenance7 = maintenance7.maintenance7;
+    }
+    if (m_maintenance7) {
+      device_extensions.push_back(VK_KHR_MAINTENANCE_7_EXTENSION_NAME);
+      maintenance7.pNext = const_cast<void *>(device_info.pNext);
+      device_info.pNext = &maintenance7;
     }
     device_info.enabledExtensionCount =
         static_cast<uint32_t>(device_extensions.size());
@@ -74369,6 +74389,8 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckChunkBuffers(true);
     vulkan.CheckChunkBuffers(false);
+    vulkan.CheckChunksInPass(true);
+    vulkan.CheckChunksInPass(false);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--host-image-allocation-only") == 0) {
@@ -75294,6 +75316,8 @@ int main(int argc, char **argv) {
   vulkan.CheckCommandRecorder();
   vulkan.CheckChunkBuffers(true);
   vulkan.CheckChunkBuffers(false);
+  vulkan.CheckChunksInPass(true);
+  vulkan.CheckChunksInPass(false);
   vulkan.CheckHostImageAllocation();
   vulkan.CheckVideoOutHdr10ToSdr();
   vulkan.CheckDescriptorHeapLargeSet();

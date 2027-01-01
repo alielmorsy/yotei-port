@@ -5,13 +5,16 @@
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_CHUNKBUFFERS_H_
 
 #include "common/common.h"
+#include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -26,27 +29,44 @@ inline const int g_chunks = [] {
 	return value == nullptr ? 0 : std::clamp(std::atoi(value), 0, 2);
 }();
 
-// The command buffers that worker threads record themselves, straight with the driver, for
-// CommandScheduler::PlaceBuffers. Each worker has pools of its own, which no other thread touches; the
-// others only tell a pool which submission took its buffers.
+// What a secondary buffer has to know of the pass it runs in. Any pass with the same will do.
+struct PassFormats {
+	// Of the views that the pass binds, not of the pipelines. Undefined where it binds none.
+	std::array<vk::Format, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
+	uint32_t                                             color_count = 0;
+	vk::Format                                           depth       = vk::Format::eUndefined;
+	vk::Format                                           stencil     = vk::Format::eUndefined;
+	vk::SampleCountFlagBits                              samples     = vk::SampleCountFlagBits::e1;
+	// The flags of an occlusion query that the scheduler's buffer may have open around the secondary one, for
+	// which the device needs inherited_queries_enabled. Without one, the worker may begin and end its own.
+	std::optional<vk::QueryControlFlags>                 open_query;
+};
+
+// The command buffers that worker threads record themselves, straight with the driver: primary ones for
+// CommandScheduler::PlaceBuffers, or secondary ones for CommandScheduler::RunInPass. Each worker has pools
+// of its own, which no other thread touches; the others only tell a pool which submission took its buffers.
 class ChunkBuffers {
 public:
 	static constexpr uint32_t BuffersPerPool = 32;
 
 	struct Pool;
-	// A finished buffer. Each goes to Release once, which the scheduler does for those placed.
+	// A finished buffer. Each goes to Release once, which the scheduler does for those placed or run.
 	struct Buffer {
 		vk::CommandBuffer command;
 		Pool*             pool = nullptr;
 	};
 
-	ChunkBuffers(GraphicContext& graphics, MasterSemaphore& master, uint32_t workers);
+	// All buffers are of one level. Secondary ones need maintenance7_enabled.
+	ChunkBuffers(GraphicContext& graphics, MasterSemaphore& master, uint32_t workers,
+	             vk::CommandBufferLevel level = vk::CommandBufferLevel::ePrimary);
 	// Once the workers are gone and what was placed is submitted. Waits for those submissions.
 	~ChunkBuffers();
 	KYTY_CLASS_NO_COPY(ChunkBuffers);
 
-	// Both on the thread of worker `worker` only, which has at most one buffer open.
+	// All on the thread of worker `worker` only, which has at most one buffer open. Begin is for primary
+	// buffers, BeginInPass for secondary ones. Those begin inside the pass, with nothing bound or set.
 	[[nodiscard]] vk::CommandBuffer Begin(uint32_t worker);
+	[[nodiscard]] vk::CommandBuffer BeginInPass(uint32_t worker, const PassFormats& pass);
 	[[nodiscard]] Buffer            End(uint32_t worker);
 	// The submission of `tick` takes the buffer, or with 0 nothing ever will.
 	static void Release(const Buffer& buffer, uint64_t tick);
@@ -60,11 +80,13 @@ private:
 		uint32_t                           resets = 0;
 	};
 
-	void NextPool(Worker& worker);
+	[[nodiscard]] vk::CommandBuffer Open(uint32_t worker, const vk::CommandBufferBeginInfo& begin);
+	void                            NextPool(Worker& worker);
 
-	GraphicContext&     m_graphics;
-	MasterSemaphore&    m_master;
-	std::vector<Worker> m_workers;
+	GraphicContext&              m_graphics;
+	MasterSemaphore&             m_master;
+	const vk::CommandBufferLevel m_level;
+	std::vector<Worker>          m_workers;
 };
 
 } // namespace Libs::Graphics
