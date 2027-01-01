@@ -515,3 +515,136 @@ void CheckLeftOutDraws(VulkanHarness &vulkan) {
   std::filesystem::remove_all(store.parent_path(), error);
   std::printf("[gpu]     %-32s ok\n", name);
 }
+
+// A texture that leaves out its two finest levels: the others get the texels that they have in a whole one, and
+// stores, maps and unmaps of the bytes left out do not concern it.
+void CheckLeftOutLevels(VulkanHarness &vulkan) {
+  constexpr const char *name = "LeftOutLevels";
+  constexpr uint64_t base = 0x0000000208000000ull, size = 0xc00000;
+  constexpr u32 side = 4096, levels = 13;
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  // Every block of the BC1 texture is another one.
+  std::vector<uint64_t> blocks(size / sizeof(uint64_t));
+  for (size_t i = 0; i < blocks.size(); ++i) blocks[i] = (i + 1) * 0x9e3779b97f4a7c15ull;
+  std::memcpy(mapped, blocks.data(), size);
+
+  auto &graphics = vulkan.RuntimeContext();
+  const auto previous = std::exchange(graphics.skipped_texture_levels, 2u);
+  {
+    RenderContext context(graphics);
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    auto &scheduler = context.GetCommandScheduler();
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.MapMemory(base, size);
+    auto &cache = context.GetTextureCache();
+
+    TextureCache::ImageDesc desc{};
+    desc.info.data = {base, 0};
+    desc.info.pixel_format = vk::Format::eBc1RgbaUnormBlock;
+    desc.info.guest_format = Prospero::BufferFormat::kBc1UNorm;
+    desc.info.extent = {side, side, 1};
+    desc.info.resources = {levels, 1};
+    desc.info.bytes_per_block = 8;
+    desc.info.tile_mode = Prospero::TileMode::kStandard64KB;
+    desc.info.UpdateSize();
+    desc.view_info.format = desc.info.pixel_format;
+    desc.view_info.type = vk::ImageViewType::e2D;
+    desc.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+    desc.view_info.level_count = levels;
+    desc.view_info.layer_count = 1;
+    desc.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+    Require(name, "size", desc.info.data.size <= size && desc.info.first_tail_level < levels,
+            "the texture is larger than its memory or has no mip tail");
+
+    const auto find = [&](bool all_levels) {
+      auto used = desc;
+      used.info.all_levels = all_levels;
+      const auto id = cache.FindImage(used);
+      Require(name, "view", cache.FindTexture(id, used) != nullptr, "the texture has no view");
+      return id;
+    };
+    // The blocks of these levels, without those below 4 texels.
+    const auto read = [&](ImageId id, u32 first, u32 end) {
+      std::vector<u32> texels;
+      for (u32 level = first; level < end; ++level) {
+        const u32 width = side >> level;
+        auto part = vulkan.ReadCachedTexel(name, context, id, {}, {width, width, 1}, 0, level);
+        texels.insert(texels.end(), part.begin(), part.begin() + (width / 4) * (width / 4) * 2);
+      }
+      return texels;
+    };
+    const auto store = [&](uint64_t at, uint64_t bytes, uint64_t block) {
+      const std::vector<uint64_t> stored(bytes / sizeof(block), block);
+      LibKernel::Memory::WriteBacking(at, stored.data(), bytes);
+      Require(name, "store", context.InvalidateMemory(at, bytes), "the texture is not mapped");
+    };
+
+    const auto partial = find(false);
+    const auto loaded_end = cache.GetImage(partial).LoadedEnd();
+    if (cache.GetImage(partial).backing.first_level == 0) {
+      std::printf("[gpu]     %-32s skipped: this device gives every level memory\n", name);
+    } else {
+      const auto is_clean = [&] {
+        return TextureCacheTestAccess::Contains(cache, partial) && !cache.GetImage(partial).IsCpuDirty();
+      };
+      Require(name, "levels", cache.GetImage(partial).backing.first_level == 2 &&
+                  loaded_end == base + desc.info.mip_layout[1].offset,
+              "other levels than the two finest are left out");
+      const auto original = read(partial, 2, 11);
+
+      // The game takes back a part of level 1 and fills both levels anew.
+      context.UnmapMemory(loaded_end, 0x10000);
+      Require(name, "unmap of a level left out", is_clean(), "the texture went with a level that it does not have");
+      context.MapMemory(loaded_end, 0x10000);
+      constexpr uint64_t finer = 0x0123456789abcdefull, last = 0xfedcba9876543210ull;
+      store(loaded_end, desc.info.data.End() - loaded_end, finer);
+      Require(name, "store to the levels left out", is_clean(), "the texture would load again");
+      Require(name, "the same texture", find(false) == partial && read(partial, 2, 11) == original,
+              "levels that nothing wrote have other texels");
+
+      // The last block of level 2 is the last one it has.
+      store(loaded_end - sizeof(last), sizeof(last), last);
+      Require(name, "store to the last level loaded", !is_clean(), "the store was missed");
+      Require(name, "loaded again", find(false) == partial, "a store made a second texture");
+      const auto changed = read(partial, 2, 11);
+      size_t differ = 0;
+      for (size_t i = 0; i < changed.size(); i += 2) {
+        differ += changed[i] != original[i] || changed[i + 1] != original[i + 1];
+      }
+      Require(name, "texels after the store", differ == 1, "not just the block that was stored changed");
+
+      const auto whole = find(true);
+      Require(name, "every level", cache.GetImage(whole).backing.first_level == 0,
+              "a use of all levels got the texture without the finest");
+      Require(name, "texels of the levels loaded", read(whole, 2, 11) == changed,
+              "they differ from those of a whole texture");
+      const auto finest = read(whole, 0, 2);
+      bool current = true;
+      for (size_t i = 0; i < finest.size(); i += 2) {
+        current &= finest[i] == static_cast<u32>(finer) && finest[i + 1] == static_cast<u32>(finer >> 32u);
+      }
+      Require(name, "texels of the finest levels", current, "they are not what guest memory holds now");
+      std::printf("[gpu]     %-32s ok\n", name);
+    }
+
+    context.UnmapMemory(base, size);
+    scheduler.Finish();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+  }
+  graphics.skipped_texture_levels = previous;
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+}

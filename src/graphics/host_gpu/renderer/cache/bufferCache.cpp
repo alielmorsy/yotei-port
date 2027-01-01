@@ -3214,8 +3214,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	return {&buffer, buffer.Offset(vaddr)};
 }
 
-std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size,
-                                                               uint64_t unused_tail) {
+std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, uint64_t size) {
 	// An evicted image's contents may still be on their way to the guest memory read here.
 	m_texture_cache.WaitImageDownloads(vaddr, size);
 	const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
@@ -3237,9 +3236,8 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBufferForImage(uint64_t vaddr, u
 	return UploadMemory(m_graphics, m_scheduler, m_staging_buffer, size, 16,
 	    vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eStorageBuffer,
 	    [&](uint8_t* mapped, uint64_t) {
-		const auto used = size - unused_tail;
-		LibKernel::Memory::PrefetchBacking(vaddr, used);
-		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, used)) {
+		LibKernel::Memory::PrefetchBacking(vaddr, size);
+		if (!Libs::LibKernel::Memory::TryReadSparseBacking(vaddr, mapped, size)) {
 			EXIT("BufferCache: failed to read mapped guest image backing\n");
 		}
 	});
