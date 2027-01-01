@@ -16,6 +16,7 @@
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/earlyResults.h"
+#include "graphics/host_gpu/renderer/oldResults.h"
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/passProbe.h"
@@ -335,6 +336,9 @@ BufferCache::LdsPlace BufferCache::TakeLdsPlace(uint64_t size, bool async) {
 void BufferCache::ForgetEarlyResults(uint64_t vaddr, uint64_t size) {
 	if (auto* early = m_scheduler.Context().GetEarlyResults(); early != nullptr) [[unlikely]] {
 		early->Forget(vaddr, size);
+	}
+	if (auto* old = m_scheduler.Context().GetOldResults(); old != nullptr) [[unlikely]] {
+		old->Forget(vaddr, size);
 	}
 }
 
@@ -1808,6 +1812,9 @@ bool BufferCache::ReadMemoryOnGpuThread(uint64_t vaddr, uint64_t size, bool is_w
 				PerfDiag::GetStats().readbacks_beside.fetch_add(1, std::memory_order_relaxed);
 			}
 			if (pending) {
+				if (PerfDiag::g_enabled && PendingWriteTick(vaddr, size) != tick) [[unlikely]] {
+					PerfDiag::GetStats().readbacks_page_later.fetch_add(1, std::memory_order_relaxed);
+				}
 				const auto first = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 				if (g_processor_lists >= 2) {
 					m_processor_pages.Add(first, Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE) - first);

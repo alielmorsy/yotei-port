@@ -88,6 +88,7 @@ private:
 #endif
 
 class EarlyResults;
+class OldResults;
 
 class RenderContext {
 public:
@@ -124,6 +125,7 @@ public:
 #endif
 	RenderExecutor&     GetRenderExecutor() { return m_render_executor; }
 	[[nodiscard]] EarlyResults* GetEarlyResults() const noexcept { return m_early_results.get(); }
+	[[nodiscard]] OldResults*   GetOldResults() const noexcept { return m_old_results.get(); }
 	// Null without threads for it, or when nothing reads the tables ahead.
 	DrawRuns*           GetDrawRuns() const { return m_draw_runs.get(); }
 	OcclusionQueries&   GetOcclusionQueries() { return m_occlusion_queries; }
@@ -233,6 +235,7 @@ private:
 #endif
 	// Null without gpuBackend.earlyResults or a second compute queue. Made once the caches exist, which look here.
 	std::unique_ptr<EarlyResults> m_early_results;
+	std::unique_ptr<OldResults>   m_old_results; // Null without KYTY_OLD_RESULTS.
 	DescriptorHeap            m_descriptor_heap;
 	SamplerCache              m_sampler_cache;
 	PageManager               m_page_manager;

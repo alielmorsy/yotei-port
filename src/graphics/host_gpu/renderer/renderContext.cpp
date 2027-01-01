@@ -22,6 +22,7 @@
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/earlyResults.h"
+#include "graphics/host_gpu/renderer/oldResults.h"
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/perfLog.h"
@@ -58,6 +59,9 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (graphics.early_queue != nullptr && g_early_results != 0) {
 		m_early_results = std::make_unique<EarlyResults>(*this, g_early_results == 2);
 		m_command_scheduler.SetEarlyResults(m_early_results.get());
+	}
+	if (!OldResults::s_wanted.empty()) [[unlikely]] {
+		m_old_results = std::make_unique<OldResults>(*this);
 	}
 	if (LibKernel::Memory::g_memory_map_seconds != 0 || LibKernel::Memory::g_trims_textures) {
 		m_memory_map = std::make_unique<MemoryMap>(graphics, m_texture_cache, m_page_manager);
@@ -110,6 +114,7 @@ RenderContext::~RenderContext() {
 	m_command_scheduler.Shutdown();
 	m_command_scheduler.SetEarlyResults(nullptr);
 	m_early_results.reset();
+	m_old_results.reset();
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	m_v2_adapter.reset(); // The card is idle now.
 #endif
@@ -731,6 +736,10 @@ bool RenderContext::LoadInPlace(uint64_t vaddr, void* data, uint64_t size) noexc
 	};
 	const bool in_memory = m_buffer_cache.LoadInPlace(vaddr, data, size);
 	if (!in_memory) {
+		if (m_old_results != nullptr && IsGameCode(t_last_load_pc) && m_old_results->Load(vaddr, data, size))
+		    [[unlikely]] {
+			return true;
+		}
 		if (m_early_results == nullptr || !m_early_results->Load(vaddr, data, size)) [[likely]] {
 			return false;
 		}
@@ -1016,6 +1025,10 @@ void RenderContext::EndFrame() {
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.NextFrame();
 	m_graphics.NoteFrame();
+	if (m_old_results != nullptr) [[unlikely]] {
+		m_old_results->NextFrame(std::chrono::duration_cast<std::chrono::seconds>(
+		                             std::chrono::steady_clock::now().time_since_epoch()).count());
+	}
 }
 
 void RenderContext::Evict() {
@@ -1075,6 +1088,9 @@ void RenderContext::FinishFrame() {
 			DispatchRepeats::PrintShort(out, std::max(static_cast<double>(diag_frames), 1.0));
 		}
 		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
+		if (m_old_results != nullptr) [[unlikely]] {
+			m_old_results->Print(out, std::max(static_cast<double>(diag_frames), 1.0));
+		}
 		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
 		             Common::LongFrames::TakeGameParts().c_str());
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2

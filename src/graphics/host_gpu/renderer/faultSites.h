@@ -23,6 +23,15 @@
 
 namespace Libs::Graphics {
 
+// Where the game's own program lies, set before it runs. Without it, as in tests, everything counts as its code.
+struct GameProgram {
+	uint64_t base = 0, size = 0;
+};
+inline GameProgram g_game_program;
+[[nodiscard]] inline bool IsGameCode(uint64_t pc) noexcept {
+	return g_game_program.size == 0 || pc - g_game_program.base < g_game_program.size;
+}
+
 // Which instructions of the guest make the write faults, for the performance log. Any thread notes them.
 class FaultSites final {
 public:

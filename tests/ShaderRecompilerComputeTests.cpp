@@ -44,6 +44,7 @@
 #include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/earlyResults.h"
+#include "graphics/host_gpu/renderer/oldResults.h"
 #include "graphics/host_gpu/renderer/image/blitHelper.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
@@ -74523,6 +74524,7 @@ int main(int argc, char **argv) {
     vulkan.CheckAsyncCompute(true, GpuTimer::Mode::Groups);
     vulkan.CheckEarlyResults(false);
     vulkan.CheckEarlyResults(true);
+    vulkan.CheckOldResults();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--scheduler-only") == 0) {

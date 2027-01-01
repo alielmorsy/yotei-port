@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/earlyResults.h"
+#include "graphics/host_gpu/renderer/oldResults.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
@@ -1171,6 +1172,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	Enter(Part::Rest);
 	if (auto* early = m_context.GetEarlyResults(); early != nullptr && !async) [[unlikely]] {
 		early->Run(buffer, input_info.stage, bindings, pipeline, {thread_group_x, thread_group_y, thread_group_z});
+	}
+	if (auto* old = m_context.GetOldResults(); old != nullptr) [[unlikely]] {
+		old->Note(buffer, input_info.stage, bindings, async);
 	}
 	FinishDepthWrites();
 	if (PassProbe::s_active && !async) [[unlikely]] {

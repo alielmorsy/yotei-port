@@ -18,6 +18,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/oldResults.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/commandTimes.h"
@@ -3682,6 +3683,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool coll
 	}
 	if (const auto known = m_cpu_read_images.find(range.address); known != m_cpu_read_images.end()) {
 		known->second.copied = known->second.written;
+		known->second.size   = range.size;
 	}
 	// Guest accesses to its pages wait until the stored data lands.
 	const bool trapped = m_readback_storage_images || close;
@@ -4707,10 +4709,17 @@ bool TextureCache::CopyReadImages() {
 			found.push_back({id, &known->second});
 		}
 	}
-	bool copied = false;
+	bool        copied = false;
+	auto* const old    = m_scheduler.Context().GetOldResults();
 	for (const auto& [id, read]: found) {
 		// DownloadImageMemory drops m_lock, but only this thread changes what the CPU reads.
-		if (m_prompt_image_readback && DownloadImageMemory(id, true, false, true)) {
+		// KYTY_OLD_RESULTS: the CPU then sees the last copy, which has landed, until this one does.
+		const auto& image = m_slot_images[id];
+		const bool  open  = old != nullptr && old->OpensDepth() && image.info.pixel_format == vk::Format::eR32Sfloat &&
+		                   image.info.resources.levels > 1 && read->size == image.info.data.size &&
+		                   ImageDownloadTick(image.info.data.address, image.info.data.size) == 0;
+		if (m_prompt_image_readback && DownloadImageMemory(id, true, false, !open)) {
+			if (open) old->NoteOpenDepth();
 			m_download_images.erase(id);
 			copied = true;
 		}

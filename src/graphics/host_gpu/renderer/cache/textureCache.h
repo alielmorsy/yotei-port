@@ -674,6 +674,7 @@ private:
 		uint64_t written = 0; // The frame of the last write by the card,
 		uint64_t copied  = 0; // of the one whose bytes the CPU has,
 		uint64_t told    = 0; // and of the one a label told of.
+		uint64_t size    = 0; // Of the last copy; 0: there was none.
 	};
 	std::unordered_map<uint64_t, ReadImage>           m_cpu_read_images;
 	bool                                              m_prompt_image_readback = false;

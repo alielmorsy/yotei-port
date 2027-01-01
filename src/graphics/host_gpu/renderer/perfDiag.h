@@ -340,6 +340,7 @@ struct Stats {
 	Counter                           readbacks_joined {0}; // Shared a copy.
 	Counter                           readbacks_recorded {0}; // Of unsubmitted writes.
 	Counter                           readbacks_beside {0}; // Of other bytes' pages.
+	Counter                           readbacks_page_later {0}; // Waited for a later write to the page than to the bytes.
 	Counter                           hot_submits {0};
 	Counter                           gpu_srt_words {0}; // Copied on the GPU.
 	Counter                           srt_load_calls {0}; // Of ServeSrtWalkerLoad.
@@ -1480,11 +1481,13 @@ inline void PrintWaitAndDownloadStats(FILE* out, double seconds) {
 	             static_cast<double>(exceptions) / frames);
 	std::fprintf(out,
 	             "  GUEST_READBACKS: of bytes only beside GPU-written ones %.1f/s, of writes not yet "
-	             "submitted %.1f/s, served inside a packet %.1f/s, joined another copy %.1f/s\n",
+	             "submitted %.1f/s, served inside a packet %.1f/s, joined another copy %.1f/s, waited for a later write to "
+	             "the page than to the bytes read %.1f/s\n",
 	             s.readbacks_beside.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.readbacks_recorded.exchange(0, std::memory_order_relaxed) / seconds,
 	             s.readbacks_inside.exchange(0, std::memory_order_relaxed) / seconds,
-	             s.readbacks_joined.exchange(0, std::memory_order_relaxed) / seconds);
+	             s.readbacks_joined.exchange(0, std::memory_order_relaxed) / seconds,
+	             s.readbacks_page_later.exchange(0, std::memory_order_relaxed) / seconds);
 	auto&                                                            history = GetWriteHistory();
 	std::vector<std::pair<uint32_t, decltype(history.reads)::const_iterator>> readers;
 	for (auto it = history.reads.cbegin(); it != history.reads.cend(); ++it) {

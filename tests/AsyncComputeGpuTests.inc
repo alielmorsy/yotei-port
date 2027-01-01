@@ -1430,3 +1430,245 @@
     graphics.early_queue = nullptr;
     std::printf("[gpu]     %-32s ok\n", name);
   }
+
+  // KYTY_OLD_RESULTS: a load of bytes that a named shader has still to write gets those of its last finished dispatch,
+  // and the new ones once they are there. The culling depth's pages stay open during its copy.
+  void CheckOldResults() {
+    const char *const name = "OldResults";
+    constexpr uint64_t base = 0x0000000208100000ull, size = 0x100000, block = 0x8000;
+    constexpr uint64_t code_base = base + 0xf0000, depth = base + 0xc0000;
+    EnsureRuntimeContext();
+    auto &graphics = m_runtime_context;
+    // v1 = the thread's word of s[0:3] plus `add`, stored to s[4:7].
+    const auto adds = [](u32 add) {
+      std::vector<u32> code{EncodeVop2(0x1a, 20, InlineU32(2), 0), EncodeMubuf0(0x0c), EncodeMubuf1(1, 0, 20),
+                            EncodeVop2(0x25, 1, InlineU32(add), 1), EncodeMubuf0(0x1c), EncodeMubuf1(1, 1, 20)};
+      AppendEnd(&code);
+      return code;
+    };
+    const auto named = adds(1), other = adds(2);
+    const auto old_wanted = std::exchange(
+        OldResults::s_wanted, std::format("depth,{:x}", XXH3_64bits(named.data(), named.size() * sizeof(u32))));
+    const auto old_turns = std::exchange(OldResults::s_turns, true);
+    vk::Semaphore gate = nullptr;
+    {
+      RenderContext context(graphics);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      auto *const old = context.GetOldResults();
+      Require(name, "made", old != nullptr, "the variable did not turn it on");
+      void *mapped = reinterpret_cast<void *>(base);
+      int64_t direct = -1;
+      Require(name, "allocation",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+                  LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+              "guest allocation failed");
+      std::memset(mapped, 0, size);
+      const auto place = [](uint64_t at, const std::vector<u32> &code) {
+        const auto bytes = code.size() * sizeof(u32);
+        std::memcpy(reinterpret_cast<void *>(at), code.data(), bytes);
+        ShaderMapUserData(at, {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = static_cast<u32>(bytes)});
+        return at;
+      };
+      const auto one = place(code_base, named), two = place(code_base + 0x100, other);
+      LibKernel::Memory::InstallGpuResources(&context);
+      gpu.SendCommandSync([&] {
+        CommandProcessor processor(context, 0);
+        processor.BufferInit();
+        context.MapMemory(base, size);
+      });
+      const auto slot = [](u32 index) { return base + index * block; };
+      const auto submit = [&](uint64_t shader, u32 from, u32 to) {
+        std::vector<u32> list{KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO,
+                              static_cast<u32>(shader >> 8u), static_cast<u32>(shader >> 40u),
+                              KYTY_PM4(5, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_NUM_THREAD_X, 32, 1, 1,
+                              KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 8u << 1u,
+                              KYTY_PM4(10, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0};
+        for (const u32 index : {from, to}) {
+          ShaderBufferResource buffer{};
+          buffer.UpdateAddress48(slot(index));
+          buffer.fields[2] = 0x80;
+          buffer.fields[3] = DstSel(4, 5, 6, 7) |
+                             (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+          list.insert(list.end(), std::begin(buffer.fields), std::end(buffer.fields));
+        }
+        list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1,
+                                 0x41u | 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT});
+        gpu.Submit(list);
+        gpu.WaitForIdle();
+        gpu.SendCommandSync([&] { scheduler.Flush(); });
+      };
+      const auto store = [](uint64_t at, u32 value) { *reinterpret_cast<volatile u32 *>(at) = value; };
+      const auto finish = [&] {
+        gpu.SendCommandSync([&] { scheduler.Finish(); });
+        scheduler.DrainPriorityOperations();
+      };
+      const auto usual = [&](u32 index) {
+        u32 value = 0;
+        cache.ReadMemory(slot(index), sizeof(value));
+        (void)LibKernel::Memory::TryReadBacking(slot(index), &value, sizeof(value));
+        return value;
+      };
+      const auto frame = [&](int64_t seconds) { gpu.SendCommandSync([&] { old->NextFrame(seconds); }); };
+      vk::SemaphoreTypeCreateInfo timeline{};
+      timeline.semaphoreType = vk::SemaphoreType::eTimeline;
+      vk::SemaphoreCreateInfo semaphore_info{};
+      semaphore_info.pNext = &timeline;
+      RequireVk(name, "gate", m_device.createSemaphore(&semaphore_info, nullptr, &gate), "vkCreateSemaphore");
+      uint64_t gates = 0;
+      const auto close = [&] { // Holds the graphics queue still.
+        ++gates;
+        const vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
+        vk::TimelineSemaphoreSubmitInfo values{};
+        values.waitSemaphoreValueCount = 1;
+        values.pWaitSemaphoreValues = &gates;
+        vk::SubmitInfo info{};
+        info.pNext = &values;
+        info.waitSemaphoreCount = 1;
+        info.pWaitSemaphores = &gate;
+        info.pWaitDstStageMask = &stage;
+        Common::LockGuard lock(graphics.queue_mutex);
+        RequireVk(name, "gate", m_queue.submit(1, &info, nullptr), "vkQueueSubmit");
+      };
+      const auto open = [&] {
+        vk::SemaphoreSignalInfo info{};
+        info.semaphore = gate;
+        info.value = gates;
+        RequireVk(name, "gate", m_device.signalSemaphore(&info), "vkSignalSemaphore");
+      };
+      const auto load = [&](uint64_t at, u32 &word) { return context.LoadInPlace(at, &word, sizeof(word)); };
+
+      // The turn without it. Makes the buffers, which waits for the queue.
+      frame(20);
+      store(slot(1), 50);
+      submit(one, 1, 2);
+      submit(two, 1, 3);
+      finish();
+      Require(name, "before", usual(2) == 51 && usual(3) == 52, "the shaders do not work");
+      u32 value = 0, next = 0;
+      close();
+      submit(one, 1, 2);
+      const bool off = load(slot(2), value);
+      open();
+      finish();
+      Require(name, "turn without it", !off, "a load got an old value in the turn without them");
+
+      frame(40);
+      store(slot(1), 100);
+      close();
+      submit(one, 1, 2);
+      const bool first = load(slot(2), value);
+      open();
+      finish();
+      Require(name, "first load", !first, "a load did not wait though no result was finished");
+      (void)usual(2);
+
+      store(slot(1), 200);
+      close();
+      submit(one, 1, 2);
+      submit(two, 1, 3);
+      const bool given = load(slot(2), value) && load(slot(2) + 4, next);
+      const bool others = load(slot(3), next);
+      open();
+      Require(name, "old value", given && value == 101, "found " + std::to_string(value));
+      Require(name, "another shader", !others, "a load got old bytes of a shader that is not named");
+      finish();
+      std::this_thread::sleep_for(OldResults::Together * 3);
+      Require(name, "new value", !load(slot(2), value) && usual(2) == 201, "the new value did not come");
+
+      // One that the processor stores over, and one that has become too old.
+      close();
+      submit(one, 1, 2);
+      const u32 stored = 7000;
+      const bool done = context.StoreInPlace(slot(2), &stored, sizeof(stored));
+      const bool over = load(slot(2), value);
+      open();
+      finish();
+      Require(name, "store over it", done && (!over || value == stored), "an old value was given after a store over it");
+      (void)usual(2);
+      for (uint64_t i = 0; i <= OldResults::MaxAge; ++i) frame(40);
+      close();
+      submit(one, 1, 2);
+      const bool stale = load(slot(2), value);
+      open();
+      finish();
+      Require(name, "too old", !stale, "a load got a value of long ago");
+      (void)usual(2);
+
+      // The culling depth: a linear image of floats with levels, which a compute queue writes ahead of a label.
+      gpu.SendCommandSync([&] {
+        TextureCacheTestAccess::SetLinearReadback(textures, true);
+        TextureCacheTestAccess::SetLazyLinearReadback(textures, true);
+        TextureCacheTestAccess::SetPromptReadback(textures, true);
+      });
+      const auto draw = [&](float to_draw) {
+        uint64_t label = 0; // The packet stores 8 bytes.
+        gpu.SendCommandSync([&] {
+          scheduler.BeginList(1);
+          auto desc = MakeLinearDesc(depth, 0, vk::Format::eR32Sfloat, Prospero::BufferFormat::k32Float,
+                                     Prospero::ImageType::kColor2D, {64, 64, 1}, 1, 4, 1);
+          desc.type = TextureCache::BindingType::Storage;
+          desc.info.tile_mode = Prospero::TileMode::kLinear;
+          desc.info.pitch = 0;
+          desc.info.resources.levels = 2;
+          desc.info.UpdateSize();
+          desc.view_info.usage = vk::ImageUsageFlagBits::eStorage;
+          const auto id = textures.FindImage(desc);
+          (void)textures.FindTexture(id, desc);
+          TextureCacheTestAccess::ClearImage(textures, scheduler.Current(), id,
+                                             {vk::ImageAspectFlagBits::eColor, 0, 2, 0, 1},
+                                             vk::ClearValue{vk::ClearColorValue{std::array{to_draw, 0.0f, 0.0f, 0.0f}}});
+          const auto to = reinterpret_cast<uint64_t>(&label);
+          const std::array<u32, 8> packet{KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | (5u << 8u), 2u << 29u,
+                                          static_cast<u32>(to), static_cast<u32>(to >> 32u), 1, 0, 0};
+          CommandProcessor processor(context, 0x20);
+          processor.BufferInit();
+          Pm4Execution execution;
+          Require(name, "label", processor.Process(execution, packet) == Pm4ProcessResult::Complete && label == 1,
+                  "the label did not come at once");
+          scheduler.BeginList(0);
+        });
+      };
+      const auto texel = [&] {
+        float found = 0;
+        (void)LibKernel::Memory::TryReadBacking(depth, &found, sizeof(found));
+        return found;
+      };
+      const auto closed = [&] { return LibKernel::Memory::PageWatchState(depth, 4) == LibKernel::Memory::WatchKind::Access; };
+      draw(1.0f); // The first load makes it one that the processor reads.
+      Require(name, "depth, first load", textures.ServeLazyReadbacks(depth, 4) && texel() == 1.0f, "the image was not copied");
+      for (const bool on : {true, false}) {
+        frame(on ? 40 : 20);
+        const float before = texel();
+        close();
+        draw(before + 1.0f);
+        const bool shut = closed();
+        const float during = texel();
+        open();
+        finish();
+        Require(name, on ? "depth, old" : "depth, turn without it", shut == !on && during == before,
+                on ? "its pages were closed, or the old one is gone" : "its pages stayed open");
+        Require(name, "depth, new", !closed() && texel() == before + 1.0f, "the new one did not come");
+      }
+
+      gpu.SendCommandSync([&] {
+        context.UnmapMemory(base, size);
+        scheduler.Finish();
+      });
+      old->Print(stdout, 1.0);
+      LibKernel::Memory::InstallGpuResources(nullptr);
+      context.ShutdownGpu();
+      Require(name, "release",
+              LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                  LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+              "guest allocation release failed");
+    }
+    m_device.destroySemaphore(gate, nullptr);
+    OldResults::s_wanted = old_wanted;
+    OldResults::s_turns = old_turns;
+    std::printf("[gpu]     %-32s ok\n", name);
+  }

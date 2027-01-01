@@ -2366,6 +2366,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 	if (!is_shared) {
 		g_tls_main_program = program;
 		Libs::Graphics::g_fault_sites.SetProgram(program->base_vaddr);
+		Libs::Graphics::g_game_program = {program->base_vaddr, program->base_size};
 		NoteReadSites(*program);
 	}
 
