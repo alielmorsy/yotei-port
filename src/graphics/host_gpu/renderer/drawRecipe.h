@@ -25,7 +25,8 @@ struct GraphicContext;
 // is recorded inside the draw's open pass. Only draws whose bindings fit go this way.
 struct DrawRecipe {
 	enum class Call : uint8_t { Auto, Indexed, Indirect, IndexedIndirect, IndirectCount, IndexedIndirectCount };
-	static constexpr uint32_t MaxInfos = 56, MaxVertexBuffers = 8;
+	// Ghost of Yotei's pipelines have up to 79 buffers, images and samplers, and some more descriptors of our own.
+	static constexpr uint32_t MaxInfos = 96, MaxVertexBuffers = 8;
 
 	const PipelineCache::Pipeline*               pipeline = nullptr; // Built, and it stays in the cache.
 	vk::DescriptorSet                            set;                // Null if the pipeline has its set pushed.
@@ -57,7 +58,7 @@ struct DrawRecipe {
 	alignas(CommandRecorder::DescriptorInfo)
 	    std::array<std::byte, MaxInfos * sizeof(CommandRecorder::DescriptorInfo)> infos;
 };
-static_assert(sizeof(DrawRecipe) <= 2048);
+static_assert(sizeof(DrawRecipe) <= 3072);
 
 // A recipe that a draw thread made ahead, all but the pipeline and the set, and what the GPU thread still has to do
 // for it in the order of the draws. It stays where it is, in the noted draw.
@@ -82,7 +83,7 @@ struct AheadRecipe {
 		uint64_t address = 0, size = 0;
 		bool     texels  = false; // The GPU thread asks whether an image holds newer ones.
 	};
-	static constexpr uint32_t MaxRanges = 24, MaxReads = 64;
+	static constexpr uint32_t MaxRanges = 48, MaxReads = 64;
 
 	uint32_t                                 image_count = 0;
 	uint32_t                                 range_count = 0;

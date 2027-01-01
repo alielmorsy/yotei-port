@@ -186,6 +186,8 @@ struct ShaderBuild {
 	uint32_t pretend_slow_ms = 0;
 	// For tests: from how many words on such a pipeline is a giant for which there never is memory. 0 for none.
 	uint64_t pretend_giant_words = 0;
+	// From how long on one of them that the end of the game cuts off counts as tried. Tests: less.
+	uint32_t other_try_seconds = 60;
 };
 extern ShaderBuild g_shader_build;
 
@@ -814,6 +816,7 @@ private:
 			std::array<const ShaderModule*, 4>      own {};
 			const std::string*                      from  = nullptr; // The name of its list.
 			uint64_t                                words = 0; // Of its SPIR-V once a start put it off.
+			uint64_t                                id    = 0; // Of its shaders, as in `tries`.
 		};
 		struct Result {
 			std::optional<GraphicsPipelineKey> key;
@@ -848,6 +851,14 @@ private:
 		bool                                  giant      = false; // One runs in the background.
 		std::chrono::steady_clock::time_point next_giant; // After one that found no memory.
 		std::chrono::steady_clock::time_point next_size_check;
+
+		// The driver keeps nothing of a compile that the end of the game cuts off. The largest take it minutes, so
+		// with short sessions the same one would begin anew each time, and the others never get their turn. How
+		// often that came, by Job::id, in <store>.others_tried: those go last, and after MaxTries no more.
+		static constexpr uint64_t                                           MaxTries = 3;
+		std::unordered_map<uint64_t, uint64_t>                              tries;
+		bool                                                                tries_changed = false;
+		std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> open; // Jobs that run, and since when.
 
 		std::vector<std::jthread> threads; // Last, so that they end before the rest is destroyed.
 
@@ -890,6 +901,16 @@ private:
 	bool                          m_driver_cache_dirty = false;
 	bool                          m_names_motion_target = false;
 	uint64_t                      m_driver_cache_size  = 0; // Payload bytes in the file.
+	// Beside the driver cache's file. It grows with each pipeline that is found, and that is no reason to
+	// make it anew: only bytes that the number of pipelines does not explain are.
+	struct DriverCacheNote {
+		uint64_t compact           = 0; // Bytes after it was made anew last, and the pipelines then. 0: unknown.
+		uint64_t compact_pipelines = 0;
+		uint64_t pipelines         = 0; // At the last save.
+		[[nodiscard]] uint64_t Expected() const; // Bytes for the pipelines of the last save, without leftovers.
+	};
+	DriverCacheNote               m_driver_cache_note;  // Of whoever writes the file.
+	std::atomic_uint64_t          m_pipeline_count = 0; // CountPipelines
 	std::unordered_map<GraphicsPipelineKey, Pipeline, GraphicsPipelineKeyHash> m_graphics_pipelines;
 	// Recent draw pipeline entries (MRU at index 0).
 	std::array<std::pair<const GraphicsPipelineKey, Pipeline>*, 4>             m_recent_pipelines {};
@@ -1198,9 +1219,11 @@ private:
 	bool WriteMappedDriverCache();
 	void NoteDriverCacheSaved(uint64_t size);
 	// Whether most of a driver cache of this size is likely to be of pipelines that nobody needs, and the
-	// driver's own cache on the disk has the others, so that making it anew takes seconds. compact is its
-	// size after that was done last, 0 if unknown.
-	[[nodiscard]] static bool HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache);
+	// driver's own cache on the disk has the others, so that making it anew takes seconds. expected is
+	// DriverCacheNote::Expected.
+	[[nodiscard]] static bool HasLeftovers(uint64_t size, uint64_t expected, uint64_t disk_cache);
+	[[nodiscard]] static DriverCacheNote ReadDriverCacheNote(const std::filesystem::path& driver_cache);
+	void CountPipelines(); // All that the driver cache should have, for its note.
 	// Whether the next start might discard the driver cache for its size alone if more were added.
 	[[nodiscard]] bool IsDriverCacheFull() const;
 	[[nodiscard]] bool HoldsDriverCache(uint64_t bytes) const; // At least so many.
@@ -1233,6 +1256,7 @@ private:
 	// After the warm-up: has what is left of it built in the background.
 	void StartOthers();
 	void BuildOthers(OtherWork& work, bool background);
+	void NoteTriedOthers(); // At the end of the game: those that run.
 	void BuildOther(OtherWork& work, OtherWork::Job& job, bool background);
 	// GPU thread, or the warm-up: takes over what was built since the last call.
 	void TakeOthers();

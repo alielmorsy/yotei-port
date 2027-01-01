@@ -38,7 +38,9 @@ enum class Part : uint8_t {
 };
 enum class Step : uint8_t {
 	Begin,    // Callbacks of finished work, clears and copies that take the place of a draw.
-	Tables,   // Checks or reads its tables and finds its shaders.
+	Registers, // Of a draw this thread prepares itself: reads them and looks its programs up.
+	Words,     // The same: reads the words of its tables and makes descriptors of them, or takes the helper's.
+	Tables,    // The same: finds the variants of its shaders. Of a prepared draw all there is to check.
 	Targets,
 	Bindings, // Descriptors: images and samplers.
 	Buffers,  // Those of the descriptors.
@@ -219,7 +221,7 @@ inline void Print(std::FILE* out, double frames) {
 	    "packets of a list", "list begin and end", "between packets", "noted flushes", "waits for draw threads", "draws",
 	    "draws it prepared itself", "dispatches", "submissions", "page table", "image uploads",
 	    "requests of other threads", "frame end", "log", "evictions", "idle"};
-	constexpr std::array<const char*, Steps> step_names {"begin",    "tables",   "targets", "bindings", "buffers", "vertices",
+	constexpr std::array<const char*, Steps> step_names {"begin",    "registers", "table words", "tables", "targets", "bindings", "buffers", "vertices",
 	                                                     "pipeline", "pass",     "commit",  "state",    "emit"};
 	(void)Enter(times->part);
 	times->begun[static_cast<size_t>(times->part)]--;

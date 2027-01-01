@@ -10,6 +10,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -22,6 +23,14 @@
 namespace Libs::Graphics {
 
 class EarlyLook;
+
+// KYTY_CARD_WORDS=1: where a stage was read ahead and a word of it left to the card, but the card has not written that
+// word by its turn, the GPU thread reads the word and keeps the rest. 0 (default): it throws the result away and reads
+// the stage again. 2: as 1, and it reads each such stage again and compares. Not constant for the tests.
+inline int g_card_words = [] {
+	const char* value = std::getenv("KYTY_CARD_WORDS");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
 
 // Materializes the resources of draws and dispatches on helper threads, ahead of the GPU thread.
 // A helper goes through a list as soon as the guest submits it. Queue 0 and the other queues have
@@ -65,6 +74,7 @@ public:
 		uint64_t used_close = 0; // Of the used ones, those of read_close.
 		uint64_t read_here  = 0; // Stages read by ReadHere.
 		uint64_t assumed_words = 0, assumed_wrongly = 0; // Checked on the GPU thread, and stages given up for one.
+		uint64_t settled_words = 0, settled = 0; // Read here in place of that, and the stages kept so.
 		uint64_t words = 0, words_held = 0, compare_ns = 0; // Compared, and not because of a stamp.
 		uint64_t buffers = 0, buffers_beside_gpu = 0, buffers_gpu_written = 0; // Check mode only.
 		// Helper, by stage: read, and why not.
@@ -223,6 +233,7 @@ public:
 		std::vector<ExpectedHeap> heaps; // For AcquireHeaps, before the result is used.
 		uint32_t              mappings = 0; // As the stamps need it.
 		uint64_t              shader_base = 0; // After ReadHere, until NoteUse.
+		bool                  settled = false; // Some word that was left to the card was read at the turn.
 		Shader*               shader = nullptr; // Whose stage it is, for NoteUse.
 
 		void Clear() {
@@ -231,6 +242,7 @@ public:
 			open_words.clear();
 			assumed.clear();
 			heaps.clear();
+			settled     = false;
 			shader_base = 0;
 			shader      = nullptr;
 		}
@@ -249,7 +261,9 @@ public:
 	// GPU thread: how the words without a stamp compare now. Those that the card wrote only this thread can tell.
 	[[nodiscard]] Words CheckOpen(const Origin& read) const;
 	// GPU thread: false if what was read has changed since.
-	[[nodiscard]] bool Holds(const Origin& read);
+	[[nodiscard]] bool Holds(const Origin& read) { return HoldsBesideCard(read) && GpuWrote(read.assumed, m_taker.counts); }
+	// The same at the turn of the stage, whose resources may get words that the card was to write, see g_card_words.
+	[[nodiscard]] bool Holds(Origin& read, Snapshot& resources);
 	// GPU thread, for the draw at hand: acquires the image heaps of a stage that another thread took or read,
 	// and stores where their slots are. specialization is the one it got. False if a heap has other kinds
 	// than expected. May be called again for the same draw.
@@ -317,6 +331,13 @@ public:
 private:
 	// GPU thread: whether the GPU wrote all these words and nobody read them back.
 	[[nodiscard]] bool GpuWrote(std::span<const uint64_t> assumed, Counts& counts) const;
+	// The same, but for the words left to the card.
+	[[nodiscard]] bool HoldsBesideCard(const Origin& read) const;
+	// GPU thread: whether all these words are as the result needs them. Those that the card has not written go from
+	// assumed and from the words to copy into the flattened ones. They are added to ranges and words, to be compared as
+	// any other from here on. settled: set if there was one.
+	[[nodiscard]] bool SettleCardWords(std::vector<uint64_t>& assumed, Snapshot& resources, std::vector<Range>& ranges,
+	                                   std::vector<uint32_t>& words, bool& settled);
 	struct Observer final: ShaderRecompiler::IR::ImageHeapSource {
 		explicit Observer(TableReadAhead& read_ahead): owner(read_ahead) {}
 		bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,

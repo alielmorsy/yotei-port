@@ -1334,8 +1334,20 @@ struct PipelineCacheTestAccess {
     }
   }
 
-  static bool HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache) {
-    return PipelineCache::HasLeftovers(size, compact, disk_cache);
+  static bool HasLeftovers(uint64_t size, uint64_t expected, uint64_t disk_cache) {
+    return PipelineCache::HasLeftovers(size, expected, disk_cache);
+  }
+
+  static auto ReadDriverCacheNote(const std::filesystem::path &path) {
+    return PipelineCache::ReadDriverCacheNote(path);
+  }
+
+  // Saves the driver cache as if there were so many pipelines, and it was made anew or had `size` bytes.
+  static void NoteDriverCacheSaved(PipelineCache &cache, bool anew, uint64_t size, uint64_t pipelines) {
+    const auto real = std::exchange(cache.m_driver_cache_size, anew ? 0 : size);
+    cache.m_pipeline_count = pipelines;
+    cache.NoteDriverCacheSaved(size);
+    cache.m_driver_cache_size = real;
   }
 
   static void SetDriverCacheLimit(PipelineCache &cache, uint64_t bytes) { cache.m_driver_cache_limit = bytes; }
@@ -65790,6 +65802,51 @@ void CheckShaderStore(VulkanHarness &vulkan) {
       Require(name, "others, the next start goes on", built(false) == 1 && built(false) == 0,
               "a start did not build what the last one left");
     }
+    {
+      // Sessions that end while the driver still works on them: with the third they are left alone. One that gets
+      // done is forgotten.
+      const auto tried = folder / "MINE00000.shaders.others_tried";
+      const auto clean = [&] {
+        for (const auto &path : {mine, own, driver_cache, tried, folder / "MINE00000.shaders.used",
+                                 folder / "MINE00000.shaders.others"})
+          std::filesystem::remove(path);
+      };
+      const auto cut_off = [&] {
+        RenderContext context(vulkan.RuntimeContext(), mine, false, own);
+        auto &cache = context.GetPipelineCache();
+        PipelineCacheTestAccess::UseDriverCache(cache, driver_cache);
+        cache.RunWarmUp();
+      };
+      clean();
+      g_shader_build.pretend_slow_ms = 2500;
+      Config::Load({.other_shader_lists_seconds = 1, .printf_direction = Config::LogDirection::Silent});
+      cut_off();
+      Require(name, "others, cut off early", !std::filesystem::exists(tried), "a compile of a few seconds counts as tried");
+      g_shader_build.other_try_seconds = 0;
+      for (uint64_t session = 1; session <= 2; session++) {
+        cut_off();
+        Require(name, "others, tried", read(tried).size() == (1 + 2 * 2) * sizeof(uint64_t),
+                "the two that were cut off are not noted");
+      }
+      const auto twice = read(tried);
+      g_shader_build.pretend_slow_ms = 0;
+      Config::Load({.printf_direction = Config::LogDirection::Silent});
+      Require(name, "others, done after two tries", built(false) == 2 && read(tried).size() == sizeof(uint64_t),
+              "what was cut off twice was not built, or still counts as tried");
+      for (const auto &path : {mine, own, driver_cache, folder / "MINE00000.shaders.used",
+                               folder / "MINE00000.shaders.others"})
+        std::filesystem::remove(path);
+      write(tried, twice);
+      g_shader_build.pretend_slow_ms = 2500;
+      Config::Load({.other_shader_lists_seconds = 1, .printf_direction = Config::LogDirection::Silent});
+      cut_off();
+      g_shader_build.pretend_slow_ms = 0;
+      Config::Load({.printf_direction = Config::LogDirection::Silent});
+      Require(name, "others, given up", built(false) == 0 && in_all == 0,
+              "what three sessions did not get done was begun once more");
+      clean();
+      g_shader_build = build;
+    }
     // After a crash the driver cache's file lacks what was built since its last save.
     Config::Load({.printf_direction = Config::LogDirection::Silent});
     Require(name, "others, built", built() == 2, "the shaders of another list were not built");
@@ -66032,6 +66089,21 @@ void CheckShaderStore(VulkanHarness &vulkan) {
                 !leftovers(1000 * MB, 0, 1400 * MB) && !leftovers(1100 * MB, 600 * MB, 1400 * MB) &&
                 !leftovers(2400 * MB, 0, 0) && !leftovers(2400 * MB, 500 * MB, 500 * MB),
             "a driver cache was made anew too early, too late or without the driver's disk cache");
+    // Pipelines that were found since explain a larger file, leftovers do not.
+    const auto has_leftovers = [&](uint64_t size) {
+      return leftovers(size, PipelineCacheTestAccess::ReadDriverCacheNote(driver_cache).Expected(), 1400 * MB);
+    };
+    PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/true, 300 * MB, 5000);
+    PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/false, 1200 * MB, 5000);
+    const bool other_builds = has_leftovers(1200 * MB);
+    PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/false, 1200 * MB, 20000);
+    const bool found = has_leftovers(1200 * MB);
+    Require(name, "driver cache growth", other_builds && !found && has_leftovers(2500 * MB),
+            "a driver cache was made anew for the pipelines that the player found, or never");
+    // The note of an older build has its size alone.
+    std::ofstream(store.parent_path() / "TEST00000.bin.compact") << 300 * MB;
+    Require(name, "older driver cache note", has_leftovers(1200 * MB) && !has_leftovers(1000 * MB),
+            "the note of an older build was not read");
     std::filesystem::remove(driver_cache);
     PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/false);
     cache.Save();

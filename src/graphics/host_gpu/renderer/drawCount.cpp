@@ -37,6 +37,9 @@ static constexpr std::array<const char*, DrawLook::Ranges> RangeNames {
     "clean", "first use in the frame", "small copy", "upload", "no buffer"};
 static constexpr std::array<const char*, DrawLook::Refusals> RefusalNames {
     "other", "mode", "indices", "nothing to draw", "shape", "shaders", "too much for a recipe", "place of a range"};
+static constexpr std::array<const char*, DrawCount::Shapes> ShapeNames {
+    "none", "an open query", "instances that the card counts", "indices of one byte", "too many vertex buffers",
+    "too many descriptors"};
 static constexpr std::array<const char*, DrawCount::Stays> StayNames {
     "", "ended before", "samples its target", "patch or mesh", "shape", "pipeline not ready", "reads by address",
     "words of the card", "writes", "measuring option"};
@@ -92,6 +95,22 @@ void DrawCount::Print(std::FILE* out, double frames, const ThreadTimes& times) {
 		const auto& time = sums.stay_times[i];
 		std::fprintf(out, " %s %.1f (%.0f) |", StayNames[i], static_cast<double>(sums.stays[i]) / frames,
 		             static_cast<double>(time.ns) / static_cast<double>(std::max<uint64_t>(time.draws, 1)));
+	}
+	if (PerfDiag::g_enabled) {
+		constexpr size_t MaxShaders = 8;
+		std::fprintf(out, "\n    SHAPE, draws per frame by the cause, at most %u descriptors in a draw and %u in a recipe:",
+		             sums.most_descriptors, DrawRecipe::MaxInfos);
+		for (size_t i = 1; i < Shapes; ++i) {
+			std::fprintf(out, " %s %.1f |", ShapeNames[i], static_cast<double>(sums.shapes[i]) / frames);
+		}
+		std::vector<std::pair<std::array<uint64_t, 2>, Sums::Shaped>> leading(sums.shape_shaders.begin(),
+		                                                                     sums.shape_shaders.end());
+		std::ranges::sort(leading, std::ranges::greater {}, [](const auto& entry) { return entry.second.draws; });
+		for (const auto& [shaders, shaped]: std::span {leading}.first(std::min(leading.size(), MaxShaders))) {
+			std::fprintf(out, " [%016llx %016llx x%.1f, %s, descriptors %u]", static_cast<unsigned long long>(shaders[0]),
+			             static_cast<unsigned long long>(shaders[1]), static_cast<double>(shaped.draws) / frames,
+			             ShapeNames[static_cast<size_t>(shaped.shape)], shaped.descriptors);
+		}
 	}
 	list("HEAP_LOUD, draws with an image heap by the first cause", LoudNames, sums.loud);
 	std::fprintf(out, "\n    HEAP_DRAWS that could move, by the first doubt:");

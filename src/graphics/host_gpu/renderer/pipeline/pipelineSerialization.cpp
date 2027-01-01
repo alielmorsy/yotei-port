@@ -713,6 +713,8 @@ bool WriteWords(const std::filesystem::path& path, std::span<const uint64_t> wor
 
 // The file of PipelineCache::OthersFile: this word, how many are saved, their ids, and the other ids.
 constexpr uint64_t OthersFormat = 0x31'73'72'65'68'74'6full;
+// That of OtherWork::tries: this word, then pairs of an id and a count.
+constexpr uint64_t TriedFormat = 0x31'64'65'69'72'74ull;
 void LogOthersFull() {
 	Log::WriteToConsoleAndLog(
 	    "Shader list: the driver cache is nearly as large as it may get, so nothing more is built from the lists "
@@ -1784,8 +1786,28 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 	// come.
 	std::ranges::sort(wanted, {}, [](const Wanted& entry) { return std::pair {entry.behind, entry.shaders}; });
 	std::unordered_set<uint64_t> seen;
+	if (const auto words = ReadWords(WithSuffix(m_shader_store_path, ".others_tried")); !words.empty() && words[0] == TriedFormat) {
+		for (size_t i = 1; i + 1 < words.size(); i += 2) work.tries.emplace(words[i], words[i + 1]);
+	}
+	const auto tries = [&](uint64_t id) {
+		const auto found = work.tries.find(id);
+		return found != work.tries.end() ? found->second : 0u;
+	};
+	size_t given_up = 0;
 	for (auto& entry: wanted) {
-		if (seen.insert(entry.shaders).second) work.jobs.push_back(std::move(entry.job));
+		if (!seen.insert(entry.shaders).second) continue;
+		if (tries(entry.shaders) >= OtherWork::MaxTries) {
+			given_up++;
+			continue;
+		}
+		entry.job.id = entry.shaders;
+		work.jobs.push_back(std::move(entry.job));
+	}
+	std::ranges::stable_sort(work.jobs, {}, [&](const OtherWork::Job& job) { return tries(job.id); });
+	if (given_up != 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "Shader list: {} shaders and pipelines of the lists of others are left to the game, as {} sessions ended "
+		    "while the driver still worked on them\n", given_up, OtherWork::MaxTries));
 	}
 	wanted           = {};
 	const auto total = static_cast<uint32_t>(work.jobs.size());
@@ -1883,6 +1905,8 @@ void PipelineCache::BuildOthers(OtherWork& work, bool background) {
 		auto job = std::move(*place);
 		work.jobs.erase(place);
 		work.running++;
+		const auto id = job.id;
+		work.open.insert_or_assign(id, Clock::now());
 		const bool giant = background && OtherWork::IsGiant(job.words);
 		if (giant) work.giant = true;
 		if (background) work.most = std::max(work.most, work.running);
@@ -1890,6 +1914,7 @@ void PipelineCache::BuildOthers(OtherWork& work, bool background) {
 		(void)HasMemoryFor([&] { BuildOther(work, job, background); });
 		lock.lock();
 		work.running--;
+		work.open.erase(id);
 		if (giant) work.giant = false;
 		if (work.jobs.empty() && work.running == 0) work.lists.clear();
 		work.changed.notify_all();
@@ -2055,9 +2080,24 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 	{
 		const std::scoped_lock lock {work.mutex};
 		work.built++;
+		work.tries_changed |= work.tries.erase(job.id) != 0;
 		work.results.push_back(std::move(result));
 	}
 	m_any_built.store(true, std::memory_order_release);
+}
+
+void PipelineCache::NoteTriedOthers() {
+	auto&                  work = *m_others;
+	const std::scoped_lock lock {work.mutex};
+	for (const auto& [id, since]: std::exchange(work.open, {})) {
+		if (std::chrono::steady_clock::now() - since < std::chrono::seconds {g_shader_build.other_try_seconds}) continue;
+		work.tries[id]++;
+		work.tries_changed = true;
+	}
+	if (!std::exchange(work.tries_changed, false)) return;
+	std::vector<uint64_t> words {TriedFormat};
+	for (const auto& [id, count]: work.tries) words.insert(words.end(), {id, count});
+	(void)WriteWords(WithSuffix(m_shader_store_path, ".others_tried"), words);
 }
 
 void PipelineCache::TakeOthers() {

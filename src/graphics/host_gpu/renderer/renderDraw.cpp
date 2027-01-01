@@ -2164,6 +2164,24 @@ static bool TakesRecipes([[maybe_unused]] RenderContext& context) {
 	return true;
 }
 
+static uint32_t CountDescriptors(const PipelineCache::Pipeline& pipeline) {
+	uint32_t infos = 0;
+	for (const auto& write: pipeline.set_writes) infos += write.count;
+	return infos;
+}
+
+// Whether a recipe cannot hold the draw, and the first reason.
+static DrawCount::Shape FindShape(const RenderContext& context, const DrawEmitInfo& emit,
+                                  const DrawIndexBufferSource& index_source, uint32_t vertex_buffers,
+                                  const PipelineCache::Pipeline& pipeline) {
+	using Shape = DrawCount::Shape;
+	if (context.QueryOpen()) return Shape::Query;
+	if (emit.instance_count_address != 0) return Shape::CardInstances;
+	if (index_source.host_data != nullptr) return Shape::HostIndices;
+	if (vertex_buffers > DrawRecipe::MaxVertexBuffers) return Shape::VertexBuffers;
+	return CountDescriptors(pipeline) > DrawRecipe::MaxInfos ? Shape::Descriptors : Shape::None;
+}
+
 DrawCount::Stay RenderExecutor::WhyStays(const CommandBuffer& buffer, const DrawRenderState& state,
                                          const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
                                          uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
@@ -2177,10 +2195,7 @@ DrawCount::Stay RenderExecutor::WhyStays(const CommandBuffer& buffer, const Draw
 		return Stay::Patch;
 	}
 	if (pipeline.Ready() == nullptr) return Stay::Pipeline;
-	uint32_t infos = 0;
-	for (const auto& write: pipeline.set_writes) infos += write.count;
-	if (m_context.QueryOpen() || emit.instance_count_address != 0 || index_source.host_data != nullptr ||
-	    vertex_buffers > DrawRecipe::MaxVertexBuffers || infos > DrawRecipe::MaxInfos) {
+	if (FindShape(m_context, emit, index_source, vertex_buffers, pipeline) != DrawCount::Shape::None) {
 		return Stay::Shape;
 	}
 	for (const auto* prepared: stages) {
@@ -2481,9 +2496,15 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		m_pass_probe.Inputs(stages);
 	}
 
-	if (m_parallel_draws != 0 &&
-	    (m_count.stay = WhyStays(buffer, state, emit, index_source, vertex_buffers->count, pipeline, stages)) ==
-	        DrawCount::Stay::No) {
+	if (m_parallel_draws != 0) {
+		m_count.stay = WhyStays(buffer, state, emit, index_source, vertex_buffers->count, pipeline, stages);
+		if (PerfDiag::g_enabled) [[unlikely]] {
+			m_count.NoteShape(FindShape(m_context, emit, index_source, vertex_buffers->count, pipeline),
+			                  CountDescriptors(pipeline), state.vertex_info[0].stage.module->info.shader_hash,
+			                  state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0u);
+		}
+	}
+	if (m_parallel_draws != 0 && m_count.stay == DrawCount::Stay::No) {
 		// What the draw shares with others is settled here, and the recipe gets the rest. Unlike below, all that is
 		// bound and set follows the begin of the pass, as it will in a secondary buffer.
 		auto&      recipe = m_recipe;

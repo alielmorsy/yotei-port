@@ -20,6 +20,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
 #include "graphics/host_gpu/dispatchFast.h"
+#include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -198,7 +199,7 @@ std::string DriverCacheSignature(const vk::PhysicalDeviceProperties& properties)
 	                   properties.vendorID, properties.deviceID, properties.driverVersion, uuid);
 }
 
-// Beside the driver cache: its size in bytes after it was last made anew.
+// Beside the driver cache: a DriverCacheNote.
 std::filesystem::path CompactSizePath(std::filesystem::path driver_cache) {
 	driver_cache += ".compact";
 	return driver_cache;
@@ -729,6 +730,7 @@ const ShaderModule* PipelineCache::Program::FindModule(
     std::optional<uint64_t> known_hash) {
 	EXIT_IF(!known_hash && !ShaderRecompiler::IR::MaterializeResources(resource_plan, runtime, resources,
 	                                                    specialization));
+	CommandTimes::Lap(CommandTimes::Step::Words);
 	const auto hash =
 	    known_hash ? *known_hash : ShaderRecompiler::IR::HashSpecialization(specialization);
 	if (const auto* known = FindKnownModule<HasCalls>(push_data, specialization, hash, resources,
@@ -1218,6 +1220,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			entry = &*found;
 		}
 	}
+	CommandTimes::Lap(CommandTimes::Step::Registers);
 	// A failure is remembered for the variant alone, as another one may well compile or be stored.
 	uint64_t   wanted  = 0;
 	const auto variant = [&](const Program& program) {
@@ -1302,6 +1305,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (m_read_ahead != nullptr && reader == DescriptorReader::GpuThread && cached.call_source == nullptr) {
 				m_read_ahead->LearnGpuWords(cached.resource_plan, runtime, cached.resources);
 			}
+			CommandTimes::Lap(CommandTimes::Step::Tables);
 			return bound;
 		}
 		if (cached.newer != nullptr) [[unlikely]] {
@@ -1555,12 +1559,12 @@ void PipelineCache::InitializeDriverCache() {
 		return DefaultCompactBytes;
 	}();
 	m_driver_cache_limit = compact_bytes != 0 ? compact_bytes : DefaultCompactBytes;
+	m_driver_cache_note = ReadDriverCacheNote(m_driver_cache_path);
 	const auto has_leftovers = [&](uint64_t size) {
 		if (std::getenv("KYTY_DRIVER_CACHE_COMPACT_MB") != nullptr) return false; // Decides alone.
-		uint64_t compact = 0;
-		std::ifstream(CompactSizePath(m_driver_cache_path)) >> compact;
 		// WindowContext::KeepDriverDiskCache
-		return HasLeftovers(size, compact, FolderBytes(m_driver_cache_path.parent_path() / "GLCache"));
+		return HasLeftovers(size, m_driver_cache_note.Expected(),
+		                    FolderBytes(m_driver_cache_path.parent_path() / "GLCache"));
 	};
 	if (cache_exists) {
 		const auto signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
@@ -1577,8 +1581,10 @@ void PipelineCache::InitializeDriverCache() {
 				mapped_cache.Close();
 			} else if (has_leftovers(bytes.size())) {
 				PipelineCacheLog("Vulkan pipeline cache: making {} ({:.2f} MB) anew without leftovers, from "
-				                 "the driver's disk cache",
-				                 path, static_cast<double>(bytes.size()) / 1'000'000.0);
+				                 "the driver's disk cache: {} pipelines should take {:.2f} MB (0: not known)",
+				                 path, static_cast<double>(bytes.size()) / 1'000'000.0,
+				                 m_driver_cache_note.pipelines,
+				                 static_cast<double>(m_driver_cache_note.Expected()) / 1'000'000.0);
 				mapped_cache.Close();
 			} else {
 				uint64_t payload_hash = 0;
@@ -1628,15 +1634,39 @@ void PipelineCache::InitializeDriverCache() {
 	}
 }
 
-bool PipelineCache::HasLeftovers(uint64_t size, uint64_t compact, uint64_t disk_cache) {
-	return size > std::max(uint64_t {1} << 30u, 2u * compact) && disk_cache >= size / 4u;
+bool PipelineCache::HasLeftovers(uint64_t size, uint64_t expected, uint64_t disk_cache) {
+	return size > std::max(uint64_t {1} << 30u, 2u * expected) && disk_cache >= size / 4u;
+}
+
+uint64_t PipelineCache::DriverCacheNote::Expected() const {
+	return compact_pipelines == 0 ? compact : compact * std::max(pipelines, compact_pipelines) / compact_pipelines;
+}
+
+PipelineCache::DriverCacheNote PipelineCache::ReadDriverCacheNote(const std::filesystem::path& driver_cache) {
+	DriverCacheNote note; // What an older build did not write stays 0.
+	std::ifstream(CompactSizePath(driver_cache)) >> note.compact >> note.compact_pipelines >> note.pipelines;
+	return note;
+}
+
+void PipelineCache::CountPipelines() {
+	const auto added = [](const auto& made, const auto& known) {
+		return std::ranges::count_if(made, [&](const auto& entry) { return !known.contains(entry.first); });
+	};
+	m_pipeline_count = m_known_graphics.size() + m_known_compute.size() +
+	                   static_cast<uint64_t>(added(m_graphics_pipelines, m_known_graphics) +
+	                                         added(m_compute_pipelines, m_known_compute));
 }
 
 void PipelineCache::NoteDriverCacheSaved(uint64_t size) {
-	// The first save of a start that began without one.
+	auto&          note  = m_driver_cache_note;
+	const uint64_t count = m_pipeline_count;
 	if (m_driver_cache_size == 0) {
-		std::ofstream(CompactSizePath(m_driver_cache_path)) << size;
+		note = {size, count, count}; // The first save of a start that began without one.
+	} else if (note.compact_pipelines != 0) {
+		note.pipelines = count;
 	}
+	std::ofstream(CompactSizePath(m_driver_cache_path))
+	    << note.compact << ' ' << note.compact_pipelines << ' ' << note.pipelines;
 	m_driver_cache_size = size;
 }
 
@@ -1668,6 +1698,7 @@ void PipelineCache::CheckpointDriverCache(bool baked) {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
 		m_next_others_save       = now + OtherWork::SaveInterval;
+		CountPipelines();
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
 		m_store.Post([this, baked, others = std::exchange(m_others_unsaved, {})] {
 			Common::LongFrames::Watch(Common::LongFrames::Who::Store);
@@ -1698,6 +1729,7 @@ void PipelineCache::Save() {
 	FinishBuilds();
 	if (m_others != nullptr) {
 		m_others->stop.request_stop(); // Nobody waits for the driver here either.
+		NoteTriedOthers();
 	}
 	if (const auto loads = m_load_stats.loads.exchange(0), misses = m_load_stats.misses.exchange(0);
 	    loads + misses != 0) {
@@ -1740,6 +1772,7 @@ void PipelineCache::Save() {
 	bool       written = true;
 	if (m_driver_cache_dirty || (renewed && m_driver_cache != nullptr)) {
 		m_driver_cache_dirty = false;
+		CountPipelines();
 		written              = WriteDriverCache();
 		if (written) NoteOthersSaved(m_others_unsaved);
 	}
@@ -2149,7 +2182,7 @@ void PipelineCache::GetGraphicsPrograms(const CommandBuffer& command, DrawRender
 			    if (tables != nullptr && tables->pixel.module != nullptr &&
 			        FinishStage(*tables, tables->pixel)) {
 				    const auto* module = tables->pixel.module;
-				    if (g_worker_reads == 2) [[unlikely]] {
+				    if (g_worker_reads == 2 || (g_card_words == 2 && tables->pixel.read.settled)) [[unlikely]] {
 					    auto again      = input_info;
 					    auto again_data = push_data;
 					    (void)GetProgram(params, again, again_data, nullptr, known);
@@ -2197,7 +2230,7 @@ bool PipelineCache::FinishStage(const DrawTables& tables, DrawTables::Stage& sta
 	if (tables.shader_map != ShaderMapVersion()) [[unlikely]] {
 		return false;
 	}
-	const bool holds = m_read_ahead->Holds(stage.read) &&
+	const bool holds = m_read_ahead->Holds(stage.read, stage.resources) &&
 	                   m_read_ahead->AcquireHeaps(stage.read, *stage.plan, m_image_heap, stage.resources,
 	                                              stage.specialization);
 	m_read_ahead->NoteUse(stage.read, holds);
@@ -2255,7 +2288,8 @@ bool PipelineCache::FinishGraphicsPrograms(const CommandBuffer& command, DrawTab
 			stage->ahead         = nullptr;
 		}
 	}
-	if (g_worker_reads == 2 || tables.checked) [[unlikely]] {
+	if (g_worker_reads == 2 || tables.checked ||
+	    (g_card_words == 2 && (tables.vertex.read.settled || (state.ps_active && tables.pixel.read.settled)))) [[unlikely]] {
 		DrawRenderState again {.topology                 = state.topology,
 		                       .primitive_restart_enable = state.primitive_restart_enable,
 		                       .indirect_offsets         = state.indirect_offsets,
@@ -2365,7 +2399,7 @@ bool PipelineCache::FinishComputeProgram(const HW::ComputeShaderInfo& regs, Draw
 		input_info.stage.buffer_ranges = nullptr;
 		input_info.stage.ahead         = nullptr;
 	}
-	if (g_dispatch_runs == 2 || tables.checked) [[unlikely]] {
+	if (g_dispatch_runs == 2 || tables.checked || (g_card_words == 2 && stage.read.settled)) [[unlikely]] {
 		auto again = input_info;
 		if ((GetComputeProgram(regs, again) == nullptr ||
 		     !SameStage(stage.module, stage.resources, again.stage)) &&

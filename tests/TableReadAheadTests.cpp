@@ -133,8 +133,8 @@ constexpr TableReadAhead::Memory StampedMemory {.read     = Guest::Read,
                                                 .keeps_mapping = Guest::KeepsMapping};
 
 // A program whose buffer descriptor lies where user data dwords first and first + 1 point.
-// loose: it also reads the word after the descriptor, for the shader alone.
-IR::ResourcePlan TablePlan(ShaderType stage, uint32_t first = 0, bool loose = false) {
+// loose: it also reads the word after the descriptor, for the shader alone. fill: and stores that word everywhere.
+IR::ResourcePlan TablePlan(ShaderType stage, uint32_t first = 0, bool loose = false, bool fill = false) {
 	IR::Program program;
 	program.stage             = stage;
 	program.srt_plan_complete = program.resource_tracking_complete = true;
@@ -156,6 +156,10 @@ IR::ResourcePlan TablePlan(ShaderType stage, uint32_t first = 0, bool loose = fa
 		program.memory_info.push_back({.kind = IR::ResourceKind::ScalarAddress, .planning_only = true});
 		program.srt_reads.push_back({word, i});
 		if (i < 4u) source.dwords[i] = word;
+		if (i == 4u && fill) {
+			program.uniform_fill.fill      = {.kind = IR::UniformFillKind::Buffer, .words = 1};
+			program.uniform_fill.values[0] = word;
+		}
 	}
 	program.descriptor_sources.push_back(source);
 	program.info.buffers.push_back({.source = 0});
@@ -1151,6 +1155,106 @@ void TestLearnedGpuWords(bool check) {
 	Check(ahead.TakeCounts().wrong == 0u, "the check found a difference");
 }
 
+// KYTY_CARD_WORDS: what was read ahead stays good if the card has not written a word that was left to it.
+void TestCardWords(int mode, bool fill) {
+	if (const char* setting = std::getenv("KYTY_ASSUME_GPU_WORDS"); setting != nullptr && setting[0] == '0') {
+		return;
+	}
+	const auto old = std::exchange(g_card_words, mode);
+	Guest::Reset();
+	StoreTables();
+	constexpr uint32_t Count = 8;
+	constexpr std::array<uint32_t, 3> groups {1u, 1u, 1u};
+	const auto loose = [](uint32_t table) { return Table(table) + 16u; };
+	for (uint32_t i = 0; i < Count; ++i) Guest::Write(loose(i), std::array {0x100u + i});
+	const auto     plan = TablePlan(ShaderType::Compute, 0, true, fill);
+	TableReadAhead ahead(TestMemory, false);
+	Learn(ahead, plan, ShaderA);
+	struct Stage {
+		std::array<uint32_t, 2> user_data;
+		IR::SrtRuntime          runtime;
+		Taken                   own; // What the GPU thread reads by itself now.
+	};
+	const auto direct = [&](uint32_t table, Stage& stage) {
+		stage.user_data                = {static_cast<uint32_t>(Table(table)), static_cast<uint32_t>(Table(table) >> 32u)};
+		stage.runtime                  = DirectRuntime(stage.user_data, ShaderA);
+		stage.runtime.workgroup_counts = groups;
+		stage.runtime.serve_load       = Guest::ServeOrDefer;
+		Check(IR::MaterializeResources(plan, stage.runtime, stage.own.resources, stage.own.specialization),
+		      "a table is not valid");
+	};
+	const auto same = [](const Taken& a, const Taken& b) {
+		return a.resources.buffers == b.resources.buffers && a.resources.flattened_srt == b.resources.flattened_srt &&
+		       a.resources.gpu_srt_words == b.resources.gpu_srt_words &&
+		       a.resources.uniform_fill == b.resources.uniform_fill && a.specialization == b.specialization;
+	};
+	{
+		Guest::gpu_written = loose(0);
+		Stage stage;
+		direct(0, stage);
+		Check(stage.own.resources.gpu_srt_words.size() == 1u, "the word was not left to the card");
+		for (uint32_t i = 0; i < 8u; ++i) ahead.LearnGpuWords(plan, stage.runtime, stage.own.resources);
+	}
+	const auto commands = Dispatches(Count);
+	const auto stored   = commands.Store();
+	// Which results of a list are used, by table, if this happens between the look and the turn of each. thread: another
+	// thread takes them, and the GPU thread asks whether they hold.
+	const auto round = [&](bool thread, auto&& before) {
+		const auto list = ahead.Submit(0, stored);
+		Check(Await(ahead).read == Count, "a table was not read");
+		ahead.Begin(list.get());
+		TableReadAhead::Taker taker;
+		uint32_t              used = 0;
+		for (uint32_t i = 0; i < Count; ++i) {
+			ahead.NextPacket(commands.work[i], Pm4::IT_DISPATCH_DIRECT);
+			Stage                  stage;
+			Taken                  taken;
+			TableReadAhead::Origin read;
+			if (thread) {
+				direct(i, stage);
+				Check(ahead.TakeAhead(ahead.Here(), taker, plan, stage.runtime, taken.resources, taken.specialization, read),
+				      "a thread did not take a result");
+			}
+			before(i);
+			direct(i, stage);
+			const bool good = thread ? ahead.Holds(read, taken.resources)
+			                         : ahead.Take(plan, stage.runtime, taken.resources, taken.specialization);
+			if (!good) continue;
+			Check(same(taken, stage.own), "a result with a word of the card is not what the GPU thread reads");
+			used |= 1u << i;
+			if (!thread) continue;
+			Check(ahead.Holds(read), "a result did not hold a second time");
+			if (read.settled) {
+				Guest::Write(loose(i), std::array {0x900u});
+				Check(!ahead.Holds(read), "a later change of a word read at the turn was not noticed");
+				Guest::Write(loose(i), std::array {0x100u + i});
+			}
+		}
+		ahead.End(true);
+		return used;
+	};
+	const uint32_t kept = mode != 0 ? 0xffu : 0u;
+	for (const bool thread: {false, true}) {
+		// What a fill stores is not left to the card, so the written word turns the result down, and else it is there.
+		Guest::gpu_written = 0;
+		Check(round(thread, [&](uint32_t i) { Guest::gpu_written = loose(i); }) == (fill ? 0u : 0xffu),
+		      "a word that the card wrote between the look and the turn was not left to it");
+		Check(round(thread, [&](uint32_t) { Guest::gpu_written = 0; }) == (fill ? 0xffu : kept),
+		      "a word that the card did not write was not read at the turn");
+		if (fill) continue;
+		Check(round(thread, [&](uint32_t i) {
+			      Guest::gpu_written = 0;
+			      Guest::Write(loose(i), std::array {0x200u + i});
+		      }) == kept,
+		      "a word that the game wrote after the look was not read at the turn");
+		for (uint32_t i = 0; i < Count; ++i) Guest::Write(loose(i), std::array {0x100u + i});
+		Check(round(thread, [&](uint32_t i) { Guest::gpu_written = Table(i) + 4u; }) == 0u,
+		      "a result with another word that the card wrote was used");
+	}
+	Check(ahead.TakeCounts().wrong == 0u, "the check found a difference");
+	g_card_words = old;
+}
+
 // The helper leaves a shader alone whose tables change after it read them, also if other threads read
 // them again in time.
 void TestHelperMissesBesideReads() {
@@ -1792,6 +1896,9 @@ int main() {
 	TestReadHere();
 	TestLearnedGpuWords(false);
 	TestLearnedGpuWords(true);
+	for (const int mode: {0, 1, 2}) {
+		for (const bool fill: {false, true}) TestCardWords(mode, fill);
+	}
 	TestHelperMissesBesideReads();
 	for (const bool check: {false, true}) TestStampedPages(check);
 	for (const bool check: {false, true}) TestImageHeaps(check);

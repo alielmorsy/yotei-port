@@ -847,7 +847,61 @@ bool TableReadAhead::GpuWrote(std::span<const uint64_t> assumed, Counts& counts)
 	return all;
 }
 
-bool TableReadAhead::Holds(const Origin& read) {
+bool TableReadAhead::SettleCardWords(std::vector<uint64_t>& assumed, Snapshot& resources, std::vector<Range>& ranges,
+                                     std::vector<uint32_t>& words, bool& settled) {
+	constexpr std::array<uint32_t, 1> any {};
+	auto&                             counts  = m_taker.counts;
+	const auto                        written = [&](uint64_t address) {
+		return m_memory.compare(address, any) == Words::GpuWritten;
+	};
+	if (g_card_words == 0) {
+		return GpuWrote(assumed, counts);
+	}
+	counts.assumed_words += assumed.size();
+	if (std::ranges::all_of(assumed, written)) [[likely]] {
+		return true;
+	}
+	// The host uses no such word itself, see DeferSrtWalkerLoad, so nothing else of the result depends on its value.
+	const auto last  = resources.gpu_srt_words.size();
+	const auto first = ranges.size();
+	bool       good  = true;
+	std::erase_if(assumed, [&](uint64_t address) {
+		if (!good || written(address)) {
+			return false;
+		}
+		const auto mine = std::span {ranges}.subspan(first);
+		if (std::ranges::find(mine, address, &Range::address) != mine.end()) {
+			return true; // Two loads of one word.
+		}
+		uint32_t   word  = 0;
+		const auto takes = [&](const std::pair<uint32_t, uint64_t>& left) {
+			if (left.second != address) return false;
+			resources.flattened_srt[left.first] = word;
+			return true;
+		};
+		// Without an entry something else waits for it, as a uniform fill would.
+		good = m_memory.read(address, &word, sizeof(word)) && std::erase_if(resources.gpu_srt_words, takes) != 0u;
+		if (good) {
+			ranges.push_back({address, 1u, 0u});
+			words.push_back(word);
+		}
+		return good;
+	});
+	if (!good) {
+		counts.assumed_wrongly++;
+		return false;
+	}
+	settled = true;
+	counts.settled++;
+	counts.settled_words += last - resources.gpu_srt_words.size();
+	return true;
+}
+
+bool TableReadAhead::Holds(Origin& read, Snapshot& resources) {
+	return HoldsBesideCard(read) && SettleCardWords(read.assumed, resources, read.open, read.open_words, read.settled);
+}
+
+bool TableReadAhead::HoldsBesideCard(const Origin& read) const {
 	if (const auto now = m_memory.mappings(); read.mappings != now || now % 2u != 0) [[unlikely]] {
 		const auto keeps = [&](const Range& range) {
 			return m_memory.keeps_mapping(read.mappings, range.address, uint64_t {range.count} * 4u);
@@ -861,7 +915,7 @@ bool TableReadAhead::Holds(const Origin& read) {
 	    })) [[unlikely]] {
 		return false;
 	}
-	return CheckOpen(read) == Words::Same && GpuWrote(read.assumed, m_taker.counts);
+	return CheckOpen(read) == Words::Same;
 }
 
 TableReadAhead::Words TableReadAhead::CheckOpen(const Origin& read) const {
@@ -941,6 +995,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		read->Clear();
 	}
 	const auto  mappings = m_memory.mappings();
+	bool        settled  = false; // See SettleCardWords.
 	const auto  compare  = [&] {
 		const std::span words {result->words};
 		size_t          first = 0, compared = 0;
@@ -981,7 +1036,10 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		counts.words += compared;
 		counts.words_held += first - compared;
 		if constexpr (GpuThread) {
-			if (now == Words::Same && !GpuWrote(result->assumed, counts)) [[unlikely]] now = Words::Changed;
+			if (now == Words::Same && !SettleCardWords(result->assumed, result->resources, result->ranges, result->words, settled))
+			    [[unlikely]] {
+				now = Words::Changed;
+			}
 		} else {
 			read->assumed = result->assumed;
 		}
@@ -1017,7 +1075,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 	}();
 	if (early) [[unlikely]] {
 		const bool draw = plan.stage != ShaderType::Compute;
-		if (taken && g_early_look == 2) {
+		if (taken && g_early_look == 2 && !settled) { // Else its words are not those of the look any more.
 			const auto seen = CheckHanded(*result, taker.reader, Seen::Same);
 			taken           = seen == Seen::Same;
 			if (seen == Seen::Wrong) EarlyCount(draw, seen).fetch_add(1, std::memory_order_relaxed);
@@ -1042,7 +1100,7 @@ bool TableReadAhead::TakeResult(const Place& place, Taker& taker, const Resource
 		why  = Why::OtherHeap;
 		good = false;
 	}
-	if (GpuThread && good && m_check) [[unlikely]] {
+	if (GpuThread && good && (m_check || (settled && g_card_words == 2))) [[unlikely]] {
 		const auto& a = result->resources;
 		const auto& b = m_check_resources;
 		good = IR::MaterializeResources(plan, runtime, m_check_resources, m_check_specialization) &&
@@ -1209,9 +1267,12 @@ void TableReadAhead::DumpDiagStats(FILE* out, double seconds) {
 	             static_cast<double>(c.compare_ns) / 1e6 / seconds);
 	std::fprintf(out,
 	             "    read by the draw threads themselves: %.0f stages/s | words left to the GPU ahead of it: "
-	             "%.0f/s, stages given up since it had not written one: %.1f/s\n",
+	             "%.0f/s, stages given up since it had not written one: %.1f/s, kept with %.1f words read at the turn: "
+	             "%.1f/s\n",
 	             static_cast<double>(c.read_here) / seconds, static_cast<double>(c.assumed_words) / seconds,
-	             static_cast<double>(c.assumed_wrongly) / seconds);
+	             static_cast<double>(c.assumed_wrongly) / seconds,
+	             static_cast<double>(c.settled_words) / static_cast<double>(std::max<uint64_t>(c.settled, 1)),
+	             static_cast<double>(c.settled) / seconds);
 	std::fprintf(out,
 	             "    helper: busy %.1f ms/s, %llu lists, %llu cut short | stages: read %llu, passed "
 	             "%llu, no program %llu, registers unknown %llu, skipped %llu, given up %llu (failed "

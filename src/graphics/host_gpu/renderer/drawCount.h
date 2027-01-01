@@ -7,11 +7,13 @@
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -129,6 +131,16 @@ public:
 		Off,      // Some measuring option needs the usual way.
 		Count
 	};
+	// Why Stay::Shape, the first that is so.
+	enum class Shape : uint8_t {
+		None,
+		Query,         // One is open.
+		CardInstances, // The card reads the number of instances.
+		HostIndices,   // Bytes, which this thread widened.
+		VertexBuffers, // More than a recipe holds.
+		Descriptors,   // The same.
+		Count
+	};
 	// Of a draw whose shaders choose from all images: what ImageHeap::Acquire, Rebind or Commit has to do.
 	enum class Loud : uint8_t {
 		No,
@@ -143,7 +155,8 @@ public:
 		Metadata,  // Nothing but elements with color metadata, which are looked up again for each draw.
 		Count
 	};
-	static constexpr size_t Stays = static_cast<size_t>(Stay::Count), Louds = static_cast<size_t>(Loud::Count);
+	static constexpr size_t Stays = static_cast<size_t>(Stay::Count), Louds = static_cast<size_t>(Loud::Count),
+	                        Shapes = static_cast<size_t>(Shape::Count);
 
 	// Tests: the short test leaves out what CardWords, Reopened and HeapLoud stand for.
 	static inline bool s_plants_blind = false;
@@ -176,6 +189,15 @@ public:
 		std::array<Time, static_cast<size_t>(Way::Count)> times {}; // Of one draw in so many.
 		std::array<uint64_t, Stays>                       stays {};
 		std::array<Time, Stays>                           stay_times {};
+		// With the performance log only. Descriptors: the most of one draw that came to WhyStays, whatever it said.
+		struct Shaped {
+			uint64_t draws = 0;
+			uint32_t descriptors = 0;
+			Shape    shape       = Shape::None; // Of the last one.
+		};
+		uint32_t                                          most_descriptors = 0;
+		std::array<uint64_t, Shapes>                      shapes {};
+		std::map<std::array<uint64_t, 2>, Shaped>         shape_shaders; // By the hashes of vertex and pixel shader.
 		std::array<uint64_t, Louds>                       loud {};         // Of all draws with an image heap.
 		std::array<uint64_t, Doubts>                      heap_doubts {};  // Of those of them that can move.
 		std::array<Time, Doubts>                          doubt_times {};  // Of those that go the usual way.
@@ -214,6 +236,16 @@ public:
 		} else {
 			EndRow();
 		}
+	}
+	// Of each draw that came to WhyStays, which set stay. pixel: 0 without one.
+	void NoteShape(Shape shape, uint32_t descriptors, uint64_t vertex, uint64_t pixel) {
+		sums.most_descriptors = std::max(sums.most_descriptors, descriptors);
+		if (stay != Stay::Shape) return;
+		sums.shapes[static_cast<size_t>(shape)]++;
+		auto& shaders       = sums.shape_shaders[{vertex, pixel}];
+		shaders.draws++;
+		shaders.descriptors = std::max(shaders.descriptors, descriptors);
+		shaders.shape       = shape;
 	}
 	// Begins the sums anew. frames: since the last call.
 	void Print(std::FILE* out, double frames, const ThreadTimes& times);
