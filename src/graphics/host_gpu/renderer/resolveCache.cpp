@@ -122,21 +122,41 @@ void ResolveCache::SetDepth(const HW::DepthRenderTarget& z, const TextureCache::
 	m_depth.image_id = id;
 }
 
-size_t ResolveCache::TexturePlace(const ShaderRecompiler::IR::ImageResource&   resource,
-                                  const ShaderRecompiler::IR::DescriptorValue& value) const {
+static uint64_t TextureHash(const ShaderRecompiler::IR::ImageResource&   resource,
+                            const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
 	const auto& words = value.dwords;
 	const auto  low   = words[0] | (uint64_t {words[1]} << 32u);
 	const auto  high  = (words[2] ^ words[3]) | (uint64_t {resource.first_use_pc ^ (resource.source << 16u)} << 32u);
-	return (((low * 0x9e3779b97f4a7c15ull) ^ (high * 0xc2b2ae3d27d4eb4full)) >> (64u - m_texture_bits)) *
-	       m_texture_ways;
+	return (low * 0x9e3779b97f4a7c15ull) ^ (high * 0xc2b2ae3d27d4eb4full);
+}
+
+size_t ResolveCache::TexturePlace(const ShaderRecompiler::IR::ImageResource&   resource,
+                                  const ShaderRecompiler::IR::DescriptorValue& value) const {
+	return (TextureHash(resource, value) >> (64u - m_texture_bits)) * m_texture_ways;
+}
+
+template <typename Func>
+void ResolveCache::ForEachEntry(const ShaderRecompiler::IR::ImageResource&   resource,
+                                const ShaderRecompiler::IR::DescriptorValue& value, Func&& func) {
+	const auto hash = TextureHash(resource, value);
+	// The second place goes by the bits that the first leaves out, so those of one place have different ones.
+	for (const auto place: {hash, hash * 0xd6e8feb86659fd93ull}) {
+		for (auto& entry: std::span(m_textures).subspan((place >> (64u - m_texture_bits)) * m_texture_ways, m_texture_ways)) {
+			if (func(entry)) return;
+		}
+		if (!g_second_places) return;
+	}
 }
 
 ResolveCache::Texture* ResolveCache::KeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
                                                  const ShaderRecompiler::IR::DescriptorValue& value) {
-	const auto place = std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways);
-	const auto found = std::ranges::find_if(
-	    place, [&](const auto& kept) { return kept.value == value && kept.resource == resource; });
-	return found != place.end() ? &*found : nullptr;
+	Texture* found = nullptr;
+	ForEachEntry(resource, value, [&](Texture& kept) {
+		const bool same = kept.value == value && kept.resource == resource;
+		if (same) found = &kept;
+		return same;
+	});
+	return found;
 }
 
 const TextureBinding* ResolveCache::FindTexture(const ShaderRecompiler::IR::ImageResource&   resource,
@@ -190,30 +210,32 @@ bool ResolveCache::PeekTexture(const ShaderRecompiler::IR::ImageResource&   reso
 	if (!IsPlain(resource)) [[unlikely]] {
 		return false;
 	}
-	for (auto& kept: std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways)) {
+	bool good = false;
+	ForEachEntry(resource, value, [&](Texture& kept) {
 		const auto version = kept.version.load(std::memory_order_acquire);
 		if ((version & 1u) != 0 || !kept.plain || kept.value != value || !SamePlain(kept.resource, resource)) {
-			continue;
+			return false;
 		}
 		CopyBinding(binding, kept.binding);
 		whole = kept.whole;
 		// What was read above counts only if the GPU thread wrote nothing meanwhile.
 		std::atomic_thread_fence(std::memory_order_acquire);
 		if (kept.version.load(std::memory_order_relaxed) != version) [[unlikely]] {
-			return false;
+			return true;
 		}
 		const auto& stamp = binding.desc.stamp;
 		if (stamp.epoch == 0 || !Unchanged(stamp) ||
 		    (stamp.clear_keys && stamp.epoch < m_metadata_epoch.load(std::memory_order_relaxed))) {
-			return false;
+			return true;
 		}
 		if (const auto uses = m_texture_uses.load(std::memory_order_relaxed);
 		    kept.used.load(std::memory_order_relaxed) + OftenEnough < uses) [[unlikely]] {
 			kept.used.store(uses, std::memory_order_relaxed);
 		}
+		good = true;
 		return true;
-	}
-	return false;
+	});
+	return good;
 }
 
 DrawLook::Unknown ResolveCache::WhyUnknown(const ShaderRecompiler::IR::ImageResource&   resource,
@@ -222,20 +244,21 @@ DrawLook::Unknown ResolveCache::WhyUnknown(const ShaderRecompiler::IR::ImageReso
 	if (!IsPlain(resource)) {
 		return Unknown::Lists;
 	}
-	for (const auto& kept: std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways)) {
+	auto why = Unknown::Lookup;
+	ForEachEntry(resource, value, [&](const Texture& kept) {
 		const auto version = kept.version.load(std::memory_order_acquire);
 		if ((version & 1u) != 0 || kept.value != value || !SamePlain(kept.resource, resource)) {
-			continue;
+			return false;
 		}
 		const bool plain = kept.plain;
 		const auto stamp = kept.binding.desc.stamp;
 		std::atomic_thread_fence(std::memory_order_acquire);
-		if (kept.version.load(std::memory_order_relaxed) != version || stamp.epoch == 0) {
-			break;
+		if (kept.version.load(std::memory_order_relaxed) == version && stamp.epoch != 0) {
+			why = !plain ? Unknown::Lists : !Unchanged(stamp) ? Unknown::Replaced : Unknown::ClearKeys;
 		}
-		return !plain ? Unknown::Lists : !Unchanged(stamp) ? Unknown::Replaced : Unknown::ClearKeys;
-	}
-	return Unknown::Lookup;
+		return true;
+	});
+	return why;
 }
 
 // Around a change of an entry that PeekTexture may be reading.
@@ -255,9 +278,18 @@ void ResolveCache::SetTexture(const ShaderRecompiler::IR::ImageResource&   resou
 	if (binding.desc.stamp.epoch != 0) {
 		auto* kept = KeptTexture(resource, value);
 		if (kept == nullptr) {
-			const auto place = std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways);
-			kept             = &*std::ranges::min_element(
-			    place, {}, [](const Texture& entry) { return entry.used.load(std::memory_order_relaxed); });
+			// The one that was used longest ago. With a second place one that does not hold any more goes before it.
+			uint64_t oldest = UINT64_MAX;
+			ForEachEntry(resource, value, [&](Texture& entry) {
+				const auto& stamp = entry.binding.desc.stamp;
+				const bool  gone  = g_second_places && (stamp.epoch == 0 || !Unchanged(stamp));
+				const auto  used  = gone ? 0u : entry.used.load(std::memory_order_relaxed);
+				if (kept == nullptr || used < oldest) {
+					kept   = &entry;
+					oldest = used;
+				}
+				return false;
+			});
 			counts.replaced += kept->binding.desc.stamp.epoch != 0 && Unchanged(kept->binding.desc.stamp) ? 1 : 0;
 		}
 		ChangeEntry(*kept, [&] {

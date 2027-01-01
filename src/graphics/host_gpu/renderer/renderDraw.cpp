@@ -3159,6 +3159,7 @@ bool RenderExecutor::DrawFromRecipe(CommandBuffer& buffer, NotedDraw* noted, con
 		NoteFrameGenerationPass(state.ps_input_info.stage);
 	}
 	count.NoteMovable();
+	CommandTimes::TakesShortWay();
 	count.way = DrawCount::Way::Short;
 	count.sums.shorts++;
 	return true;

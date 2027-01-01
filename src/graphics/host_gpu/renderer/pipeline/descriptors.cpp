@@ -2457,6 +2457,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		}
 	}
 	if (uses_image_heap) {
+		if (m_parallel_draws != 0) [[unlikely]] m_count.loud = m_context.GetImageHeap().WhyLoud();
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	for (auto* stage: stages) {

@@ -70,9 +70,10 @@ struct Times {
 	std::array<uint64_t, Parts> ticks {};
 	std::array<uint32_t, Parts> begun {};
 	std::array<uint64_t, Steps> draw_steps {}; // Of the draw at hand.
-	// Of draws that were prepared, and of those this thread prepared.
-	std::array<std::array<uint64_t, Steps>, 2> steps {};
-	std::array<uint32_t, 2>                    stepped {};
+	// Of draws that were prepared, of those this thread prepared, and of those from a recipe made ahead.
+	std::array<std::array<uint64_t, Steps>, 3> steps {};
+	std::array<uint32_t, 3>                    stepped {};
+	bool                                       short_way = false; // The draw at hand.
 	uint32_t                    draws = 0;
 	bool                        steps_on = false;
 	// Of the vertex and the pixel stage, in the draws whose steps are timed.
@@ -164,6 +165,7 @@ inline void EnterDraw() noexcept {
 	(void)Enter(Part::Draw);
 	if (auto* times = t_times; times != nullptr) [[unlikely]] {
 		times->steps_on   = times->draws++ % Times::StepInterval == 0;
+		times->short_way  = false;
 		times->step_since = Spent(*times, times->since, Part::Draw, Part::OwnDraw);
 	}
 }
@@ -174,6 +176,10 @@ inline void PreparesItself() noexcept {
 		times->part = Part::OwnDraw; // From its begin on, but for scopes since.
 		times->begun[static_cast<size_t>(Part::OwnDraw)]++;
 	}
+}
+// The draw at hand went from a recipe made ahead (gpuBackend.parallelDraws).
+inline void TakesShortWay() noexcept {
+	if (auto* times = t_times; times != nullptr) [[unlikely]] times->short_way = true;
 }
 // The step ends here. What has a part of its own, as the page table, does not count.
 inline void Lap(Step step) noexcept {
@@ -187,7 +193,7 @@ inline void Lap(Step step) noexcept {
 inline void EndSteps() noexcept {
 	if (TimesSteps()) [[unlikely]] {
 		auto&        times = *t_times;
-		const size_t own   = times.part == Part::OwnDraw ? 1u : 0u;
+		const size_t own   = times.short_way ? 2u : times.part == Part::OwnDraw ? 1u : 0u;
 		times.stepped[own]++;
 		for (size_t i = 0; i < Steps; ++i) times.steps[own][i] += std::exchange(times.draw_steps[i], 0u);
 		times.steps_on = false;
@@ -229,9 +235,10 @@ inline void Print(std::FILE* out, double frames) {
 		             all / 1e3 / std::max(times->begun[i], 1u));
 	}
 	std::fprintf(out, " together %.2f\n", sum / 1e6 / frames);
-	for (size_t own = 0; own < 2; ++own) {
-		std::fprintf(out, "    DRAW_STEPS in ns each, of %u %s:", times->stepped[own],
-		             own == 0 ? "timed" : "that it prepared itself");
+	constexpr std::array<const char*, 3> of_draws {"timed", "that it prepared itself", "from a recipe made ahead"};
+	for (size_t own = 0; own < of_draws.size(); ++own) {
+		if (own == 2 && times->stepped[own] == 0) continue;
+		std::fprintf(out, "    DRAW_STEPS in ns each, of %u %s:", times->stepped[own], of_draws[own]);
 		for (size_t i = 0; i < Steps; ++i) {
 			std::fprintf(out, " %s %.0f |", step_names[i],
 			             static_cast<double>(times->steps[own][i]) * ns / std::max(times->stepped[own], 1u));

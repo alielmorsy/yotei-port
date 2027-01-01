@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 #include "graphics/host_gpu/pageCounts.h"
+#include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/image/image.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 
@@ -43,6 +44,8 @@ public:
 	void BeginDraw() { ++m_draw; }
 	bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
+	// Right before Rebind, changes nothing: the first cause for which that or Commit would have something to do.
+	[[nodiscard]] DrawCount::Loud WhyLoud() const;
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.

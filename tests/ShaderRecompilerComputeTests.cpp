@@ -501,6 +501,7 @@ struct ImageHeapTestAccess {
   }
   static size_t IndexCount(const ImageHeap &heap) { return heap.m_index.size(); }
   static size_t HeldCount(const ImageHeap &heap) { return heap.m_held.size(); }
+  static auto &WithMetadata(ImageHeap &heap) { return heap.m_dcc; }
   static uint64_t WrongSlots(const ImageHeap &heap) { return heap.m_wrong; }
   static uint64_t Probed(const ImageHeap &heap) { return heap.m_probed[0] + heap.m_probed[1]; }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
@@ -4117,6 +4118,12 @@ public:
       Lap(Step::State);
       NoteSame(true, true, true, false, false);
       EndSteps();
+      for (uint32_t i = 1; i < Times::StepInterval; ++i) EnterDraw();
+      EnterDraw();
+      pass(Some);
+      Lap(Step::Tables);
+      TakesShortWay();
+      EndSteps();
     }
     // One round of packets in a few is timed, without what has a part of its own.
     constexpr uint32_t Rounds = 2 * Times::PacketInterval;
@@ -4142,7 +4149,7 @@ public:
     Require(name, "sum", sum == times.since - times.first_ticks, "a moment belongs to no part or to two");
     Require(name, "parts", of(Part::List) >= Some && of(Part::Draw) >= Some &&
                                of(Part::Submit) >= 5 * Some && of(Part::OwnDraw) >= Some &&
-                               times.begun[static_cast<size_t>(Part::Draw)] == Times::StepInterval - 1 &&
+                               times.begun[static_cast<size_t>(Part::Draw)] == 2 * Times::StepInterval - 1 &&
                                times.begun[static_cast<size_t>(Part::OwnDraw)] == 2, "wrong");
     const auto step = [&](size_t own, Step which) { return times.steps[own][static_cast<size_t>(which)]; };
     // The submission is none of the draw's steps.
@@ -4150,6 +4157,7 @@ public:
                                step(0, Step::Tables) + step(0, Step::Emit) <= of(Part::Draw), "wrong");
     Require(name, "own steps", times.stepped[1] == 1 && step(1, Step::State) >= Some && step(1, Step::Tables) == 0 &&
                                    step(1, Step::State) <= of(Part::OwnDraw), "wrong");
+    Require(name, "steps of the short way", times.stepped[2] == 1 && step(2, Step::Tables) >= Some, "wrong");
     Require(name, "same", times.compared[0] == 0 && times.compared[1] == 1 &&
                               times.same[1][static_cast<size_t>(Same::Buffers)] == 1 &&
                               times.same[1][static_cast<size_t>(Same::Tables)] == 0, "wrong");
@@ -5287,6 +5295,41 @@ public:
         Require(name, "ahead check of a range", counts([] {}) == 1, "the check mode missed a wrong buffer range");
         ranges[0].size = 0x100;
         g_look_ahead = mode;
+        // These share both of their places, which have room for four.
+        if (g_lookup_tables && g_second_places) {
+          auto shared = usual;
+          shared.desc.stamp = resolve_cache.Stamp(usual.desc.info, 1, image);
+          const auto variant = [&](uint32_t i) {
+            auto words = value;
+            words.dwords[7] = 0x1000u + i;
+            return words;
+          };
+          const auto set = [&](uint32_t i) { resolve_cache.SetTexture(resource, variant(i), shared); };
+          const auto kept = [&](uint32_t i) {
+            TextureBinding seen;
+            bool whole = false;
+            const bool peeked = resolve_cache.PeekTexture(resource, variant(i), seen, whole);
+            const bool found = resolve_cache.FindTexture(resource, variant(i)) != nullptr;
+            Require(name, "same entry for both threads", peeked == found, "only one of them found a texture");
+            return found;
+          };
+          for (uint32_t round = 0; round < 2; ++round) {
+            for (uint32_t i = 0; i < 4; ++i) set(i); // The second time each has to find its own entry again.
+          }
+          Require(name, "second place", kept(0) && kept(1) && kept(2) && kept(3),
+                  "four textures did not find room in two places");
+          (void)kept(0);
+          set(4);
+          Require(name, "used longest ago", !kept(1) && kept(0) && kept(2) && kept(3) && kept(4),
+                  "a new texture took the place of another one than the one used longest ago");
+          // Used last, but it does not hold any more.
+          const auto now = std::exchange(shared.desc.stamp.epoch, 1u);
+          set(3);
+          shared.desc.stamp.epoch = now;
+          set(5);
+          Require(name, "outdated entry", kept(0) && kept(2) && kept(4) && kept(5),
+                  "a texture that holds had to go before one that does not");
+        }
         // Another thread reads an entry while this one keeps changing it: it gets one state or none.
         // The first one is there before it starts, as what the entry held until now would look torn.
         auto changing = usual;
@@ -5475,6 +5518,22 @@ public:
       Require(name, "metadata insert", !resolve_cache.Reuse(id, color_keys) &&
           resolve_cache.Reuse(depth_id, associated),
           "new HTile metadata kept a clear-key result, or outdated a depth target");
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+      // Shaders sample depth in a color format, whose lookup finds the depth image by another way.
+      auto sampled_depth = depth.desc;
+      sampled_depth.type = TextureCache::BindingType::Texture;
+      sampled_depth.info.pixel_format = sampled_depth.view_info.format = vk::Format::eR32Sfloat;
+      sampled_depth.info.guest_format = Prospero::BufferFormat::k32Float;
+      sampled_depth.info.stencil = {};
+      sampled_depth.info.metadata = {};
+      sampled_depth.view_info.aspect = vk::ImageAspectFlagBits::eColor;
+      sampled_depth.view_info.usage = vk::ImageUsageFlagBits::eSampled;
+      const bool stamped = std::exchange(ImageStamps::s_on, true); // As with gpuBackend.parallelDraws.
+      const auto depth_texture = find(sampled_depth);
+      ImageStamps::s_on = stamped;
+      Require(name, "sampled depth", depth_texture.first == depth_id && depth_texture.second.epoch &&
+          resolve_cache.Reuse(depth_id, depth_texture.second), "a lookup of depth in a color format was not kept");
+#endif
       resolve_depth();
       const auto described = depth.desc.stamp;
       (void)cache.FindDepthTarget(depth_id, depth.desc);

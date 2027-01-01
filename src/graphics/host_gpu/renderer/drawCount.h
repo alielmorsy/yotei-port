@@ -125,7 +125,19 @@ public:
 		Off,      // Some measuring option needs the usual way.
 		Count
 	};
-	static constexpr size_t Stays = static_cast<size_t>(Stay::Count);
+	// For Stay::Heap: what ImageHeap::Rebind and Commit had to do. With No the draw could have gone the short way.
+	enum class Loud : uint8_t {
+		No,
+		Slots,     // A table is new or other descriptors are in it.
+		Elements,  // Images to find or to let go.
+		Changes,   // Of images in it.
+		Away,      // An image is not in the layout to be read, as a target of the pass.
+		Held,      // An image was made, which one that waits for its address could be.
+		CardTable, // The card wrote to a table, which is read back.
+		Metadata,  // Nothing but elements with color metadata, which are looked up again for each draw.
+		Count
+	};
+	static constexpr size_t Stays = static_cast<size_t>(Stay::Count), Louds = static_cast<size_t>(Loud::Count);
 
 	// Tests: the short test leaves out what CardWords and Reopened stand for.
 	static inline bool s_plants_blind = false;
@@ -157,6 +169,8 @@ public:
 		std::array<Time, static_cast<size_t>(Way::Count)> times {}; // Of one draw in so many.
 		std::array<uint64_t, Stays>                       stays {};
 		std::array<Time, Stays>                           stay_times {};
+		std::array<uint64_t, Louds>                       loud {};         // For Stay::Heap.
+		std::array<Time, Doubts>                          doubt_times {};  // Of those that go the usual way.
 	};
 
 	// Around a draw, if on.
@@ -202,6 +216,7 @@ public:
 	Doubt                                          doubt      = Doubt::None;
 	Way                                            way        = Way::Stays;
 	Stay                                           stay       = Stay::Left;
+	Loud                                           loud       = Loud::No; // With Stay::Heap.
 	DrawLook::Refusal                              refusal    = DrawLook::Refusal::None; // With NoRecipe.
 	// Of the draw at hand, from when its short test was made, only with 2.
 	const NotedDraw*                               noted      = nullptr;
@@ -227,6 +242,7 @@ private:
 		if (way == Way::Stays) {
 			sums.stay++;
 			sums.stays[static_cast<size_t>(stay)]++;
+			if (stay == Stay::Heap) sums.loud[static_cast<size_t>(loud)]++;
 			EndRow();
 		}
 		if (m_timed) [[unlikely]] {
@@ -237,6 +253,7 @@ private:
 			};
 			note(sums.times[static_cast<size_t>(way)]);
 			if (way == Way::Stays) note(sums.stay_times[static_cast<size_t>(stay)]);
+			if (way == Way::Usual) note(sums.doubt_times[static_cast<size_t>(doubt)]);
 		}
 	}
 

@@ -324,6 +324,27 @@
               filtered[32] != other && renewed({filtered[24], filtered[32], idle[24], idle[32]}, {}),
               "a remaining table's slot was not found");
 
+      // What the next draw would have to do for the heap.
+      using Loud = DrawCount::Loud;
+      const auto loud = [&] {
+        Require(name, "asked table", acquire(sampled, table), "the table was declined");
+        const auto cause = heap.WhyLoud();
+        draw();
+        return cause;
+      };
+      (void)loud();
+      Require(name, "quiet", loud() == Loud::No, "a draw that changes nothing has something to do for the heap");
+      ImageHeapTestAccess::WithMetadata(heap).push_back(0u); // The null element, which no list but this one has.
+      const auto with_metadata = heap.WhyLoud();
+      ImageHeapTestAccess::WithMetadata(heap).clear();
+      Require(name, "color metadata", with_metadata == Loud::Metadata, "an element with color metadata did not count");
+      write(table, 50, descriptor(3));
+      Require(name, "loud for a table", loud() == Loud::Slots, "a changed table did not count");
+      (void)loud();
+      textures.UnmapMemory(texture(3), 0x1000u);
+      Require(name, "loud for an image", loud() == Loud::Changes, "a freed image did not count");
+      (void)loud();
+
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
       // An image that moves to other memory keeps its id, and all its slots select elements with new views.
       image = ImageHeapTestAccess::ImageOf(heap, filtered[32]);

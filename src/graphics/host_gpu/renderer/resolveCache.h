@@ -128,6 +128,11 @@ private:
 
 	[[nodiscard]] size_t   TexturePlace(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                    const ShaderRecompiler::IR::DescriptorValue& value) const;
+	// Calls func for the entries that may hold the texture, those of its first place first, until it returns true.
+	// A texture has one of them at most. Any thread.
+	template <typename Func>
+	void                   ForEachEntry(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                    const ShaderRecompiler::IR::DescriptorValue& value, Func&& func);
 	// The kept texture, whether it is still right or not, or null.
 	[[nodiscard]] Texture* KeptTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                                   const ShaderRecompiler::IR::DescriptorValue& value);
@@ -146,6 +151,7 @@ private:
 	const uint32_t       m_texture_bits = g_lookup_tables ? TextureBits : 12u;
 	const uint32_t       m_texture_ways = g_lookup_tables ? TextureWays : 1u;
 	std::atomic<uint64_t> m_texture_uses {0};
+	// By its first or its second place, see g_second_places.
 	std::vector<Texture> m_textures = std::vector<Texture>(m_texture_ways * (size_t {1} << m_texture_bits));
 };
 

@@ -3121,6 +3121,19 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
     Require(name, "other bytes", seen.stored == group, "a store after the copy did not show");
     clean();
     settle();
+    // Copied by the draw threads, and then uploaded with the page: the usual way takes it from a buffer, where its
+    // descriptor begins four bytes before it. The words that say so differ, and what the shader reads does not.
+    shaders.SetPsUserSgpr(8, static_cast<u32>(constant_at(1) + 4u));
+    check("uploaded after the copy", Doubt::PassEnded, 1, 0, [&] { set_constant(1, 5.0f); }, [&] {
+      clean();
+      scheduler.Current().EndRendering();
+    });
+    Require(name, "uploaded after the copy",
+            ranges(DrawLook::Range::Copied) == group && seen.doubts[static_cast<size_t>(Doubt::None)] == group - 1 &&
+                seen.stored == 0,
+            "the draws did not go through copies, or the recipes were not compared");
+    use(texture, 1);
+    settle();
     shaders.SetPsUserSgpr(10, 0x8000u);
     check("large range to upload", Doubt::DirtyRange, group, 0, [&] { set_constant(1, 9.0f); }, nothing);
     Require(name, "uploads", ranges(DrawLook::Range::Upload) == group, "a large range was not left to the GPU thread");

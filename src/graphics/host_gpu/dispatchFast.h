@@ -42,6 +42,13 @@ inline const bool g_lookup_tables = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// A kept texture may lie in two places of its table. With one, those that share a place threw each other out for
+// ever, 257 a frame in a village. KYTY_SECOND_PLACES=0 leaves it at one. The results are the same.
+inline const bool g_second_places = [] {
+	const char* value = std::getenv("KYTY_SECOND_PLACES");
+	return value == nullptr || value[0] != '0';
+}();
+
 // The image table of a new frame takes over the copy of an older one, also if their sizes differ a
 // little, with KYTY_HEAP_MOVES=1; 2 also compares every slot of a copy that moved or changed with its
 // table and counts those that are wrong. Off until a game run with 2 has shown none. Not constant for

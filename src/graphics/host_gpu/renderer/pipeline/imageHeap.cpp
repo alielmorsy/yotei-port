@@ -186,7 +186,9 @@ void ImageHeap::DumpDiagStats(FILE* out) {
 		             static_cast<unsigned long long>(std::exchange(m_moved[size_class], 0)),
 		             static_cast<unsigned long long>(std::exchange(m_probed[size_class], 0)));
 	}
-	std::fprintf(out, "    wrong slots %llu\n", static_cast<unsigned long long>(m_wrong));
+	std::fprintf(out, "    wrong slots %llu | elements with color metadata %zu, held back by another image %zu, not in "
+	                  "their read layout %zu\n",
+	             static_cast<unsigned long long>(m_wrong), m_dcc.size(), m_held.size(), m_away.size());
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
@@ -765,6 +767,23 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 			Widen(view->dirty_begin, view->dirty_end, slots, view->slots.size());
 		}
 	}
+}
+
+DrawCount::Loud ImageHeap::WhyLoud() const {
+	using Loud = DrawCount::Loud;
+	if (std::ranges::any_of(m_active, [](const View* view) { return view->dirty_begin != view->dirty_end; })) {
+		return Loud::Slots;
+	}
+	if (!m_pending.empty() || !m_marked.empty() || !m_released.empty()) return Loud::Elements;
+	if (Image::heap_has_changes.load(std::memory_order_acquire)) return Loud::Changes;
+	if (!m_away.empty()) return Loud::Away;
+	if (!m_held.empty() && m_held_serial != Image::serials.load(std::memory_order_relaxed)) return Loud::Held;
+	if (std::ranges::any_of(m_active, [&](const View* view) {
+		    return m_context.GetBufferCache().HasGpuDirtyBytes(view->memory.base, view->memory.size);
+	    })) {
+		return Loud::CardTable;
+	}
+	return m_dcc.empty() ? Loud::No : Loud::Metadata; // Last, so that without it the draw would be quiet.
 }
 
 void ImageHeap::Rebind(RenderExecutor& executor) {

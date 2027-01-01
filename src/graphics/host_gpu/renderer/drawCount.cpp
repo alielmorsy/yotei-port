@@ -39,6 +39,9 @@ static constexpr std::array<const char*, DrawLook::Refusals> RefusalNames {
 static constexpr std::array<const char*, DrawCount::Stays> StayNames {
     "", "ended before", "samples its target", "patch or mesh", "shape", "all images", "pipeline not ready", "reads by address",
     "words of the card", "writes", "measuring option"};
+static constexpr std::array<const char*, DrawCount::Louds> LoudNames {
+    "quiet", "table changed", "images to find or let go", "images changed", "image not readable yet", "image made",
+    "table written by the card", "quiet but for color metadata"};
 static constexpr std::array<const char*, DrawLook::Unknowns> UnknownNames {
     "other", "no lookup kept", "others came or went there", "clear keys of another window", "view for each level",
     "no view yet", "sampler"};
@@ -84,6 +87,14 @@ void DrawCount::Print(std::FILE* out, double frames, const ThreadTimes& times) {
 		const auto& time = sums.stay_times[i];
 		std::fprintf(out, " %s %.1f (%.0f) |", StayNames[i], static_cast<double>(sums.stays[i]) / frames,
 		             static_cast<double>(time.ns) / static_cast<double>(std::max<uint64_t>(time.draws, 1)));
+	}
+	list("HEAP_LOUD, draws that stay for it by the first cause", LoudNames, sums.loud);
+	std::fprintf(out, "\n    USUAL_WAY of draws that could move, ns each by the first doubt (timed):");
+	for (size_t i = 0; i < Doubts; ++i) {
+		const auto& time = sums.doubt_times[i];
+		if (time.draws == 0) continue;
+		std::fprintf(out, " %s %.0f (%llu) |", DoubtNames[i], static_cast<double>(time.ns) / static_cast<double>(time.draws),
+		             static_cast<unsigned long long>(time.draws));
 	}
 	const auto each = [&](Way way) {
 		const auto& time = sums.times[static_cast<size_t>(way)];
@@ -268,10 +279,12 @@ namespace {
 
 // Where the bytes of a descriptor come from.
 struct InfoSource {
-	enum class Kind : uint8_t { Image, Range, Words };
-	Kind                      kind    = Kind::Image; // Or sampler.
+	enum class Kind : uint8_t { Image, Range, Words, Data };
+	Kind                      kind    = Kind::Image; // Or sampler. Data: the words of the stage's shader_data.
 	uint64_t                  address = 0, size = 0;
 	std::span<const uint32_t> words {};
+	const PreparedBindings*   stage = nullptr;
+	uint32_t                  index = 0; // Among those of its kind.
 };
 
 // Calls func for each descriptor of the stages, in the order of a recipe.
@@ -294,10 +307,12 @@ void ListSources(std::span<PreparedBindings* const> stages, Func&& func) {
 						source = {.kind = InfoSource::Kind::Words, .words = prepared->runtime->resources->flattened_srt};
 						break;
 					case Kind::ShaderData:
-						source = {.kind = InfoSource::Kind::Words, .words = prepared->shader_data};
+						source = {.kind = InfoSource::Kind::Data, .words = prepared->shader_data};
 						break;
 					default: break;
 				}
+				source.stage = prepared;
+				source.index = i;
 				func(source);
 			}
 		}
@@ -359,6 +374,26 @@ std::string RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<Pre
 		return modified;
 	};
 	if (usual.info_count != ahead.info_count) return values("number of descriptors", usual.info_count, ahead.info_count);
+	// Buffers whose descriptor begins another few bytes before them than on the usual way, as they lie in another
+	// buffer. The words of their stage say how many, so those have to differ by just that.
+	struct OtherRest {
+		const PreparedBindings* stage = nullptr;
+		uint32_t                index = 0, rest = 0, range = 0;
+	};
+	std::vector<OtherRest> rests;
+	// The words of the usual way as they have to be with the descriptors of the recipe.
+	const auto expect = [&](std::span<const uint32_t> words, const PreparedBindings* stage, uint32_t first) {
+		std::vector<uint32_t> all {words.begin(), words.end()};
+		for (const auto& other: rests) {
+			if (other.stage != stage) continue;
+			const auto& layout = stage->runtime->module->info.bindings;
+			const auto  shift  = other.index % 4u * 8u;
+			auto&       packed = all[first + layout.memory_offset_dword + other.index / 4u];
+			packed             = (packed & ~(0xffu << shift)) | other.rest << shift;
+			all[first + layout.MemorySizeDword() + other.index] = other.range;
+		}
+		return all;
+	};
 	uint32_t    next = 0;
 	std::string difference;
 	ListSources(stages, [&](const InfoSource& source) {
@@ -373,14 +408,16 @@ std::string RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<Pre
 				                         std::bit_cast<uint64_t>(other.image.sampler), std::bit_cast<uint64_t>(other.image.imageView),
 				                         static_cast<uint32_t>(other.image.imageLayout));
 			}
-		} else if (source.kind == InfoSource::Kind::Words) {
-			// As for the push constants below.
-			if (stored) return;
+		} else if (source.kind == InfoSource::Kind::Words || source.kind == InfoSource::Kind::Data) {
 			if (info.buffer.range != other.buffer.range || other.buffer.buffer != stream.Handle()) {
 				difference = values("size of the words for a stage", info.buffer.range, other.buffer.range);
-			} else {
-				difference = words_differ("words for a stage", source.words,
-				                          reinterpret_cast<const uint32_t*>(stream.CopyAt(other.buffer.offset)));
+				return;
+			}
+			const auto* const words = reinterpret_cast<const uint32_t*>(stream.CopyAt(other.buffer.offset));
+			if (source.kind == InfoSource::Kind::Data) {
+				difference = words_differ("data of a stage", expect(source.words, source.stage, 0), words);
+			} else if (!stored) {
+				difference = words_differ("words for a stage", source.words, words);
 			}
 		} else if (source.size == 0 || source.address == 0) {
 			if (info.buffer != other.buffer) difference = values("empty buffer", info.buffer.range, other.buffer.range);
@@ -391,6 +428,9 @@ std::string RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<Pre
 				difference = values("size of a buffer", source.size, other.buffer.range);
 			} else if (!same_place(info.buffer.buffer, begin, other.buffer.buffer, there, source.address, source.size)) {
 				difference = moved("range", source.address, source.size, info.buffer.buffer, begin, other.buffer.buffer, there);
+			} else if (info.buffer.range != other.buffer.range) {
+				rests.push_back({source.stage, source.index, static_cast<uint32_t>(other.buffer.range - source.size),
+				                 static_cast<uint32_t>(other.buffer.range)});
 			}
 		}
 	});
@@ -446,13 +486,17 @@ std::string RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<Pre
 		return moved("count of records", records.count_address, sizeof(uint32_t), usual.count_buffer, usual.count_offset,
 		             ahead.count_buffer, ahead.count_offset);
 	}
-	// They hold how far a buffer's descriptor begins before it, which is another number in another buffer.
-	if (stored) return {};
 	if (usual.has_push_data != ahead.has_push_data) {
 		return values("has push constants", usual.has_push_data ? 1u : 0u, ahead.has_push_data ? 1u : 0u);
 	}
-	return usual.has_push_data ? words_differ("push constants", usual.push_data.dwords, ahead.push_data.dwords.data())
-	                           : std::string {};
+	if (!usual.has_push_data) return {};
+	std::vector<uint32_t> words {usual.push_data.dwords.begin(), usual.push_data.dwords.end()};
+	for (const auto* stage: stages) {
+		if (const auto& layout = stage->runtime->module->info.bindings; layout.UsesPushData()) {
+			words = expect(words, stage, layout.push_data_start_dword);
+		}
+	}
+	return words_differ("push constants", words, ahead.push_data.dwords.data());
 }
 
 // For the log: the first attachment that differs.

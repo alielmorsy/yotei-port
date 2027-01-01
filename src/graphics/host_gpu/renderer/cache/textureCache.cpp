@@ -2781,9 +2781,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		}
 		// Nothing had to change for it, so this level is found again until an image there comes or goes. So is a
 		// target with fewer layers than the image at its address, as the first maps of a shadow map array are (only
-		// with gpuBackend.parallelDraws). Whether a texture fits there can go by what was written.
-		const bool target = desc.type == BindingType::DepthTarget || desc.type == BindingType::RenderTarget;
-		if (KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2 && (view_mip >= 0 || (target && ImageStamps::s_on)) &&
+		// with gpuBackend.parallelDraws). Whether a texture fits there can go by what was written, but not for a
+		// depth image that is the only one there: shaders sample it in a color format, which the first loop refuses.
+		const bool lasts = desc.type == BindingType::DepthTarget || desc.type == BindingType::RenderTarget ||
+		                   (desc.type == BindingType::Texture && image.info.IsDepth() &&
+		                    candidates.size() - block_aliases == 1);
+		if (KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2 && (view_mip >= 0 || (lasts && ImageStamps::s_on)) &&
 		    m_resolve_cache.Epoch() == epoch) {
 			desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size() - block_aliases, result);
 		}
