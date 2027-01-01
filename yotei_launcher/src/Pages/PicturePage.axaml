@@ -8,6 +8,13 @@
 
     <Border Classes="group">
       <StackPanel>
+        <ui:Row Title="{ui:Tr picture.preset}" Help="{ui:Tr picture.preset.help}" Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}" Tall="True">
+          <WrapPanel Orientation="Horizontal" ItemSpacing="6" LineSpacing="6">
+            <Button Classes="brush" Content="{ui:Tr picture.preset.quality}" Tag="native" Click="OnPreset"/>
+            <Button Classes="brush" Content="{ui:Tr picture.preset.balanced}" Tag="balanced" Click="OnPreset"/>
+            <Button Classes="brush" Content="{ui:Tr picture.preset.performance}" Tag="performance" Click="OnPreset"/>
+          </WrapPanel>
+        </ui:Row>
         <ui:Row x:Name="Output" Title="{ui:Tr picture.output}" Help="{Binding OutputHelp}" Warn="{Binding VersionWarn}" Tall="True">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Outputs}" ui:Pick.Value="{Binding S.Output}"/>
         </ui:Row>
@@ -27,6 +34,21 @@
             </StackPanel>
             <TextBlock x:Name="OnlyUpscaler" IsVisible="{Binding OneUpscaler}" Text="{Binding UpscalerName}" VerticalAlignment="Center"/>
           </Panel>
+        </ui:Row>
+      </StackPanel>
+    </Border>
+
+    <TextBlock Classes="h2" Text="{ui:Tr picture.window}"/>
+    <Border Classes="group">
+      <StackPanel>
+        <ui:Row x:Name="Fullscreen" Title="{ui:Tr picture.fullscreen}" Help="{ui:Tr picture.fullscreen.help}">
+          <CheckBox IsChecked="{Binding S.Fullscreen}"/>
+        </ui:Row>
+        <ui:Row x:Name="Hdr" Title="HDR" Help="{ui:Tr picture.hdr.help}">
+          <CheckBox AutomationProperties.Name="HDR" IsChecked="{Binding S.Hdr}"/>
+        </ui:Row>
+        <ui:Row x:Name="Stretch" Classes="last" Title="{ui:Tr picture.stretch}" Help="{ui:Tr picture.stretch.help}">
+          <CheckBox IsChecked="{Binding S.Stretch}"/>
         </ui:Row>
       </StackPanel>
     </Border>
@@ -92,20 +114,6 @@
       </StackPanel>
     </Border>
 
-    <TextBlock Classes="h2" Text="{ui:Tr picture.window}"/>
-    <Border Classes="group">
-      <StackPanel>
-        <ui:Row x:Name="Fullscreen" Title="{ui:Tr picture.fullscreen}" Help="{ui:Tr picture.fullscreen.help}">
-          <CheckBox IsChecked="{Binding S.Fullscreen}"/>
-        </ui:Row>
-        <ui:Row x:Name="Hdr" Title="HDR" Help="{ui:Tr picture.hdr.help}">
-          <CheckBox IsChecked="{Binding S.Hdr}"/>
-        </ui:Row>
-        <ui:Row x:Name="Stretch" Classes="last" Title="{ui:Tr picture.stretch}" Help="{ui:Tr picture.stretch.help}">
-          <CheckBox IsChecked="{Binding S.Stretch}"/>
-        </ui:Row>
-      </StackPanel>
-    </Border>
   </StackPanel>
 
   <ui:Page.Stage>

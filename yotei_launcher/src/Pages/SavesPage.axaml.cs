@@ -5,6 +5,7 @@ using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 
 namespace Yotei;
 
@@ -19,7 +20,8 @@ public sealed record SaveLine(string Name, string When, string Size)
 public partial class SavesPage : Page
 {
     readonly AvaloniaList<SaveLine> lines = [];
-    bool working;
+    bool working, choosing;
+    string? importPath;
 
     public SavesPage() { InitializeComponent(); List.ItemsSource = lines; }
 
@@ -55,11 +57,68 @@ public partial class SavesPage : Page
     {
         if ((sender as Control)?.DataContext is SaveLine line) await Work(x => x.Restore(line.Name), () => Tr("saves.back", line.When));
     }
+    async void OnChooseImport(object? sender, RoutedEventArgs e)
+    {
+        if (working || choosing || !M.CanImportSave || TopLevel.GetTopLevel(this) is not { } top) return;
+        choosing = true;
+        await M.Try(async () =>
+        {
+            var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+            {
+                Title = Tr("saves.ps5.choose"),
+                FileTypeFilter = [new FilePickerFileType(Tr("saves.ps5.zip")) { Patterns = ["*.zip"] }],
+            });
+            if (files.Count == 0 || files[0].TryGetLocalPath() is not { } path) return;
+            importPath = path;
+            ImportFile.Text = Path.GetFileName(path);
+            ImportConfirmation.IsVisible = true;
+        });
+        choosing = false;
+    }
+
+    void OnCancelImport(object? sender, RoutedEventArgs e)
+    {
+        importPath = null;
+        ImportConfirmation.IsVisible = false;
+        ChooseImport.Focus();
+    }
+
+    async void OnImport(object? sender, RoutedEventArgs e)
+    {
+        var m = M;
+        if (working || !m.CanImportSave || importPath is not { } archive) return;
+        OnCancelImport(sender, e);
+        working = true;
+        try { await m.ImportPs5Save(archive); }
+        finally { working = false; }
+    }
+
     async void OnFolder(object? sender, RoutedEventArgs e) => await M.Try(() => { M.Emulator.OpenFolder("backups"); return Task.CompletedTask; });
 }
 
 public sealed partial class Model
 {
+    public string? SaveImportWarning => Info.GameVersion == Logic.NewerVersion ? null : Tr("saves.ps5.version", Logic.NewerVersion);
+    public bool CanImportSave => Still && Exe != null && SaveImportWarning == null;
+
+    internal async Task ImportPs5Save(string archive)
+    {
+        if (!CanImportSave) return;
+        Busy = true;
+        Refresh();
+        try
+        {
+            await Try(async () =>
+            {
+                var backup = await Task.Run(() => Emulator.ImportSave(archive));
+                if (backup == null) Toast(Tr("saves.ps5.done"));
+                else Toast(Tr("saves.ps5.backedUp"), Tr("common.openFolder"), () =>
+                    _ = Browse(Path.GetDirectoryName(backup)!));
+            });
+        }
+        finally { Busy = false; Refresh(); }
+    }
+
     public string NoCopies => Tr(S.Backup ? "saves.noneYetAuto" : "saves.noneYet");
 }
 
@@ -69,7 +128,7 @@ public class SaveArt : Cover
     static readonly IBrush Fade = new LinearGradientBrush
     {
         StartPoint = new(0, 0, RelativeUnit.Relative), EndPoint = new(0, 1, RelativeUnit.Relative),
-        GradientStops = [new(Color.Parse("#15171A"), 0.24), new(Color.Parse("#CC15171A"), 0.42), new(Color.Parse("#0015171A"), 0.76)],
+        GradientStops = [new(Color.Parse("#0D0D0C"), 0.24), new(Color.Parse("#CC0D0D0C"), 0.42), new(Color.Parse("#000D0D0C"), 0.76)],
     }.ToImmutable();
 
     public SaveArt()

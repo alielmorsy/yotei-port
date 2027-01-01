@@ -6,6 +6,9 @@
         <ui:Row x:Name="UiLanguage" Title="{ui:Tr system.uiLanguage}">
           <ComboBox ItemsSource="{x:Static ui:SystemPage.OwnLanguages}" ui:Pick.Value="{Binding S.UiLanguage}"/>
         </ui:Row>
+        <ui:Row x:Name="SkipIntro" Title="{ui:Tr system.skipIntro}" Help="{ui:Tr system.skipIntro.help}">
+          <CheckBox IsChecked="{Binding S.SkipIntro}"/>
+        </ui:Row>
         <ui:Row x:Name="Discord" Title="Discord">
           <Button Content="{ui:Tr system.open}" Click="OnDiscord" AutomationProperties.Name="{ui:Tr system.discord.spoken}"/>
         </ui:Row>
@@ -77,11 +80,8 @@
             </ui:Row>
           </StackPanel>
         </Border>
-        <ui:Row x:Name="ShaderThreads" Title="{ui:Tr system.shaderThreads}" Help="{Binding ThreadsHelp}">
+        <ui:Row x:Name="ShaderThreads" Classes="last" Title="{ui:Tr system.shaderThreads}" Help="{Binding ThreadsHelp}">
           <ui:Slide x:Name="Threads" Minimum="1" Value="{Binding S.ShaderThreads}"/>
-        </ui:Row>
-        <ui:Row x:Name="SkipIntro" Classes="last" Title="{ui:Tr system.skipIntro}">
-          <CheckBox IsChecked="{Binding S.SkipIntro}"/>
         </ui:Row>
       </StackPanel>
     </Border>

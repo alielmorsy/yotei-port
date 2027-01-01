@@ -12,7 +12,7 @@ public class Slant : Control
     public const double Lean = 72;
     public static readonly StyledProperty<double> EdgeProperty = AvaloniaProperty.Register<Slant, double>(nameof(Edge), 1.1);
     public double Edge { get => GetValue(EdgeProperty); set => SetValue(EdgeProperty, value); }
-    static readonly IBrush NightBrush = new SolidColorBrush(Color.Parse("#15171A")).ToImmutable();
+    static readonly IBrush NightBrush = new SolidColorBrush(Color.Parse("#0D0D0C")).ToImmutable();
     static Slant() => AffectsRender<Slant>(EdgeProperty);
 
     public Slant()

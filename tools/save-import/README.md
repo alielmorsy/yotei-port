@@ -8,6 +8,8 @@ Use this standalone tool with the public Windows build and game **PPSA26344, 02.
 
 The importer detects the installation automatically when placed beside the launcher. It writes to `_SaveData/PPSA26344`. If a save already exists, the completion dialog shows its backup under `_SaveImportBackups`. To restore it, close the game and launcher, move the current title folder aside and copy the backed-up `PPSA26344` folder into `_SaveData`.
 
+In the launcher, close the game and open **Saves**, then choose the decrypted ZIP under **Import from PS5**. Review the selected file and confirm the replacement. The launcher shows an **Open folder** action when it backs up a previous save.
+
 ## Supported exports
 
 Include `sce_sdmemory/memory.dat`, at least one populated `suckerpunch*/dis.dat` slot and the corresponding `sce_sys/param.sfo` files. The directories may have an `sdimg_` prefix or sit inside a parent directory. Encrypted archives and individual slot files are unsupported.

@@ -10,19 +10,20 @@
     <Setter Property="FontFamily" Value="{DynamicResource Display}"/>
     <Setter Property="FontWeight" Value="{DynamicResource DisplayWeight}"/>
     <Setter Property="FontSize" Value="36"/>
-    <Setter Property="LetterSpacing" Value="-0.5"/>
+    <Setter Property="LetterSpacing" Value="0.5"/>
     <Setter Property="Margin" Value="0,-4,0,-2"/>
   </Style>
   <Style Selector="TextBlock.title">
     <!-- The name of the game is the same in every language, and so is its font. -->
-    <Setter Property="FontFamily" Value="{StaticResource Display}"/>
+    <Setter Property="FontFamily" Value="{StaticResource Title}"/>
     <Setter Property="FontWeight" Value="Normal"/>
     <Setter Property="FontSize" Value="82"/>
-    <Setter Property="LetterSpacing" Value="-2"/>
+    <Setter Property="LetterSpacing" Value="2"/>
   </Style>
   <Style Selector="TextBlock.h2">
-    <Setter Property="FontWeight" Value="Bold"/>
-    <Setter Property="FontSize" Value="19"/>
+    <Setter Property="FontFamily" Value="{DynamicResource Display}"/>
+    <Setter Property="FontWeight" Value="{DynamicResource DisplayWeight}"/>
+    <Setter Property="FontSize" Value="22"/>
     <Setter Property="LetterSpacing" Value="-0.2"/>
     <Setter Property="Margin" Value="0,34,0,8"/>
   </Style>
@@ -30,7 +31,7 @@
   <Style Selector="TextBlock.head">
     <Setter Property="FontFamily" Value="{DynamicResource Display}"/>
     <Setter Property="FontWeight" Value="{DynamicResource DisplayWeight}"/>
-    <Setter Property="FontSize" Value="26"/>
+    <Setter Property="FontSize" Value="28"/>
     <Setter Property="LetterSpacing" Value="-0.3"/>
     <Setter Property="TextWrapping" Value="Wrap"/>
   </Style>

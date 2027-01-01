@@ -20,7 +20,7 @@ public class FrameView : Cover
     public Pixels Drawn { get => GetValue(DrawnProperty); set => SetValue(DrawnProperty, value); }
     public Pixels Whole { get => GetValue(WholeProperty); set => SetValue(WholeProperty, value); }
 
-    static readonly IBrush Empty = Brush("#24282C"), Snow = Brush("#ECEEED"), Ink = Brush("#16181B"), Ginkgo = Brush("#F2B01E"), Veil = Brush("#6BF2B01E");
+    static readonly IBrush Empty = Brush("#23211C"), Snow = Brush("#ECEAE4"), Ink = Brush("#0D0D0C"), Ginkgo = Brush("#E6C84E"), Veil = Brush("#6BE6C84E");
     static readonly IPen Outline = new Pen(Snow, 1.5), Edge = new Pen(Ginkgo, 3);
     internal static IBrush Brush(string colour) => new SolidColorBrush(Color.Parse(colour)).ToImmutable();
     static FrameView() => AffectsRender<FrameView>(DrawnProperty, WholeProperty, RatioProperty);
@@ -35,6 +35,7 @@ public class FrameView : Cover
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
     {
         base.OnPropertyChanged(change);
+        if (change.Property == WholeProperty) InvalidateMeasure();
         if (change.Property != DrawnProperty && change.Property != WholeProperty || Whole.W == 0 || Drawn.W == 0) return;
         SetValue(RatioProperty, Math.Min(1, (double)Drawn.W / Whole.W));
         AutomationProperties.SetName(this, Tr("picture.inside", Drawn, Whole));
@@ -43,7 +44,7 @@ public class FrameView : Cover
     protected override Size MeasureOverride(Size room)
     {
         var width = double.IsInfinity(room.Width) ? 400 : room.Width;
-        return new(width, width * 9 / 16);
+        return new(width, width * (Whole.W > 0 ? (double)Whole.H / Whole.W : 9.0 / 16));
     }
 
     public override void Render(DrawingContext context)
@@ -76,12 +77,12 @@ public class FrameStrip : Control
     public static readonly StyledProperty<double> ShareProperty = AvaloniaProperty.Register<FrameStrip, double>(nameof(Share));
     public double Share { get => GetValue(ShareProperty); set => SetValue(ShareProperty, value); }
 
-    static readonly IBrush Real = FrameView.Brush("#ECEEED");
-    static readonly IPen Edge = new Pen(FrameView.Brush("#F2B01E"));
+    static readonly IBrush Real = FrameView.Brush("#ECEAE4");
+    static readonly IPen Edge = new Pen(FrameView.Brush("#E6C84E"));
     static readonly IBrush Made = new LinearGradientBrush
     {
         StartPoint = new(0, 0, RelativeUnit.Absolute), EndPoint = new(4.25, 4.25, RelativeUnit.Absolute), SpreadMethod = GradientSpreadMethod.Repeat,
-        GradientStops = [new(Color.Parse("#F2B01E"), 0), new(Color.Parse("#F2B01E"), 0.5), new(Color.Parse("#00F2B01E"), 0.5), new(Color.Parse("#00F2B01E"), 1)],
+        GradientStops = [new(Color.Parse("#E6C84E"), 0), new(Color.Parse("#E6C84E"), 0.5), new(Color.Parse("#00E6C84E"), 0.5), new(Color.Parse("#00E6C84E"), 1)],
     }.ToImmutable();
     static FrameStrip() => AffectsRender<FrameStrip>(ShareProperty);
     public FrameStrip() => Height = 44;
