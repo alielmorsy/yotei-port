@@ -127,6 +127,10 @@ Thank you to everyone who made this port better:
 <a href="https://github.com/SAM33D" title="SAM33D"><img src="https://github.com/SAM33D.png?size=128" width="64" height="64" alt="SAM33D"></a>
 <a href="https://github.com/burdukowsky" title="burdukowsky"><img src="https://github.com/burdukowsky.png?size=128" width="64" height="64" alt="burdukowsky"></a>
 <a href="https://github.com/Jackich2" title="Jackich2"><img src="https://github.com/Jackich2.png?size=128" width="64" height="64" alt="Jackich2"></a>
+<a href="https://github.com/mertokert" title="mertokert"><img src="https://github.com/mertokert.png?size=128" width="64" height="64" alt="mertokert"></a>
+<a href="https://github.com/rix1337" title="rix1337"><img src="https://github.com/rix1337.png?size=128" width="64" height="64" alt="rix1337"></a>
+<a href="https://github.com/pomazanbohdan" title="pomazanbohdan"><img src="https://github.com/pomazanbohdan.png?size=128" width="64" height="64" alt="pomazanbohdan"></a>
+<a href="https://github.com/tomchali" title="tomchali"><img src="https://github.com/tomchali.png?size=128" width="64" height="64" alt="tomchali"></a>
 
 ## Legal notice
 
