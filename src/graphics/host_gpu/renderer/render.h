@@ -465,6 +465,7 @@ public:
 	// At the end of a guest frame.
 	void EndFrame() {
 		m_frame++;
+		if (m_parallel_draws == 1) [[unlikely]] TakeTurns();
 		if (PassProbe::s_enabled) [[unlikely]] {
 			m_pass_probe.EndFrame(m_frame);
 		}
@@ -545,6 +546,12 @@ public:
 	static constexpr uint64_t HugeTextureBytes = 256ull << 20u;
 	// Whether the last ResolveTexture was given a descriptor of more than that, whatever it bound of it.
 	[[nodiscard]] bool IsHuge() const { return m_described_bytes > HugeTextureBytes; }
+	// Of a texture in a table that the last ResolveTexture bound as null, as its memory is not mapped: all its bytes, and
+	// those down to the finest level that the descriptor's MinLod allows. Else 0.
+	struct TextureBytes {
+		uint64_t all = 0, needed = 0;
+	};
+	[[nodiscard]] TextureBytes UnmappedBytes() const noexcept { return m_unmapped_bytes; }
 	// Once per descriptor.
 	void ReportHugeTexture(std::string_view place, std::string_view reader,
 	                       const ShaderRecompiler::IR::DescriptorValue& value,
@@ -592,11 +599,17 @@ private:
 	// Records the draw from the recipe that a draw thread made, if the short test holds. Else false, and the draw goes
 	// the usual way.
 	[[nodiscard]] bool              DrawFromRecipe(CommandBuffer& buffer, NotedDraw* noted, const DrawCallInfo& draw);
+	// Temporary, for measuring, between two frames: with KYTY_TURNS=1 draws take recipes for 20 s, then none does for
+	// 20 s and each goes as with parallelDraws=0, and so on. The draw threads go on making them.
+	void                            TakeTurns();
 	// Whether nothing is left to be settled for the draw but single ranges (DirtyRange), or what may be. Only compares,
 	// but behind a draw of the usual way it does what ContinuesPass does.
-	[[nodiscard]] DrawCount::Doubt  ShortTest(const CommandBuffer& buffer, const NotedDraw* noted);
+	[[nodiscard]] DrawCount::Doubt  ShortTest(const CommandBuffer& buffer, NotedDraw* noted);
+	// The part of that for a draw whose shaders choose from all images: why there is something to do for the image heap,
+	// or No. Then the recipe has the words that say where the slots of its tables are.
+	[[nodiscard]] DrawCount::Loud   AskHeap(NotedDraw& noted);
 	// For parallelDraws=2, before a draw and once one that moves is settled.
-	void                            BeginCount(const CommandBuffer& buffer, const NotedDraw* noted);
+	void                            BeginCount(const CommandBuffer& buffer, NotedDraw* noted);
 	void                            CheckCount(const CommandBuffer& buffer, const DrawRenderState& state,
 	                                           std::span<PreparedBindings* const> stages);
 	// For the same: counts and logs a wrong answer. And finds one if the tables of a draw that passed do not hold, as
@@ -680,6 +693,7 @@ private:
 
 	RenderContext&                        m_context;
 	const int                             m_parallel_draws = g_parallel_draws;
+	bool                                  m_recipes_turn   = true; // See TakeTurns.
 	const int                             m_repeat_dispatches = g_repeat_dispatches;
 	LastDispatch                          m_last_dispatch;
 	DrawRecipe                            m_recipe; // Of the draw at hand.
@@ -749,6 +763,7 @@ private:
 	ImageId                               m_depth_writes; // The depth image BindDepthWrites is for.
 	std::optional<Refusal>                m_refused;      // Of the last ResolveTexture.
 	uint64_t                              m_described_bytes = 0; // To the last ResolveTexture.
+	TextureBytes                          m_unmapped_bytes;
 	std::string_view                      m_draw_kind       = "draw"; // For reports.
 	// Descriptors that describe no texture, by their hash. The words alone decide that, so they stay so.
 	struct KnownRefusal {

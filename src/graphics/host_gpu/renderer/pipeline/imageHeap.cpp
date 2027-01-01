@@ -37,6 +37,8 @@ constexpr uint32_t LargeTableIdleFrames = 32;
 constexpr uint32_t PressedSmallTableIdleFrames = 1;
 constexpr uint32_t PressedTableIdleFrames      = 8;
 constexpr uint32_t ElementMask          = (1u << IR::ImageHeapKindShift) - 1u;
+// So many images at most wait for a draw that reads them to go back to the read layout. More go at once.
+constexpr size_t   MaxWaiting           = 64;
 
 template <typename Pred, typename Fn>
 void ForEachRun(size_t begin, size_t end, Pred&& pred, Fn&& fn) {
@@ -66,6 +68,15 @@ uint64_t Probes(uint64_t size, uint64_t first, uint64_t step) {
 
 uint64_t Hash(const IR::DescriptorValue& value) {
 	return XXH3_64bits(value.dwords.data(), sizeof(value.dwords));
+}
+
+// Where the texture of a descriptor with these first two words begins.
+uint64_t TextureAddress(uint32_t low, uint32_t high) {
+	return (uint64_t {high & 0xffu} << 32u | low) << 8u;
+}
+
+uint64_t TextureAddress(std::span<const uint32_t> words, size_t offset) {
+	return TextureAddress(words[offset], offset + 1u < words.size() ? words[offset + 1u] : 0u);
 }
 
 // Which part of the statistics a table of this size counts for.
@@ -189,6 +200,159 @@ void ImageHeap::DumpDiagStats(FILE* out) {
 	std::fprintf(out, "    wrong slots %llu | elements with color metadata %zu, held back by another image %zu, not in "
 	                  "their read layout %zu\n",
 	             static_cast<unsigned long long>(m_wrong), m_dcc.size(), m_held.size(), m_away.size());
+	// Without KYTY_HEAP_REVIVE=1 the third number, and those after "all mapped now" and "all levels that MinLod allows",
+	// tell of textures that are missing for no reason.
+	size_t dead = 0, mapped = 0, used = 0;
+	for (const auto& m: m_memories) {
+		for (const auto& entry: m->dead) {
+			++dead;
+			if (!m_context.IsMapped(TextureAddress(m->words, entry.first), 1)) continue;
+			++mapped;
+			used += m->idle == 0u ? 1u : 0u;
+		}
+	}
+	const auto missing = CountMissing();
+	const auto mb      = [](uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
+	std::fprintf(out, "    DEAD_TEXTURES: table words null since an unmap %zu, of them mapped again %zu, of those in tables of "
+	                  "the last frame %zu | looked up again since the start %llu\n"
+	                  "    PARTLY_MAPPED textures in tables, null as they were not all mapped when first looked up: %zu%s | MB of "
+	                  "all levels and of those that MinLod allows: named by a table of the last frame %llu (%.1f, %.1f), of them "
+	                  "all mapped now %llu (%.1f, %.1f), all levels that MinLod allows %llu (%.1f, %.1f), the rest %llu (%.1f, "
+	                  "%.1f)\n",
+	             dead, mapped, used, static_cast<unsigned long long>(m_revived), m_unmapped.size(),
+	             g_heap_marks ? ", some of them magenta" : "", static_cast<unsigned long long>(missing[0].count),
+	             mb(missing[0].bytes), mb(missing[0].needed), static_cast<unsigned long long>(missing[1].count),
+	             mb(missing[1].bytes), mb(missing[1].needed), static_cast<unsigned long long>(missing[2].count),
+	             mb(missing[2].bytes), mb(missing[2].needed), static_cast<unsigned long long>(missing[3].count),
+	             mb(missing[3].bytes), mb(missing[3].needed));
+}
+
+std::array<ImageHeap::Missing, 4> ImageHeap::CountMissing() const {
+	std::array<Missing, 4> groups;
+	for (const auto& entry: m_unmapped) {
+		const auto& element = m_elements[entry.index];
+		bool        used    = false;
+		for (auto place = element.first; !used && place.view != nullptr; place = place.view->links[place.probe].next) {
+			used = place.view->memory.idle == 0u;
+		}
+		if (!used) continue;
+		const auto& words   = element.key.value.dwords;
+		const auto  address = TextureAddress(words[0], words[1]);
+		const auto  group   = m_context.IsMapped(address, entry.bytes) ? 1u : m_context.IsMapped(address, entry.needed) ? 2u : 3u;
+		for (const auto to: {0u, group}) {
+			groups[to].count++;
+			groups[to].bytes += entry.bytes;
+			groups[to].needed += entry.needed;
+		}
+	}
+	return groups;
+}
+
+vk::ImageView ImageHeap::MarkFor(const Element& element) {
+	using Dimension     = ShaderRecompiler::Decoder::ImageDimension;
+	const auto resource = IR::ImageHeapResource({.dimension = element.key.dimension}, element.kind);
+	const bool array    = element.key.dimension == Dimension::Dim2DArray;
+	if (resource.numeric_class != Prospero::TextureNumericClass::Float || element.key.depth_view ||
+	    (!array && element.key.dimension != Dimension::Dim2D)) {
+		return nullptr;
+	}
+	if (m_mark == nullptr) {
+		ImageInfo info {};
+		info.pixel_format    = vk::Format::eR8G8B8A8Unorm;
+		info.guest_format    = Prospero::BufferFormat::k8_8_8_8UNorm;
+		info.bytes_per_block = 4;
+		m_mark = std::make_unique<Image>(m_context.GetGraphics(), m_context.GetCommandScheduler(), info);
+		auto& command = m_context.GetCommandScheduler().Current();
+		command.EndRendering();
+		const auto native = command.Handle();
+		m_mark->Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {}, native);
+		vk::ClearColorValue             magenta {};
+		magenta.float32[0] = magenta.float32[2] = magenta.float32[3] = 1.0f;
+		const vk::ImageSubresourceRange all {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+		native.clearColorImage(m_mark->backing.image, vk::ImageLayout::eTransferDstOptimal, &magenta, 1, &all);
+		m_mark->Transit(vk::ImageLayout::eShaderReadOnlyOptimal, vk::AccessFlagBits2::eShaderRead, {}, native);
+	}
+	return m_mark->FindView({.format = vk::Format::eR8G8B8A8Unorm,
+	                         .type   = array ? vk::ImageViewType::e2DArray : vk::ImageViewType::e2D});
+}
+
+uint64_t ImageHeap::Stores() const noexcept {
+	return m_stores.load(std::memory_order_acquire) + m_context.MapChanges();
+}
+
+bool ImageHeap::Revive(Memory& memory, bool only_asks) {
+	// Before the map is asked, so that a change meanwhile counts as a new one.
+	const auto now = m_context.MapChanges();
+	if (!g_heap_revive || memory.map_changes == now) [[likely]] return false;
+	const auto mapped = [&](const std::pair<const uint32_t, uint64_t>& word) {
+		return m_context.IsMapped(TextureAddress(memory.words, word.first), 1);
+	};
+	if (only_asks) {
+		if (std::ranges::any_of(memory.dead, mapped)) return true;
+	} else {
+		std::erase_if(memory.dead, [&](const auto& word) {
+			if (!mapped(word)) return false;
+			// Without those whose descriptor changed, which are looked up anyway.
+			m_revived += Hash(ReadDescriptor(*memory.views.front(), word.first)) == word.second ? 1u : 0u;
+			m_work++;
+			NoteChanged(memory, word.first * size_t {4}, std::min<size_t>(word.first * size_t {4} + 32u, memory.size));
+			return true;
+		});
+	}
+	memory.map_changes = now;
+	return false;
+}
+
+std::pair<uint64_t, uint64_t> ImageHeap::Lattice(const IR::ImageHeapRequest& request) {
+	const auto probes = Probes(request.size & ~uint64_t {3}, request.first, request.step);
+	const auto limit  = request.count < probes ? request.count : UINT64_MAX;
+	// Slots are indexed by table dword, so unbounded requests share the view of their lattice.
+	return {limit == UINT64_MAX ? request.first % request.step : request.first, limit};
+}
+
+bool ImageHeap::Ask(const IR::ImageHeapRequest& request, IR::ImageHeapView& result, DrawCount::Loud& loud) {
+	using Loud = DrawCount::Loud;
+	const auto note = [&](Loud cause) {
+		if (loud == Loud::No) loud = cause;
+	};
+	if (request.count == 0u || request.step == 0u) return false;
+	const auto size  = request.size & ~uint64_t {3};
+	const auto found = std::ranges::find_if(
+	    m_memories, [&](const auto& candidate) { return candidate->base == request.base; });
+	// As in Acquire: the first stage of a draw gives the size.
+	if (found == m_memories.end() || ((*found)->size != size && (*found)->draw != m_draw)) {
+		note(Loud::Slots);
+		return false;
+	}
+	auto& memory = **found;
+	memory.draw  = m_draw; // The collector goes by it.
+	if (m_context.GetBufferCache().HasGpuDirtyBytes(memory.base, memory.size)) note(Loud::CardTable);
+	if (Revive(memory, true)) note(Loud::Slots);
+	if (const auto stores = m_stores.load(std::memory_order_acquire); memory.clean_at != stores) {
+		std::scoped_lock lock {m_mutex};
+		if (std::ranges::any_of(memory.dirty_pages, [](uint8_t dirty) { return dirty != 0u; })) {
+			note(Loud::Slots);
+		} else {
+			memory.clean_at = stores;
+		}
+	}
+	const auto lattice = Lattice(request);
+	const auto root    = IR::ImageHeapResource(*request.root, 0u);
+	const auto view    = std::ranges::find_if(memory.views, [&](const auto& candidate) {
+		return candidate->step == request.step && candidate->first == lattice.first &&
+		       candidate->limit == lattice.second && candidate->root == root;
+	});
+	if (view == memory.views.end()) {
+		note(Loud::Slots);
+		return false;
+	}
+	const auto& selected = **view;
+	if (selected.moved || !selected.changed.empty() || selected.dirty_begin != selected.dirty_end) note(Loud::Slots);
+	if (NamesAway(selected)) note(Loud::Away);
+	result = {.slots      = selected.buffer->BufferDeviceAddress(),
+	          .slot_count = static_cast<uint32_t>(selected.slots.size() - 1u),
+	          .kinds      = selected.kinds};
+	return true;
 }
 
 bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& result) {
@@ -213,27 +377,28 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 			std::scoped_lock lock {m_mutex};
 			memory = m_memories.insert(m_memories.end(), std::make_unique<Memory>());
 		}
+		m_work++;
 		Resize(**memory, request.base, size);
 	}
 	// A draw refreshes a table and a view takes its changes once, so all programs of the draw see
 	// one snapshot and one set of kinds.
 	if ((*memory)->draw != m_draw) {
 		if (!Refresh(**memory)) return false;
+		Revive(**memory, false);
 		(*memory)->draw = m_draw;
 	}
 	const auto root   = IR::ImageHeapResource(*request.root, 0u);
 	auto&      views  = (*memory)->views;
 	const auto bytes  = (*memory)->size;
-	const auto probes = Probes(size, request.first, request.step);
-	const auto limit  = request.count < probes ? request.count : UINT64_MAX;
-	// Slots are indexed by table dword, so unbounded requests share the view of their lattice.
-	const auto first = limit == UINT64_MAX ? request.first % request.step : request.first;
-	auto       view  = std::ranges::find_if(views, [&](const auto& candidate) {
+	const auto lattice = Lattice(request);
+	const auto first   = lattice.first, limit = lattice.second;
+	auto       view    = std::ranges::find_if(views, [&](const auto& candidate) {
 		return candidate->step == request.step && candidate->first == first &&
 		       candidate->limit == limit && candidate->root == root;
 	});
 	if (view != views.end()) {
 		const bool check = g_heap_moves == 2 && ((*view)->moved || !(*view)->changed.empty());
+		m_work += ((*view)->moved ? 1u : 0u) + (*view)->changed.size();
 		// Nothing after the first acquire in a draw, since the table refreshes once per draw.
 		for (const auto& [begin, end]: (*view)->changed) UpdateProbes(**view, begin, end);
 		(*view)->changed.clear();
@@ -246,6 +411,7 @@ bool ImageHeap::Acquire(const IR::ImageHeapRequest& request, IR::ImageHeapView& 
 		}
 	}
 	if (view == views.end()) {
+		m_work++;
 		const auto count   = std::min(limit, Probes(bytes, first, request.step));
 		auto       created = std::make_unique<View>(View {.memory  = **memory,
 		                                                  .step    = request.step,
@@ -309,6 +475,7 @@ bool ImageHeap::Refresh(Memory& memory) {
 			m_runs.resize(out + 1u);
 		}
 	}
+	m_work += m_runs.size();
 	for (size_t run = 0; run < m_runs.size(); ++run) {
 		const auto [address, end] = PageRange(memory.base, memory.size, m_runs[run].first,
 		                                      m_runs[run].second);
@@ -424,6 +591,7 @@ void ImageHeap::MarkDirty(Memory& memory, size_t begin, size_t end) {
 	    [&](size_t first, size_t last) {
 		    std::fill(memory.dirty_pages.begin() + first, memory.dirty_pages.begin() + last,
 		              uint8_t {1});
+		    m_stores.fetch_add(1, std::memory_order_release);
 		    Watch<false>(memory, first, last);
 	    });
 }
@@ -517,7 +685,7 @@ uint32_t ImageHeap::ReadProbe(const View& view, uint64_t probe, Key& key) {
 
 void ImageHeap::UpdateProbe(View& view, uint64_t probe) {
 	Key key;
-	// A buried word stays null in every view until its descriptor changes.
+	// A buried word stays null in every view until its descriptor changes or Revive forgets it.
 	if (auto& dead = view.memory.dead; !dead.empty()) [[unlikely]] {
 		const auto offset = static_cast<uint32_t>((view.first + probe * view.step) / 4u);
 		if (const auto found = dead.find(offset); found != dead.end()) {
@@ -608,6 +776,7 @@ void ImageHeap::Retire() {
 	if (m_released.empty()) return;
 	const auto released = [&](uint32_t index) { return m_elements[index].refs == 0u; };
 	std::erase_if(m_held, released);
+	std::erase_if(m_unmapped, [&](const Unmapped& entry) { return released(entry.index); });
 	std::erase_if(m_dcc, released);
 	std::erase_if(m_pending, released); // Left by a draw that ended after its discovery.
 	const auto tick = m_context.GetCommandScheduler().CurrentTick();
@@ -741,6 +910,7 @@ void ImageHeap::Resize(Memory& memory, uint64_t base, uint64_t size) {
 		                           Common::AlignDown(base, TRACKER_PAGE_SIZE)) /
 		                              TRACKER_PAGE_SIZE,
 		                          uint8_t {1});
+		memory.clean_at = UINT64_MAX;
 	}
 	memory.words.resize(size / 4u);
 	std::erase_if(memory.dead, [&](const auto& word) { return word.first >= size / 4u; });
@@ -776,8 +946,9 @@ DrawCount::Loud ImageHeap::WhyLoud() const {
 	}
 	if (!m_pending.empty() || !m_marked.empty() || !m_released.empty()) return Loud::Elements;
 	if (Image::heap_has_changes.load(std::memory_order_acquire)) return Loud::Changes;
-	if (!m_away.empty()) return Loud::Away;
+	if (std::ranges::any_of(m_active, [&](const View* view) { return NamesAway(*view); })) return Loud::Away;
 	if (!m_held.empty() && m_held_serial != Image::serials.load(std::memory_order_relaxed)) return Loud::Held;
+	if ((g_heap_revive || g_heap_marks) && !m_unmapped.empty() && m_map_changes != m_context.MapChanges()) return Loud::Elements;
 	if (std::ranges::any_of(m_active, [&](const View* view) {
 		    return m_context.GetBufferCache().HasGpuDirtyBytes(view->memory.base, view->memory.size);
 	    })) {
@@ -789,8 +960,10 @@ DrawCount::Loud ImageHeap::WhyLoud() const {
 void ImageHeap::Rebind(RenderExecutor& executor) {
 	KYTY_PROFILER_FUNCTION();
 	auto& textures = m_context.GetTextureCache();
+	m_away_known   = false; // Until Commit.
 	// A changed image refreshes; one that changed identity needs new elements.
 	TakeChanges();
+	m_work += m_changes.size() + m_dcc.size() + m_marked.size() + m_pending.size();
 	std::erase_if(m_changes, [&](const Image::HeapChange& change) {
 		const auto id = CurrentImage(change);
 		if (id) {
@@ -811,14 +984,18 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 		return executor.ResolveTexture(resource, element.key.value);
 	};
 	// A listed element whose descriptor resolves to another image is stale; true once it leaves
-	// the list. A held element whose texture is unmapped stays null.
+	// the list. A held element whose texture is unmapped waits for its memory instead.
 	const auto retry = [&](uint32_t index) {
 		const auto& element = m_elements[index];
 		if (element.state != State::Live) return true;
 		const auto binding = resolve(element);
 		if (binding.image_id == element.image &&
 		    (!element.image || textures.m_slot_images[element.image].serial == element.serial)) {
-			return !element.image && binding.desc.info.data.Empty();
+			if (element.image || !binding.desc.info.data.Empty()) return false;
+			if (const auto bytes = executor.UnmappedBytes(); bytes.all != 0u) {
+				m_unmapped.push_back({index, bytes.all, bytes.needed});
+			}
+			return true;
 		}
 		Mark(index, State::Stale);
 		return true;
@@ -829,7 +1006,23 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 	if (const auto serial = Image::serials.load(std::memory_order_relaxed);
 	    m_held_serial != serial) {
 		m_held_serial = serial;
+		m_work += m_held.size();
 		std::erase_if(m_held, retry);
+	}
+	// The same for a texture that was looked up before its memory was mapped.
+	if (const auto now = m_context.MapChanges(); (g_heap_revive || g_heap_marks) && m_map_changes != now) [[unlikely]] {
+		m_map_changes = now;
+		std::erase_if(m_unmapped, [&](const Unmapped& entry) {
+			const auto& element = m_elements[entry.index];
+			if (element.state != State::Live) return true;
+			const auto address = TextureAddress(element.key.value.dwords[0], element.key.value.dwords[1]);
+			if (!g_heap_revive && entry.marked) return false;
+			if (!m_context.IsMapped(address, g_heap_revive ? 1u : entry.needed)) return false;
+			Mark(entry.index, State::Stale);
+			m_revived++;
+			m_work++;
+			return true;
+		});
 	}
 	Repoint();
 	for (const auto index: m_pending) {
@@ -856,6 +1049,14 @@ void ImageHeap::Rebind(RenderExecutor& executor) {
 			m_away.emplace_back(image.serial, binding.image_id);
 		} else if (!binding.desc.info.data.Empty()) {
 			m_held.push_back(index);
+		} else if (const auto bytes = executor.UnmappedBytes(); bytes.all != 0u) {
+			const auto& words = m_elements[index].key.value.dwords;
+			const bool  marks = g_heap_marks && m_context.IsMapped(TextureAddress(words[0], words[1]), bytes.needed);
+			m_unmapped.push_back({index, bytes.all, bytes.needed, marks});
+			if (marks) [[unlikely]] {
+				binding.image_view = MarkFor(m_elements[index]);
+				if (binding.image_view) binding.layout = vk::ImageLayout::eShaderReadOnlyOptimal;
+			}
 		}
 		m_writes.push_back({index, {nullptr, binding.image_view, binding.layout}});
 	}
@@ -971,6 +1172,15 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 	});
 	std::ranges::sort(m_away);
 	m_away.erase(std::ranges::unique(m_away).begin(), m_away.end());
+	m_work += m_slot_copies.size();
+	if (!ImageStamps::s_on) {
+		m_work += m_away.size();
+	} else if (g_parallel_draws == 2) [[unlikely]] {
+		m_work += CountAwaySlots();
+	}
+	// With gpuBackend.parallelDraws an image that no table of this draw names stays as it is, so that draws of other
+	// tables have nothing to do for it. It waits in the list for the first draw or dispatch that could read it.
+	const bool waits = ImageStamps::s_on && m_away.size() <= MaxWaiting;
 	// This draw's own bindings own the layouts of its attachments and storage images. An image
 	// this draw's discovery freed lives until the tick ends, and its slots still select it.
 	auto& textures = m_context.GetTextureCache();
@@ -985,6 +1195,11 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 		if (image->binding.is_target || image->binding.shader_write ||
 		    image->binding.force_general) {
 			return false;
+		}
+		if (waits && (image->backing.state.layout != image->ReadLayout() || !image->backing.subresource_states.empty())) {
+			bool named = false;
+			ForEachSharing(*image, [&](View& view) { named |= std::ranges::find(m_committed, &view) != m_committed.end(); });
+			if (!named) return false;
 		}
 		auto barriers = image->GetBarriers(
 		    image->ReadLayout(), vk::AccessFlagBits2::eShaderRead,
@@ -1013,8 +1228,76 @@ void ImageHeap::Commit(CommandBuffer& buffer, vk::PipelineBindPoint bind_point,
 			PerfDiag::GetStats().compute_image_barriers.fetch_add(1, std::memory_order_relaxed);
 		}
 	}
+	if (ImageStamps::s_on && !m_away.empty()) {
+		++m_away_number;
+		for (const auto& away: m_away) {
+			ForEachSharing(textures.m_slot_images[away.second], [&](View& view) { view.away = m_away_number; });
+		}
+	}
+	m_away_known = ImageStamps::s_on;
 	buffer.Native().bindDescriptorSets(bind_point, layout, IR::ImageHeapSet, 1, &m_set, 0,
 	                                   nullptr);
+}
+
+template <typename Fn>
+void ImageHeap::ForEachSharing(const Image& image, Fn&& fn) {
+	const auto visit = [&](uint64_t serial) {
+		const auto [first, last] = m_by_serial.equal_range(serial);
+		for (auto entry = first; entry != last; ++entry) {
+			for (auto place = m_elements[entry->second].first; place.view != nullptr;
+			     place      = place.view->links[place.probe].next) {
+				fn(*place.view);
+			}
+		}
+	};
+	visit(image.serial); // Also if it is freed and no longer found by its address.
+	auto&            textures = m_context.GetTextureCache();
+	std::scoped_lock lock {textures.m_lock};
+	// Whoever names a stencil plane is bound to its depth image.
+	const auto visit_depth = [&](const Image& plane) {
+		if (const auto* depth = plane.depth_id ? textures.m_slot_images.try_get(plane.depth_id) : nullptr; depth != nullptr) {
+			visit(depth->serial);
+		}
+	};
+	visit_depth(image);
+	for (const auto& range: {image.info.data, image.info.stencil}) {
+		if (range.Empty()) continue;
+		textures.ForEachImageInRegion(range.address, range.size, [&](ImageId, Image& other) {
+			if (other.serial != image.serial && other.heap_refs.load(std::memory_order_relaxed) != 0u) visit(other.serial);
+			visit_depth(other);
+		});
+	}
+}
+
+uint64_t ImageHeap::CountAwaySlots() {
+	auto&                     textures = m_context.GetTextureCache();
+	std::vector<const Image*> images;
+	for (const auto& [serial, id]: m_away) {
+		if (const auto* image = textures.m_slot_images.try_get(id); image != nullptr && image->serial == serial) {
+			images.push_back(image);
+		}
+	}
+	if (images.empty()) return 0;
+	const auto overlaps = [](const GuestRange& a, const GuestRange& b) {
+		return !a.Empty() && !b.Empty() && a.address < b.End() && b.address < a.End();
+	};
+	uint64_t slots = 0;
+	for (const auto* view: m_committed) {
+		uint32_t last = 0; // Tables have many entries of one texture in a row.
+		for (uint64_t probe = 0; probe < view->count; ++probe) {
+			const auto index = view->slots[(view->first + probe * view->step) / 4u] & ElementMask;
+			if (index == std::exchange(last, index) || index == 0u) continue;
+			const auto* image = textures.m_slot_images.try_get(m_elements[index].image);
+			if (image == nullptr || image->serial != m_elements[index].serial) continue;
+			slots += std::ranges::any_of(images, [&](const Image* away) {
+				return away == image || overlaps(away->info.data, image->info.data) ||
+				       overlaps(away->info.stencil, image->info.data) || overlaps(away->info.data, image->info.stencil);
+			})
+			             ? 1u
+			             : 0u;
+		}
+	}
+	return slots;
 }
 
 bool ImageHeap::IsSettled() {
@@ -1050,8 +1333,9 @@ void ImageHeap::Bind(vk::CommandBuffer buffer, vk::PipelineLayout layout) const 
 }
 
 void ImageHeap::UnmapMemory(uint64_t address, uint64_t size) {
-	// The range's images are freed. Their words stay null, even once it is mapped again, until
-	// their descriptors change; other changes wait for discovery.
+	// The range's images are freed. Their words stay null until their descriptors change, or until a draw or
+	// dispatch finds the start of the texture mapped, see Revive. That is the next one if the game gave back only
+	// the fine levels, which come last. Other changes wait for discovery.
 	TakeChanges();
 	const auto other = [&](const Image::HeapChange& change) {
 		return !ImageRangeOverlaps(change.data, {address, size});

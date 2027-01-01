@@ -139,6 +139,8 @@ thread_local uint64_t t_protects = 0;
 
 // The manager whose pages the calling thread closes late.
 thread_local const PageManager* t_closes_late = nullptr;
+// And the one whose pages it leaves open to stores for FinishStoreCloses.
+thread_local const PageManager* t_stores_late = nullptr;
 
 void ValidateRange(uint64_t vaddr, uint64_t size) {
 	if (!GuestRange {vaddr, size}.Valid()) {
@@ -216,6 +218,10 @@ struct PageManager::Impl {
 		// Pages that nobody may read, though the host still lets them. Changed with the lock held.
 		RegionBits                                      late;
 		bool                                            queued = false; // While `late` is not empty.
+		// Pages with one write watcher and no other that the host still lets everybody store to. Changed with the
+		// lock held. And whether there may be some, for who has no lock.
+		RegionBits                                      store_late;
+		std::atomic<bool>                               stores_late {false};
 		// Pages without a watcher whose protection FinishOpening still takes away. Set with the lock held.
 		std::array<std::atomic<uint64_t>, REGION_PAGES / 64> opening {};
 		std::atomic<uint32_t>                                openings {0}; // Threads that are at it.
@@ -372,7 +378,7 @@ struct PageManager::Impl {
 		if (late && g_close_unlocked) {
 			SpinGuard lock(region.lock);
 			// A page open to stores is closed at once, which needs the other lock too.
-			bool all_late = true;
+			bool all_late = !region.store_late.Any(first, last);
 			for (auto page = first; page < last && all_late; ++page) {
 				all_late = (masked && !mask->Get(page)) ||
 				           region.pages[page].Perms() != Common::VirtualMemory::Mode::ReadWrite;
@@ -395,6 +401,15 @@ struct PageManager::Impl {
 	                  const RegionBits* mask, bool late) {
 		// An opening call that comes after one from here would undo it. New ones need the lock.
 		WaitForOpenings(region, first, last);
+		if (region.stores_late.load(std::memory_order_relaxed)) [[unlikely]] {
+			if constexpr (!track && !is_read) {
+				for (auto page = first; page < last; ++page) { // They open, or are open still.
+					if (!masked || mask->Get(page)) region.store_late.Unset(page);
+				}
+			} else if (region.store_late.Any(first, last)) {
+				CloseStores(region, base_addr); // What follows relies on it.
+			}
+		}
 		auto      perms                 = region.pages[first].Perms();
 		uint64_t  range_begin           = 0;
 		uint64_t  range_bytes           = 0;
@@ -474,6 +489,115 @@ struct PageManager::Impl {
 		}
 
 		release_pending();
+	}
+
+	// ---- Closes to stores that are left to whoever copies the bytes.
+
+	void WatchStoresLate(Region& region, uint64_t base_addr, size_t first, size_t last, const RegionBits& mask) {
+		SpinGuard lock(region.lock);
+		WaitForOpenings(region, first, last); // An opening call that comes after the close would undo it.
+		uint64_t left = 0;
+		for (auto index = first; index < last; ++index) {
+			if (!mask.Get(index)) continue;
+			auto&      page = region.pages[index];
+			const auto old  = page.Perms();
+			(void)page.AddDelta<1, false>(base_addr + index * PAGE_SIZE);
+			if (old == Common::VirtualMemory::Mode::ReadWrite) {
+				region.store_late.Set(index);
+				left++;
+			}
+		}
+		if (left != 0) {
+			if (!region.stores_late.exchange(true)) {
+				store_regions.fetch_add(1);
+			}
+			stores_left.fetch_add(left, std::memory_order_relaxed);
+		}
+	}
+
+	// With both locks of the region held.
+	void CloseStores(Region& region, uint64_t base_addr) noexcept {
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		const uint64_t max_gap = MaxProtectGap() / PAGE_SIZE;
+#else
+		const uint64_t max_gap = g_max_protect_gap / PAGE_SIZE;
+#endif
+		uint64_t calls = 0;
+		for (auto [first, last] = region.store_late.FirstRange(); first != last;
+		     std::tie(first, last) = region.store_late.FirstRange()) {
+			// Pages between two ranges that are closed to stores already do not split the call.
+			for (;;) {
+				const auto next = region.store_late.FirstRangeFrom(last);
+				if (next.first == next.second || next.first - last > max_gap ||
+				    !std::all_of(region.pages.begin() + static_cast<ptrdiff_t>(last),
+				                 region.pages.begin() + static_cast<ptrdiff_t>(next.first), [](const PageState& page) {
+					                 return page.Perms() == Common::VirtualMemory::Mode::Read;
+				                 })) {
+					break;
+				}
+				last = next.second;
+			}
+			Protect(base_addr + first * PAGE_SIZE, (last - first) * PAGE_SIZE, Common::VirtualMemory::Mode::Read);
+			for (auto page = first; page < last; ++page) {
+				SetOdd(region.stamps[page], true); // Only now does every store trap.
+			}
+			region.store_late.UnsetRange(first, last);
+			calls++;
+		}
+		store_calls.fetch_add(calls, std::memory_order_relaxed);
+		if (t_closes_late != nullptr) {
+			store_calls_here.fetch_add(calls, std::memory_order_relaxed);
+		}
+		if (region.stores_late.exchange(false)) {
+			store_regions.fetch_sub(1); // After the calls: who sees none left copies at once.
+		}
+	}
+
+	void FinishStoreCloses(uint64_t vaddr, uint64_t size) noexcept {
+		if (store_regions.load() == 0) [[likely]] {
+			return;
+		}
+		const bool here  = t_closes_late != nullptr;
+		const auto start = here ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point {};
+		for (auto base = Common::AlignDown(vaddr, REGION_SIZE); base < vaddr + size; base += REGION_SIZE) {
+			auto* region = FindRegion(base);
+			if (region == nullptr || !region->stores_late.load()) {
+				continue;
+			}
+			SpinGuard protect(region->protect);
+			SpinGuard lock(region->lock);
+			CloseStores(*region, base);
+		}
+		if (here) {
+			store_ns_here.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+			                                                  std::chrono::steady_clock::now() - start)
+			                                                  .count()),
+			                        std::memory_order_relaxed);
+		}
+	}
+
+	// Check mode, between the close and the copy: no page of the range whose stores should trap lets them through.
+	void CheckStoresTrap(uint64_t vaddr, uint64_t size) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		for (auto page = vaddr / PAGE_SIZE; page <= (vaddr + size - 1u) / PAGE_SIZE; ++page) {
+			auto* region = FindRegion(page * PAGE_SIZE);
+			if (region == nullptr) continue;
+			const auto index = page % REGION_PAGES;
+			SpinGuard  protect(region->protect);
+			SpinGuard  lock(region->lock);
+			if (region->pages[index].Perms() != Common::VirtualMemory::Mode::Read || region->store_late.Get(index)) {
+				continue; // Opened again, or left again for a later copy.
+			}
+			MEMORY_BASIC_INFORMATION info {};
+			if (VirtualQuery(reinterpret_cast<const void*>(page * PAGE_SIZE), &info, sizeof(info)) != 0 &&
+			    info.State == MEM_COMMIT && info.Protect == PAGE_READWRITE) {
+				NoteWrong("a page is copied for an upload and its stores do not trap", page * PAGE_SIZE);
+			}
+		}
+#else
+		(void)vaddr;
+		(void)size;
+#endif
 	}
 
 	// ---- Late closes. Lock order: a region's lock, then late_mutex.
@@ -720,6 +844,8 @@ struct PageManager::Impl {
 	std::atomic<bool>                       late_hold_call {false}, late_held {false}; // Tests.
 	std::atomic<uint64_t> late_asked {0}, late_made {0}, late_made_by_thread {0}, late_waits {0},
 	    late_wrong {0}, late_passed {0};
+	alignas(64) std::atomic<uint32_t>       store_regions {0}; // With pages left to FinishStoreCloses.
+	std::atomic<uint64_t>                   stores_left {0}, store_calls {0}, store_calls_here {0}, store_ns_here {0};
 	std::atomic<uint64_t>                   openings_made {0};
 	mutable std::atomic<uint64_t>           openings_awaited {0};
 	std::jthread                            late_thread;
@@ -786,6 +912,27 @@ void PageManager::NoteSignal() noexcept {
 	        m_impl->late_finished.load(std::memory_order_acquire)) [[unlikely]] {
 		m_impl->NoteWrong("the guest gets a signal before pages are closed", 0);
 	}
+	if (g_late_store_closes == 2 && t_closes_late == this && AwaitsStoreCloses()) [[unlikely]] {
+		m_impl->NoteWrong("the guest gets a signal before pages are closed to stores", 0);
+	}
+}
+
+PageManager::LateStoreScope::LateStoreScope(const PageManager& pages, bool late) noexcept
+    : m_last(std::exchange(t_stores_late, late ? &pages : nullptr)) {}
+
+PageManager::LateStoreScope::~LateStoreScope() {
+	t_stores_late = m_last;
+}
+
+void PageManager::FinishStoreCloses(uint64_t vaddr, uint64_t size) noexcept {
+	m_impl->FinishStoreCloses(vaddr, size);
+	if (g_late_store_closes == 2) [[unlikely]] {
+		m_impl->CheckStoresTrap(vaddr, size);
+	}
+}
+
+bool PageManager::AwaitsStoreCloses() const noexcept {
+	return m_impl->store_regions.load() != 0;
 }
 
 PageManager::LateCloseCounts PageManager::TakeLateCloseCounts() noexcept {
@@ -794,7 +941,11 @@ PageManager::LateCloseCounts PageManager::TakeLateCloseCounts() noexcept {
 	        .made_by_thread = m_impl->late_made_by_thread.exchange(0, std::memory_order_relaxed),
 	        .waits          = m_impl->late_waits.exchange(0, std::memory_order_relaxed),
 	        .wrong          = m_impl->late_wrong.load(std::memory_order_relaxed),
-	        .passed         = m_impl->late_passed.exchange(0, std::memory_order_relaxed)};
+	        .passed         = m_impl->late_passed.exchange(0, std::memory_order_relaxed),
+	        .stores           = m_impl->stores_left.exchange(0, std::memory_order_relaxed),
+	        .store_calls      = m_impl->store_calls.exchange(0, std::memory_order_relaxed),
+	        .store_calls_here = m_impl->store_calls_here.exchange(0, std::memory_order_relaxed),
+	        .store_ns_here    = m_impl->store_ns_here.exchange(0, std::memory_order_relaxed)};
 }
 
 void PageManager::PrintLateCloses(std::FILE* out, uint64_t frames) {
@@ -807,6 +958,13 @@ void PageManager::PrintLateCloses(std::FILE* out, uint64_t frames) {
 	             static_cast<double>(counts.made_by_thread) / n, static_cast<double>(counts.waits) / n,
 	             static_cast<double>(counts.passed) / n,
 	             static_cast<unsigned long long>(counts.wrong));
+	if (g_late_store_closes != 0) {
+		std::fprintf(out,
+		             "  LATE_STORE_CLOSES per frame: %.1f pages left to who copies them, %.1f calls, %.1f of them on the "
+		             "GPU thread, %.3f ms there with the wait\n",
+		             static_cast<double>(counts.stores) / n, static_cast<double>(counts.store_calls) / n,
+		             static_cast<double>(counts.store_calls_here) / n, static_cast<double>(counts.store_ns_here) / 1e6 / n);
+	}
 	std::fprintf(out, "  OPENINGS per frame: %.1f made without the lock of their region, others waited for one %.1f times\n",
 	             static_cast<double>(m_impl->openings_made.exchange(0, std::memory_order_relaxed)) / n,
 	             static_cast<double>(m_impl->openings_awaited.exchange(0, std::memory_order_relaxed)) / n);
@@ -886,6 +1044,12 @@ void PageManager::UpdatePageWatchersForRegion(uint64_t base_addr, RegionBits& ma
 	const auto first       = start_range.first;
 	const auto last        = end_range.second;
 	const bool late        = track && is_read && t_closes_late == this;
+	if constexpr (track && !is_read) {
+		if (t_stores_late == this) {
+			m_impl->WatchStoresLate(*m_impl->GetOrCreateRegion(base_addr), base_addr, first, last, mask);
+			return;
+		}
+	}
 	if (start_range.second == end_range.second) {
 		m_impl->UpdatePageWatchers<track, is_read>(base_addr + first * PAGE_SIZE,
 		                                           (last - first) * PAGE_SIZE, late);
@@ -919,6 +1083,7 @@ void PageManager::BeginOpening(uint64_t base_addr, const RegionBits& mask, Openi
 		for (auto index = first; index < last; ++index) {
 			auto&      page = region->pages[index];
 			const auto old  = page.Perms();
+			region->store_late.Unset(index); // Whoever was to close it finds it open.
 			(void)page.AddDelta<-1, false>(base_addr + index * PAGE_SIZE);
 			if (old == Read && page.Perms() == ReadWrite) {
 				Impl::SetOdd(region->stamps[index], false); // Before the first store can get through.

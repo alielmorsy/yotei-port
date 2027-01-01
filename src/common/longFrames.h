@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -411,6 +412,17 @@ struct VideoMemory {
 	uint64_t in_system = 0;
 };
 [[nodiscard]] VideoMemory QueryVideoMemory();
+// The same by the video memory manager of Windows, for one card, all in bytes. It also knows what was meant for video
+// memory and is not there, which the counters cannot tell from what belongs in system memory.
+struct MovedVideoMemory {
+	uint64_t asked       = 0;     // What this process wants in video memory.
+	uint64_t moved       = 0;     // Of it, what Windows took out.
+	uint64_t used        = 0, budget = 0; // Of this process, as Windows counts them.
+	uint64_t on_card     = 0;     // Of all processes, really there.
+	bool     tells_moved = false; // Whether the card's driver lets Windows take out single blocks. Else moved stays 0.
+};
+// card: its LUID, as Vulkan gives it. Nothing where Windows does not answer. Not for a thread that is in a hurry.
+[[nodiscard]] std::optional<MovedVideoMemory> QueryMovedVideoMemory(std::span<const uint8_t, 8> card);
 // Where the time of the thread that ends the game's frames went, on average of the frames since the last call.
 [[nodiscard]] std::string TakeGameParts();
 // On the game's frame thread, with the performance log on: notes a readback wait or SuspendPoint wait for FRAME_ALT.

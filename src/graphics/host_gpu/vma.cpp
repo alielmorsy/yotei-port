@@ -22,11 +22,15 @@
 #include "common/assert.h"
 #include "common/compileLimit.h"
 #include "common/logging/log.h"
+#include "common/longFrames.h"
 #include "common/profiler.h"
+#include "common/threads.h"
 #include "graphics/host_gpu/deviceLostDebug.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 #include "common/emulatorConfig.h"
@@ -34,15 +38,20 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cinttypes>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fmt/format.h>
 #include <fstream>
 #include <iterator>
+#include <mutex>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
 #include <xxhash.h>
@@ -135,6 +144,44 @@ static bool MakesBlocksAhead() {
 	return enabled;
 }
 
+// What Windows has really taken out of video memory, beside Vulkan's number, every 2 s while the performance log is on.
+// Only for the log: nothing decides by it. On a thread of its own, as Windows can take its time.
+static void LogMovedMemory(const std::stop_token& stop, vk::PhysicalDevice card, std::array<uint8_t, VK_LUID_SIZE> luid) {
+	constexpr auto   Interval = std::chrono::seconds(2);
+	constexpr double MB       = 1024.0 * 1024.0;
+	Common::Thread::SetCurrentPriorityBelowNormal();
+	std::mutex                  mutex;
+	std::condition_variable_any stopped;
+	std::unique_lock            lock(mutex);
+	while (!stopped.wait_for(lock, stop, Interval, [&] { return stop.stop_requested(); })) {
+		const auto windows = Common::LongFrames::QueryMovedVideoMemory(luid);
+		if (!windows) {
+			return; // Nor will it answer later.
+		}
+		vk::PhysicalDeviceMemoryBudgetPropertiesEXT budget {};
+		vk::PhysicalDeviceMemoryProperties2         memory {.pNext = &budget};
+		card.getMemoryProperties2(&memory);
+		uint64_t used = 0, allowed = 0;
+		for (uint32_t heap = 0; heap < memory.memoryProperties.memoryHeapCount; heap++) {
+			if (memory.memoryProperties.memoryHeaps[heap].flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
+				used += budget.heapUsage[heap];
+				allowed += budget.heapBudget[heap];
+			}
+		}
+		const auto own  = windows->asked - std::min(windows->asked, windows->moved);
+		auto       text = fmt::format(
+		    "  VIDEO_MEMORY moved out by Windows, MB: this process asked for {:.1f} on the card, {:.1f} of it {}, "
+		    "counted as used {:.1f} of {:.1f} | on the card of all programs {:.1f}, so {:.1f} of others | Vulkan at that "
+		    "moment {:.1f} of {:.1f}\n",
+		    windows->asked / MB, windows->moved / MB,
+		    windows->tells_moved ? "not there now" : "not there (the driver does not tell)", windows->used / MB,
+		    windows->budget / MB, windows->on_card / MB, (windows->on_card - std::min(windows->on_card, own)) / MB,
+		    used / MB, allowed / MB);
+		PerfLog::WriteLater([text = std::move(text)] { return text; });
+	}
+}
+static std::jthread g_moved_memory_log;
+
 constexpr uint32_t NvidiaId = 0x10de;
 constexpr uint32_t AmdId    = 0x1002;
 
@@ -207,6 +254,16 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
+	if (PerfDiag::g_enabled && memory_budget_ext_enabled) {
+		vk::PhysicalDeviceIDProperties id;
+		vk::PhysicalDeviceProperties2  properties {.pNext = &id};
+		physical_device.getProperties2(&properties);
+		if (id.deviceLUIDValid) {
+			std::array<uint8_t, VK_LUID_SIZE> luid {};
+			std::copy_n(id.deviceLUID.data(), luid.size(), luid.begin());
+			g_moved_memory_log = std::jthread(LogMovedMemory, physical_device, luid);
+		}
+	}
 	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
 		// Other device memory needs about 7.5 GiB, so cards up to 8 GiB reserve none for textures.
 		// NVIDIA drivers still keep host-placed textures in video memory while there is room.
@@ -230,6 +287,7 @@ void GraphicContext::DestroyAllocator() {
 	if (allocator == nullptr) {
 		return;
 	}
+	g_moved_memory_log = std::jthread {}; // Ends and joins it, as it asks the card's driver.
 	if (m_free_thread.joinable()) {
 		m_free_thread.request_stop(); // It frees what is left first.
 		m_free_thread.join();

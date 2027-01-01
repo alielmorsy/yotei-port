@@ -2490,6 +2490,312 @@ void TestOpeningsWhileUnmapping() {
 }
 #endif
 
+// Closes to stores that an upload leaves to whoever copies the bytes (KYTY_LATE_STORE_CLOSES).
+void TestStoreClosesLeftToTheCopy() {
+  constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE;
+  constexpr uint32_t Pages = 8;
+  auto *memory = Allocate(Pages);
+  const auto base = reinterpret_cast<uint64_t>(memory);
+  TrackerHarness harness;
+  auto &tracker = harness.tracker;
+  auto &manager = harness.page_manager;
+  const auto at = [&](uint32_t page) { return base + page * page_size; };
+  const auto protection = [&](uint32_t page) { return Protection(memory + page * page_size); };
+  const auto upload = [&](uint32_t page, uint32_t count, bool late = true) {
+    const PageManager::LateStoreScope scope(manager, late);
+    uint64_t bytes = 0;
+    tracker.ForEachUploadRange(at(page), count * page_size, false,
+                               [&](uint64_t, uint64_t size) noexcept { bytes += size; }, []() noexcept {});
+    return bytes;
+  };
+  const auto reset = [&] { tracker.MarkRegionAsCpuModified(base, Pages * page_size); };
+
+  // The page is clean, but open: no stamp, and no protection call so far.
+  auto calls = g_protection_calls;
+  Check(upload(0, 2) == 2 * page_size && upload(3, 1) == page_size, "the pages were not given out for the upload");
+  Check(g_protection_calls == calls && protection(0) == PAGE_READWRITE && manager.AwaitsStoreCloses(),
+        "the upload closed the pages itself");
+  Check(!tracker.IsRegionCpuModified(at(0), page_size) && (manager.Stamp(at(0)) & 1u) == 0,
+        "a page that is not closed yet is dirty or has a stamp");
+  manager.FinishStoreCloses(at(0), page_size);
+  Check(g_protection_calls == calls + 2 && protection(0) == PAGE_READONLY && protection(1) == PAGE_READONLY &&
+            protection(2) == PAGE_READWRITE && protection(3) == PAGE_READONLY && (manager.Stamp(at(3)) & 1u) != 0 &&
+            (manager.Stamp(at(2)) & 1u) == 0 && !manager.AwaitsStoreCloses(),
+        "the copy did not close the pages of its region");
+  // A closed page between two others does not split the call.
+  calls = g_protection_calls;
+  (void)upload(2, 1);
+  (void)upload(4, 1);
+  manager.FinishStoreCloses(at(4), 1);
+  Check(g_protection_calls == calls + 1 && protection(2) == PAGE_READONLY && protection(4) == PAGE_READONLY,
+        "a closed page split the call");
+  reset();
+
+  // The card writes the page: nobody may store there unseen from now on.
+  (void)upload(0, 1);
+  MarkGpuModified(tracker, at(0), page_size);
+  Check(protection(0) == PAGE_NOACCESS && !manager.AwaitsStoreCloses(), "a page the card writes stayed open");
+  tracker.UnmarkRegionAsGpuModified(at(0), page_size);
+  Check(protection(0) == PAGE_READONLY, "the page lost its close to stores");
+  // The same for a thread that closes to reads late: a page open to stores cannot wait.
+  manager.StartLateCloses();
+  manager.CloseLateHere(true);
+  manager.HoldLateCloses(true);
+  (void)upload(1, 1);
+  MarkGpuModified(tracker, at(1), page_size);
+  Check(protection(1) != PAGE_READWRITE && !manager.AwaitsStoreCloses(), "a page was left open to stores and reads");
+  manager.FinishCloses();
+  manager.HoldLateCloses(false);
+  manager.CloseLateHere(false);
+  tracker.UnmarkRegionAsGpuModified(at(1), page_size);
+  reset();
+
+  // Opened in between, as by a store past the protection that opens its page: it stays open and dirty.
+  for (const bool unlocked : {false, true}) {
+    tracker.SetOpensUnlocked(unlocked);
+    (void)upload(0, 2);
+    tracker.InvalidateRegion(at(0), 1, [] {});
+    manager.FinishStoreCloses(at(0), 2 * page_size);
+    Check(protection(0) == PAGE_READWRITE && protection(1) == PAGE_READONLY && tracker.IsRegionCpuModified(at(0), 1) &&
+              !tracker.IsRegionCpuModified(at(1), 1),
+          "a page that was opened again got closed, or its neighbour did not");
+    reset();
+  }
+
+  // An image's watcher relies on the trap at once.
+  (void)upload(0, 1);
+  manager.UpdatePageWatchers<true>(at(0), page_size);
+  Check(protection(0) == PAGE_READONLY && (manager.Stamp(at(0)) & 1u) != 0, "a second watcher found the page open");
+  manager.UpdatePageWatchers<false>(at(0), page_size);
+  Check(protection(0) == PAGE_READONLY, "the second watcher took the first one away");
+
+  // Before an unmapping: no call may come after it.
+  (void)upload(1, 2);
+  reset();
+  calls = g_protection_calls;
+  manager.FinishStoreCloses(base, Pages * page_size);
+  Check(g_protection_calls == calls && protection(1) == PAGE_READWRITE, "a close came after its page was given up");
+
+  // Outside of a scope, and on other threads, everything is closed at once.
+  (void)upload(0, 1, false);
+  {
+    const PageManager::LateStoreScope scope(manager, true);
+    std::thread([&] { (void)upload(1, 1, false); }).join();
+  }
+  Check(protection(0) == PAGE_READONLY && protection(1) == PAGE_READONLY, "a close was late for somebody else");
+  reset();
+  Release(memory);
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// Threads store with plain instructions all the time, while one thread gives the pages out and another closes and
+// copies them, as the GPU thread and the upload threads do. Whenever all copies are made, a page that is not dirty has
+// its last stores in the copy, and a word that was read behind an odd stamp is never used once it is stored to.
+// copy_first plants the wrong order, under the same conditions.
+// The check comes before the next upload, as that would bring what was lost: a store behind the close makes the page
+// dirty again. So the stores end at a chosen moment of the round's last copy: before it, between close and copy, or
+// after both. A close is for all pages of a region, so that copy is of a page that has its region for itself.
+struct LateCloseRounds {
+  uint32_t lost = 0;    // Rounds with a word that is not in the copy.
+  uint32_t between = 0; // Those whose stores ended between close and copy, which the wrong order has to lose.
+};
+LateCloseRounds RunLateStoreCloses(bool copy_first) {
+  static constexpr uint64_t page_size = Libs::Graphics::TRACKER_PAGE_SIZE,
+                            region_size = Libs::Graphics::TRACKER_REGION_SIZE;
+  static constexpr uint32_t Alone = 3, Pages = Alone + 2, Writers = 3, Rounds = 600, Cycles = 4,
+                            Words = page_size / 4;
+  enum class End : uint32_t { Before, Between, After, None };
+  static MemoryTracker *s_tracker = nullptr;
+  static uint64_t s_base = 0;
+  static std::atomic<uint32_t> s_queued{0}, s_faults{0};
+  // The first ones have a region each, the others lie side by side in the last one.
+  static constexpr auto address_of = [](uint32_t page) {
+    return s_base + std::min(page, Alone) * region_size + (page > Alone ? page - Alone : 0u) * page_size;
+  };
+  auto *memory = AllocateFixedGuestRange((Alone + 1u) * region_size, 0);
+  auto harness = std::make_unique<TrackerHarness>();
+  auto &tracker = harness->tracker;
+  auto &manager = harness->page_manager;
+  s_tracker = &tracker;
+  s_base = reinterpret_cast<uint64_t>(memory);
+  s_queued = (1u << Pages) - 1u;
+  s_faults = 0;
+  const auto words_of = [](uint32_t page) { return reinterpret_cast<volatile uint32_t *>(address_of(page)); };
+  auto *const handler = AddVectoredExceptionHandler(1, [](EXCEPTION_POINTERS *info) -> LONG {
+    const auto &record = *info->ExceptionRecord;
+    if (record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.ExceptionInformation[0] != 1) {
+      return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const auto address = static_cast<uint64_t>(record.ExceptionInformation[1]);
+    for (uint32_t page = 0; page < Pages; ++page) {
+      if (address - address_of(page) < page_size) {
+        s_faults++;
+        s_tracker->InvalidateRegion(address, 1, [] {}, [&](bool) { s_queued |= 1u << page; });
+        return EXCEPTION_CONTINUE_EXECUTION;
+      }
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+  });
+  Check(handler != nullptr, "install the fault handler");
+
+  // The card's bytes. Jobs run in their order, as the card copies from the staging memory in the order of commands.
+  std::vector<uint32_t> card(Pages * Words);
+  struct Job {
+    uint32_t page = 0;
+    End end = End::None;
+    std::vector<uint32_t> staged; // Empty: the thread copies the page.
+  };
+  std::mutex mutex;
+  std::deque<Job> jobs;
+  std::atomic<uint32_t> pending{0}, storing{0}, stores{0};
+  std::atomic<bool> stop{false}, stop_stores{false}, old_value{false};
+  const auto copy = [&](uint32_t page, uint32_t *to) {
+    for (uint32_t word = 0; word < Words; ++word) to[word] = words_of(page)[word];
+  };
+  const auto close = [&](uint32_t page) { manager.FinishStoreCloses(address_of(page), page_size); };
+  const auto end_stores = [&] {
+    stop_stores = true;
+    while (storing != 0) std::this_thread::yield();
+  };
+  // Enough that each thread has stored to each page.
+  const auto await_stores = [&] {
+    for (const auto before = stores.load(); stores - before < 60 * Writers;) YieldProcessor();
+  };
+  std::jthread copier([&] {
+    while (!stop) {
+      Job job;
+      {
+        std::lock_guard lock(mutex);
+        if (!jobs.empty()) {
+          job = std::move(jobs.front());
+          jobs.pop_front();
+        } else {
+          job.page = Pages;
+        }
+      }
+      if (job.page == Pages) {
+        std::this_thread::yield();
+        continue;
+      }
+      if (job.staged.empty()) {
+        job.staged.resize(Words);
+        if (job.end == End::Before) {
+          await_stores(); // To a page that is clean and still open.
+          end_stores();
+        }
+        copy_first ? copy(job.page, job.staged.data()) : close(job.page);
+        if (job.end == End::Between) {
+          await_stores();
+          end_stores();
+        } else {
+          for (int i = 0; i < 200; ++i) YieldProcessor();
+        }
+        copy_first ? close(job.page) : copy(job.page, job.staged.data());
+        if (job.end == End::After) {
+          end_stores();
+        }
+      }
+      std::memcpy(&card[job.page * Words], job.staged.data(), page_size);
+      pending--;
+    }
+  });
+  // As the draw threads: what is read behind an odd stamp holds as long as the stamp does.
+  std::jthread reader([&] {
+    for (uint32_t turn = 0; !stop; ++turn) {
+      const auto page = turn % Pages;
+      const auto *word = &words_of(page)[turn % Writers];
+      const auto stamp = manager.Stamp(address_of(page));
+      if ((stamp & 1u) == 0) continue;
+      const auto first = *word;
+      for (uint32_t i = 0; i < turn % 64; ++i) YieldProcessor();
+      const auto now = *word;
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (manager.Stamp(address_of(page)) == stamp && now != first) old_value = true;
+    }
+  });
+  // Whether the page was dirty, and so was given out for a copy.
+  const auto give_out = [&](uint32_t page, End end, bool copies_here) {
+    if ((s_queued.fetch_and(~(1u << page)) & 1u << page) == 0) return false;
+    bool dirty = false;
+    {
+      const PageManager::LateStoreScope scope(manager, true);
+      tracker.ForEachUploadRange(address_of(page), page_size, false, [&](uint64_t, uint64_t) noexcept { dirty = true; },
+                                 []() noexcept {});
+    }
+    if (!dirty) return false;
+    Job job{.page = page, .end = end};
+    if (copies_here) { // This thread copies at once, maybe beside a job for the same page. Always in the right order.
+      close(page);
+      job.staged.resize(Words);
+      copy(page, job.staged.data());
+    }
+    pending++;
+    std::lock_guard lock(mutex);
+    jobs.push_back(std::move(job));
+    return true;
+  };
+
+  LateCloseRounds result;
+  for (uint32_t round = 0; round < Rounds; ++round) {
+    const auto end = static_cast<End>(round % 3);
+    stop_stores = false;
+    storing = Writers;
+    std::vector<std::jthread> writers;
+    for (uint32_t writer = 0; writer < Writers; ++writer) {
+      writers.emplace_back([&, writer] {
+        std::mt19937 random(round * Writers + writer);
+        for (uint32_t value = round << 20u; !stop_stores;) {
+          words_of(random() % Pages)[writer] = ++value;
+          stores++;
+          for (uint32_t i = random() % 32; i != 0; --i) YieldProcessor();
+        }
+        storing--;
+      });
+    }
+    for (uint32_t cycle = 0; cycle < Cycles; ++cycle) {
+      for (uint32_t page = 0; page < Pages; ++page) (void)give_out(page, End::None, (round + cycle + page) % 4 == 3);
+      await_stores();
+    }
+    while (!give_out(round / 3 % Alone, end, false)) std::this_thread::yield(); // Some store makes it dirty.
+    while (pending != 0) std::this_thread::yield(); // As Drain.
+    writers.clear();
+    Check(!manager.AwaitsStoreCloses(), "a page is still open though all copies are made");
+    bool lost = false;
+    for (uint32_t page = 0; page < Pages; ++page) {
+      for (uint32_t writer = 0; writer < Writers; ++writer) {
+        auto &copied = card[page * Words + writer];
+        const auto now = words_of(page)[writer];
+        lost |= !tracker.IsRegionCpuModified(address_of(page), 1) && copied != now;
+        copied = now; // It must not count again in the next round.
+      }
+    }
+    result.lost += lost ? 1u : 0u;
+    result.between += end == End::Between ? 1u : 0u;
+  }
+  stop = true;
+  copier.join();
+  reader.join();
+  Check(!old_value, "a word was stored to behind an odd stamp");
+  Check(s_faults > Rounds, "the stores met hardly any closed page");
+  Check(copy_first || manager.TakeLateCloseCounts().wrong == 0, "a page was copied while stores to it did not trap");
+  for (uint32_t page = 0; page < Pages; ++page) tracker.MarkRegionAsCpuModified(address_of(page), page_size);
+  Check(RemoveVectoredExceptionHandler(handler) != 0, "remove the fault handler");
+  harness.reset();
+  Release(memory);
+  return result;
+}
+
+void TestLateStoreClosesUnderStores() {
+  const auto saved = std::exchange(Libs::Graphics::g_late_store_closes, 2);
+  const auto right = RunLateStoreCloses(false), wrong = RunLateStoreCloses(true);
+  Libs::Graphics::g_late_store_closes = saved;
+  std::printf("MemoryTrackerTests: rounds that lost a store: %u with the close before the copy, %u of %u after it\n",
+              right.lost, wrong.lost, wrong.between);
+  Check(right.lost == 0, "a store made while its page waited for the close was lost");
+  Check(wrong.lost >= wrong.between * 9 / 10, "the test does not see a close that comes after the copy");
+}
+#endif
+
 void TestGpuWriteTicks() {
   auto ticks = std::make_unique<Libs::Graphics::GpuWriteTicks>();
   constexpr uint64_t Block = 0x10000;
@@ -2651,7 +2957,9 @@ public:
     Check(Common::HostException::InstallHandler(HandleFault), "install the store test handler");
   }
 
-  void Run(bool opens_unlocked) {
+  // late: uploads leave the closes of their pages to the copies, which come after other work of the GPU's thread.
+  void Run(bool opens_unlocked, bool late) {
+    stores_late = late;
     tracker.SetOpensUnlocked(opens_unlocked);
     queued.Add(base, Size); // As for a new buffer: its pages start open.
     std::jthread gpu_thread([this](std::stop_token stop) { Gpu(stop); });
@@ -2846,16 +3154,32 @@ private:
         address, size, written,
         [&](uint64_t begin, uint64_t bytes) noexcept { copies.emplace_back(begin - base, bytes); },
         [&]() noexcept {
+          std::vector<uint8_t> staged(Size);
           for (const auto &[offset, bytes] : copies) {
-            std::memcpy(gpu.data() + offset, backing + offset, bytes);
+            page_manager.FinishStoreCloses(base + offset, bytes);
+            std::memcpy(staged.data() + offset, backing + offset, bytes);
+          }
+          Settle(); // Earlier commands come first.
+          for (const auto &[offset, bytes] : copies) {
+            std::memcpy(gpu.data() + offset, staged.data() + offset, bytes);
           }
         });
+  }
+
+  // Makes the copies that UploadQueued left, as an upload thread does.
+  void Settle() {
+    for (const auto &[offset, bytes] : left) {
+      page_manager.FinishStoreCloses(base + offset, bytes);
+      std::memcpy(gpu.data() + offset, backing + offset, bytes);
+    }
+    left.clear();
   }
 
   // As BufferCache::SynchronizeBda: regions that another thread has locked come last.
   void UploadQueued() {
     std::vector<std::pair<uint64_t, uint64_t>> copies, busy;
     const auto take = [&](uint64_t begin, uint64_t bytes) noexcept { copies.emplace_back(begin - base, bytes); };
+    const PageManager::LateStoreScope scope(page_manager, stores_late);
     TakeRanges(queued).ForEach([&](uint64_t begin, uint64_t end) {
       tracker.ForEachFreeUploadRange(begin, end - begin, take,
                                      [&](uint64_t address, uint64_t bytes) { busy.emplace_back(address, bytes); });
@@ -2863,9 +3187,8 @@ private:
     for (const auto &[address, bytes] : busy) {
       tracker.ForEachUploadRange(address, bytes, false, take, []() noexcept {});
     }
-    for (const auto &[offset, bytes] : copies) {
-      std::memcpy(gpu.data() + offset, backing + offset, bytes);
-    }
+    left = std::move(copies);
+    if (!stores_late) Settle();
   }
 
   RangeSet TakeRanges(RangeSet &ranges) {
@@ -2935,6 +3258,16 @@ private:
         break;
       }
       ApplyStores();
+      // The GPU writes four words among the guests' ones.
+      const auto card_writes = [&] {
+        const auto group = random() % (Words / 16) * 64ull;
+        Upload(base + group, 16, true);
+        const std::array<uint32_t, 4> values{packet, packet, packet, packet};
+        std::memcpy(gpu.data() + group, values.data(), 16);
+        dirty.Add(base + group, 16);
+        download.rewritten.Add(base + group, 16);
+        ticks.Note(base + group, 16, packet);
+      };
       if (submitted.value != 0) {
         const auto offset = submitted.word * 4ull;
         // A bound buffer uploads its own range; shaders that read by address get the queued ones.
@@ -2942,6 +3275,10 @@ private:
           Upload(base + offset, 4, false);
         } else {
           UploadQueued();
+          if (stores_late && random() % 2 == 0) {
+            card_writes(); // Maybe to a page that is not closed yet.
+          }
+          Settle();
           for (const auto &[word, stored] : own) {
             uint32_t value = 0;
             std::memcpy(&value, gpu.data() + word * 4ull, 4);
@@ -2963,14 +3300,7 @@ private:
         own.emplace_back(word, packet);
         own_stores++;
       }
-      // The GPU writes four words among the guests' ones.
-      const auto group = random() % (Words / 16) * 64ull;
-      Upload(base + group, 16, true);
-      const std::array<uint32_t, 4> values{packet, packet, packet, packet};
-      std::memcpy(gpu.data() + group, values.data(), 16);
-      dirty.Add(base + group, 16);
-      download.rewritten.Add(base + group, 16);
-      ticks.Note(base + group, 16, packet);
+      card_writes();
       if (packet % 32 == 0) {
         finished_tick = packet; // The GPU is behind most of the time.
       }
@@ -3001,6 +3331,8 @@ private:
   Download download;
   std::mutex queue_mutex;
   RangeSet queued, faulted;
+  bool stores_late = false;
+  std::vector<std::pair<uint64_t, uint64_t>> left; // Copies, offset and size.
   std::vector<std::pair<uint32_t, uint32_t>> own; // Stores of the GPU's thread, not yet uploaded.
   uint32_t own_stores = 0;
   std::atomic<uint32_t> closed{0};
@@ -3313,7 +3645,9 @@ int main(int argc, char **argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   TestOpeningOutsideTheLock();
   TestOpeningsWhileUnmapping();
+  TestLateStoreClosesUnderStores();
 #endif
+  TestStoreClosesLeftToTheCopy();
   TestGpuWriteTicks();
   TestStoreLimit();
   TestStoreOrders();
@@ -3322,7 +3656,7 @@ int main(int argc, char **argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
   TestWaiterLendsItsPriority();
   for (uint32_t round = 0; round < 4; ++round) {
-    std::make_unique<StoreModel>()->Run(round % 2 == 0);
+    std::make_unique<StoreModel>()->Run(round % 2 == 0, round >= 2);
   }
 #endif
   TestFatalPaths();

@@ -111,6 +111,22 @@ struct DrawRunsTestAccess {
     }
     return made;
   }
+  // Of the first one that has none: what the draw threads left in DrawLook, as the numbers of its enums.
+  static std::string WhyNotMade(const DrawRuns &runs) {
+    for (auto number = runs.m_recorded; number < runs.m_added; ++number) {
+      const auto &draw = runs.At(number).draw;
+      const auto &look = draw.look;
+      if (!draw.ready) {
+        return std::string("not prepared: ") + PerfDiag::kRunMissNames[static_cast<size_t>(draw.miss)];
+      }
+      if (look.made) continue;
+      return "looked at " + std::to_string(look.done) + ", refusal " + std::to_string(static_cast<u32>(look.refusal)) +
+             ", unknown image " + std::to_string(static_cast<u32>(look.unknown)) + ", buffers known " +
+             std::to_string(look.buffers_known) + ", room " + std::to_string(look.room) + ", stores made " +
+             std::to_string(look.stores_made) + ", image heap " + std::to_string(draw.ahead.heap);
+    }
+    return "none";
+  }
   // Whether the last draw was in the run of the one before it, without a context register between them.
   static bool LastContinued(const DrawRuns &runs) {
     return runs.At(runs.m_added - 1u).draw.context_number == runs.At(runs.m_added - 2u).draw.context_number;
@@ -2168,14 +2184,25 @@ void CheckBdaTouchingBuffers(VulkanHarness &vulkan) {
     context.PrepareBda();
     auto &joined = PerfDiag::GetStats().bda_buffers_joined;
     auto &protects = PerfDiag::GetStats().bda_protects;
+    // With KYTY_LATE_STORE_CLOSES whoever copies the bytes closes the pages, and the upload itself makes no call.
+    const bool late = g_late_store_closes != 0 && g_upload_jobs != 0;
+    auto &pages = context.GetPageManager();
     for (u32 round = 1; round <= 3; ++round) {
+      SettleUploads(context);
+      (void)pages.TakeLateCloseCounts();
       for (u32 i = 0; i < places.size(); ++i) {
         *reinterpret_cast<volatile u32 *>(places[i]) = round * 100u + i;
       }
       const auto before = joined.load(), protects_before = protects.load();
       context.PrepareBda();
       Require(name, "joined", joined.load() > before, "buffers that touch were not done as one");
-      Require(name, "protection calls", protects.load() > protects_before, "pages were closed without a call");
+      const bool closed_here = protects.load() > protects_before;
+      SettleUploads(context);
+      const auto store_calls = pages.TakeLateCloseCounts().store_calls;
+      Require(name, "protection calls",
+              closed_here != late && (store_calls != 0) == late && !pages.AwaitsStoreCloses() &&
+                  std::ranges::all_of(places, [&](uint64_t place) { return (pages.Stamp(place) & 1u) != 0; }),
+              "pages were closed without a call, by the wrong thread, or not at all");
       for (u32 i = 0; i < places.size(); ++i) {
         Require(name, "clean", !cache.IsRegionCpuModified(places[i], 4), "a stored page was not uploaded");
       }
@@ -2501,6 +2528,7 @@ void CheckFinishedBuffers(VulkanHarness &vulkan) {
 // wrote, draws between a store beside what they read and a later upload of that page, with a new section of the
 // submission in between, and draws behind a tessellation draw that is refused. The checks of the short test for the
 // first two are also left out once, which has to let the draws through (1) or show as wrong answers (2).
+// Then draws whose shader picks an image from a table, with each change of a table or an image that the heap notes.
 // 1: a recipe is also recorded into a buffer of its own. 2: the short test has to doubt draws after each kind of
 // change since the draw threads looked, and a change that nobody noted or another recipe has to show as a wrong answer.
 std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
@@ -2560,6 +2588,17 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   const std::vector<u32> loading{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125),    EncodeVop1(0x01, 0, 4),
                                  EncodeVop1(0x01, 1, 5),  EncodeVop1(0x01, 2, 6), EncodeVop1(0x01, 3, 7),
                                  EncodeExp0(0x00, 0xf),   EncodeExp1(0, 1, 2, 3), EncodeSopp(0x01)};
+  // The first texel of an image in the table at s[0:1], whose row is half the pixel's x, at most 3. The host cannot
+  // know that, so the table goes to the image heap. Only for samples: a table that is loaded from is read by the host.
+  std::vector<u32> picking;
+  AppendVMovLiteral(&picking, 10, std::bit_cast<u32>(0.5f / side));
+  AppendVMovLiteral(&picking, 11, std::bit_cast<u32>(0.5f / side));
+  for (u32 sgpr = 12; sgpr < 16u; ++sgpr) picking.push_back(EncodeSMovB32(sgpr, InlineU32(0))); // The sampler.
+  picking.insert(picking.end(),
+                 {EncodeVop1(0x07, 6, Vgpr(2)), EncodeVop2(0x16, 6, InlineU32(1), 6), EncodeVop1(0x02, 20, Vgpr(6)),
+                  EncodeSop2(0x07, 21, 20, InlineU32(3)), EncodeSop2(0x1e, 22, 21, InlineU32(5)), EncodeSmem0(0x03, 24, 0),
+                  EncodeSmem1(0, 22), EncodeMimg0(0x27, 0xf), EncodeMimg1(12, 10, 6, 3), EncodeExp0(0x00, 0xf),
+                  EncodeExp1(12, 13, 14, 15), EncodeSopp(0x01)});
   static ShaderUserData vertex_user_data{};
   const auto store = [&](const std::vector<u32> &code, uint64_t offset, Prospero::ShaderBinaryType type) {
     std::memcpy(reinterpret_cast<void *>(base + offset), code.data(), code.size() * sizeof(u32));
@@ -2571,6 +2610,7 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   };
   const auto vertex_address = store(vertex, 0, Prospero::ShaderBinaryType::kGs);
   const auto sampling_address = store(sampling, 0x1000, Prospero::ShaderBinaryType::kPs);
+  const auto picking_address = store(picking, 0x1800, Prospero::ShaderBinaryType::kPs);
   const auto plain_address = store(plain, 0x2000, Prospero::ShaderBinaryType::kPs);
   const auto formatted_address = store(formatted, 0x3800, Prospero::ShaderBinaryType::kPs);
   // At two addresses, as what a shader has learned of its tables goes by that.
@@ -2585,7 +2625,10 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
     reinterpret_cast<float *>(cleared)[i] = static_cast<float>(i + 50001u);
   }
   const auto constant_at = [](u32 i) { return constants + i * 0x40ull; };
-  const auto set_constant = [&](u32 i, float value) { *reinterpret_cast<float *>(constant_at(i)) = value; };
+  const auto set_constant = [&](u32 i, float value) {
+    SettleUploads(context);
+    *reinterpret_cast<float *>(constant_at(i)) = value;
+  };
   for (u32 i = 0; i < count; ++i) set_constant(i, static_cast<float>(i * 16u + 1u));
 
   std::vector<u32> result;
@@ -2840,19 +2883,27 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
       const auto before = all_wrong();
       const bool checks = mode == 2 && looks;
       const bool recipes = mode != 0 && looks && !few_blocks; // Each draw that can have a recipe gets one.
+      // What was counted since the sums were cleared, in the order of the enums.
+      const auto counted = [&] {
+        std::string all = ", doubts:";
+        for (const auto number : drawn.sums.doubts) all += " " + std::to_string(number);
+        all += ", stay by cause:";
+        for (const auto number : drawn.sums.stays) all += " " + std::to_string(number);
+        all += ", heap loud by cause:";
+        for (const auto number : drawn.sums.loud) all += " " + std::to_string(number);
+        return all + ", short: " + std::to_string(drawn.sums.shorts) + ", wrong since the start: " + std::to_string(all_wrong());
+      };
       const auto require_made = [&](const char *what, u32 wanted, bool open_tables = false) {
         const auto made = DrawRunsTestAccess::Made(*runs, open_tables);
         Require(name, what, !recipes || made == wanted,
                 "mode " + std::to_string(mode) + ", draws with a recipe: " + std::to_string(made) + " and not " +
-                    std::to_string(wanted));
+                    std::to_string(wanted) + ", the first without: " + DrawRunsTestAccess::WhyNotMade(*runs) +
+                    "; before them" + counted());
       };
       const auto require_count = [&](const char *what, uint64_t got, uint64_t wanted) {
-        std::string all;
-        for (const auto number : drawn.sums.doubts) all += " " + std::to_string(number);
         Require(name, what, !recipes || got == wanted,
                 "mode " + std::to_string(mode) + ", " + std::to_string(got) + " draws and not " +
-                    std::to_string(wanted) + ", doubts:" + all + ", short: " + std::to_string(drawn.sums.shorts) +
-                    ", words of the card: " + std::to_string(drawn.sums.card_words));
+                    std::to_string(wanted) + counted() + ", words of the card: " + std::to_string(drawn.sums.card_words));
       };
       // Records a group without one check of the short test. Nothing else may hold the draws back but for the first,
       // which opens the pass: so it is that check that does.
@@ -2864,6 +2915,7 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
         DrawCount::s_plants_blind = false;
         require_count(what, mode == 1 ? drawn.sums.shorts : wrong_of(wrong) - known, group - 1);
       };
+      const auto nothing_between = [] {};
       // Twice, as the draw threads can read the tables of a shader from its second use on.
       const auto warm_up = [&] {
         registers.SetGenericScissor(side - 1, side - 1, side, side, false);
@@ -2964,6 +3016,228 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
         if (recipes) store_around(240, submits, true);
       }
 
+      // Draws that pick their image from a table. Each time the pass is open already, so that only the heap can hold
+      // them back.
+      {
+        using Loud = DrawCount::Loud;
+        constexpr uint64_t table_a = base + 0x10000, table_b = base + 0x14000, table_c = base + 0x18000;
+        const auto picture = [](u32 i) { return base + 0x5a0000 + i * 0x2000ull; };
+        std::array<std::array<float, 4>, 8> first_texels{};
+        const auto fill_picture = [&](u32 i, float value) {
+          for (u32 word = 0; word < side * side * 4u; ++word) {
+            reinterpret_cast<float *>(picture(i))[word] = value + static_cast<float>(word);
+          }
+          first_texels[i] = {value, value + 1, value + 2, value + 3};
+        };
+        for (u32 i = 0; i < first_texels.size(); ++i) fill_picture(i, 2000.0f + static_cast<float>(i) * 100.0f);
+        const auto row = [&](u32 i) {
+          return std::array<u32, 8>{
+              static_cast<u32>(picture(i) >> 8u),
+              static_cast<u32>(Prospero::BufferFormat::k32_32_32_32Float) << 20u | (side - 1u) << 30u,
+              (side - 1u) >> 2u | (side - 1u) << 14u,
+              static_cast<u32>(Prospero::ImageType::kColor2D) << 28u |
+                  static_cast<u32>(Prospero::TileMode::kLinear) << 20u | DstSel(4, 5, 6, 7)};
+        };
+        const auto put = [&](uint64_t table, u32 at, u32 image) {
+          std::memcpy(reinterpret_cast<void *>(table + at * 32u), row(image).data(), 32u);
+        };
+        // All begin with the same texture, as the game's tables do from frame to frame: the draw threads expect of a new
+        // table what the last one of its size began with, and another texture would hold back a whole group.
+        constexpr std::array<u32, 4> images_b{0, 5, 6, 7}, images_c{0, 2, 1, 3};
+        for (u32 i = 0; i < 4; ++i) put(table_a, i, i), put(table_b, i, images_b[i]), put(table_c, i, images_c[i]);
+        uint64_t last_table = table_a; // For messages.
+        const auto pick = [&](uint64_t table) {
+          last_table = table;
+          load(picking_address, table);
+          registers.SetPsInputEna(0x102);
+          registers.SetPsInputAddr(0x102);
+        };
+        const auto sample = [&](u32 constant) {
+          registers.SetPsInputEna(2);
+          registers.SetPsInputAddr(2);
+          shaders.SetPsShaderBase(sampling_address);
+          use(texture, constant);
+        };
+        const auto open_pass = [&] {
+          sample(8);
+          registers.SetGenericScissor(side - 1, side - 1, side, side, false);
+          (void)draw(0);
+        };
+        const auto passed = [&] { return mode == 1 ? drawn.sums.shorts : of(DrawCount::Doubt::None); };
+        u32 heaps = 0;
+        const auto loud_for = [&](Loud why) { return drawn.sums.loud[static_cast<size_t>(why)]; };
+        for (const auto table : {table_a, table_b}) {
+          pick(table);
+          warm_up();
+          warm_up();
+        }
+        (void)read(target); // Their pipeline is built.
+        pick(table_a);
+        plot(side * 7u);
+        record(group);
+        (void)read(target);
+        for (const auto *module : PipelineCacheTestAccess::Modules(context.GetPipelineCache())) {
+          heaps += module->info.info.uses_image_heap ? 1u : 0u;
+        }
+        Require(name, "picking shader", heaps != 0, "its table is not resident, so nothing here tests the image heap");
+        // So many draws of a group have to pass at least: one more than the first may still have to do for the heap, as
+        // the upload of a texture is a change of it.
+        constexpr u32 most = group - 3;
+        // change: between the look of the draw threads and the draws. images: of the rows, behind it.
+        u32 group_row = 7;
+        const auto pick_group = [&](const char *what, uint64_t table, std::array<u32, 4> images, auto &&change) {
+          const u32 first_pixel = side * group_row;
+          group_row = group_row == 13 ? 7 : group_row + 1;
+          pick(table);
+          plot(first_pixel);
+          require_made(what, group);
+          change();
+          open_pass();
+          drawn.sums = {};
+          record(group);
+          const auto pixels = read(target);
+          for (u32 i = 0; i < 4; ++i) require_pixels(what, pixels, first_pixel + i * 2u, 2, first_texels[images[i]]);
+        };
+        // So many draws the heap has to hold back, and so many of the others at least have to pass.
+        const auto require_loud = [&](const char *what, uint64_t least, uint64_t passing) {
+          Require(name, what, !recipes || (of(DrawCount::Doubt::HeapLoud) >= least && passed() >= passing),
+                  "mode " + std::to_string(mode) + ", held back for the heap: " +
+                      std::to_string(of(DrawCount::Doubt::HeapLoud)) + ", passed: " + std::to_string(passed()) + counted() +
+                      "; now " + ImageHeapTestAccess::Describe(context.GetImageHeap(), last_table));
+        };
+        pick_group("quiet heap", table_a, {0, 1, 2, 3}, nothing_between);
+        require_count("quiet heap", passed(), group);
+        pick_group("table stored to after the look", table_a, {5, 1, 2, 3}, [&] { put(table_a, 0, 5); });
+        require_loud("table stored to after the look", 1, most);
+        put(table_a, 0, 0);
+        pick_group("table stored to before the look", table_a, {0, 1, 2, 3}, nothing_between);
+        require_loud("table stored to before the look", 1, most);
+        pick_group("table at another address", table_c, images_c, nothing_between);
+        require_loud("table at another address", 1, most);
+        // Written by the card before the draws were noted. Guest memory has the old row.
+        (void)buffers.ObtainBuffer(table_a, 32, true);
+        for (u32 word = 0; word < 8; ++word) buffers.FillBuffer(table_a + word * 4u, 4, row(6)[word], false);
+        pick_group("table written by the card", table_a, {6, 1, 2, 3}, nothing_between);
+        require_loud("table written by the card", 1, 1);
+        Require(name, "table written by the card", !recipes || loud_for(Loud::CardTable) != 0,
+                "no draw was held back for the card's write to its table");
+        // The card clears an image, which takes it out of the layout to be read.
+        auto &images = context.GetTextureCache();
+        pick_group("image written by the card", table_a, {6, 1, 2, 3}, [&] {
+          const auto image = images.FindImageFromRange(picture(2), side * side * 16u, false);
+          Require(name, "image of a table", static_cast<bool>(image), "a picture has no image");
+          TextureCacheTestAccess::ClearImage(images, scheduler.Current(), image,
+                                             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+          first_texels[2] = {};
+        });
+        require_loud("image written by the card", 1, most);
+        // A picture of table_a and, in another view, of table_c as the target. Meanwhile draws of these tables are held
+        // back, whatever they pick, and those of table_b are not. They pick row 3, so none reads the target.
+        set_constant(11, 3.0f);
+        auto other_view = row(1);
+        other_view[3] = (other_view[3] & ~0xfffu) | DstSel(5, 4, 6, 7);
+        std::memcpy(reinterpret_cast<void *>(table_c + 64u), other_view.data(), 32u);
+        const auto open_picture_pass = [&] {
+          registers.SetColorBase(0, {.addr = picture(1)});
+          sample(11);
+          registers.SetGenericScissor(0, 0, 1, 1, false);
+          (void)draw(0);
+          first_texels[1] = {4, 2, 3, 4};
+        };
+        u32 line = 1;
+        const auto record_row_3 = [&](const char *what, uint64_t table) {
+          pick(table);
+          plot(side * line + 8u);
+          line = line == 13 ? 1 : line + 1;
+          require_made(what, group);
+          drawn.sums = {};
+          record(group);
+        };
+        for (const bool other_first : {true, false}) {
+          open_picture_pass();
+          if (other_first) {
+            record_row_3("other table in the pass", table_b);
+            require_loud("other table in the pass", 0, most);
+          }
+          for (const auto table : {table_a, table_c}) {
+            record_row_3("table of the target", table);
+            require_loud("table of the target", 1, 0);
+            require_count("table of the target", passed(), 0);
+          }
+          record_row_3("other table behind them", table_b);
+          require_loud("other table behind them", 0, most);
+          // Behind the pass the picture waits for a draw that could read it.
+          registers.SetColorBase(0, {.addr = target});
+          if (other_first) {
+            pick_group("other table behind the pass", table_b, images_b, nothing_between);
+            require_loud("other table behind the pass", 0, most);
+          }
+          pick_group("picture that was the target", table_a, {6, 1, 2, 3}, nothing_between);
+          require_loud("picture that was the target", 1, most);
+        }
+        if (recipes) { // Without the check the draws pass (1), which the usual way finds (2).
+          open_picture_pass();
+          record_row_3("table of the target", table_a);
+          const auto known = wrong_of(DrawCount::Wrong::Heap);
+          DrawCount::s_plants_blind = true;
+          record_row_3("table of the target without the check", table_a);
+          DrawCount::s_plants_blind = false;
+          require_count("table of the target without the check",
+                        mode == 1 ? drawn.sums.shorts : wrong_of(DrawCount::Wrong::Heap) - known, group);
+          registers.SetColorBase(0, {.addr = target});
+        }
+        pick_group("freed image", table_a, {6, 1, 2, 3}, [&] { images.UnmapMemory(picture(3), 0x1000u); });
+        require_loud("freed image", 1, 1);
+        // A texture of the table loses its memory, which costs one look, and gets it back with other bytes.
+        const auto revives = std::exchange(g_heap_revive, true);
+        context.UnmapMemory(picture(3), 0x1000u);
+        pick(table_a);
+        plot(side * 13u);
+        open_pass();
+        drawn.sums = {};
+        record(group);
+        require_loud("unmapped texture", 1, most);
+        context.MapMemory(picture(3), 0x1000u);
+        fill_picture(3, 5000.0f);
+        pick_group("texture mapped again", table_a, {6, 1, 2, 3}, nothing_between);
+        require_loud("texture mapped again", 1, most);
+        // Only the short way uses the table for more frames than the collector waits.
+        pick_group("before the frames", table_a, {6, 1, 2, 3}, nothing_between);
+        pick(table_a);
+        open_pass();
+        pick(table_a);
+        drawn.sums = {};
+        constexpr u32 frames = 6;
+        for (u32 frame = 0; frame < frames; ++frame) {
+          plot(side * 13u);
+          record(group);
+          context.GetImageHeap().RunGarbageCollector();
+        }
+        require_count("table of the short way", passed(), frames * group);
+        // Without the check the old row is drawn (1), or the usual way has something to do after all (2).
+        if (recipes) {
+          const auto known = wrong_of(DrawCount::Wrong::Heap);
+          pick(table_a);
+          plot(224);
+          put(table_a, 0, 7);
+          open_pass();
+          drawn.sums = {};
+          DrawCount::s_plants_blind = true;
+          record(group);
+          DrawCount::s_plants_blind = false;
+          const bool old = std::bit_cast<float>(read(target).at(224 * 4)) != first_texels[7][0];
+          Require(name, "draws without the check of the heap",
+                  mode == 1 ? drawn.sums.shorts == group && old : wrong_of(DrawCount::Wrong::Heap) != known && !old,
+                  "short: " + std::to_string(drawn.sums.shorts) + ", wrong answers: " +
+                      std::to_string(wrong_of(DrawCount::Wrong::Heap) - known) + (old ? ", old row" : ", new row"));
+        } else {
+          put(table_a, 0, 7);
+        }
+        pick_group("table behind it", table_a, {7, 1, 2, 3}, nothing_between);
+        g_heap_revive = revives;
+        sample(8);
+      }
+
       // A tessellation draw without its shaders is dropped before its targets are looked at. The draws behind it share
       // its context and need the other target.
       set_constant(10, 3.0f);
@@ -2994,7 +3268,9 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
       require_count("short way behind a refused draw", mode == 1 ? drawn.sums.shorts : of(DrawCount::Doubt::None), group - 2);
       require_pixels("targets behind a refused draw", read(other), 6 * side + 8, 1, {4, 2, 3, 4});
       Require(name, "wrong answers", !checks || all_wrong() - before ==
-                                                    wrong_of(DrawCount::Wrong::CardWords) + wrong_of(DrawCount::Wrong::Unclosed),
+                                                    wrong_of(DrawCount::Wrong::CardWords) +
+                                                        wrong_of(DrawCount::Wrong::Unclosed) +
+                                                        wrong_of(DrawCount::Wrong::Heap),
               "another answer of the short test was wrong than those that had to be");
       auto behind = read(target);
       behind.resize(size_t{side} * 14u * 4u); // The last two rows are of draws without a check.

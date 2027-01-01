@@ -418,6 +418,20 @@ void DrawRuns::LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindin
 	stage.ahead = &bindings;
 }
 
+DrawCount::ThreadTimes DrawRuns::TakeTimes() noexcept {
+	DrawCount::ThreadTimes times {m_working.exchange(0, std::memory_order_relaxed),
+	                              m_awake.exchange(0, std::memory_order_relaxed),
+	                              m_asleep.exchange(0, std::memory_order_relaxed), m_threads.size()};
+	if (m_stream != nullptr) {
+		times.bytes          = m_stream->TakeBytes();
+		times.blocks         = m_stream->BlocksInUse();
+		times.all_blocks     = m_stream->BlockCount();
+		times.blocks_on_card = m_stream->IsOnCard();
+		times.ring_on_card   = m_context.GetBufferCache().GetUtilityBuffer(MemoryUsage::Stream).IsOnCard();
+	}
+	return times;
+}
+
 // The draw is recorded, or nobody will ask for it any more. What was recorded from its blocks is at most in this tick.
 void DrawRuns::ReleaseStream(NotedDraw& draw) const noexcept {
 	DrawStream::Release(draw.ahead.hold, m_context.GetCommandScheduler().CurrentTick());
@@ -431,7 +445,7 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder, DrawStrea
 	if (writer != nullptr) [[unlikely]] {
 		look                    = {};
 		draw.ahead.image_count  = draw.ahead.range_count = draw.ahead.read_count = 0;
-		draw.ahead.uploads      = draw.ahead.clear_keys = draw.ahead.texels = false;
+		draw.ahead.uploads      = draw.ahead.clear_keys = draw.ahead.texels = draw.ahead.heap = false;
 		// Before anything is looked at.
 		const auto& work = m_context.GetBufferCache().GetWorkCounts();
 		look.images      = ImageStamps::Count();

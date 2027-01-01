@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <fmt/format.h>
 #include <functional>
 #include <future>
@@ -26,7 +27,11 @@
 #include <psapi.h>
 #include <pdh.h>
 #include <pdhmsg.h>
+#include <winternl.h> // NTSTATUS, for the next one.
+
+#include <d3dkmthk.h>
 // clang-format on
+#pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "pdh.lib")
 #endif
 
@@ -1002,6 +1007,55 @@ VideoMemory QueryVideoMemory() {
 	}
 #endif
 	return {};
+}
+
+std::optional<MovedVideoMemory> QueryMovedVideoMemory([[maybe_unused]] std::span<const uint8_t, 8> card) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	static_assert(sizeof(LUID) == 8);
+	D3DKMT_QUERYSTATISTICS query;
+	const auto             begin = [&](D3DKMT_QUERYSTATISTICS_TYPE type) {
+		std::memset(&query, 0, sizeof(query)); // All of its unions.
+		query.Type = type;
+		std::memcpy(&query.AdapterLuid, card.data(), sizeof(LUID));
+	};
+	const auto answers = [&] { return D3DKMTQueryStatistics(&query) >= 0; };
+
+	MovedVideoMemory memory;
+	begin(D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT_GROUP);
+	query.hProcess                 = GetCurrentProcess();
+	query.QueryProcessSegmentGroup = D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL;
+	if (!answers()) {
+		return {};
+	}
+	const auto& own = query.QueryResult.ProcessSegmentGroupInformation;
+	memory.asked    = own.Requested;
+	memory.used     = own.Usage;
+	memory.budget   = own.Budget;
+	for (const auto bytes: own.Demoted) { // By the priority of the blocks.
+		memory.moved += bytes;
+	}
+
+	begin(D3DKMT_QUERYSTATISTICS_ADAPTER);
+	if (!answers()) {
+		return {};
+	}
+	const auto segments = query.QueryResult.AdapterInformation.NbSegments;
+	memory.tells_moved  = query.QueryResult.AdapterInformation.Flags.SupportsDemotion != 0;
+	for (ULONG segment = 0; segment < segments; ++segment) {
+		begin(D3DKMT_QUERYSTATISTICS_SEGMENT);
+		query.QuerySegment.SegmentId = segment;
+		if (!answers()) {
+			return {};
+		}
+		const auto& info = query.QueryResult.SegmentInformation;
+		if (info.Aperture == 0 && info.SegmentProperties.SystemMemory == 0) { // An aperture shows system memory.
+			memory.on_card += info.BytesResident;
+		}
+	}
+	return memory;
+#else
+	return {};
+#endif
 }
 
 std::string TakeGameParts() {

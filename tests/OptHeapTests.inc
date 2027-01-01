@@ -297,8 +297,10 @@
               filtered[40] != before && renewed({filtered[40], idle[40], second[0], second[24]}, {}),
               "a moved table's slot was not found");
 
-      // An unmapped texture's slots turn to null in all tables and stay so.
+      // An unmapped texture's slots turn to null in all tables. Once it is mapped again, with the same words in the
+      // tables, they select it anew, with the bytes that are there then.
       other = filtered[32];
+      const auto revives = std::exchange(g_heap_revive, false); // First without the repair.
       context.UnmapMemory(texture(0), 0x1000u);
       context.MapMemory(texture(0), 0x1000u);
       Require(name, "buried slots",
@@ -310,7 +312,19 @@
               acquire(sampled, table) && acquire(sampled, moved_table), "a table was declined");
       draw();
       Require(name, "dead slots", filtered[40] == 0u && second[0] == 0u,
-              "an unmapped texture's descriptor was resolved again");
+              "an unmapped texture's descriptor was resolved again with KYTY_HEAP_REVIVE=0");
+      g_heap_revive = true;
+      const uint32_t new_texel = 0x12345678u;
+      Libs::LibKernel::Memory::WriteBacking(texture(0), &new_texel, sizeof(new_texel));
+      (void)context.InvalidateMemory(texture(0), sizeof(new_texel));
+      Require(name, "after the map",
+              acquire(sampled, table) && acquire(unfiltered, table) && acquire(sampled, moved_table),
+              "a table was declined");
+      draw();
+      Require(name, "slots of a texture mapped again",
+              renewed({filtered[40], filtered[72], idle[40], second[0], second[24]}, {}) && filtered[32] == other &&
+                  ReadCachedTexel(name, context, ImageHeapTestAccess::ImageOf(heap, filtered[40])).front() == new_texel,
+              "a texture that is mapped again stayed null, or has its old bytes");
 
       // A table that leaves takes its slots out of lists the other table's slots stay in.
       heap.UnmapMemory(moved_table, table_size);
@@ -344,6 +358,188 @@
       textures.UnmapMemory(texture(3), 0x1000u);
       Require(name, "loud for an image", loud() == Loud::Changes, "a freed image did not count");
       (void)loud();
+
+      // The same asked for a draw that would not acquire its table.
+      const auto ask = [&](uint64_t address, uint64_t size = table_size) {
+        heap.BeginDraw();
+        ImageHeap::Quiet quiet(heap);
+        const auto work = heap.Work();
+        IR::ImageHeapView asked{};
+        const bool found = quiet.Acquire({address, size, 32u, 0u, size / 32u, &sampled}, asked);
+        Require(name, "asking", heap.Work() == work && found == (asked.slots != 0u) &&
+                    (found || quiet.loud != Loud::No), "asking did something, or a missing view had no cause");
+        return quiet.loud;
+      };
+      // What the usual way finds to do right behind it.
+      const auto works = [&](uint64_t address, uint64_t size = table_size) {
+        heap.BeginDraw();
+        const auto work = heap.Work();
+        Require(name, "acquired table", acquire(sampled, address, size), "the table was declined");
+        draw();
+        return heap.Work() != work;
+      };
+      (void)works(table);
+      Require(name, "quiet table", ask(table) == Loud::No && !works(table), "an unchanged table is not quiet");
+      Require(name, "same view", ask(table) == Loud::No && heap.Acquire({table, table_size, 32u, 0u, table_size / 32u, &sampled}, view),
+              "the view was declined");
+      write(table, 51, descriptor(3));
+      Require(name, "stored table", ask(table) == Loud::Slots && works(table) && ask(table) == Loud::No,
+              "a store to a table did not count, or counted twice");
+      Require(name, "grown table asked for", ask(table, table_size * 2u) == Loud::Slots && works(table, table_size * 2u) &&
+                  ask(table, table_size * 2u) == Loud::No && ask(table) == Loud::Slots && works(table),
+              "a table of another size was taken for the same");
+      Require(name, "unknown table", ask(table + 0x40u) == Loud::Slots, "a table that is not there is quiet");
+      // Frames in which a table is only asked for. One that the card wrote is in ParallelDraws: this context has no guest
+      // GPU to read such words back.
+      (void)works(table);
+      for (uint32_t frame = 0; frame < 40u; ++frame) {
+        const auto cause = ask(table);
+        Require(name, "asked table stays", cause == Loud::No,
+                "frame " + std::to_string(frame) + ", cause " + std::to_string(static_cast<uint32_t>(cause)));
+        heap.RunGarbageCollector();
+      }
+
+      // Unmapped for good: the slot is uploaded, and from then on the table is quiet, also if the map changes elsewhere.
+      const auto quiet = [&] { return ask(table) == Loud::No && heap.WhyLoud() == Loud::No; };
+      context.UnmapMemory(texture(1), 0x1000u);
+      (void)works(table);
+      Require(name, "unmapped for good", filtered[32] == 0u && quiet() && !works(table),
+              "a texture that is not mapped again keeps the heap busy");
+      context.MapMemory(texture(5), 0x1000u);
+      Require(name, "mapped elsewhere", quiet() && !works(table) && filtered[32] == 0u,
+              "a change of the map elsewhere gave the heap something to do");
+      // Mapped again between the tables and the recording of a draw: that one still has null, the next one not.
+      heap.BeginDraw();
+      Require(name, "draw under way", acquire(sampled, table), "the table was declined");
+      context.MapMemory(texture(1), 0x1000u);
+      Require(name, "second program of the draw", acquire(unfiltered, table), "the table was declined");
+      draw();
+      Require(name, "draw under way", filtered[32] == 0u && idle[32] == 0u, "a draw saw two states of one table");
+      Require(name, "mapped during a draw", ask(table) == Loud::Slots && works(table) && renewed({filtered[24], filtered[32]}, {}),
+              "a texture mapped again during a draw was not looked up again behind it");
+      (void)works(table); // Takes the change that the upload of the texture was.
+      (void)works(table);
+      Require(name, "quiet again", quiet(), "a repaired table is not quiet");
+      // A word that is there before the texture's memory.
+      context.UnmapMemory(texture(200), 0x1000u);
+      write(table, 60, descriptor(200));
+      (void)works(table);
+      Require(name, "word before its memory", !ImageHeapTestAccess::ImageOf(heap, filtered[480]) && quiet(),
+              "a texture that is not mapped got an image, or keeps the heap busy");
+      context.MapMemory(texture(200), 0x1000u);
+      Require(name, "memory behind its word", heap.WhyLoud() == Loud::Elements && works(table) &&
+                  ImageHeapTestAccess::ImageOf(heap, filtered[480]),
+              "a texture stayed null that was mapped after its descriptor was written");
+      // Only the finest level is unmapped; the smaller ones share the first block. The slot is as an ordinary binding.
+      constexpr uint64_t chain = base + 0x1c0000, block = 0x10000;
+      std::memset(reinterpret_cast<void *>(chain), 0x5a, 2u * block);
+      Words levels{};
+      levels[0] = static_cast<uint32_t>(chain >> 8u);
+      levels[1] = static_cast<uint32_t>(Format::k8_8_8_8UNorm) << 20u | (127u & 3u) << 30u;
+      levels[2] = 127u >> 2u | 127u << 14u;
+      levels[3] = DstSel(4, 5, 6, 7) | 7u << 16u | static_cast<uint32_t>(Prospero::TileMode::kStandard64KB) << 20u |
+                  static_cast<uint32_t>(Prospero::ImageType::kColor2D) << 28u;
+      levels[5] = 7u << 4u;
+      write(table, 61, levels);
+      (void)works(table);
+      const auto whole = ImageHeapTestAccess::ImageOf(heap, filtered[488]);
+      Require(name, "texture of eight levels", whole && textures.GetImage(whole).info.data.size > block,
+              "it has no image, or only one block");
+      g_heap_revive = false;
+      context.UnmapMemory(chain + block, block);
+      (void)works(table);
+      Require(name, "fine level without the repair", filtered[488] == 0u, "KYTY_HEAP_REVIVE=0 did not keep the slot null");
+      g_heap_revive = true;
+      (void)works(table);
+      const auto part = ImageHeapTestAccess::ImageOf(heap, filtered[488]);
+      auto ordinary = sampled;
+      ordinary.resource_class = IR::ImageResourceClass::Sampled;
+      ordinary.numeric_class = Prospero::TextureNumericClass::Float;
+      ordinary.read = true;
+      Require(name, "fine level unmapped",
+              part && executor.ResolveTexture(ordinary, {.dwords = levels, .dword_count = 8u}).image_id == part &&
+                  ReadCachedTexel(name, context, part, {}, {1, 1, 1}, 0, 7).front() == 0x5a5a5a5au,
+              "a texture without its finest level is not what an ordinary binding of it is");
+      // The groups of the log: an entry that only lacks a level that it does not allow, and one that lacks an allowed one.
+      g_heap_revive = false;
+      context.UnmapMemory(chain + block, block);
+      auto coarse = levels;
+      coarse[1] |= 1u << 16u; // MinLod 1.0.
+      write(table, 61, coarse);
+      write(table, 63, levels);
+      (void)works(table);
+      const auto missing = ImageHeapTestAccess::Missing(heap);
+      Require(name, "textures without a level",
+              missing[0].count == missing[1].count + missing[2].count + missing[3].count && missing[2].count == 1u &&
+                  missing[2].needed <= block && missing[2].bytes > block && missing[3].count == 1u &&
+                  missing[3].needed == missing[3].bytes,
+              "groups of " + std::to_string(missing[1].count) + ", " + std::to_string(missing[2].count) + ", " +
+                  std::to_string(missing[3].count));
+      const auto marks = std::exchange(g_heap_marks, true);
+      context.MapMemory(texture(5), 0x1000u); // Any change of the map.
+      (void)works(table);
+      Require(name, "magenta", ImageHeapTestAccess::Marked(heap) == 1u, "the texture without a level it needs not is not shown");
+      g_heap_marks = marks;
+      write(table, 61, levels);
+      write(table, 63, {});
+      g_heap_revive = true;
+      context.MapMemory(texture(5), 0x1000u); // Only a change of the map has it look again.
+      (void)works(table);
+      (void)works(table);
+      const auto back = ImageHeapTestAccess::ImageOf(heap, filtered[488]);
+      context.MapMemory(chain + block, block);
+      (void)works(table);
+      Require(name, "fine level mapped again",
+              back && ImageHeapTestAccess::ImageOf(heap, filtered[488]) == back && !textures.GetImage(back).IsCpuDirty(),
+              "the level that is mapped again was not loaded");
+      // An image that is a target, and one in the same memory: only tables that name one of them are not quiet, and it
+      // waits for a draw of theirs to go back to the layout to be read.
+      {
+        const auto stamps = std::exchange(ImageStamps::s_on, true); // As with gpuBackend.parallelDraws.
+        constexpr uint64_t names = base + 0x1a0000, apart = base + 0x1a4000, few = 0x400;
+        auto tall = descriptor(232); // Its rows reach into the page of texture 233.
+        tall[2] = 3u | 31u << 14u;
+        write(table, 62, tall);
+        write(names, 0, descriptor(233));
+        write(apart, 0, descriptor(236));
+        const auto all = [&] {
+          heap.BeginDraw();
+          Require(name, "three tables", acquire(sampled, table) && acquire(sampled, names, few) &&
+                                            acquire(sampled, apart, few), "a table was declined");
+          draw();
+        };
+        for (uint32_t i = 0; i < 3u; ++i) all();
+        const auto drawn_to = executor.ResolveTexture(ordinary, {.dwords = descriptor(233), .dword_count = 8u}).image_id;
+        const auto sharing = ImageHeapTestAccess::ImageOf(heap, filtered[496]);
+        Require(name, "images in one memory", drawn_to && sharing && drawn_to != sharing &&
+                    textures.GetImage(sharing).info.data.End() > textures.GetImage(drawn_to).info.data.address,
+                "the two images are one, or do not overlap");
+        Require(name, "before the pass", ask(names, few) == Loud::No && ask(table) == Loud::No, "a table is not quiet");
+        auto &away = textures.GetImage(drawn_to);
+        away.binding.is_target = true;
+        away.Transit(vk::ImageLayout::eGeneral, vk::AccessFlagBits2::eShaderWrite, {}, scheduler.Current().Handle());
+        all();
+        Require(name, "tables of a target", ask(names, few) == Loud::Away && ask(table) == Loud::Away,
+                "a table with the target, or with an image in its memory, is quiet");
+        Require(name, "table without the target", ask(apart, few) == Loud::No && heap.WhyLoud() == Loud::No,
+                "a target holds back the draws of a table without it");
+        away.binding.is_target = false;
+        (void)works(apart, few);
+        Require(name, "waiting image", away.backing.state.layout == vk::ImageLayout::eGeneral &&
+                    ask(names, few) == Loud::Away && ask(apart, few) == Loud::No,
+                "a draw that cannot read the image took it back, or its table is quiet before that");
+        (void)works(table);
+        Require(name, "image taken back", away.backing.state.layout == away.ReadLayout() &&
+                    ask(names, few) == Loud::No && ask(table) == Loud::No,
+                "a draw that could read the image left it in another layout");
+        heap.UnmapMemory(names, few);
+        heap.UnmapMemory(apart, few);
+        ImageStamps::s_on = stamps;
+      }
+      // The other view catches up with all of that.
+      heap.BeginDraw();
+      Require(name, "both views", acquire(sampled, table) && acquire(unfiltered, table), "the table was declined");
+      draw();
 
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
       // An image that moves to other memory keeps its id, and all its slots select elements with new views.
@@ -381,6 +577,7 @@
         }
       }
 
+      g_heap_revive = revives;
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
       device.destroyPipelineLayout(layout, nullptr);

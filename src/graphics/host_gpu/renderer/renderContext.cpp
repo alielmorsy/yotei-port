@@ -903,6 +903,7 @@ void RenderContext::MapMemory(uint64_t vaddr, uint64_t size) {
 	{
 		std::lock_guard lock(m_mapped_ranges_mutex);
 		m_mapped_ranges.Add(vaddr, size);
+		m_map_changes.fetch_add(1, std::memory_order_release);
 		m_buffer_cache.QueueBdaSync(vaddr, size);
 	}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
@@ -968,6 +969,7 @@ void RenderContext::UnmapMemory(uint64_t vaddr, uint64_t size) {
 		{
 			std::lock_guard lock(m_mapped_ranges_mutex);
 			m_mapped_ranges.Subtract(vaddr, size);
+			m_map_changes.fetch_add(1, std::memory_order_release);
 		}
 		// The read-ahead helper can close a page as long as it counts as mapped.
 		m_buffer_cache.ForgetClosedPages(vaddr, size);

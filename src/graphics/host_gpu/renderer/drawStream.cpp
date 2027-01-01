@@ -139,11 +139,24 @@ bool DrawStream::Writer::CopyGuest(Hold& hold, uint64_t address, uint64_t size, 
 	return true;
 }
 
-void DrawStream::Writer::Finish() const noexcept {
+static void Fence() noexcept {
 #if defined(__x86_64__) || defined(_M_X64)
 	// Stores to memory of the card wait in buffers of this core that an ordinary store does not empty.
 	_mm_sfence();
 #endif
+}
+
+void DrawStream::Writer::Finish() const noexcept {
+	Fence();
+}
+
+void DrawStream::Replace(uint64_t offset, std::span<const uint32_t> words) noexcept {
+	if (!m_copy.empty()) [[unlikely]] {
+		std::memcpy(m_copy.data() + offset, words.data(), words.size_bytes());
+	}
+	std::memcpy(m_buffer->Mapped().data() + offset, words.data(), words.size_bytes());
+	m_buffer->Flush(offset, words.size_bytes());
+	Fence(); // Another thread may submit.
 }
 
 } // namespace Libs::Graphics

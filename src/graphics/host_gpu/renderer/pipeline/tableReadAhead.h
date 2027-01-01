@@ -229,6 +229,12 @@ public:
 	[[nodiscard]] bool AcquireHeaps(const Origin& read, const ResourcePlan& plan,
 	                                ShaderRecompiler::IR::ImageHeapSource* heaps, Snapshot& resources,
 	                                const Specialization& specialization);
+	// The same for a draw that may go the short way, with heaps that only answer. Counts nothing and learns nothing.
+	[[nodiscard]] static bool AskHeaps(const Origin& read, const ResourcePlan& plan,
+	                                   ShaderRecompiler::IR::ImageHeapSource& heaps, Snapshot& resources,
+	                                   const Specialization& specialization) {
+		return AcquireHeaps(std::span {read.heaps}, plan, &heaps, resources, specialization);
+	}
 	// GPU thread: whether the result could be used. Other threads read shaders whose results mostly
 	// cannot only now and then.
 	void NoteUse(Origin& read, bool used);

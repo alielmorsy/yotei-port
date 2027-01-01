@@ -142,6 +142,43 @@
               "a copy saw what the guest stored after a signal");
     });
 
+    // KYTY_LATE_STORE_CLOSES: whoever makes the copy closes the pages first. A store before that faults for nobody,
+    // but is in the copy, and after a signal every page is closed.
+    const auto saved_closes = std::exchange(g_late_store_closes, 2);
+    fill(23);
+    with_context(0, [&](auto &scheduler, auto &cache, auto &&upload, auto &&read) {
+      auto &pages = scheduler.Context().GetPageManager();
+      const auto wrong = pages.TakeLateCloseCounts().wrong;
+      hold();
+      upload(0);
+      taken();
+      Require(name, "pages left open", pages.AwaitsStoreCloses() && (pages.Stamp(base) & 1u) == 0 &&
+                                           !cache.IsRegionCpuModified(base, range),
+              "the upload closed its pages itself, or they are still dirty");
+      words[0] = 0x600d1abeu;
+      {
+        const auto releaser = release_later();
+        scheduler.NoteGuestSignal();
+      }
+      Require(name, "closed at a signal", !pages.AwaitsStoreCloses() && (pages.Stamp(base) & 1u) != 0,
+              "a guest signal came before pages were closed to stores");
+      // Too small to be worth a thread for the copy alone.
+      hold();
+      (void)cache.ObtainBuffer(base + range, UploadJobs::MinBytes / 2, false);
+      taken();
+      {
+        const auto releaser = release_later();
+        scheduler.NoteGuestSignal();
+      }
+      Require(name, "small upload", !pages.AwaitsStoreCloses(), "the pages of a small upload stayed open");
+      for (uint64_t i = 1; i < count; ++i) upload(i);
+      Require(name, "store before the close", equals_guest(read()),
+              "a store made before the page was closed did not reach the buffer");
+      Require(name, "check of the closes", pages.TakeLateCloseCounts().wrong == wrong,
+              "a page was copied while stores to it did not trap");
+    });
+    g_late_store_closes = saved_closes;
+
     // gpuBackend.uploadQueue: large uploads take the transfer queue. Nothing reads the ring before a transfer
     // that starts late has filled it, whether the copies from it go ahead of the section or stay in place.
     if (m_runtime_context.transfer_queue != nullptr) {

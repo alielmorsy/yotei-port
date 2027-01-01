@@ -142,6 +142,7 @@ public:
 	[[nodiscard]] bool PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset);
 	// The buffer that came or went last, for reports. Only noted with ImageStamps::s_on.
 	[[nodiscard]] GuestRange LastTableChange() const noexcept { return m_last_table_change; }
+	[[nodiscard]] bool LastTableChangeCame() const noexcept { return m_last_table_change_came; }
 	// Any thread: where a range lies, also if pages of it wait for an upload. Without gpuBackend.parallelDraws only if a
 	// lookup noted it. used: in this frame already, as far as that is known. Holds as long as that of PeekBuffer.
 	[[nodiscard]] bool PeekPlace(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset, BufferId& id,
@@ -438,6 +439,8 @@ private:
 	void RetireBuffer(BufferId id);
 	void FreeRetiredBuffers();
 	void               RecordGpuClose(uint64_t vaddr, uint64_t size);
+	// Whether uploads leave the protection calls for their pages to the threads that copy the bytes.
+	[[nodiscard]] bool LeavesStoreCloses() const noexcept;
 	[[nodiscard]] bool SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size,
 	                                     bool is_written, bool is_texel_buffer);
 	void UploadCopies(std::span<const BufferUpload> uploads, std::span<vk::BufferCopy> copies,
@@ -705,6 +708,7 @@ private:
 	static constexpr size_t                           MaxBufferPlaces = 16384;
 	std::vector<PageBuffer>                           m_buffer_places;
 	GuestRange                                        m_last_table_change;
+	bool                                              m_last_table_change_came = false;
 	vk::Buffer                                        m_null_handle;
 	// ObtainBuffer's reads of this frame, for diagnostics: by a noted lookup, without one, and those of them
 	// whose slot another page used in this frame.

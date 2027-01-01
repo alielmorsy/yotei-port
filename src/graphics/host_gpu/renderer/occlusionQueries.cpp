@@ -1,6 +1,7 @@
 #include "graphics/host_gpu/renderer/occlusionQueries.h"
 
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <algorithm>
@@ -68,6 +69,9 @@ void OcclusionQueries::PublishDumps() {
 			m_device.resetQueryPool(m_pool, first, count);
 			read += count;
 		}
+	}
+	if (g_late_store_closes != 0) [[unlikely]] {
+		m_scheduler.DrainUploads(); // No fault does it on a page that is still open, and what is recorded must not see these.
 	}
 	for (const auto& dump: m_dumps) {
 		for (; m_read < dump.queries; m_read++) {

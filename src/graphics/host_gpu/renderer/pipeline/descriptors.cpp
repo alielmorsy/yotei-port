@@ -813,7 +813,20 @@ struct TextureDescription {
 	Prospero::BufferFormat  format      = Prospero::BufferFormat::kInvalid;
 	vk::Format              view_format = vk::Format::eUndefined; // Of a storage image.
 	uint64_t                described_bytes = 0; // With the layers that nothing reads.
+	RenderExecutor::TextureBytes unmapped;       // See RenderExecutor::UnmappedBytes.
 };
+
+// The bytes of a texture that hold the levels from this one on. The finest levels are the end of it.
+uint64_t BytesFromLevel(const ImageInfo& info, uint32_t finest) {
+	if (info.resources.layers != 1u || info.IsVolume()) {
+		return info.data.size;
+	}
+	uint64_t end = 0;
+	for (auto level = std::min(finest, info.resources.levels - 1u); level < info.resources.levels; ++level) {
+		end = std::max(end, info.mip_layout[level].offset + info.mip_layout[level].size);
+	}
+	return end == 0 ? info.data.size : std::min(end, info.data.size);
+}
 
 // Leaves of a huge array only the layer that a view of one layer reads. Image heaps offer every row that a
 // key could select, also those past the end of the game's table. Half a descriptor can be left there, and
@@ -975,8 +988,10 @@ static bool DescribeTexture(const RenderContext&                       context,
 		desc.info.resources.levels = host_levels;
 	}
 	// Image heaps keep the descriptors of unmapped textures, which PS5 never samples, whatever
-	// their layout.
-	if (resource.heap && !context.IsMapped(address, desc.info.data.size)) {
+	// their layout. One whose fine levels alone are unmapped is bound as outside of a heap: those read as zero.
+	if (resource.heap && !context.IsMapped(address, g_heap_revive ? 1u : desc.info.data.size)) {
+		const auto clamp = descriptor.MinLod() >> 8u;
+		texture.unmapped = {desc.info.data.size, BytesFromLevel(desc.info, view_base + (clamp > base_level ? clamp - base_level : 0u))};
 		return false;
 	}
 	const auto alignment = desc.info.DataAlignment();
@@ -1011,6 +1026,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
                                               bool stencil_clear) {
 	m_refused.reset();
 	m_described_bytes = 0;
+	m_unmapped_bytes  = {};
 	if (resource.atomic64 && !m_context.GetGraphics().shader_image_int64_atomics_enabled) {
 		EXIT("64-bit image atomics require shaderImageInt64Atomics\n");
 	}
@@ -1070,6 +1086,7 @@ TextureBinding RenderExecutor::ResolveTexture(const ShaderRecompiler::IR::ImageR
 		refuse(*failed, false);
 	}
 	if (!used) {
+		if (!failed) m_unmapped_bytes = texture.unmapped;
 		return {.layout = vk::ImageLayout::eGeneral};
 	}
 	m_described_bytes = texture.described_bytes;
@@ -2457,7 +2474,9 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		}
 	}
 	if (uses_image_heap) {
-		if (m_parallel_draws != 0) [[unlikely]] m_count.loud = m_context.GetImageHeap().WhyLoud();
+		if (m_parallel_draws != 0 && m_count.loud == DrawCount::Loud::Count) [[unlikely]] {
+			m_count.loud = m_context.GetImageHeap().WhyLoud();
+		}
 		m_context.GetImageHeap().Rebind(*this);
 	}
 	for (auto* stage: stages) {
@@ -2866,7 +2885,7 @@ bool RenderExecutor::SettleBindings(CommandBuffer&                     buffer,
 				}
 				// A part alone would leave the image in parts for good, and each draw that samples it with a look at all of
 				// them. Those that were recorded ahead need the whole of it in one state.
-				const bool whole = ImageStamps::s_on && pipeline_bind_point == vk::PipelineBindPoint::eGraphics;
+				const bool whole = ImageStamps::s_on && m_recipes_turn && pipeline_bind_point == vk::PipelineBindPoint::eGraphics;
 				queue_image_barriers(image, read_layout, vk::AccessFlagBits2::eShaderRead,
 				                     whole ? std::optional<ImageSubresourceRange> {} : range);
 			}

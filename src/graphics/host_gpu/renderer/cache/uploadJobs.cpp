@@ -3,6 +3,7 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "kernel/memory.h"
 
@@ -44,7 +45,8 @@ uint32_t UploadJobs::Threads() noexcept {
 	return std::clamp(std::thread::hardware_concurrency() / 8u, 1u, 4u);
 }
 
-UploadJobs::UploadJobs(uint32_t threads): m_jobs(std::make_unique<Job[]>(Slots)) {
+UploadJobs::UploadJobs(uint32_t threads, PageManager* pages)
+    : m_pages(pages), m_jobs(std::make_unique<Job[]>(Slots)) {
 	m_threads.reserve(threads);
 	for (uint32_t i = 0; i < threads; ++i) {
 		m_threads.emplace_back([this](const std::stop_token& stop) { Work(stop); });
@@ -61,6 +63,13 @@ UploadJobs::~UploadJobs() {
 	m_wake.notify_all();
 }
 
+void UploadJobs::Make(uint64_t address, uint8_t* destination, uint64_t size) {
+	if (m_pages != nullptr) {
+		m_pages->FinishStoreCloses(address, size); // Before the first byte is read: a later store has to trap.
+	}
+	Read(address, destination, size);
+}
+
 void UploadJobs::Copy(uint64_t address, uint8_t* destination, uint64_t size) {
 	while (size != 0) {
 		const auto index = m_published.load(std::memory_order_relaxed);
@@ -68,7 +77,7 @@ void UploadJobs::Copy(uint64_t address, uint8_t* destination, uint64_t size) {
 		if (m_count == 0 && index >= Slots &&
 		    job.done.load(std::memory_order_acquire) != index - Slots + 1u) [[unlikely]] {
 			// The ring is full: copied here rather than waiting for room.
-			Read(address, destination, size);
+			Make(address, destination, size);
 			auto& stats = PerfDiag::GetStats();
 			stats.upload_inline.fetch_add(1, std::memory_order_relaxed);
 			stats.upload_inline_bytes.fetch_add(size, std::memory_order_relaxed);
@@ -122,7 +131,7 @@ bool UploadJobs::RunOne(uint64_t upto, bool worker, bool gpu_thread) {
 	}
 	auto& job = m_jobs[index % Slots];
 	for (uint32_t i = 0; i < job.count; ++i) {
-		Read(job.pieces[i].address, job.pieces[i].destination, job.pieces[i].size);
+		Make(job.pieces[i].address, job.pieces[i].destination, job.pieces[i].size);
 	}
 #if defined(__x86_64__) || defined(_M_X64)
 	_mm_sfence(); // The staging memory may be write-combined.

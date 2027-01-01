@@ -4,6 +4,7 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
+#include "graphics/shader/recompiler/ir/ShaderIR.h"
 
 #include <cstring>
 
@@ -20,6 +21,12 @@ void RecordRecipe(const GraphicContext& graphics, vk::CommandBuffer command, con
 	if (recipe.has_push_data) {
 		command.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0, sizeof(recipe.push_data),
 		                      recipe.push_data.dwords.data());
+	}
+	// Each time and before set 0, as on the usual way: a draw with another layout before this one may have taken it away,
+	// and a secondary buffer begins without any set. Set 0 is bound with the same layout, which leaves this one.
+	if (recipe.heap_set) {
+		command.bindDescriptorSets(point, pipeline.pipeline_layout, ShaderRecompiler::IR::ImageHeapSet, 1,
+		                           &recipe.heap_set, 0, nullptr);
 	}
 	if (!pipeline.set_writes.empty()) {
 		const auto copy = [](const void* source, CommandRecorder::DescriptorInfo* infos) {

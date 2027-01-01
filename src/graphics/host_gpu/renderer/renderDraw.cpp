@@ -2106,6 +2106,24 @@ static bool TriesMixedPass(const GraphicContext& graphics) {
 	return mixed;
 }
 
+void RenderExecutor::TakeTurns() {
+	static const bool on = [] {
+		const char* value = std::getenv("KYTY_TURNS");
+		return value != nullptr && std::atoi(value) == 1;
+	}();
+	if (!on) [[likely]] {
+		return;
+	}
+	const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+	                         std::chrono::steady_clock::now().time_since_epoch()).count();
+	static bool told = false; // GPU thread.
+	const bool  turn = seconds / 20 % 2 == 0;
+	if (!std::exchange(told, true) || m_recipes_turn != turn) [[unlikely]] {
+		m_recipes_turn = turn;
+		std::fprintf(stderr, "MIXED_PASSES %s\n", turn ? "on" : "off"); // The words that mixed.py looks for.
+	}
+}
+
 // Whether the stage changes nothing between the draws and counts on no order, for WhyStays. Any thread.
 static DrawCount::Stay WhyStageStays(const ShaderStageRuntime& runtime) {
 	using Stay = DrawCount::Stay;
@@ -2152,13 +2170,12 @@ DrawCount::Stay RenderExecutor::WhyStays(const CommandBuffer& buffer, const Draw
                                          std::span<PreparedBindings* const> stages) const {
 	using Stay      = DrawCount::Stay;
 	const auto type = buffer.GetUserConfig().GetPrimType();
-	if (!TakesRecipes(m_context)) return Stay::Off;
+	if (!m_recipes_turn || !TakesRecipes(m_context)) return Stay::Off;
 	if (!m_pass.plain) return Stay::Sampled;
 	if (state.VertexStages().size() != 1u || state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
 	    type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy) {
 		return Stay::Patch;
 	}
-	if (pipeline.uses_image_heap) return Stay::Heap;
 	if (pipeline.Ready() == nullptr) return Stay::Pipeline;
 	uint32_t infos = 0;
 	for (const auto& write: pipeline.set_writes) infos += write.count;
@@ -2475,6 +2492,7 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		};
 		FillRecipe(recipe, draw, emit, *vertex_buffers, index_binding, place(args_buffer), place(count_buffer));
 		recipe.pipeline = &pipeline;
+		recipe.heap_set = pipeline.uses_image_heap ? m_context.GetImageHeap().Set() : vk::DescriptorSet {};
 		(void)buffer.Handle(); // For the order after pending dispatches.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		laps.Lap(2);
@@ -3014,7 +3032,8 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 	uint32_t   infos  = 0;
 	for (const auto& [runtime, found]: stages) {
 		const auto& program = runtime->module->info;
-		if (WhyStageStays(*runtime) != DrawCount::Stay::No || program.info.uses_image_heap) return refuse(Refusal::Stays);
+		if (WhyStageStays(*runtime) != DrawCount::Stay::No) return refuse(Refusal::Stays);
+		ahead.heap |= program.info.uses_image_heap;
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 			infos += program.bindings.descriptor_counts[static_cast<size_t>(std::countr_zero(mask))];
 		}
@@ -3083,7 +3102,8 @@ bool RenderExecutor::DrawFromRecipe(CommandBuffer& buffer, NotedDraw* noted, con
 	using Work  = AheadRecipe::Range::Work;
 	auto& count = m_count;
 	CommandTimes::Lap(CommandTimes::Step::Begin);
-	count.doubt = TakesRecipes(m_context) && !m_context.QueryOpen() ? ShortTest(buffer, noted) : Doubt::NoRecipe;
+	count.doubt = m_recipes_turn && TakesRecipes(m_context) && !m_context.QueryOpen() ? ShortTest(buffer, noted)
+	                                                                                  : Doubt::NoRecipe;
 	CommandTimes::Lap(CommandTimes::Step::Tables);
 	if (count.doubt != Doubt::None && count.doubt != Doubt::DirtyRange) {
 		return false;
@@ -3120,12 +3140,13 @@ bool RenderExecutor::DrawFromRecipe(CommandBuffer& buffer, NotedDraw* noted, con
 	const bool same_registers = m_draw_context == m_fixed_state.context && m_target_changes == m_fixed_state.targets &&
 	                            m_target_registers.known;
 	const auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets, same_registers);
-	if (pipeline.Ready() == nullptr || pipeline.uses_image_heap) [[unlikely]] {
+	if (pipeline.Ready() == nullptr) [[unlikely]] {
 		count.doubt = Doubt::NoPipeline;
 		return false;
 	}
 	CommandTimes::Lap(CommandTimes::Step::Pipeline);
 	recipe.pipeline = &pipeline;
+	recipe.heap_set = pipeline.uses_image_heap ? m_context.GetImageHeap().Set() : vk::DescriptorSet {};
 	recipe.set      = pipeline.set_writes.empty() || pipeline.uses_push_descriptors
 	                      ? vk::DescriptorSet {}
 	                      : m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);

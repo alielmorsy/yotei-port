@@ -82,6 +82,11 @@ public:
 		hold.count = 0;
 	}
 	[[nodiscard]] vk::Buffer Handle() const noexcept { return m_buffer->Handle(); }
+	// GPU thread, for a draw that holds the block and is not recorded yet: other words in place of those that Write put
+	// there for it alone.
+	void Replace(uint64_t offset, std::span<const uint32_t> words) noexcept;
+	// Whether the blocks lie in video memory, or the card reads them from system memory.
+	[[nodiscard]] bool IsOnCard() const noexcept { return m_buffer->IsOnCard(); }
 	// Only with keeps_copy.
 	[[nodiscard]] const uint8_t* CopyAt(uint64_t offset) const noexcept { return m_copy.data() + offset; }
 	// For the log: bytes of the blocks that were left since the last call, and the blocks that are not free.

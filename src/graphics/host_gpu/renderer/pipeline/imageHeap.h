@@ -9,6 +9,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -18,6 +19,15 @@
 #include <vector>
 
 namespace Libs::Graphics {
+
+// KYTY_HEAP_REVIVE=1: a texture in a table that is null, as the game had unmapped its memory, is looked up again once
+// the memory it begins in is mapped. Else it stays null until its descriptor changes. Off until a game is seen to miss
+// such a texture (DEAD_TEXTURES in the statistics), as those without their fine levels take video memory again. Not
+// constant for the tests.
+inline bool g_heap_revive = [] {
+	const char* value = std::getenv("KYTY_HEAP_REVIVE");
+	return value != nullptr && value[0] == '1';
+}();
 
 class Buffer;
 class CommandBuffer;
@@ -34,6 +44,13 @@ struct ImageHeapTestAccess;
 // it. Images behind elements report their changes through Image::heap_changes. A smaller table
 // leaves at the suspend point after SmallTableIdleFrames frames that did not acquire it, a larger
 // one after LargeTableIdleFrames such frames, both sooner while device memory exceeds its budget.
+// For one look at the game: KYTY_HEAP_MARKS=1 shows a texture in a table that is null, though the memory of all levels
+// that its descriptor allows is mapped, in magenta. Only 2D textures that are read as floats.
+inline bool g_heap_marks = [] {
+	const char* value = std::getenv("KYTY_HEAP_MARKS");
+	return value != nullptr && value[0] == '1';
+}();
+
 class ImageHeap final: public ShaderRecompiler::IR::ImageHeapSource {
 public:
 	ImageHeap(RenderContext& context, PageManager& page_manager);
@@ -46,6 +63,26 @@ public:
 	             ShaderRecompiler::IR::ImageHeapView&          result) override;
 	// Right before Rebind, changes nothing: the first cause for which that or Commit would have something to do.
 	[[nodiscard]] DrawCount::Loud WhyLoud() const;
+	// In place of Acquire for a draw that may go the short way (gpuBackend.parallelDraws): gives what that would give,
+	// and notes the use of the table, but does nothing else. loud: the first cause why Acquire or Commit would have
+	// something to do for one of the tables. False without a view for the request.
+	class Quiet final: public ShaderRecompiler::IR::ImageHeapSource {
+	public:
+		explicit Quiet(ImageHeap& heap) noexcept: m_heap(heap) {}
+		bool Acquire(const ShaderRecompiler::IR::ImageHeapRequest& request,
+		             ShaderRecompiler::IR::ImageHeapView&          result) override {
+			return m_heap.Ask(request, result, loud);
+		}
+		DrawCount::Loud loud = DrawCount::Loud::No;
+
+	private:
+		ImageHeap& m_heap;
+	};
+	// For the check mode: how often Acquire, Rebind and Commit had something to do, and how often another thread gave
+	// them something: a store that took pages of a table out of its watch, or a change of the map. GPU thread.
+	[[nodiscard]] uint64_t Work() const noexcept { return m_work; }
+	[[nodiscard]] uint64_t Stores() const noexcept;
+	[[nodiscard]] vk::DescriptorSet Set() const noexcept { return m_set; }
 	// Image discovery: resolves new elements and rediscovers changed images.
 	void Rebind(RenderExecutor& executor);
 	// Recording: uploads slots, moves resident images to their read layout and binds the array.
@@ -130,6 +167,7 @@ private:
 		std::vector<std::pair<size_t, size_t>> changed; // Table bytes changed since it was probed.
 		bool                         moved = false; // To another table since it was acquired.
 		uint64_t                     upload_tick = 0; // Of the last change of its slots on the card.
+		uint64_t                     away        = 0; // m_away_number when it named an image of m_away.
 	};
 
 	struct Memory {
@@ -138,12 +176,38 @@ private:
 		std::vector<uint32_t>              words;
 		std::vector<uint8_t>               dirty_pages; // Unwatched, so unread since a write.
 		std::unordered_map<uint32_t, uint64_t> dead;   // Buried words: their descriptor hashes.
-		uint64_t                           draw = 0;    // Last draw that refreshed it.
+		uint64_t                           map_changes = 0; // RenderContext::MapChanges when Revive last looked at them.
+		uint64_t                           draw = 0;    // Last draw that refreshed it, or used it on the short way.
+		uint64_t                           clean_at = UINT64_MAX; // m_stores when Ask last found all pages watched.
 		uint32_t                           idle = 0;    // Suspend points since a frame acquired it.
 		std::vector<std::unique_ptr<View>> views;
 	};
 
 	[[nodiscard]] bool Refresh(Memory& memory);
+	// Has the buried words looked up again whose texture begins in mapped memory. Once after each change of the map, so
+	// that those which never come back cost nothing. only_asks: whether there is one, and changes none.
+	bool               Revive(Memory& memory, bool only_asks);
+	[[nodiscard]] bool Ask(const ShaderRecompiler::IR::ImageHeapRequest& request,
+	                       ShaderRecompiler::IR::ImageHeapView& result, DrawCount::Loud& loud);
+	// Calls fn(View&) for each slot that selects the image, in any view of it, or another image in its memory.
+	template <typename Fn>
+	void               ForEachSharing(const Image& image, Fn&& fn);
+	// Whether an image that is not in the layout to be read may be one of the view's.
+	[[nodiscard]] bool NamesAway(const View& view) const noexcept {
+		return !m_away.empty() && (!m_away_known || view.away == m_away_number);
+	}
+	// For the check mode: the same for the tables of the draw at hand, from their slots.
+	[[nodiscard]] uint64_t CountAwaySlots();
+	// The view to bind in place of null, if KYTY_HEAP_MARKS can show the element. Null if not.
+	[[nodiscard]] vk::ImageView MarkFor(const Element& element);
+	struct Missing {
+		uint64_t count = 0, bytes = 0, needed = 0; // See RenderExecutor::TextureBytes.
+	};
+	// Of m_unmapped, those that a table of the last frame names: all, those that are mapped now, those of which all
+	// needed bytes are, and the rest.
+	[[nodiscard]] std::array<Missing, 4> CountMissing() const;
+	// The first probe and the limit of the view for a request.
+	static std::pair<uint64_t, uint64_t> Lattice(const ShaderRecompiler::IR::ImageHeapRequest& request);
 	void               ReportBadTexture(const Element& element, const Common::CheckFailed& check,
 	                                    bool unsupported) const;
 	static std::string PlaceName(const Place& place);
@@ -186,6 +250,8 @@ private:
 	std::mutex                           m_mutex; // Fault-visible Memory state and m_memories.
 	PageCounts                           m_watched_pages; // Changed with it.
 	std::atomic<uint64_t>                m_watch_epoch {0};
+	std::atomic<uint64_t>                m_stores {0}; // Raised with m_mutex held, before the store goes on.
+	uint64_t                             m_work = 0;
 	std::vector<std::unique_ptr<Memory>> m_memories;
 	std::vector<View*>                   m_active; // Acquired since the last commit.
 	std::vector<View*>                   m_committed; // By the last commit. Valid only right after it.
@@ -202,7 +268,17 @@ private:
 	std::vector<uint32_t>                             m_released; // Unselected after the upload.
 	std::vector<uint32_t>                             m_held; // Another extent holds the address.
 	std::vector<uint32_t>                             m_dcc;  // Metadata clears apply per draw.
+	struct Unmapped {
+		uint32_t index  = 0;
+		uint64_t bytes  = 0, needed = 0; // See RenderExecutor::TextureBytes.
+		bool     marked = false;         // Magenta instead, or it cannot be.
+	};
+	std::vector<Unmapped>                             m_unmapped; // Null, as the texture's memory was not mapped.
+	std::unique_ptr<Image>                            m_mark;     // See g_heap_marks.
+	uint64_t                                          m_map_changes = 0; // MapChanges when those were last looked at.
 	std::vector<std::pair<uint64_t, ImageId>>         m_away; // Serial, image: not read layout.
+	uint64_t                                          m_away_number = 0;
+	bool                                              m_away_known  = false; // View::away holds for m_away as it is.
 	uint64_t                                          m_held_serial = 0; // Image::serials.
 	std::deque<std::pair<uint64_t, uint32_t>>         m_retired; // Tick, element.
 	std::vector<std::pair<size_t, size_t>>            m_runs;
@@ -223,7 +299,7 @@ private:
 	vk::DescriptorSet                                 m_set    = nullptr;
 	// Statistics: tables, and slots. The arrays: tables below MinTableBytes, and the others.
 	std::array<uint64_t, 2> m_made {}, m_moved {}, m_probed {};
-	uint64_t                m_wrong = 0;
+	uint64_t                m_wrong = 0, m_revived = 0;
 
 	friend struct ImageHeapTestAccess;
 };

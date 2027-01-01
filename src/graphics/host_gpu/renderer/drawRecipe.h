@@ -29,6 +29,7 @@ struct DrawRecipe {
 
 	const PipelineCache::Pipeline*               pipeline = nullptr; // Built, and it stays in the cache.
 	vk::DescriptorSet                            set;                // Null if the pipeline has its set pushed.
+	vk::DescriptorSet                            heap_set;           // Of the image heap, if the pipeline uses it.
 	Call                                         call          = Call::Auto;
 	bool                                         has_push_data = false;
 	uint32_t                                     info_count    = 0;
@@ -90,6 +91,7 @@ struct AheadRecipe {
 	bool                                     clear_keys  = false; // Images that hold for the draw's window and this tick.
 	bool                                     open_tables = false; // Some of its table words have no stamp.
 	bool                                     texels      = false; // Of some read.
+	bool                                     heap        = false; // A shader picks from all images.
 	uint64_t                                 tick        = 0;
 	DrawStream::Hold                         hold;
 	std::array<Image, DrawRecipe::MaxInfos>  images;

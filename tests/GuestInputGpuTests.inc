@@ -44,6 +44,7 @@
       uint32_t stamp = 0;
       const auto close = [&] {
         context.PrepareBda();
+        SettleUploads(context);
         stamp = LibKernel::Memory::WatchedPageStamp(base);
         Require(name, "close", stamp != 0 && !cache.IsRegionCpuModified(base, page),
                 "the upload did not close the page");

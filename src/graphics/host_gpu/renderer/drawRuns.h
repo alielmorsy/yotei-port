@@ -231,19 +231,9 @@ public:
 	// Hands what the threads counted to the read-ahead. Only while the run is empty.
 	void                CollectCounts();
 	// What the threads did since the last call. Only timed with ImageStamps::s_on. Time asleep counts once it ends.
-	[[nodiscard]] DrawCount::ThreadTimes TakeTimes() noexcept {
-		DrawCount::ThreadTimes times {m_working.exchange(0, std::memory_order_relaxed),
-		                              m_awake.exchange(0, std::memory_order_relaxed),
-		                              m_asleep.exchange(0, std::memory_order_relaxed), m_threads.size()};
-		if (m_stream != nullptr) {
-			times.bytes      = m_stream->TakeBytes();
-			times.blocks     = m_stream->BlocksInUse();
-			times.all_blocks = m_stream->BlockCount();
-		}
-		return times;
-	}
+	[[nodiscard]] DrawCount::ThreadTimes TakeTimes() noexcept;
 	// Where the recipes' copies are. Null without gpuBackend.parallelDraws.
-	[[nodiscard]] const DrawStream* Stream() const noexcept { return m_stream.get(); }
+	[[nodiscard]] DrawStream* Stream() const noexcept { return m_stream.get(); }
 
 private:
 	friend struct DrawRunsTestAccess;

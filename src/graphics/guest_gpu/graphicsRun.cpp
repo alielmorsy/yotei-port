@@ -14,6 +14,7 @@
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/guest_gpu/setterLoop.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
 #include "graphics/host_gpu/renderer/debug.h"
@@ -231,9 +232,16 @@ void GuestGpu::SendCommandSync(Common::UniqueFunction<void>&& command) {
 	SendCommand([this, operation = std::move(command), &done]() mutable {
 		operation();
 		m_renderer.GetPageManager().FinishCloses();
+		FinishStoreCloses();
 		done.release();
 	});
 	done.acquire();
+}
+
+void GuestGpu::FinishStoreCloses() {
+	if (m_renderer.GetPageManager().AwaitsStoreCloses()) [[unlikely]] {
+		m_renderer.GetCommandScheduler().DrainUploads(); // Who makes the copies closes their pages.
+	}
 }
 
 void GuestGpu::RunReadback(ReadbackRequest& request, bool inside_packet) {
@@ -255,6 +263,7 @@ void GuestGpu::SendReadbackSync(std::function<bool(bool)>&& request) {
 		m_readbacks.push_back(shared);
 	}
 	SendCommand([this, shared] {
+		FinishStoreCloses();
 		RunReadback(*shared, false);
 		Common::LockGuard lock(m_queue_mutex);
 		std::erase(m_readbacks, shared);
@@ -388,6 +397,7 @@ bool GuestGpu::ReleaseIdleLabels() {
 }
 
 void GuestGpu::ProcessReadbacks() {
+	FinishStoreCloses();
 	std::vector<std::shared_ptr<ReadbackRequest>> requests;
 	{
 		Common::LockGuard lock(m_queue_mutex);
@@ -1242,6 +1252,7 @@ bool GuestGpu::Process(Submission& submission) {
 		case SubmissionType::SuspendPoint: {
 			(void)CommandTimes::Enter(CommandTimes::Part::Frame);
 			m_renderer.EndFrame();
+			g_setter_counts.OnFrame();
 			cp.BufferFlushFrame();
 			m_pending_flush = false;
 			cp.Reset();
@@ -1282,6 +1293,7 @@ bool GuestGpu::Process(Submission& submission) {
 
 	// The guest may learn from here on that the queue is idle.
 	m_renderer.GetPageManager().FinishCloses();
+	FinishStoreCloses();
 	return complete;
 }
 
@@ -1937,12 +1949,171 @@ CommandProcessor::ReadyList CommandProcessor::FindReadyList() {
 	return found;
 }
 
+// Whether the packet is a NOP or a mark of the library that nobody looks at.
+static bool DoesNothing(const uint32_t* packet, uint32_t opcode) {
+	if (opcode == Pm4::IT_SET_UCONFIG_REG) {
+		return Agc::AgcIsInternalDataPacket(packet[0], packet + 1);
+	}
+	const auto code = KYTY_PM4_R(packet[0]);
+	return opcode == Pm4::IT_NOP &&
+	       (code == Pm4::R_ZERO || (!g_guest_markers && (code == Pm4::R_PUSH_MARKER || code == Pm4::R_POP_MARKER ||
+	                                                     code == Pm4::R_SET_MARKER)));
+}
+
+// Nothing is done between the packets of a run anyway: while something is noted, requests of other threads, hot pages,
+// stamps and stores wait until it is recorded. So this only leaves out questions whose answer is no for all of these
+// packets, which OnlyNeedsHandler asks for the check. Context registers go the long way, as the next draw has to know.
+uint32_t CommandProcessor::ReadSetters(Pm4Execution& execution) {
+	const auto& runs     = *m_renderer.GetDrawRuns();
+	const auto& pages    = m_renderer.GetPageManager();
+	auto&       cursor   = execution.m_buffer_stack.back();
+	const auto* words    = cursor.commands.data();
+	const auto  total_dw = static_cast<uint32_t>(cursor.commands.size());
+	const auto  begin    = cursor.offset_dw;
+	// None of these packets notes or records anything, so this stays as it is. A run with early lists can only take
+	// back compute registers, and a list behind a flush may not be there yet.
+	const bool only_compute = runs.HoldsDispatches() && runs.HasEarlyLists();
+	const bool reads_lists  = !only_compute && !runs.HasOpenFlushes();
+	const auto takes        = [&](const uint32_t* packet, uint32_t opcode) {
+		switch (opcode) {
+			case Pm4::IT_SET_SH_REG: return !only_compute || OnlySetsCompute(packet, opcode);
+			case Pm4::IT_SET_SH_REG_INDIRECT:
+			case Pm4::IT_SET_UCONFIG_REG_INDIRECT: {
+				if (!reads_lists || KYTY_PM4_LEN(packet[0]) != 5u) {
+					return false;
+				}
+				const auto list = ListOf(packet, opcode);
+				return !runs.StoresTo(list) && !pages.AwaitsClose(list.address, list.size);
+			}
+			case Pm4::IT_SET_UCONFIG_REG:
+			case Pm4::IT_NOP: return DoesNothing(packet, opcode);
+			default: return false;
+		}
+	};
+	std::optional<SetterState> before;
+	if (g_setter_loop == 2) [[unlikely]] {
+		before.emplace(SetterState {m_sh_ctx, m_ucfg, m_index_type_and_size});
+	}
+	auto* const times   = CommandTimes::t_times;
+	uint32_t    offset  = begin;
+	uint32_t    packets = 0;
+	uint32_t    last    = 0; // The opcode of the one before.
+	while (offset < total_dw) {
+		const auto* packet       = words + offset;
+		const auto  header       = packet[0];
+		const auto  remaining_dw = total_dw - offset;
+		const auto  length       = Pm4::PacketSizeDw(header);
+		// Of type 3, without a predicate and all there. The long way knows what to do with others.
+		if ((header & 0xc0000001u) != 0xc0000000u || length < 2u || length > remaining_dw) [[unlikely]] {
+			break;
+		}
+		const auto opcode = (header >> 8u) & 0xffu;
+		if (!takes(packet, opcode)) {
+			break;
+		}
+		// The caller has counted the first one.
+		if (times != nullptr && packets != 0) [[unlikely]] {
+			if (opcode != last) {
+				CommandTimes::EnterPacket(opcode);
+			} else {
+				auto& kind = times->kinds[opcode];
+				kind.count++;
+				kind.timed += times->kind_on ? 1u : 0u; // Its time is part of what runs already.
+			}
+		}
+		const auto packet_dw =
+		    (opcode == Pm4::IT_SET_SH_REG ? CpOpSetShaderReg(*this, header, packet + 1, remaining_dw, total_dw)
+		                                  : g_cp_op_func[opcode](*this, header, packet + 1, remaining_dw, total_dw)) + 1u;
+		EXIT_IF(packet_dw > remaining_dw);
+		offset += packet_dw;
+		last = opcode;
+		packets++;
+	}
+	if (packets == 0) {
+		return 0;
+	}
+	cursor.offset_dw          = offset;
+	execution.m_made_progress = true;
+	PerfDiag::g_cp_opcode     = last;
+	g_setter_counts.packets += packets;
+	g_setter_counts.runs++;
+	if (before.has_value()) [[unlikely]] {
+		CheckSetters(execution, begin, packets, *before);
+	}
+	return packets;
+}
+
+bool CommandProcessor::OnlyNeedsHandler(const uint32_t* packet) const {
+	const auto& runs   = *m_renderer.GetDrawRuns();
+	const auto  opcode = (packet[0] >> 8u) & 0xffu;
+	if ((packet[0] & 1u) != 0 || g_cp_op_func[opcode] == nullptr || OnlyOrdersWork(packet, opcode) || IsWait(opcode) ||
+	    StoresFromProcessor(opcode) || StoresOrSignals(packet, opcode) || IsDrawOrDispatch(opcode) ||
+	    !g_cp_op_keeps_draw_window[opcode] || runs.Empty() || !KeepsDrawRun(packet, opcode, runs)) {
+		return false;
+	}
+	switch (opcode) {
+		// They change the context, give the loop another list, or are not for now.
+		case Pm4::IT_SET_CONTEXT_REG:
+		case Pm4::IT_SET_CONTEXT_REG_INDIRECT:
+		case Pm4::IT_CLEAR_STATE:
+		case Pm4::IT_INDIRECT_BUFFER: return false;
+		case Pm4::IT_SET_SH_REG_INDIRECT:
+		case Pm4::IT_SET_UCONFIG_REG_INDIRECT: {
+			const auto list = ListOf(packet, opcode);
+			if (m_renderer.GetPageManager().AwaitsClose(list.address, list.size)) {
+				return false;
+			}
+			break;
+		}
+		default: break;
+	}
+	return !runs.HoldsDispatches() || !runs.HasEarlyLists() || OnlySetsCompute(packet, opcode);
+}
+
+void CommandProcessor::CheckSetters(const Pm4Execution& execution, uint32_t offset_dw, uint32_t packets,
+                                    const SetterState& before) {
+	const SetterState now {m_sh_ctx, m_ucfg, m_index_type_and_size};
+	m_sh_ctx              = before.shaders;
+	m_ucfg                = before.user_config;
+	m_index_type_and_size = before.index_type_and_size;
+	const auto& cursor    = execution.m_buffer_stack.back();
+	const auto  total_dw  = static_cast<uint32_t>(cursor.commands.size());
+	const auto  begin     = offset_dw;
+	bool        same      = true;
+	for (uint32_t i = 0; i < packets && offset_dw < total_dw; ++i) {
+		const auto* packet = cursor.commands.data() + offset_dw;
+		const auto  opcode = (packet[0] >> 8u) & 0xffu;
+		if (!OnlyNeedsHandler(packet)) {
+			same = false;
+			break;
+		}
+		offset_dw += g_cp_op_func[opcode](*this, packet[0] & ~1u, packet + 1, total_dw - offset_dw, total_dw) + 1u;
+	}
+	same = same && offset_dw == cursor.offset_dw && !execution.m_suspended && !m_rewound &&
+	       execution.m_next_buffer.empty() && SetterState {m_sh_ctx, m_ucfg, m_index_type_and_size} == now;
+	g_setter_counts.checked++;
+	if (!same && g_setter_counts.wrong++ < 16u) [[unlikely]] {
+		Log::WriteToConsoleAndLog(fmt::format("SETTER_LOOP: wrong in {} packets from 0x{:016x} on, stopped at dword {} of {}\n",
+		                                      packets, reinterpret_cast<uint64_t>(cursor.commands.data() + begin),
+		                                      offset_dw - begin, cursor.offset_dw - begin));
+	}
+	// The registers are those of the long way now, or where that stopped, those of the short one.
+	if (offset_dw != cursor.offset_dw) [[unlikely]] {
+		m_sh_ctx              = now.shaders;
+		m_ucfg                = now.user_config;
+		m_index_type_and_size = now.index_type_and_size;
+	}
+}
+
 void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	constexpr uint32_t YieldCheckInterval        = 64;
 	const bool         debug_dump                = graphics_debug_dump_enabled();
 	auto*              read_ahead                = m_renderer.GetPipelineCache().GetReadAhead();
 	auto*              draw_runs                 = m_renderer.GetDrawRuns();
 	const bool         use_pipe                  = g_gpu_state != nullptr && g_gpu_state->HasDrawPipe();
+	// Not with what looks at each packet.
+	const bool         loops_setters             = g_setter_loop != 0 && draw_runs != nullptr && !use_pipe &&
+	                                               !debug_dump && !BurnProbe::Enabled();
 	uint32_t           packets_since_yield_check = 0;
 	m_ready_since = {};
 	m_behind_wait = {};
@@ -2009,6 +2180,14 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		const auto        packet_header = packet[0];
 		const auto        opcode        = (packet_header >> 8u) & 0xffu;
 		CommandTimes::EnterPacket(opcode);
+
+		// The first packet after a suspension goes the long way, which counts how long that was.
+		if (loops_setters && noted && execution.m_awaiting_since == std::chrono::steady_clock::time_point {}) [[likely]] {
+			if (const auto packets = ReadSetters(execution); packets != 0) {
+				packets_since_yield_check = std::min(packets_since_yield_check + packets - 1u, YieldCheckInterval);
+				continue;
+			}
+		}
 
 		if (packet_header == 0x80000000u || Pm4::PacketSizeDw(packet_header) == 1u) {
 			cursor.offset_dw++;

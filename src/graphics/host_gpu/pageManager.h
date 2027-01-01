@@ -6,9 +6,17 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 namespace Libs::Graphics {
+
+// KYTY_LATE_STORE_CLOSES=1: the thread that copies a page for an upload also closes it to stores, right before
+// the copy. 2: and compares the protection with the state. Not constant for the tests.
+inline int g_late_store_closes = [] {
+	const char* value = std::getenv("KYTY_LATE_STORE_CLOSES");
+	return value == nullptr ? 0 : std::atoi(value);
+}();
 
 enum class PageFaultAccess { Read, Write, Execute };
 
@@ -90,9 +98,32 @@ public:
 	void                   NoteSignal() noexcept;
 	void                   PrintLateCloses(std::FILE* out, uint64_t frames);
 
+	// Closing for an upload in two steps. While a thread is in such a scope, UpdatePageWatchersForRegion<true, false>
+	// adds the write watchers and leaves the protection calls to FinishStoreCloses. Whoever copies the bytes calls
+	// that first, so a store before the close is in the copy, and one after it traps. In between the page counts as
+	// open: its stamp stays even. Whoever else changes or adds a watcher of such a page closes it first, or, if it
+	// opens the page, takes the mark away. The bytes of each page that was left have to be copied by somebody.
+	class LateStoreScope {
+	public:
+		LateStoreScope(const PageManager& pages, bool late) noexcept;
+		~LateStoreScope();
+		KYTY_CLASS_NO_COPY(LateStoreScope);
+
+	private:
+		const PageManager* m_last;
+	};
+	// Any thread without the locks of this class: afterwards every page of the range that was left is closed. It
+	// closes those of the whole region, as the others are copied next.
+	void               FinishStoreCloses(uint64_t vaddr, uint64_t size) noexcept;
+	// Whether any page may still have to be closed to stores.
+	[[nodiscard]] bool AwaitsStoreCloses() const noexcept;
+
 	struct LateCloseCounts {
 		uint64_t asked = 0, made = 0, made_by_thread = 0, waits = 0, wrong = 0;
 		uint64_t passed = 0; // Asked for while a call for the same region was made.
+		// Pages left to FinishStoreCloses, its calls, those of them on a thread that closes late (the GPU thread)
+		// and what they took there, with the wait for the region.
+		uint64_t stores = 0, store_calls = 0, store_calls_here = 0, store_ns_here = 0;
 	};
 	// Since the last call; wrong since the start.
 	[[nodiscard]] LateCloseCounts TakeLateCloseCounts() noexcept;

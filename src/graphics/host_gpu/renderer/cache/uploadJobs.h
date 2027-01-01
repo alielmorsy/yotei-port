@@ -15,6 +15,8 @@
 
 namespace Libs::Graphics {
 
+class PageManager;
+
 // Who copies the guest bytes of uploads into staging memory. KYTY_UPLOAD_JOBS=0: the GPU thread, 1
 // (default): other threads, 2: they do, and what the staging memory holds at the submission is compared
 // with a read made at the request. Not constant for the tests.
@@ -28,14 +30,16 @@ inline int g_upload_jobs = [] {
 // it may rewrite them, which Drain sees to. Both run what nobody has begun and wait only for the rest.
 // A guest store while one is pending faults as after a copy made at once: the page is dirty again and
 // uploaded anew, and whichever bytes the late copy saw, the GPU could have read them too, as no signal
-// lay between.
+// lay between. With pages whose closes to stores were left (PageManager::FinishStoreCloses), whoever makes a copy
+// closes its pages first, so Drain and FinishForSubmit see to the closes too.
 class UploadJobs {
 public:
 	// Smaller batches are copied at once: the GPU thread copies about 12 MB/ms (the BDA syncs of Ghost
 	// of Yotei), and waking sleeping threads costs about as much as these bytes, 5 us.
 	static constexpr uint64_t MinBytes = 64 * 1024;
 
-	explicit UploadJobs(uint32_t threads);
+	// pages: whose pages the copies close. Null: of nobody.
+	explicit UploadJobs(uint32_t threads, PageManager* pages = nullptr);
 	// Makes what is left first.
 	~UploadJobs();
 	KYTY_CLASS_NO_COPY(UploadJobs);
@@ -88,11 +92,13 @@ private:
 		std::vector<uint8_t> bytes;
 	};
 
+	void Make(uint64_t address, uint8_t* destination, uint64_t size);
 	// Takes the next job below upto that nobody has, and makes its copies.
 	bool RunOne(uint64_t upto, bool worker, bool gpu_thread);
 	void Finish(uint64_t upto, bool gpu_thread) noexcept;
 	void Work(const std::stop_token& stop);
 
+	PageManager* const     m_pages;
 	std::unique_ptr<Job[]> m_jobs;
 	uint32_t               m_count = 0; // Pieces and bytes of the job being filled.
 	uint64_t               m_bytes = 0;

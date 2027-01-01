@@ -407,6 +407,8 @@ struct HsShaderResource1 {
 	bool    threadgroup_configuration = false;
 	uint8_t ls_vgpr_component_count   = 0;
 	bool    fp16_overflow             = false;
+
+	bool operator==(const HsShaderResource1&) const = default;
 };
 
 struct HsShaderResource2 {
@@ -414,6 +416,8 @@ struct HsShaderResource2 {
 	uint8_t  user_sgpr    = 0;
 	uint16_t lds_size     = 0;
 	uint8_t  shared_vgprs = 0;
+
+	bool operator==(const HsShaderResource2&) const = default;
 };
 
 struct PsShaderResource1 {
@@ -426,6 +430,8 @@ struct PsShaderResource1 {
 	bool    cu_group_disable         = false;
 	bool    require_forward_progress = false;
 	bool    fp16_overflow            = false;
+
+	bool operator==(const PsShaderResource1&) const = default;
 };
 
 struct PsShaderResource2 {
@@ -435,12 +441,16 @@ struct PsShaderResource2 {
 	uint8_t extra_lds_size         = 0;
 	uint8_t raster_ordered_shading = 0;
 	uint8_t shared_vgprs           = 0;
+
+	bool operator==(const PsShaderResource2&) const = default;
 };
 
 struct PsStageRegisters {
 	uint64_t          data_addr = 0;
 	PsShaderResource1 rsrc1;
 	PsShaderResource2 rsrc2;
+
+	bool operator==(const PsStageRegisters&) const = default;
 };
 
 struct CsStageRegisters {
@@ -468,14 +478,20 @@ struct CsStageRegisters {
 	uint8_t  tidig_comp_cnt            = 0;
 	uint16_t lds_size                  = 0;
 	uint8_t  shared_vgprs              = 0;
+
+	bool operator==(const CsStageRegisters&) const = default;
 };
 
 struct EsStageRegisters {
 	uint64_t data_addr = 0;
+
+	bool operator==(const EsStageRegisters&) const = default;
 };
 
 struct LsStageRegisters {
 	uint64_t data_addr = 0;
+
+	bool operator==(const LsStageRegisters&) const = default;
 };
 
 struct HsStageRegisters {
@@ -483,6 +499,8 @@ struct HsStageRegisters {
 	uint64_t          user_data_addr = 0;
 	HsShaderResource1 rsrc1;
 	HsShaderResource2 rsrc2;
+
+	bool operator==(const HsStageRegisters&) const = default;
 };
 
 struct GsShaderResource1 {
@@ -497,6 +515,8 @@ struct GsShaderResource1 {
 	bool    threadgroup_configuration = false;
 	uint8_t gs_vgpr_component_count   = 0;
 	bool    fp16_overflow             = false;
+
+	bool operator==(const GsShaderResource1&) const = default;
 };
 
 struct GsShaderResource2 {
@@ -506,6 +526,8 @@ struct GsShaderResource2 {
 	bool    offchip_lds             = false;
 	uint8_t lds_size                = 0;
 	uint8_t shared_vgprs            = 0;
+
+	bool operator==(const GsShaderResource2&) const = default;
 };
 
 struct GsStageRegisters {
@@ -513,6 +535,8 @@ struct GsStageRegisters {
 	uint64_t          user_data_addr = 0;
 	GsShaderResource1 rsrc1;
 	GsShaderResource2 rsrc2;
+
+	bool operator==(const GsStageRegisters&) const = default;
 };
 
 struct ShaderRegisters {
@@ -550,6 +574,8 @@ struct UserSgprInfo {
 	static constexpr int SGPRS_MAX = 32;
 
 	uint32_t value[SGPRS_MAX] = {0};
+
+	bool operator==(const UserSgprInfo&) const = default;
 };
 
 struct VertexShaderInfo {
@@ -559,27 +585,37 @@ struct VertexShaderInfo {
 	GsStageRegisters gs_regs;
 	UserSgprInfo     hs_user_sgpr;
 	UserSgprInfo     gs_user_sgpr;
+
+	bool operator==(const VertexShaderInfo&) const = default;
 };
 
 struct PixelShaderInfo {
 	PsStageRegisters ps_regs;
 	UserSgprInfo     ps_user_sgpr;
+
+	bool operator==(const PixelShaderInfo&) const = default;
 };
 
 struct ComputeShaderInfo {
 	CsStageRegisters cs_regs;
 	UserSgprInfo     cs_user_sgpr;
+
+	bool operator==(const ComputeShaderInfo&) const = default;
 };
 
 struct GeControl {
 	uint16_t primitive_group_size = 0;
 	uint16_t vertex_group_size    = 0;
+
+	bool operator==(const GeControl&) const = default;
 };
 
 struct GeUserVgprEn {
 	bool vgpr1 = false;
 	bool vgpr2 = false;
 	bool vgpr3 = false;
+
+	bool operator==(const GeUserVgprEn&) const = default;
 };
 
 class Context {
@@ -887,6 +923,8 @@ public:
 
 	KYTY_CLASS_DEFAULT_COPY(UserConfig);
 
+	bool operator==(const UserConfig&) const = default;
+
 	void Reset() { *this = UserConfig(); }
 
 	void SetPrimitiveType(Prospero::PrimitiveType prim_type) { m_prim_type = prim_type; }
@@ -919,6 +957,8 @@ public:
 	~Shader() = default;
 
 	KYTY_CLASS_DEFAULT_COPY(Shader);
+
+	bool operator==(const Shader&) const = default;
 
 	void Reset() { *this = Shader(); }
 

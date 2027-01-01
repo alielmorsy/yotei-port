@@ -486,6 +486,14 @@ public:
 		const auto now = m_read_ahead->CheckOpen(tables.vertex.read);
 		return now == TableReadAhead::Words::Same && pixel ? m_read_ahead->CheckOpen(tables.pixel.read) : now;
 	}
+	// GPU thread: the heaps of the draw as they are, and the words that say where their slots are. False if one has
+	// other kinds than expected, or no view for the draw.
+	[[nodiscard]] static bool AskHeaps(DrawTables& tables, bool pixel, ShaderRecompiler::IR::ImageHeapSource& heaps) {
+		const auto ask = [&](DrawTables::Stage& stage) {
+			return TableReadAhead::AskHeaps(stage.read, *stage.plan, heaps, stage.resources, stage.specialization);
+		};
+		return ask(tables.vertex) && (!pixel || ask(tables.pixel));
+	}
 	// GPU thread, in place of that for a draw whose tables are known to hold: tells the read-ahead.
 	void TablesHeld(DrawTables& tables, bool pixel) const {
 		m_read_ahead->NoteUse(tables.vertex.read, true);

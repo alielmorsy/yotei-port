@@ -27,20 +27,21 @@ static constexpr std::array<const char*, DrawCount::Doubts> DoubtNames {
     "new write of the card", "image not known",  "no stream block",      "recipe not made",
     "words of the card",    "newer texels in an image",
     "image changed",        "image not settled", "color metadata",       "other targets",
-    "pass ended",           "target changed",    "page open again",      "range to upload",      "range moved",
+    "pass ended",           "target changed",    "page open again",      "image heap not quiet", "range to upload",      "range moved",
     "pipeline not ready",   "table words"};
 static constexpr std::array<const char*, DrawCount::Wrongs> WrongNames {
     "a new buffer", "another image bound", "an image changed", "a submission", "another pass", "another recipe",
-    "other targets", "a table word of the card", "a store that later uploads do not know of"};
+    "other targets", "a table word of the card", "a store that later uploads do not know of",
+    "work for the image heap"};
 static constexpr std::array<const char*, DrawLook::Ranges> RangeNames {
     "clean", "first use in the frame", "small copy", "upload", "no buffer"};
 static constexpr std::array<const char*, DrawLook::Refusals> RefusalNames {
     "other", "mode", "indices", "nothing to draw", "shape", "shaders", "too much for a recipe", "place of a range"};
 static constexpr std::array<const char*, DrawCount::Stays> StayNames {
-    "", "ended before", "samples its target", "patch or mesh", "shape", "all images", "pipeline not ready", "reads by address",
+    "", "ended before", "samples its target", "patch or mesh", "shape", "pipeline not ready", "reads by address",
     "words of the card", "writes", "measuring option"};
 static constexpr std::array<const char*, DrawCount::Louds> LoudNames {
-    "quiet", "table changed", "images to find or let go", "images changed", "image not readable yet", "image made",
+    "quiet", "table changed", "table begins with other textures", "images to find or let go", "images changed", "image not readable yet", "image made",
     "table written by the card", "quiet but for color metadata"};
 static constexpr std::array<const char*, DrawLook::Unknowns> UnknownNames {
     "other", "no lookup kept", "others came or went there", "clear keys of another window", "view for each level",
@@ -69,6 +70,10 @@ void DrawCount::Print(std::FILE* out, double frames, const ThreadTimes& times) {
 	for (size_t i = 0; i < Wrongs; ++i) {
 		std::fprintf(out, " %s %llu |", WrongNames[i], static_cast<unsigned long long>(wrong[i]));
 	}
+	std::fprintf(out, " not counted there: a buffer that came or went after another thread changed the memory map %llu, or an "
+	                  "image %llu",
+	             static_cast<unsigned long long>(excused[static_cast<size_t>(Excuse::Map)]),
+	             static_cast<unsigned long long>(excused[static_cast<size_t>(Excuse::Image)]));
 	const auto list = [&](const char* title, const auto& names, const auto& counts) {
 		std::fprintf(out, "\n    %s:", title);
 		for (size_t i = 0; i < counts.size(); ++i) {
@@ -88,7 +93,12 @@ void DrawCount::Print(std::FILE* out, double frames, const ThreadTimes& times) {
 		std::fprintf(out, " %s %.1f (%.0f) |", StayNames[i], static_cast<double>(sums.stays[i]) / frames,
 		             static_cast<double>(time.ns) / static_cast<double>(std::max<uint64_t>(time.draws, 1)));
 	}
-	list("HEAP_LOUD, draws that stay for it by the first cause", LoudNames, sums.loud);
+	list("HEAP_LOUD, draws with an image heap by the first cause", LoudNames, sums.loud);
+	std::fprintf(out, "\n    HEAP_DRAWS that could move, by the first doubt:");
+	for (size_t i = 0; i < Doubts; ++i) {
+		if (sums.heap_doubts[i] == 0) continue;
+		std::fprintf(out, " %s %.1f |", DoubtNames[i], static_cast<double>(sums.heap_doubts[i]) / frames);
+	}
 	std::fprintf(out, "\n    USUAL_WAY of draws that could move, ns each by the first doubt (timed):");
 	for (size_t i = 0; i < Doubts; ++i) {
 		const auto& time = sums.doubt_times[i];
@@ -107,9 +117,10 @@ void DrawCount::Print(std::FILE* out, double frames, const ThreadTimes& times) {
 	const auto ms = [&](uint64_t ns) { return static_cast<double>(ns) / 1e6 / frames; };
 	std::fprintf(out,
 	             "\n    DRAW_THREADS, %zu together, ms per frame: working %.2f, waiting awake %.2f, asleep %.2f | stream KB per "
-	             "frame %.1f, blocks in use %u of %u\n",
+	             "frame %.1f, blocks in use %u of %u, they lie in %s memory, the stream ring in %s\n",
 	             times.threads, ms(times.working), ms(times.awake), ms(times.asleep),
-	             static_cast<double>(times.bytes) / 1024.0 / frames, times.blocks, times.all_blocks);
+	             static_cast<double>(times.bytes) / 1024.0 / frames, times.blocks, times.all_blocks,
+	             times.blocks_on_card ? "video" : "system", times.ring_on_card ? "video" : "system");
 	sums = {};
 }
 
@@ -124,7 +135,41 @@ static void ForEachLookedUp(const DrawRenderState& state, Func&& func) {
 	}
 }
 
-DrawCount::Doubt RenderExecutor::ShortTest(const CommandBuffer& buffer, const NotedDraw* noted) {
+DrawCount::Loud RenderExecutor::AskHeap(NotedDraw& noted) {
+	using Loud = DrawCount::Loud;
+	auto& heap = m_context.GetImageHeap();
+	heap.BeginDraw();
+	ImageHeap::Quiet tables {heap};
+	if (!PipelineCache::AskHeaps(noted.tables, noted.state.ps_active, tables)) {
+		return tables.loud != Loud::No ? tables.loud : Loud::Kinds;
+	}
+	auto loud = tables.loud != Loud::No ? tables.loud : heap.WhyLoud();
+	if (DrawCount::s_plants_blind) [[unlikely]] loud = Loud::No;
+	if (loud != Loud::No) {
+		return loud;
+	}
+	// The draw thread could not know where the slots are.
+	auto&      stream = *m_context.GetDrawRuns()->Stream();
+	const auto place  = [&](const PipelineCache::DrawTables::Stage& stage, const PreparedBindings& found) {
+		using Kind         = ShaderRecompiler::IR::DescriptorBindingKind;
+		const auto& counts = stage.module->info.bindings.descriptor_counts;
+		if (counts[static_cast<size_t>(Kind::FlattenedSrt)] == 0 &&
+		    counts[static_cast<size_t>(Kind::FlattenedSrtUniform)] == 0) {
+			return;
+		}
+		for (const auto& expected: stage.read.heaps) {
+			if (expected.view.kinds.empty()) continue;
+			const auto at = stage.specialization.images[expected.image].indirect_mapping_offset;
+			stream.Replace(found.flattened_srt.offset + at * sizeof(uint32_t),
+			               std::span {stage.resources.flattened_srt}.subspan(at, 3u));
+		}
+	};
+	place(noted.tables.vertex, noted.vertex_bindings);
+	if (noted.state.ps_active) place(noted.tables.pixel, noted.pixel_bindings);
+	return Loud::No;
+}
+
+DrawCount::Doubt RenderExecutor::ShortTest(const CommandBuffer& buffer, NotedDraw* noted) {
 	using Doubt = DrawCount::Doubt;
 	if (noted == nullptr) return Doubt::NotNoted;
 	if (!noted->ready) return Doubt::NotPrepared;
@@ -230,10 +275,16 @@ DrawCount::Doubt RenderExecutor::ShortTest(const CommandBuffer& buffer, const No
 	    })) {
 		return Doubt::Reopened;
 	}
+	// Last, as it costs most. An image of the heap that is a target of the pass is in no layout to be read: that is noted
+	// until a draw of the usual way behind the pass takes it back, see ImageHeap::Commit.
+	if (ahead.heap) {
+		m_count.loud = AskHeap(*noted);
+		if (m_count.loud != DrawCount::Loud::No) return Doubt::HeapLoud;
+	}
 	return ahead.uploads ? Doubt::DirtyRange : Doubt::None;
 }
 
-void RenderExecutor::BeginCount(const CommandBuffer& buffer, const NotedDraw* noted) {
+void RenderExecutor::BeginCount(const CommandBuffer& buffer, NotedDraw* noted) {
 	auto& count = m_count;
 	count.doubt = ShortTest(buffer, noted);
 	count.noted = noted;
@@ -254,6 +305,8 @@ void RenderExecutor::BeginCount(const CommandBuffer& buffer, const NotedDraw* no
 	count.tick       = m_context.GetCommandScheduler().CurrentTick();
 	count.targets    = m_target_changes;
 	count.rendering  = m_pass.rendering;
+	count.heap_work   = m_context.GetImageHeap().Work();
+	count.heap_stores = m_context.GetImageHeap().Stores();
 	// Now, as the usual way may close the pages.
 	if (std::ranges::any_of(std::span {noted->ahead.reads}.first(noted->ahead.read_count),
 	                        [&](const AheadRecipe::Read& read) { return buffers.MissesStore(read.address, read.size); })) {
@@ -547,6 +600,9 @@ void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderSta
 	const bool          stored  = exact && work.uploads.load(std::memory_order_relaxed) != count.uploads;
 	bool                changed = false; // Bytes, by the game.
 	std::optional<Wrong> wrong;
+	// Without a store to a table or a change of an image by another thread since the test, it has overlooked something.
+	const auto&         heap      = m_context.GetImageHeap();
+	const bool          heap_work = count.noted->ahead.heap && heap.Work() != count.heap_work;
 	// The same attachments found again are no fault. The rest of the targets comes from the registers, which are the same.
 	const bool again = m_target_changes != count.targets, same = m_pass.rendering == count.rendering;
 	count.sums.targets_again += again && same ? 1u : 0u;
@@ -555,15 +611,28 @@ void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderSta
 		what  = DescribeDifference(count.rendering, m_pass.rendering);
 	} else if (buffers.PageTableChanges() != count.table) {
 		const auto range = buffers.LastTableChange();
-		wrong            = Wrong::Buffer;
-		what             = fmt::format("0x{:x}+0x{:x}", range.address, range.size);
+		what = fmt::format("0x{:x}+0x{:x} {}", range.address, range.size, buffers.LastTableChangeCame() ? "came" : "went");
+		// The test compared the memory map with that of the look.
+		const bool mapped = LibKernel::Memory::MappingEpoch() != count.noted->tables.mappings;
+		if (mapped || all > own) {
+			changed = true;
+			auto& excused = count.excused[static_cast<size_t>(mapped ? DrawCount::Excuse::Map : DrawCount::Excuse::Image)];
+			if (excused++ < 8u) {
+				Log::WriteToConsoleAndLog(fmt::format("SHORT_TEST not counted: buffer {}, after another thread changed {}\n", what,
+				                                      mapped ? "the memory map" : "an image"));
+			}
+		} else {
+			wrong = Wrong::Buffer;
+		}
 	} else if (other_image) {
 		wrong = Wrong::OtherImage;
+	} else if (heap_work && all <= own && heap.Stores() == count.heap_stores) {
+		wrong = Wrong::Heap;
 	} else if (own != 0 && all <= own) {
 		wrong = Wrong::Image;
 	} else if (exact && m_context.GetCommandScheduler().CurrentTick() != count.tick) {
 		wrong = Wrong::Submission;
-	} else if (own != 0 || stored) {
+	} else if (own != 0 || stored || heap_work) {
 		// Another thread changed an image just now, or a range that the draw thread saw clean was uploaded.
 		changed = true;
 	} else if (exact && buffer.OpenPass() != count.pass) {

@@ -38,6 +38,7 @@
 #include <cstring>
 #include <fmt/format.h>
 #include <memory>
+#include <optional>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -163,7 +164,8 @@ void BufferCache::ChangeRegister(BufferId id, [[maybe_unused]] bool replaced) {
 	auto& buffer = m_slot_buffers[id];
 	m_page_table_changes.fetch_add(1, std::memory_order_relaxed);
 	if (ImageStamps::s_on) [[unlikely]] {
-		m_last_table_change = {buffer.CpuAddress(), buffer.Size()};
+		m_last_table_change      = {buffer.CpuAddress(), buffer.Size()};
+		m_last_table_change_came = insert;
 		if (insert && id.index < m_buffer_places.size()) { // Before the table names it.
 			auto& place = m_buffer_places[id.index];
 			std::atomic_ref(place.handle).store(static_cast<VkBuffer>(buffer.Handle()), std::memory_order_relaxed);
@@ -1376,7 +1378,7 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
 	                     "BDA Page Table Buffer");
 	if (g_upload_jobs != 0) {
-		m_upload_jobs = std::make_unique<UploadJobs>(UploadJobs::Threads());
+		m_upload_jobs = std::make_unique<UploadJobs>(UploadJobs::Threads(), &m_page_manager);
 		m_scheduler.SetUploadJobs(m_upload_jobs.get());
 		if (g_upload_jobs == 2) [[unlikely]] {
 			m_upload_check = std::make_unique<UploadCheck>();
@@ -2671,6 +2673,10 @@ void BufferCache::RecordGpuClose(uint64_t vaddr, uint64_t size) {
 	PerfDiag::GetStats().gpu_closes.fetch_add(1, std::memory_order_relaxed);
 }
 
+bool BufferCache::LeavesStoreCloses() const noexcept {
+	return g_late_store_closes != 0 && g_upload_jobs != 0 && m_upload_jobs != nullptr;
+}
+
 bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t size, bool is_written,
                                     bool is_texel_buffer) {
 	if (buffer.in_place) [[unlikely]] {
@@ -2696,6 +2702,9 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 			}
 		}
 	} guard {m_upload_seq};
+	// What the card writes closes to reads next, and that needs the pages closed to stores.
+	std::optional<PageManager::LateStoreScope> stores_late;
+	if (!is_written && LeavesStoreCloses()) [[unlikely]] stores_late.emplace(m_page_manager, true);
 	m_memory_tracker.ForEachUploadRange(
 	    vaddr, size, is_written,
 	    [&](uint64_t address, uint64_t bytes) noexcept {
@@ -2703,6 +2712,7 @@ bool BufferCache::SynchronizeBuffer(Buffer& buffer, uint64_t vaddr, uint64_t siz
 		    total_size += bytes;
 	    },
 	    [&]() noexcept {
+		    stores_late.reset(); // The upload can submit, and what that closes has nobody to finish it.
 		    const BufferUpload upload {&buffer, copies.size()};
 		    UploadCopies({&upload, 1}, copies, total_size, PerfDiag::UploadFor::Binding);
 	    });
@@ -2919,8 +2929,10 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 		}
 	}
 
-	// Only in the ring: its memory is not reused before the submission that waits for the copies.
-	auto* const jobs = g_upload_jobs != 0 && total_size >= UploadJobs::MinBytes &&
+	// Only in the ring: its memory is not reused before the submission that waits for the copies. Small ones too
+	// where pages still have to be closed for them: a protection call takes longer than waking a thread.
+	auto* const jobs = g_upload_jobs != 0 &&
+	                           (total_size >= UploadJobs::MinBytes || m_page_manager.AwaitsStoreCloses()) &&
 	                           total_size <= m_staging_buffer.Size() && m_staging_buffer.IsCoherent()
 	                       ? m_upload_jobs.get()
 	                       : nullptr;
@@ -2939,6 +2951,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 				        [[likely]] {
 					    jobs->Copy(address, mapped + copy.srcOffset, copy.size);
 				    } else {
+					    m_page_manager.FinishStoreCloses(address, copy.size);
 					    if (!LibKernel::Memory::CopySparseMemory(address, mapped + copy.srcOffset,
 					                                             copy.size)) {
 						    EXIT("BufferCache: failed to read sparse guest buffer memory\n");
@@ -4038,6 +4051,8 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 		return static_cast<uint64_t>(value == nullptr ? 32 : std::max(std::atoi(value), 0)) *
 		       TRACKER_PAGE_SIZE;
 	}();
+	std::optional<PageManager::LateStoreScope> stores_late;
+	if (LeavesStoreCloses()) [[unlikely]] stores_late.emplace(m_page_manager, true);
 	uint64_t begin = 0;
 	uint64_t end   = 0;
 	queued.ForEach([&](uint64_t first, uint64_t last) {
@@ -4051,6 +4066,7 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 	for (const auto& [address, bytes]: busy) {
 		synchronize(address, address + bytes, true);
 	}
+	stores_late.reset();
 	if (track_seq) [[unlikely]] {
 		m_upload_seq.fetch_add(1, std::memory_order_seq_cst);
 	}

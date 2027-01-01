@@ -198,6 +198,21 @@ private:
 	// gpuBackend.repeatDispatches: whether the writes of the dispatches before this one can wait for it.
 	[[nodiscard]] bool KeepsWrites(const DispatchArgs& dispatch);
 	void FinishCloses(const uint32_t* packet, uint32_t opcode);
+	// Registers that the packets of ReadSetters can change.
+	struct SetterState {
+		HW::Shader     shaders;
+		HW::UserConfig user_config;
+		uint32_t       index_type_and_size = 0;
+
+		bool operator==(const SetterState&) const = default;
+	};
+	// KYTY_SETTER_LOOP: does all packets from the cursor on that only set registers, or nothing, up to the first one
+	// that needs the long way. Returns how many. Only while draws or dispatches are noted.
+	uint32_t ReadSetters(Pm4Execution& execution);
+	// Whether the long way would do nothing with the packet but call its handler.
+	[[nodiscard]] bool OnlyNeedsHandler(const uint32_t* packet) const;
+	// KYTY_SETTER_LOOP=2, after ReadSetters did these packets from this place on.
+	void CheckSetters(const Pm4Execution& execution, uint32_t offset_dw, uint32_t packets, const SetterState& before);
 	// Notes the packet behind the noted draws if it is a label or short store that can wait there. The guest
 	// sees it once they are recorded, as without a run. Returns false if it has to end the run.
 	bool NotesStore(const Pm4Execution& execution, const uint32_t* packet, uint32_t opcode);

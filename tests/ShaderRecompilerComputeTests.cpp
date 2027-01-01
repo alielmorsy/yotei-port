@@ -28,6 +28,7 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/guest_gpu/setterLoop.h"
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/hostMemory.h"
 #include "graphics/host_gpu/memoryTracker.h"
@@ -506,6 +507,30 @@ struct ImageHeapTestAccess {
   static uint64_t Probed(const ImageHeap &heap) { return heap.m_probed[0] + heap.m_probed[1]; }
   static const auto &Slots(const ImageHeap &heap, size_t memory) {
     return heap.m_memories.at(memory)->views.at(0)->slots;
+  }
+  static auto Missing(ImageHeap &heap) {
+    for (auto &memory : heap.m_memories) memory->idle = 0; // As in a frame that used them all.
+    return heap.CountMissing();
+  }
+  // Elements that KYTY_HEAP_MARKS tried to show.
+  static size_t Marked(const ImageHeap &heap) {
+    return static_cast<size_t>(std::ranges::count_if(heap.m_unmapped, [](const auto &entry) { return entry.marked; }));
+  }
+  // What makes the table at an address loud for a draw, for messages.
+  static std::string Describe(const ImageHeap &heap, uint64_t address) {
+    const auto found = std::ranges::find_if(heap.m_memories, [&](const auto &memory) { return memory->base == address; });
+    if (found == heap.m_memories.end()) return "no table there, of " + std::to_string(heap.m_memories.size());
+    const auto &memory = **found;
+    auto text = "table of " + std::to_string(memory.size) + " bytes, pages stored to: " +
+                std::to_string(std::ranges::count_if(memory.dirty_pages, [](uint8_t dirty) { return dirty != 0u; })) +
+                ", dead words: " + std::to_string(memory.dead.size());
+    for (const auto &view : memory.views) {
+      text += ", view: changed parts " + std::to_string(view->changed.size()) + ", slots to upload " +
+              std::to_string(view->dirty_end - view->dirty_begin) + ", moved " + std::to_string(view->moved) +
+              ", first textures";
+      for (const auto &kind : view->kinds) text += " " + std::to_string(uint64_t{kind.dwords[0]} << 8u);
+    }
+    return text;
   }
   // Whether the newest table no longer watches its last page.
   static bool TailPageDirty(const ImageHeap &heap) {
@@ -1404,6 +1429,14 @@ using u32 = uint32_t;
 using BindingType = TextureCache::BindingType;
 using ImageDesc = TextureCache::ImageDesc;
 using ShaderOpcode = ShaderRecompiler::Decoder::Opcode;
+
+// Tests store for the game on the GPU thread. Where the page is closed, that faults, and the fault first makes the
+// copies that other threads still owe, so nothing recorded before sees the store. With KYTY_LATE_STORE_CLOSES the page
+// is open until such a copy is made, and a store of the game without a signal may be in it. A test that wants the
+// order has the copies made first, as each packet that stores does.
+void SettleUploads(RenderContext &context) {
+  if (g_late_store_closes != 0) context.GetCommandScheduler().DrainUploads();
+}
 
 // Compares the level counts and the records of those levels.
 bool SameMipLayout(const ImageInfo &left, const ImageInfo &right) {
@@ -9480,9 +9513,10 @@ public:
                       descriptor(3, Format::k8_8_8_8UNorm),
               "a stale element's rescan took a kind its view's programs lack");
 
-      // Tables keep the descriptors of unmapped textures, which PS5 never samples. Their words
-      // stay null in every view, even when the memory is mapped again before the next draw,
-      // until one of their own words changes.
+      // Tables keep the descriptors of unmapped textures, which PS5 never samples. Without
+      // KYTY_HEAP_REVIVE=1 their words stay null in every view, even when the memory is mapped
+      // again before the next draw, until one of their own words changes.
+      const auto revives = std::exchange(g_heap_revive, false);
       const auto texture = [](uint32_t index) { return base + 0x10000u + index * 0x1000u; };
       write(20, descriptor(20, Format::k8_8_8_8UNorm));
       Require(name, "live texture", acquire(sampled), "the view was declined");
@@ -9527,6 +9561,7 @@ public:
       draw();
       Require(name, "dead after a skipped draw", filtered.slots[160] == 0u,
               "the rescan of a view left acquired resolved a dead descriptor");
+      g_heap_revive = revives;
       // A new descriptor over unmapped memory is never resolved, even one whose address breaks
       // its tiling's alignment.
       auto unmapped = descriptor(23, Format::k8_8_8_8UNorm);
@@ -11026,6 +11061,7 @@ public:
     context.PrepareBda();
 
     // The GPU thread's own store leaves its page closed and is uploaded.
+    SettleUploads(context);
     const u32 label = 0x600d1abeu;
     context.StoreOwn(base + 12, &label, sizeof(label));
     Require(name, "own store",
@@ -13376,6 +13412,7 @@ public:
       flush();
       listed(stored, 2);
       Require(name, "store within a window", count([&] {
+                SettleUploads(context);
                 *reinterpret_cast<volatile u32 *>(base + stored * block) = 41;
                 listed(1, 3);
               }) == 1 && reused.load() == reused_before + 1,
@@ -13412,10 +13449,12 @@ public:
       auto &late = PerfDiag::GetStats().compute_bda_late;
       const auto late_before = late.load();
       auto &word = *reinterpret_cast<volatile u32 *>(base + stored * block);
+      SettleUploads(context);
       word = 44;
       flush();
       listed(stored, 2);
       cache.FillBuffer(0, sizeof(u32), 0, true);
+      SettleUploads(context);
       word = 45;
       const auto kept_before = reused.load();
       listed(stored, 3);
@@ -13450,10 +13489,12 @@ public:
       const auto uploads = upload_barriers.load();
       auto *const input = reinterpret_cast<volatile u32 *>(base + 20 * block);
       use(code);
+      SettleUploads(context);
       *input = 60;
       flush();
       listed(20, 8);
       Require(name, "upload between", count([&] {
+                SettleUploads(context);
                 *input = 70;
                 listed(20, 14);
               }) == 0 && upload_barriers.load() == uploads + 1,
@@ -13468,6 +13509,7 @@ public:
         listed(20, 22);
         Require(name, "pending dispatch", context.GetCommandScheduler().Current().ComputePending(),
                 "a dispatch before an upload did not wait for a barrier");
+        SettleUploads(context);
         const RecordedCommandCounter recorded;
         *input = 75;
         listed(20, 23);
@@ -13493,6 +13535,7 @@ public:
       const auto source = [&](auto... rest) {
         return cache.ObtainBuffer(base + 20 * block, 256, false, rest...).first;
       };
+      SettleUploads(context);
       *input = 80;
       const bool streamed = source() == stream;
       flush();
@@ -33241,6 +33284,8 @@ public:
         // Larger than a caching page, so the arguments are cached instead of streamed.
         (void)context.GetBufferCache().ObtainBuffer(
             vertices_address, BufferCache::CACHING_PAGESIZE * 2, false);
+        // The zeros go past every protection, so nobody makes that copy before them.
+        SettleUploads(context);
         const std::array<u32, 2 * records_per_kind * stride / 4> zeros{};
         Require("GpuIndirectDraw", "CPU backing",
                 LibKernel::Memory::TryWriteBacking(args_address, zeros.data(), sizeof(zeros)),
@@ -33573,6 +33618,7 @@ public:
         // Larger than a caching page, so the arguments are cached instead of streamed.
         (void)context.GetBufferCache().ObtainBuffer(
             mesh_indices_address, BufferCache::CACHING_PAGESIZE * 2, false);
+        SettleUploads(context); // As for the records above.
         const std::array<u32, 6 * stride / 4> zeros{};
         Require("GpuMeshIndirectDraw", "CPU backing",
                 LibKernel::Memory::TryWriteBacking(mesh_args_address, zeros.data(),
@@ -65117,6 +65163,7 @@ void CheckSharedGraphicsModules(VulkanHarness &vulkan) {
 #include "QueryResultsGpuTests.inc"
 #include "TrimTexturesGpuTests.inc"
 #include "DrawRunsTests.inc"
+#include "SetterLoopTests.inc"
 #include "ShaderGapsTests.inc"
 
 // Vertex formats with the same channel count and type class (Uint, Sint, or any other as
@@ -73754,6 +73801,11 @@ int main(int argc, char **argv) {
     CheckRuns(vulkan);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--setter-loop-only") == 0) {
+    VulkanHarness vulkan;
+    CheckSetterLoop(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--draw-state-only") == 0) {
     VulkanHarness vulkan;
     CheckDrawState(vulkan);
@@ -75427,6 +75479,7 @@ int main(int argc, char **argv) {
   CheckQueriesOnCard(vulkan);
   CheckTrimmedTextures(vulkan);
   CheckRuns(vulkan);
+  CheckSetterLoop(vulkan);
   CheckVertexFormatModules(vulkan);
   CheckShaderStore(vulkan);
   CheckShaderManifest(vulkan);

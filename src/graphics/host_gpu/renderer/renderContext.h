@@ -180,6 +180,8 @@ public:
 	// not at low priority.
 	void               CloseWrittenPages();
 	[[nodiscard]] bool IsMapped(uint64_t vaddr, uint64_t size) const noexcept;
+	// Raised after each change of what IsMapped answers.
+	[[nodiscard]] uint64_t MapChanges() const noexcept { return m_map_changes.load(std::memory_order_acquire); }
 	void               MapMemory(uint64_t vaddr, uint64_t size);
 	void               UnmapMemory(uint64_t vaddr, uint64_t size);
 	void               PrepareBda();
@@ -247,6 +249,7 @@ private:
 	std::unique_ptr<DrawRuns> m_draw_runs; // While there is a GPU thread.
 	mutable std::shared_mutex m_mapped_ranges_mutex;
 	RangeSet                  m_mapped_ranges;
+	std::atomic<uint64_t>     m_map_changes {0};
 	std::unique_ptr<GuestGpu> m_gpu;
 	VideoOut::VideoOutDriver* m_video_out = nullptr;
 	bool                      m_fault_process_pending = false;

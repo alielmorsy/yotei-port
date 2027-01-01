@@ -97,6 +97,8 @@ private:
 		std::binary_semaphore     finished {0};
 	};
 	static void       RunReadback(ReadbackRequest& request, bool inside_packet);
+	// Before a guest thread is told anything: pages that are left open to stores for an upload get closed.
+	void              FinishStoreCloses();
 
 	// GPU thread, while all queues are stopped: stores the labels held for the card's compute queue if one
 	// of the queues waits for such a label, or for the store another one is stopped before. Without such a

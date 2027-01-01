@@ -49,7 +49,7 @@ struct DrawLook {
 		Indices, // Of one byte, or with a restart index that the host does not have.
 		Empty,   // Nothing to draw.
 		Shape,   // Several stages before the pixels, many vertex buffers, or an offset or count that needs more work.
-		Stays,   // Its shaders write, or read by address or words of the card, or choose from all images.
+		Stays,   // Its shaders write, or read by address or words of the card.
 		Full,    // More descriptors, images or ranges than a recipe has places for.
 		Place,   // A range begins where no descriptor or record can.
 		Count
@@ -99,6 +99,7 @@ public:
 		PassEnded,
 		TargetChanged,
 		Reopened,      // A range that was clean was stored to, and the section of the submission is another one.
+		HeapLoud,      // There is something to do for the image heap, see Loud.
 		DirtyRange,    // A buffer range waits for an upload. Nothing else does.
 		RangeMoved,    // It went elsewhere, or its upload ended the pass.
 		NoPipeline,    // It is still built.
@@ -106,8 +107,12 @@ public:
 		Count
 	};
 	// What the usual way did after all.
-	enum class Wrong : uint8_t { Buffer, OtherImage, Image, Submission, Pass, Recipe, Targets, CardWords, Unclosed, Count };
+	enum class Wrong : uint8_t { Buffer, OtherImage, Image, Submission, Pass, Recipe, Targets, CardWords, Unclosed, Heap, Count };
 	static constexpr size_t Doubts = static_cast<size_t>(Doubt::Count), Wrongs = static_cast<size_t>(Wrong::Count);
+	// What another thread did between the short test and the usual way, so that a buffer that came or went meanwhile is
+	// no fault of the test: the packet of the draw is older, and nothing orders the two.
+	enum class Excuse : uint8_t { Map, Image, Count };
+	static constexpr size_t Excuses = static_cast<size_t>(Excuse::Count);
 	// The ways a draw goes: from the recipe of a draw thread, the usual way though it could move, and the others.
 	enum class Way : uint8_t { Short, Usual, Stays, Count };
 	// Why a draw cannot move.
@@ -117,7 +122,6 @@ public:
 		Sampled,  // It samples its target.
 		Patch,    // Or a mesh, or a quad list.
 		Shape,    // Indices or a count from the host, an open query, too many buffers or descriptors.
-		Heap,     // Its shaders choose from all images.
 		Pipeline, // It is still built.
 		Address,  // Its shaders read by address, whose pages are uploaded before it.
 		Words,    // Words of its tables are copied on the card before it.
@@ -125,10 +129,12 @@ public:
 		Off,      // Some measuring option needs the usual way.
 		Count
 	};
-	// For Stay::Heap: what ImageHeap::Rebind and Commit had to do. With No the draw could have gone the short way.
+	// Of a draw whose shaders choose from all images: what ImageHeap::Acquire, Rebind or Commit has to do.
 	enum class Loud : uint8_t {
 		No,
 		Slots,     // A table is new or other descriptors are in it.
+		Kinds,     // The first texture of each kind in a table is another one than the draw thread expected, so that
+		           // it may have prepared another shader. The next draws expect those.
 		Elements,  // Images to find or to let go.
 		Changes,   // Of images in it.
 		Away,      // An image is not in the layout to be read, as a target of the pass.
@@ -139,7 +145,7 @@ public:
 	};
 	static constexpr size_t Stays = static_cast<size_t>(Stay::Count), Louds = static_cast<size_t>(Loud::Count);
 
-	// Tests: the short test leaves out what CardWords and Reopened stand for.
+	// Tests: the short test leaves out what CardWords, Reopened and HeapLoud stand for.
 	static inline bool s_plants_blind = false;
 
 	struct ThreadTimes { // Of all draw threads together, in ns.
@@ -147,6 +153,7 @@ public:
 		size_t   threads = 0;
 		uint64_t bytes   = 0; // Written to the DrawStream.
 		uint32_t blocks = 0, all_blocks = 0; // Of it: in use, and all.
+		bool     blocks_on_card = false, ring_on_card = false; // In video memory: it, and the stream ring of the usual way.
 	};
 	struct Sums {
 		uint64_t                               movable = 0, stay = 0;
@@ -169,7 +176,8 @@ public:
 		std::array<Time, static_cast<size_t>(Way::Count)> times {}; // Of one draw in so many.
 		std::array<uint64_t, Stays>                       stays {};
 		std::array<Time, Stays>                           stay_times {};
-		std::array<uint64_t, Louds>                       loud {};         // For Stay::Heap.
+		std::array<uint64_t, Louds>                       loud {};         // Of all draws with an image heap.
+		std::array<uint64_t, Doubts>                      heap_doubts {};  // Of those of them that can move.
 		std::array<Time, Doubts>                          doubt_times {};  // Of those that go the usual way.
 	};
 
@@ -199,6 +207,7 @@ public:
 		way = Way::Usual;
 		sums.movable++;
 		sums.doubts[static_cast<size_t>(doubt)]++;
+		if (loud != Loud::Count) sums.heap_doubts[static_cast<size_t>(doubt)]++;
 		if (doubt == Doubt::NoRecipe) sums.refusals[static_cast<size_t>(refusal)]++;
 		if (doubt == Doubt::None) {
 			row++;
@@ -211,18 +220,20 @@ public:
 
 	Sums                         sums;
 	std::array<uint64_t, Wrongs> wrong {}; // Since the start.
+	std::array<uint64_t, Excuses> excused {}; // The same.
 
 	// Of the draw at hand.
 	Doubt                                          doubt      = Doubt::None;
 	Way                                            way        = Way::Stays;
 	Stay                                           stay       = Stay::Left;
-	Loud                                           loud       = Loud::No; // With Stay::Heap.
+	Loud                                           loud       = Loud::Count; // That: nobody asked, as without a heap.
 	DrawLook::Refusal                              refusal    = DrawLook::Refusal::None; // With NoRecipe.
 	// Of the draw at hand, from when its short test was made, only with 2.
 	const NotedDraw*                               noted      = nullptr;
 	uint64_t                                       own_images = 0, all_images = 0, table = 0, uploads = 0;
 	uint64_t                                       own_stores = 0; // From the look of the draw thread.
 	uint64_t                                       pass = 0, tick = 0, targets = 0;
+	uint64_t                                       heap_work = 0, heap_stores = 0; // ImageHeap::Work and Stores
 	std::vector<std::pair<ImageId, vk::ImageView>> images;
 	RenderState                                    rendering; // Of the pass.
 	uint64_t                                       row = 0; // Draws without a doubt so far.
@@ -235,14 +246,15 @@ private:
 		way     = Way::Stays;
 		stay    = Stay::Left;
 		refusal = DrawLook::Refusal::None;
+		loud    = Loud::Count;
 		m_timed = m_draws++ % TimedDraws == 0;
 		if (m_timed) [[unlikely]] m_begun = std::chrono::steady_clock::now();
 	}
 	void End() noexcept {
+		if (loud != Loud::Count) sums.loud[static_cast<size_t>(loud)]++;
 		if (way == Way::Stays) {
 			sums.stay++;
 			sums.stays[static_cast<size_t>(stay)]++;
-			if (stay == Stay::Heap) sums.loud[static_cast<size_t>(loud)]++;
 			EndRow();
 		}
 		if (m_timed) [[unlikely]] {
