@@ -255,6 +255,7 @@ public sealed partial class Model
         if (Info.FsrUpscales) S.Upscaler = "fsr4";
     }
 
+    public Task OpenDiscord() => Browse("https://discord.gg/YFV6MTaXEX");
     public Task Browse(string address) => Try(() => { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(address) { UseShellExecute = true })?.Dispose(); return Task.CompletedTask; });
 
     public Task FetchPatches() => Job(Tr("versions.patches"), 0, async stop =>

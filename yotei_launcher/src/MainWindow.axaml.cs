@@ -290,6 +290,7 @@ public partial class MainWindow : Window
             look["DisplayWeight"] = FontWeight.Bold;
         }
         foreach (Button b in Nav.Children) b.Content = Tr("nav." + b.Tag);
+        AutomationProperties.SetName(DiscordButton, Tr("system.discord.spoken"));
         AutomationProperties.SetName(MinimizeButton, Tr("window.minimize"));
         AutomationProperties.SetName(MaximizeButton, Tr("window.maximize"));
         AutomationProperties.SetName(CloseButton, Tr("window.close"));
@@ -441,6 +442,7 @@ public partial class MainWindow : Window
     void OnMinimize(object? sender, RoutedEventArgs e) => WindowState = WindowState.Minimized;
     void OnMaximize(object? sender, RoutedEventArgs e) => Turn();
     void OnClose(object? sender, RoutedEventArgs e) => Close();
+    async void OnDiscord(object? sender, RoutedEventArgs e) => await model.OpenDiscord();
     void OnPad(object? sender, RoutedEventArgs e) => model.Go("controls", "pad");
     async void OnPlay(object? sender, RoutedEventArgs e) => await model.Play();
 }
