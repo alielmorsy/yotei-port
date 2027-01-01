@@ -1,5 +1,7 @@
 #include "common/threads.h"
 
+#include "common/logging/log.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -123,7 +125,7 @@ static CONDITION_VARIABLE* ToCv(void** storage) {
 	return reinterpret_cast<CONDITION_VARIABLE*>(storage);
 }
 
-static int ReserveCore() {
+static int ReserveCore(bool* may_leave) {
 	// Leave explicit affinity/CPU-set policies and multi-group systems alone.
 	DWORD_PTR      process_mask = 0;
 	DWORD_PTR      system_mask  = 0;
@@ -169,7 +171,10 @@ static int ReserveCore() {
 	std::vector<ULONG> reserved;
 	std::vector<ULONG> others;
 	int                first = best->LogicalProcessorIndex;
+
+	std::vector<Common::Thread::CoreProcessor> processors;
 	for (const auto* set: sets) {
+		processors.push_back({set->Id, set->CoreIndex, set->EfficiencyClass});
 		if (set->CoreIndex == best->CoreIndex) {
 			reserved.push_back(set->Id);
 			first = std::min<int>(first, set->LogicalProcessorIndex);
@@ -181,16 +186,34 @@ static int ReserveCore() {
 	                             static_cast<ULONG>(others.size())) == 0) {
 		return -1;
 	}
-	// Other threads of the emulator leave that core, but this one may leave it too: a thread of a driver,
-	// which knows of no reserved cores, sometimes takes it for half a second. KYTY_STAY_ON_CORE=1 stays.
-	const char* stays = std::getenv("KYTY_STAY_ON_CORE");
-	if (stays == nullptr || std::strcmp(stays, "1") != 0) {
-		reserved.insert(reserved.end(), others.begin(), others.end());
-	}
 	if (SetThreadSelectedCpuSets(GetCurrentThread(), reserved.data(),
 	                             static_cast<ULONG>(reserved.size())) == 0) {
 		SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0);
 		return -1;
+	}
+	// Other threads of the emulator leave that core, but this one may leave it too: a thread of a driver,
+	// which knows of no reserved cores, sometimes takes it for half a second. KYTY_STAY_ON_CORE=1 stays.
+	const char* stays = std::getenv("KYTY_STAY_ON_CORE");
+	if (stays != nullptr && std::strcmp(stays, "1") == 0) {
+		return first;
+	}
+	const auto allowed = Common::Thread::ProcessorsLikeCore(processors, best->CoreIndex);
+	if (allowed.size() == reserved.size()) {
+		return first;
+	}
+	// The ideal processor keeps it on the reserved core while that is free. It is set before the
+	// thread is let off the core, so that a failure of either call leaves it pinned.
+	PROCESSOR_NUMBER ideal {best->Group, static_cast<BYTE>(first), 0};
+	if (SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr) == 0 ||
+	    SetThreadSelectedCpuSets(GetCurrentThread(), allowed.data(),
+	                             static_cast<ULONG>(allowed.size())) == 0) {
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "GPU: the command processor stays on its reserved core (Windows error {}).\n",
+		    GetLastError()));
+		return first;
+	}
+	if (may_leave != nullptr) {
+		*may_leave = true;
 	}
 	return first;
 }
@@ -292,9 +315,21 @@ void Thread::SetCurrentPriorityNormal() {
 #endif
 }
 
-int Thread::ReserveCoreForCurrentThread() {
+std::vector<unsigned long> Thread::ProcessorsLikeCore(std::span<const CoreProcessor> processors,
+                                                      uint8_t                        core) {
+	const auto own = std::ranges::find(processors, core, &CoreProcessor::core);
+	std::vector<unsigned long> ids;
+	for (const auto& processor: processors) {
+		if (own != processors.end() && processor.efficiency_class == own->efficiency_class) {
+			ids.push_back(processor.id);
+		}
+	}
+	return ids;
+}
+
+int Thread::ReserveCoreForCurrentThread([[maybe_unused]] bool* may_leave) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	return ReserveCore();
+	return ReserveCore(may_leave);
 #elif defined(__linux__)
 	const auto& core = GetCoreReservation();
 	return core.first >= 0 && sched_setaffinity(0, sizeof(core.cpus), &core.cpus) == 0 ? core.first

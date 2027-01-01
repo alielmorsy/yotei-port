@@ -36,6 +36,7 @@
 #include <thread>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 #ifdef __linux__
 #include <sched.h>
@@ -309,6 +310,20 @@ TEST(Thread, SleepsAtLeastTheRequestedTimeAndIdsAreUniquePerThread) {
 	}).join();
 	EXPECT_NE(other_id, id);
 	EXPECT_FALSE(other_main);
+}
+
+TEST(Thread, MayLeaveItsReservedCoreOnlyForCoresAsEfficient) {
+	using Common::Thread::CoreProcessor;
+	using Common::Thread::ProcessorsLikeCore;
+	using Ids = std::vector<unsigned long>;
+
+	const std::array<CoreProcessor, 3> one_class {{{10, 0, 0}, {11, 1, 0}, {12, 2, 0}}};
+	EXPECT_EQ(ProcessorsLikeCore(one_class, 2), (Ids {10, 11, 12}));
+
+	// Two P-cores with two SMT siblings each, then two E-cores.
+	const std::array<CoreProcessor, 6> hybrid {
+	    {{10, 0, 1}, {11, 0, 1}, {12, 2, 1}, {13, 2, 1}, {14, 4, 0}, {15, 5, 0}}};
+	EXPECT_EQ(ProcessorsLikeCore(hybrid, 2), (Ids {10, 11, 12, 13}));
 }
 
 #ifdef __linux__

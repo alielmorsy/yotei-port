@@ -3,7 +3,10 @@
 
 #include "common/common.h"
 
+#include <cstdint>
+#include <span>
 #include <string>
+#include <vector>
 
 #if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
 #include <condition_variable>
@@ -40,9 +43,19 @@ void SetCurrentPriorityNormal();
 // its display awake as long as the calling thread lives. KYTY_TIMER_REQUEST=0 leaves both to Windows.
 // Does nothing elsewhere. Returns what was done, for the log.
 std::string KeepProcessAwake();
+struct CoreProcessor {
+	unsigned long id;
+	uint8_t       core;
+	uint8_t       efficiency_class;
+};
+// The ids of the processors as efficient as that core, its own among them: where the thread that
+// has it reserved may also run without landing on a slower kind of core.
+std::vector<unsigned long> ProcessorsLikeCore(std::span<const CoreProcessor> processors,
+                                              uint8_t                        core);
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
-int ReserveCoreForCurrentThread();
+// may_leave is set when the thread only prefers that core (Windows).
+int ReserveCoreForCurrentThread(bool* may_leave = nullptr);
 #ifdef __linux__
 // Gives the calling thread the affinity the process started with, which exec keeps.
 void RestoreProcessAffinity();

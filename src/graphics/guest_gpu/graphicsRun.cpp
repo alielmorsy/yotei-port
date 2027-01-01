@@ -938,9 +938,12 @@ void GuestGpu::ThreadRun(void* data) {
 	CommandTimes::Watch(times.get());
 	Common::LongFrames::Watch(Common::LongFrames::Who::Gpu);
 	gpu->m_renderer.GetPageManager().CloseLateHere(true);
-	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
-		Log::WriteToConsoleAndLog(fmt::format(
-		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
+	bool may_leave = false;
+	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(&may_leave);
+	    processor >= 0) {
+		Log::WriteToConsoleAndLog(
+		    fmt::format("GPU: command processor {} the core of logical processor {}.\n",
+		                may_leave ? "prefers" : "assigned to", processor));
 	}
 
 	for (;;) {
