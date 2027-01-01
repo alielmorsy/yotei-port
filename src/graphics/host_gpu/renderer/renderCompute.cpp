@@ -423,7 +423,7 @@ static void PrepareRayQuery(RenderContext& context, const ShaderStageRuntime& st
 }
 
 static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& input,
-                             PreparedBindings& bindings, uint64_t indirect_args = 0) {
+                             PreparedBindings& bindings, bool async, uint64_t indirect_args = 0) {
 	if (input.stage.module->info.bindings.descriptor_counts[
 	        static_cast<size_t>(ShaderRecompiler::IR::DescriptorBindingKind::SharedMemory)] == 0) {
 		return;
@@ -450,8 +450,9 @@ static void BindSharedMemory(RenderContext& context, ShaderComputeInputInfo& inp
 		}
 	}
 	PerfDiag::RecordPeak(PerfDiag::GetStats().lds_peak, size);
-	auto& storage = cache.GetDeviceBuffer(size);
-	bindings.shared_memory = {storage.Handle(), 0, size};
+	const auto place = cache.TakeLdsPlace(size, async);
+	bindings.shared_memory       = {place.buffer->Handle(), place.offset, size};
+	bindings.shared_memory_again = place.again;
 }
 
 uint64_t g_full_writer       = 0x1392aec03918cff7ull;
@@ -517,8 +518,8 @@ static bool HasStorageWrites(const ShaderComputeInputInfo& input_info,
 
 constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 
-// The dispatch's accesses, or none when it must run alone: LDS in memory is one buffer all
-// dispatches share, ordered append follows the launch order of waves across dispatches, and ray
+// The dispatch's accesses, or none when it must run alone: LDS in memory can be a place that
+// an earlier dispatch still uses, ordered append follows the launch order of waves across dispatches, and ray
 // queries read structures the emulator builds. The list lasts until the next call, and its memory
 // serves that one too; the context's mutex guards it. before: leaves out the buffer ranges that are those of this
 // dispatch of the same shader.
@@ -531,7 +532,8 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 	if (level == 0 || GpuTimer::ProfileEnabled() ||
 	    (level == 1 && (info.uses_dma || info.uses_gds)) ||
 	    (info.uses_gds && (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0) ||
-	    program.has_address_writes || bindings.shared_memory.buffer != nullptr ||
+	    program.has_address_writes ||
+	    (bindings.shared_memory.buffer != nullptr && bindings.shared_memory_again) ||
 	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) [[unlikely]] {
 		return nullptr;
 	}
@@ -685,7 +687,8 @@ static PerfDiag::ComputeStay WhyOnGraphicsQueue(RenderContext& context, const Sh
 		return Stay::Gds;
 	}
 	if (program.has_address_writes ||
-	    program.bindings.descriptor_counts[static_cast<size_t>(Kind::SharedMemory)] != 0 ||
+	    (g_lds_slices == 0 &&
+	     program.bindings.descriptor_counts[static_cast<size_t>(Kind::SharedMemory)] != 0) ||
 	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart) {
 		return Stay::Memory;
 	}
@@ -965,7 +968,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	FindOverwrittenImages(m_context.GetTextureCache(), input_info, bindings);
 	RebindImages(bindings);
 	Enter(Part::Buffers);
-	BindSharedMemory(m_context, input_info, bindings);
+	BindSharedMemory(m_context, input_info, bindings, async);
 #ifdef KYTY_DEBUG_VALID_BUILD
 	if (!async && TreeCheck::Watches(program.shader_hash)) [[unlikely]] {
 		m_tree_check.Examine(input_info);
@@ -1164,6 +1167,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 	Enter(Part::Barriers);
 	target.EndCompute(access, writes_memory, false);
+	if (bindings.shared_memory.buffer != nullptr) target.NoteLds();
 	Enter(Part::Rest);
 	if (auto* early = m_context.GetEarlyResults(); early != nullptr && !async) [[unlikely]] {
 		early->Run(buffer, input_info.stage, bindings, pipeline, {thread_group_x, thread_group_y, thread_group_z});
@@ -1333,7 +1337,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		buffer.PrepareComputeBda();
 	}
 	PrepareRayQuery(m_context, input_info.stage, bindings);
-	BindSharedMemory(m_context, input_info, bindings, args_addr);
+	BindSharedMemory(m_context, input_info, bindings, false, args_addr);
 	if (program.info.uses_image_heap) {
 		m_context.GetImageHeap().Rebind(*this);
 	}
@@ -1399,6 +1403,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	m_context.GetCommandScheduler().GetGpuTimer().EndSpan(span);
 	buffer.EndCompute(access, true, true);
+	if (bindings.shared_memory.buffer != nullptr) buffer.NoteLds();
 	FinishDepthWrites();
 	if (PassProbe::s_active) [[unlikely]] {
 		m_pass_probe.Outputs(std::span {&descriptor_stage, 1u});

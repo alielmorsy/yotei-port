@@ -154,6 +154,16 @@ inline const bool g_snorm_image_clears = [] {
 	return value == nullptr || value[0] != '0';
 }();
 
+// Where the card has too little shared memory for the guest's LDS, a storage buffer stands in for it. Every
+// dispatch gets a place of its own there, so that those the guest does not order overlap. Ghost of Yotei runs
+// its fires as dozens of dispatches of one group each. KYTY_LDS_SLICES=0 gives all the same place and lets
+// each run alone. While such dispatches overlap, an idle card gets no early submission, which would part them;
+// 2 submits all the same. Not constant for the tests.
+inline int g_lds_slices = [] {
+	const char* value = std::getenv("KYTY_LDS_SLICES");
+	return value == nullptr ? 1 : std::atoi(value);
+}();
+
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
 // of being detiled and loaded whole. KYTY_IMAGE_FILLS: 0 loads it, 1 clears, 2 also compares the memory
 // with the fill and counts what differs, 3 clears only by DCC and to NaN, as Ghost of Yotei does with its

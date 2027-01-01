@@ -103,6 +103,7 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              flattened_srt_uniform;
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
+	bool                                  shared_memory_again = false; // See BufferCache::TakeLdsPlace.
 	std::vector<uint32_t>                 shader_data;
 	// BufferCache::PageTableChanges for which LookUpAhead found buffer_sources; 0: it did not.
 	uint64_t                              buffers_table = 0;
