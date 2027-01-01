@@ -29030,8 +29030,12 @@ public:
       split_bindings.images.push_back(
           {split_id, texture_cache.FindTexture(split_id, split_sampled_desc),
            split_sampled_desc});
+      // With gpuBackend.parallelDraws a sampled image changes as a whole. The game's images come through BindImage,
+      // which makes one that is also written general, but these do not.
+      const bool split_stamps = std::exchange(ImageStamps::s_on, false);
       descriptor_pipelines.push_back(RenderExecutorTestAccess::CommitBindings(
           executor, scheduler.Current(), split_bindings));
+      ImageStamps::s_on = split_stamps;
       const auto &split_image = texture_cache.GetImage(split_id);
       Require(
           name, "per-binding subresource layouts",

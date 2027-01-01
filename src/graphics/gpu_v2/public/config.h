@@ -46,7 +46,7 @@ struct GpuV2Config {
 	// The draw threads make whole recipes of the draws they prepare, with memory of their own for small copies (48 MB).
 	// The GPU thread only looks whether one still holds and records it: 0 off, 1 on, 2 checked: draws as with 0, and
 	// compares the recipes and the answers about them with what it did itself.
-	uint32_t parallel_draws    = 0;
+	uint32_t parallel_draws    = 1;
 	// A noted dispatch whose buffer ranges are all but one those of the dispatch before it takes over what was done
 	// for these, and the writes of dispatches get their submission once for about 16 of them: 0 off, 1 on, 2 checked:
 	// everything is done the usual way and the first is compared with it.
