@@ -76,6 +76,8 @@ Everything stays in that one folder:
 | `versions` | Other versions of the emulator |
 | `_SaveData`, `_PipelineCache` | Your saves; compiled shaders and the list of shaders. All versions share them. |
 
+To import a decrypted PS5 save ZIP, see the [Windows save importer](tools/save-import/README.md).
+
 
 
 Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F7` lets the mouse move the camera, `F8` changes which player the keyboard controls.
