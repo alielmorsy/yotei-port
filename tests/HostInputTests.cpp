@@ -1,5 +1,6 @@
 // Exercise production host input with deterministic gamepads and guest output.
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -262,6 +263,20 @@ void TestTouchPadSwipes() {
 	Check(host_touches.size() == 3 && !host_touches[1].down && !host_touches[1].click &&
 	          host_touches[2].down && Near(host_touches[2].x, 0.2f),
 	      "a new swipe did not lift the unfinished one first");
+}
+
+void TestMouseDragDoesNotClick() {
+	Inputs inputs;
+	host_touches.clear();
+	HostInputKey(SDLK_F6, true);
+	HostInputMouseTouchPad(true, 0.0f, 0.0f);
+	HostInputMouseMotion(0.0f, 0.0f);
+	HostInputMouseTouchPad(false, 0.0f, 0.0f);
+	Check(host_touches.size() == 3 && host_touches[0].down && host_touches[1].down && !host_touches[2].down,
+	      "a drag with the mouse did not move the finger");
+	Check(std::ranges::none_of(host_touches, &Touch::click), "a drag with the mouse pressed the touch pad");
+	HostInputKey(SDLK_F6, false);
+	HostInputKey(SDLK_F6, true);
 }
 
 void UseKeymap(const Config::Keymap& keymap) {
@@ -644,6 +659,7 @@ int main() {
 	TestTriggerLifecycleReset();
 	TestRemapReleasesHeldInput();
 	TestTouchPadSwipes();
+	TestMouseDragDoesNotClick();
 	TestTouchPadModeSource();
 	TestTapOpensTouchPad();
 	TestPadSwipes();
