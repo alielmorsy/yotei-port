@@ -2271,7 +2271,7 @@ void RuntimeLinker::LoadProgramToMemory(Program* program) {
 		                  .code            = executable_segments,
 		                  .function_starts = function_starts,
 		                  .read            = UnpatchedCode(program->file_name, program->base_vaddr)},
-		                 program_folder != nullptr ? std::filesystem::path(program_folder) / "assets" / "store_sites"
+		                 program_folder != nullptr ? Common::PathFromUtf8(program_folder) / "assets" / "store_sites"
 		                                           : std::filesystem::path {});
 	}
 

@@ -146,7 +146,7 @@ std::filesystem::path Folder() {
 		return configured;
 	}
 	if (const char* base = SDL_GetBasePath(); base != nullptr) {
-		return std::filesystem::path(base) / "dlss";
+		return Common::PathFromUtf8(base) / "dlss";
 	}
 	return {};
 }

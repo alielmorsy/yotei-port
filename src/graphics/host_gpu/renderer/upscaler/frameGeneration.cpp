@@ -54,7 +54,7 @@ std::filesystem::path Folder() {
 		return configured;
 	}
 	const char* base = SDL_GetBasePath();
-	return base != nullptr ? std::filesystem::path(base) / "fsr" : std::filesystem::path("fsr");
+	return base != nullptr ? Common::PathFromUtf8(base) / "fsr" : std::filesystem::path("fsr");
 }
 
 constexpr uint32_t FLAGS = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;

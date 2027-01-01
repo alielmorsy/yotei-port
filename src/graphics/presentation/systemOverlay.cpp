@@ -1155,7 +1155,7 @@ struct SystemOverlay::Impl {
 			return nullptr;
 		}
 		const std::filesystem::path path =
-		    std::filesystem::path(base_path) / "assets" / "cursors" / std::string(filename);
+		    Common::PathFromUtf8(base_path) / "assets" / "cursors" / std::string(filename);
 
 		Common::File file;
 		if (!file.Open(path, Common::File::Mode::Read)) {
@@ -1250,7 +1250,7 @@ struct SystemOverlay::Impl {
 			const auto& path = g_splash_paths[i];
 			auto image = std::make_unique<DdsImage>(graphics);
 			if (!image->Load(path)) {
-				LOGF("[Splash] could not load %s\n", path.string().c_str());
+				LOGF("[Splash] could not load %s\n", Common::PathToString(path).c_str());
 				FinishSplash();
 				return;
 			}

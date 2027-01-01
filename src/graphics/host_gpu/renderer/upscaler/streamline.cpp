@@ -79,7 +79,7 @@ std::filesystem::path Folder() {
 		return configured;
 	}
 	const char* base = SDL_GetBasePath();
-	return std::filesystem::path(base != nullptr ? base : "") / "streamline";
+	return Common::PathFromUtf8(base != nullptr ? base : "") / "streamline";
 }
 
 std::vector<uint32_t> Features() {
