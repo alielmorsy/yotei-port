@@ -416,6 +416,7 @@ static constexpr GpuNumber GPU_NUMBERS[] = {
     {"--gpu-finish-buffers", &GpuV2Config::finish_buffers},
     {"--gpu-runs-past-waits", &GpuV2Config::runs_past_waits},
     {"--gpu-parallel-draws", &GpuV2Config::parallel_draws},
+    {"--gpu-repeat-dispatches", &GpuV2Config::repeat_dispatches},
     {"--gpu-processor-lists-first", &GpuV2Config::processor_lists_first},
     {"--gpu-fault-window-kb", &GpuV2Config::fault_window_kb},
     {"--gpu-cpu-sample-stride", &GpuV2Config::cpu_sample_stride},

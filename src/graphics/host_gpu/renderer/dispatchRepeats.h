@@ -68,6 +68,34 @@ void EndFrame();
 Counts Take();
 void   Print(std::FILE* out);
 
+// gpuBackend.repeatDispatches: why a dispatch could not take over what was done for the one before it. The first
+// that holds.
+enum class Long : uint8_t {
+	None,
+	NotPrepared, // By another thread.
+	Queue,       // It is of a compute queue of the guest.
+	First,       // Of its run, or the one before left nothing to take over.
+	Shader,
+	Submission,  // One lies between them.
+	Buffers,     // One came or went, any, or one of its own is not known yet.
+	TakenBack,   // Bytes that the card wrote, any: read back or stored to.
+	Ranges,      // Two or more moved.
+	Count
+};
+// What that setting did. All of it but the wrong ones since the last print. GPU thread.
+struct ShortCounts {
+	uint64_t                                             dispatches = 0;
+	std::array<uint64_t, static_cast<size_t>(Long::Count)> why {}; // None: it took the short way.
+	uint64_t                                             writes  = 0; // Written ranges that were only repeated.
+	uint64_t                                             grouped = 0; // Only the range that moved was compared.
+	uint64_t                                             kept    = 0; // Their writes waited for a later stamp.
+	uint64_t                                             late    = 0; // Stamps that came after another submission.
+	uint64_t                                             wrong   = 0; // Since the start.
+};
+inline ShortCounts g_short;
+// Begins the counts anew.
+void PrintShort(std::FILE* out, double frames);
+
 enum class Part : uint8_t {
 	Run,      // Around a noted one: its registers, fetching the next.
 	Thread,   // Waits for the thread that prepares it.

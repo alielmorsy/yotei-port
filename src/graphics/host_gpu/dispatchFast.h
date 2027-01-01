@@ -283,6 +283,23 @@ inline ParallelDrawsSetting g_parallel_draws;
 inline int g_parallel_draws = 0;
 #endif
 
+// See repeat_dispatches in gpu_v2/public/config.h. Read when a renderer is created. Tests may assign it before.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct RepeatDispatchesSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().repeat_dispatches);
+	}
+	RepeatDispatchesSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline RepeatDispatchesSetting g_repeat_dispatches;
+#else
+inline int g_repeat_dispatches = 0;
+#endif
+
 // See processor_lists_first in gpu_v2/public/config.h. Tests may assign it.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 struct ProcessorListsSetting {

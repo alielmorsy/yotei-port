@@ -1362,8 +1362,23 @@ void CommandProcessor::SuspendPm4() {
 	}
 }
 
-void CommandProcessor::ProcessBetweenPackets() {
-	if (m_renderer.GetBufferCache().StampGpuWrites()) {
+// Not before a submission, which would give them a later tick than their own, nor before requests of other threads,
+// which may read them. Not on a compute queue either: a later tick can be finished before the one on the card's
+// compute queue. Flushes, stores and the end of the run stamp on their own.
+bool CommandProcessor::KeepsWrites(const DispatchArgs& dispatch) {
+	const int mode = m_renderer.GetRenderExecutor().RepeatsDispatches();
+	if (mode == 0 || dispatch.async_compute || GetScheduler().ChecksWork() || PassProbe::s_active ||
+	    (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands())) {
+		return false;
+	}
+	DispatchRepeats::g_short.kept++;
+	return mode == 1;
+}
+
+void CommandProcessor::ProcessBetweenPackets(bool keeps_writes) {
+	if (keeps_writes) {
+		m_renderer.GetBufferCache().KeepUnstamped();
+	} else if (m_renderer.GetBufferCache().StampGpuWrites()) {
 		GetScheduler().SubmitRecorded();
 	}
 	m_renderer.GetBufferCache().CopyHotPages();
@@ -2575,16 +2590,16 @@ void CommandProcessor::RecordNotedDraws(uint32_t kept) {
 		RepeatFlushes(draw.flushes);
 		(void)CommandTimes::Enter(CommandTimes::Part::Between);
 		// The first follows on what was done before its packet.
-		ProcessBetweenPackets();
+		const auto* dispatch = std::get_if<DispatchArgs>(&draw.args);
+		ProcessBetweenPackets(dispatch != nullptr && KeepsWrites(*dispatch));
 		DispatchRepeats::Enter(DispatchRepeats::Part::Run);
-		if (std::holds_alternative<DispatchArgs>(draw.args)) {
+		if (dispatch != nullptr) {
 			(void)CommandTimes::Enter(CommandTimes::Part::Dispatch);
 		} else {
 			CommandTimes::EnterDraw();
 		}
 		read_ahead.GoTo(draw.place);
 		PerfDiag::g_cp_opcode = draw.opcode;
-		const auto* dispatch  = std::get_if<DispatchArgs>(&draw.args);
 		if (dispatch != nullptr) {
 			// It reads only the compute part of the shaders, see DrawRuns::Add. The rest just has to exist.
 			GetScheduler().BindRegisters(m_ctx, m_ucfg, draw.shaders);

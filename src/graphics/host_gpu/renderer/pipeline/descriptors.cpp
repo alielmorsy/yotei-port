@@ -2058,7 +2058,7 @@ static void CopyParticleCount(BufferCache& cache, const ShaderStageRuntime& runt
 	}
 }
 
-void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
+void RenderExecutor::RebindBuffers(PreparedBindings& prepared, const LastDispatch* last) {
 	KYTY_PROFILER_FUNCTION();
 	const auto& program  = prepared.runtime->module->info;
 	const auto& snapshot = *prepared.runtime->resources;
@@ -2089,7 +2089,10 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	static std::vector<Buffer*>                            joined_buffers;
 	static std::vector<BufferCache::Part>                  cached_nodes;
 	static std::vector<std::span<const BufferCache::Part>> cached_parts;
+	static std::vector<bool>                               repeated; // By descriptor index, only with last.
 	const auto buf_count = prepared.buffers.size();
+	prepared.in_parts    = false;
+	if (last != nullptr) repeated.assign(buf_count, false);
 	writes.clear();
 	joined_buffers.assign(buf_count, nullptr);
 	cached_nodes.resize(buf_count);
@@ -2101,7 +2104,11 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (address != 0 && size != 0) {
 			const auto parts = parts_of(resource, cached_nodes[idx]);
 			cached_parts[idx] = parts;
-			if (parts.empty()) {
+			prepared.in_parts |= !parts.empty();
+			if (last != nullptr && parts.empty() &&
+			    SameRange(prepared.buffer_sources[idx], last->bindings->buffer_sources[idx])) {
+				repeated[idx] = true;
+			} else if (parts.empty()) {
 				writes.push_back({address, size, idx});
 			}
 		}
@@ -2126,6 +2133,17 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		}
 		taken++;
 		return &found;
+	};
+	// Asked for each, as binding the others can submit or upload.
+	const auto repeats = [&](uint32_t index) {
+		if (last == nullptr || !repeated[index]) {
+			return false;
+		}
+		auto&       cache  = m_context.GetBufferCache();
+		const auto& source = prepared.buffer_sources[index];
+		return last->tick == m_context.GetCommandScheduler().CurrentTick() &&
+		       last->table == cache.PageTableChanges() && last->changes == cache.WriteChanges() &&
+		       !cache.IsRegionCpuModified(source.address, source.size);
 	};
 	auto stride_dword = layout.MemoryStrideDword();
 	for (const auto& resource: program.info.buffers) {
@@ -2155,6 +2173,13 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		if (const auto* found = finished(resource); found != nullptr && g_finish_buffers != 2) [[likely]] {
 			prepared.buffers[index] = found->info;
 			buffer_offset           = found->offset;
+		} else if (repeats(index)) {
+			const auto& [address, size, id] = prepared.buffer_sources[index];
+			prepared.buffers[index]         = last->bindings->buffers[index];
+			buffer_offset = static_cast<uint32_t>(prepared.buffers[index].range - size); // See NativeStorageBuffer.
+			m_context.GetBufferCache().RepeatWrite(address, size);
+			m_context.GetBufferCache().NoteWriteToImages(address, size);
+			DispatchRepeats::g_short.writes++;
 		} else {
 			prepared.buffers[index] = NativeStorageBuffer(m_context, prepared.buffer_sources[index],
 			                                              resource, buffer_offset, written_parts, joined);

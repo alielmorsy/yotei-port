@@ -520,9 +520,11 @@ constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 // The dispatch's accesses, or none when it must run alone: LDS in memory is one buffer all
 // dispatches share, ordered append follows the launch order of waves across dispatches, and ray
 // queries read structures the emulator builds. The list lasts until the next call, and its memory
-// serves that one too; the context's mutex guards it.
+// serves that one too; the context's mutex guards it. before: leaves out the buffer ranges that are those of this
+// dispatch of the same shader.
 static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
-                                     const PreparedBindings& bindings, uint32_t mode) {
+                                     const PreparedBindings& bindings, uint32_t mode,
+                                     const PreparedBindings* before = nullptr) {
 	const auto& program = input_info.stage.module->info;
 	const auto& info    = program.info;
 	const auto  level   = ComputeOverlapLevel();
@@ -545,7 +547,8 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 			continue;
 		}
 		const auto& source = bindings.buffer_sources[resource.descriptor_index];
-		if (source.address != 0 && source.size != 0) {
+		if (source.address != 0 && source.size != 0 &&
+		    (before == nullptr || !SameRange(source, before->buffer_sources[resource.descriptor_index]))) {
 			auto& ranges = resource.written || resource.atomic ? access.writes : access.reads;
 			ranges.Add(source.address, source.size);
 		}
@@ -559,15 +562,72 @@ static ComputeAccess* DescribeAccess(const ShaderComputeInputInfo& input_info,
 	return &access;
 }
 
+bool RenderExecutor::TakesShortWay(const LastDispatch& last, const ShaderComputeInputInfo& input,
+                                   const PreparedBindings& bindings, const NotedDraw* noted) const {
+	using DispatchRepeats::Long;
+	auto&      cache = m_context.GetBufferCache();
+	const auto why   = [&] {
+		if (noted == nullptr || input.stage.ahead != &bindings) return Long::NotPrepared;
+		if (input.async_compute) return Long::Queue;
+		// Its slot, which holds what it left, may belong to a later one.
+		if (last.noted == nullptr || m_context.GetDrawRuns()->Before() != last.noted) return Long::First;
+		if (last.module != input.stage.module->id) return Long::Shader;
+		if (last.tick != m_context.GetCommandScheduler().CurrentTick()) return Long::Submission;
+		if (const auto table = cache.PageTableChanges(); last.table != table || bindings.buffers_table != table) {
+			return Long::Buffers;
+		}
+		if (last.changes != cache.WriteChanges()) return Long::TakenBack;
+		uint32_t moved = 0;
+		for (size_t i = 0; i < bindings.buffer_sources.size() && moved < 2u; ++i) {
+			moved += SameRange(bindings.buffer_sources[i], last.bindings->buffer_sources[i]) ? 0u : 1u;
+		}
+		return moved < 2u ? Long::None : Long::Ranges;
+	}();
+	DispatchRepeats::g_short.dispatches++;
+	DispatchRepeats::g_short.why[static_cast<size_t>(why)]++;
+	return why == Long::None;
+}
+
+// repeatDispatches 2: whether wrong(index) holds for a written range that RebindBuffers would only repeat.
+template <typename Func>
+static bool AnyRepeated(BufferCache& cache, const ShaderComputeInputInfo& input, const PreparedBindings& bindings,
+                        const PreparedBindings& before, Func&& wrong) {
+	return std::ranges::any_of(input.stage.module->info.info.buffers, [&](const auto& resource) {
+		const auto index = resource.descriptor_index;
+		if (!resource.written || index == UINT32_MAX) return false;
+		const auto& source = bindings.buffer_sources[index];
+		return source.address != 0 && source.size != 0 && SameRange(source, before.buffer_sources[index]) &&
+		       !cache.IsRegionCpuModified(source.address, source.size) && wrong(index);
+	});
+}
+
+// The same: whether neither the ranges that are compared alone nor the dispatches of the window hold one of all.
+static bool LacksRange(const ComputeGroup& group, const ComputeAccess& alone, const ComputeAccess& all) {
+	bool       lacks = false;
+	const auto check = [&](const RangeList& some, const RangeList& earlier, const RangeList& wanted) {
+		wanted.ForEach([&](uint64_t begin, uint64_t end) {
+			lacks |= !some.Holds(begin, end) && !earlier.Holds(begin, end);
+		});
+	};
+	check(alone.reads, group.Current().reads, all.reads);
+	check(alone.writes, group.Current().writes, all.writes);
+	return lacks;
+}
+
+static std::FILE* DispatchTraceFile() {
+	static std::FILE* const file = [] {
+		const char* name = std::getenv("KYTY_DISPATCH_TRACE");
+		return name != nullptr ? std::fopen(name, "wb") : nullptr;
+	}();
+	return file;
+}
+
 // KYTY_DISPATCH_TRACE=<file>: writes each dispatch of some frames, to count which ones could be joined.
 // One line each: number, shader, module, draw window, draws and tick so far, groups, threads, kind and
 // flags, then the ranges it reads and writes. Only text, nothing recorded for the card changes.
 static void TraceDispatch(RenderContext& context, const ShaderComputeInputInfo& input,
                           const ComputeAccess* access, bool joins, char kind) {
-	static std::FILE* const file = [] {
-		const char* name = std::getenv("KYTY_DISPATCH_TRACE");
-		return name != nullptr ? std::fopen(name, "wb") : nullptr;
-	}();
+	std::FILE* const file = DispatchTraceFile();
 	if (file == nullptr) [[likely]] {
 		return;
 	}
@@ -678,6 +738,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	m_context.GetCommandScheduler().PopBeforeWork();
 	Enter(Part::Rest);
 	auto& sh_ctx = buffer.GetShaders();
+	// Also for a dispatch that ends early: then the next one finds nothing to take over.
+	const auto last_dispatch = m_repeat_dispatches != 0 ? std::exchange(m_last_dispatch, {}) : LastDispatch {};
 
 	if (thread_group_x == 0 || thread_group_y == 0 || thread_group_z == 0) {
 		static std::atomic<uint32_t> log_count {0};
@@ -871,6 +933,8 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = BindingsOf(input_info.stage, m_compute_bindings);
 	m_draw_kind    = noted != nullptr ? "dispatch of a run" : "dispatch";
+	const LastDispatch* last =
+	    m_repeat_dispatches != 0 && TakesShortWay(last_dispatch, input_info, bindings, noted) ? &last_dispatch : nullptr;
 	Enter(Part::Images);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	auto* const v2 = scheduler.V2();
@@ -907,7 +971,30 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		m_tree_check.Examine(input_info);
 	}
 #endif
-	RebindBuffers(bindings);
+	auto&        buffer_cache = m_context.GetBufferCache();
+	const bool   checks       = last != nullptr && m_repeat_dispatches == 2;
+	bool         wrong        = false; // Of the short way.
+	LastDispatch left {.noted = noted, .bindings = &bindings, .module = input_info.stage.module->id};
+	if (m_repeat_dispatches != 0) {
+		// Before the writes are noted, so that whatever takes from them later shows.
+		left.table   = buffer_cache.PageTableChanges();
+		left.changes = buffer_cache.WriteChanges();
+	}
+	if (checks) [[unlikely]] {
+		// RebindBuffers asks the same before it repeats a write.
+		const bool holds = last->tick == scheduler.CurrentTick() && last->table == left.table && last->changes == left.changes;
+		wrong = holds && AnyRepeated(buffer_cache, input_info, bindings, *last->bindings, [&](uint32_t index) {
+			        const auto& source = bindings.buffer_sources[index];
+			        return !buffer_cache.IsNotedWrite(source.address, source.size);
+		        });
+		RebindBuffers(bindings);
+		wrong |= holds && left.table == buffer_cache.PageTableChanges() &&
+		         AnyRepeated(buffer_cache, input_info, bindings, *last->bindings, [&](uint32_t index) {
+			         return bindings.buffers[index] != last->bindings->buffers[index];
+		         });
+	} else {
+		RebindBuffers(bindings, last);
+	}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(0);
 #endif
@@ -923,11 +1010,30 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	// The preparation can submit, for a new buffer for example.
 	auto&       target    = async ? scheduler.OpenCompute() : buffer;
 	const auto  vk_buffer = target.Native();
-	const auto* access    = DescribeAccess(input_info, bindings, mode);
+	// While the last dispatch is in the open group and its window goes on, its ranges are in there and were compared
+	// with the same earlier ones, so only the one that moved is left to look at.
+	const bool grouped = last != nullptr && target.ComputePending() && last->window == buffer_cache.DrawWindow() &&
+	                     DispatchTraceFile() == nullptr;
+	const ComputeAccess* access = DescribeAccess(input_info, bindings, mode,
+	                                             grouped && !checks ? last->bindings : nullptr);
 	// An overlapping dispatch gets no GDS barrier, so GDS use needs the full barrier like a write.
 	const bool stores         = HasStorageWrites(input_info, bindings);
 	const bool storage_writes = stores || (access && access->gds);
 	const bool joins     = target.JoinsCompute(access, storage_writes);
+	if (checks) [[unlikely]] {
+		if (grouped && access != nullptr) {
+			const auto all         = *access; // The next one takes its memory.
+			const auto* alone      = DescribeAccess(input_info, bindings, mode, last->bindings);
+			const bool  alone_joins = target.JoinsCompute(alone, storage_writes);
+			wrong |= alone_joins != joins || (joins && LacksRange(target.Group(), *alone, all));
+			access = DescribeAccess(input_info, bindings, mode);
+		}
+		if (wrong && DispatchRepeats::g_short.wrong++ < 16u) {
+			Log::WriteToConsoleAndLog(
+			    fmt::format("REPEAT_DISPATCHES wrong: shader {:016x}\n", program.shader_hash));
+		}
+	}
+	if (grouped) DispatchRepeats::g_short.grouped++;
 	TraceDispatch(m_context, input_info, access, joins, async ? 'A' : 'D');
 	Enter(Part::Commands);
 	bindings.gds_ordered = !joins;
@@ -943,6 +1049,9 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ChunkTrace::NoteBindings(m_context.GetTextureCache(), bindings);
 	}
 	Enter(Part::Barriers);
+	if (grouped && !checks && !(joins && target.ComputePending())) [[unlikely]] {
+		access = DescribeAccess(input_info, bindings, mode); // It begins a new group, which needs all of them.
+	}
 	target.BeginCompute(access, storage_writes, joins);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	laps.Lap(2);
@@ -1079,6 +1188,12 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 		ReportMissedImageClear(m_context.GetTextureCache(), input_info, groups, mode);
 	} else if (image_fill->head_bytes != 0) {
 		m_shadow_probes.NoteBlockClear(image_fill->address);
+	}
+	if (m_repeat_dispatches != 0 && noted != nullptr && !input_info.async_compute && input_info.stage.ahead == &bindings &&
+	    !bindings.in_parts) {
+		left.window     = buffer_cache.DrawWindow();
+		left.tick       = scheduler.CurrentTick();
+		m_last_dispatch = left;
 	}
 	ResetBindings();
 }

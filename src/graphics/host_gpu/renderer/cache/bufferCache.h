@@ -199,6 +199,16 @@ public:
 	[[nodiscard]] uint64_t                     WrongParts() const noexcept { return m_wrong_parts; }
 	// For a buffer a shader writes: tells the images over it, unless there are none since it last did.
 	void                                       NoteWriteToImages(uint64_t vaddr, uint64_t size);
+	// GPU thread: counts for which something noted for a written range is gone, see KnownWrite.
+	[[nodiscard]] uint64_t                     WriteChanges() const noexcept {
+		return m_write_changes.load(std::memory_order_relaxed);
+	}
+	// Notes again what ObtainBuffer noted for a written range, for another write to it. Only in the tick in which
+	// the last dispatch wrote it, while WriteChanges and PageTableChanges stay and the CPU stored nothing there:
+	// then the rest of ObtainBuffer would change nothing.
+	void                                       RepeatWrite(uint64_t vaddr, uint64_t size);
+	// The check of that: whether all of the range is noted, for the current tick.
+	[[nodiscard]] bool                         IsNotedWrite(uint64_t vaddr, uint64_t size);
 	// How often a range, or the images over one, did not have to be noted again (KYTY_DEDUP_WRITTEN), and
 	// how often the check mode found that wrong.
 	[[nodiscard]] uint64_t                     KnownWrites() const noexcept { return m_known_writes; }
@@ -277,6 +287,14 @@ public:
 	// Returns whether one of them writes memory that made the GPU thread wait before.
 	bool               StampGpuWrites() {
 		return (!m_unstamped_writes.Empty() || !m_repeated_writes.empty()) && LogGpuWrites();
+	}
+	// In place of that, between two dispatches of the graphics queue: the writes wait for the next stamp. All that
+	// asks for writes of unfinished work looks at them too (UnstampedWrites) and takes them for writes of the current
+	// tick, and a later tick than their own is only waited for longer.
+	void               KeepUnstamped() noexcept {
+		if (m_kept_tick == 0 && (!m_unstamped_writes.Empty() || !m_repeated_writes.empty())) {
+			m_kept_tick = CurrentTick();
+		}
 	}
 	// GPU thread: whether the current tick holds a stamped write of a compute queue to a buffer that the guest's
 	// processor has waited for.
@@ -424,6 +442,8 @@ private:
 	void                      ReportKnownWrite(const char* missing, uint64_t vaddr, uint64_t size);
 	// Something noted for a written range is gone, or was added to what a write has to undo.
 	void ForgetKnownWrites() noexcept { m_write_changes.fetch_add(1, std::memory_order_relaxed); }
+	// The part of NoteGpuWrite that a range needs which was noted in this tick.
+	void                      NoteRepeatedWrite(uint64_t vaddr, uint64_t size);
 	// The writes without a tick yet. A submission since they were prepared makes repeated ones count again.
 	[[nodiscard]] RangeSet&   UnstampedWrites();
 	void                   UnmarkGpuModified(uint64_t vaddr, uint64_t size);
@@ -556,6 +576,7 @@ private:
 	RangeSet                                          m_unstamped_writes; // See UnstampedWrites.
 	std::vector<std::pair<uint64_t, uint64_t>>        m_repeated_writes;  // Since the last stamp.
 	uint64_t                                          m_repeated_tick = 0; // Of all of those.
+	uint64_t                                          m_kept_tick     = 0; // Of the first KeepUnstamped since then.
 	std::vector<KnownWrite>                           m_known_write_slots =
 	    std::vector<KnownWrite>(size_t {1} << KNOWN_WRITE_BITS);
 	std::atomic<uint64_t>                             m_write_changes {1};

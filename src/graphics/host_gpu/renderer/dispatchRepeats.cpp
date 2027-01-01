@@ -359,6 +359,24 @@ bool LogsSlow() noexcept {
 	return GpuTimer::Setting() == GpuTimer::Mode::Groups;
 }
 
+void PrintShort(std::FILE* out, double frames) {
+	constexpr std::array<const char*, static_cast<size_t>(Long::Count)> names {
+	    "", "not prepared", "compute queue", "first of a row", "other shader",
+	    "a submission", "a buffer came or went", "written bytes taken back", "more ranges moved"};
+	const auto per_frame = [&](uint64_t count) { return static_cast<double>(count) / frames; };
+	std::fprintf(out,
+	             "  REPEAT_DISPATCHES per frame: %.1f dispatches, %.1f took the short way (%.1f written ranges repeated, "
+	             "%.1f compared by one range) | not:",
+	             per_frame(g_short.dispatches), per_frame(g_short.why[0]), per_frame(g_short.writes),
+	             per_frame(g_short.grouped));
+	for (size_t i = 1; i < names.size(); ++i) {
+		std::fprintf(out, " %s %.1f,", names[i], per_frame(g_short.why[i]));
+	}
+	std::fprintf(out, " | notes joined %.1f, late %.1f | wrong since the start %llu\n", per_frame(g_short.kept),
+	             per_frame(g_short.late), static_cast<unsigned long long>(g_short.wrong));
+	g_short = {.wrong = g_short.wrong};
+}
+
 void PrintCosts(std::FILE* out, double frames) {
 	constexpr size_t MaxCosts = 24;
 	auto&            state    = GetState();

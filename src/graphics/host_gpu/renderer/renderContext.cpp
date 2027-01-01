@@ -1069,6 +1069,9 @@ void RenderContext::FinishFrame() {
 			m_render_executor.GetDrawCount().Print(out, std::max(static_cast<double>(diag_frames), 1.0),
 			                                       m_draw_runs ? m_draw_runs->TakeTimes() : DrawCount::ThreadTimes {});
 		}
+		if (m_render_executor.RepeatsDispatches() != 0) {
+			DispatchRepeats::PrintShort(out, std::max(static_cast<double>(diag_frames), 1.0));
+		}
 		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
 		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
 		             Common::LongFrames::TakeGameParts().c_str());

@@ -144,6 +144,12 @@ public:
 			return range.first < end && address < range.second;
 		});
 	}
+	// Whether one of them holds all of it.
+	[[nodiscard]] bool Holds(uint64_t begin, uint64_t end) const {
+		return std::ranges::any_of(m_ranges, [&](const auto& range) {
+			return range.first <= begin && end <= range.second;
+		});
+	}
 	template <typename Func>
 	void ForEach(Func&& func) const {
 		for (const auto& [begin, end]: m_ranges) func(begin, end);
@@ -274,6 +280,8 @@ public:
 	void BeginCompute(const ComputeAccess* access, bool storage_writes, bool joins) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
+	// The pending dispatches.
+	[[nodiscard]] const ComputeGroup& Group() const noexcept { return m_compute_group; }
 	[[nodiscard]] bool IsSynced() const noexcept { return m_synced; }
 	// Whether a dispatch recorded since the last barrier writes any of the bytes by descriptor. Those that
 	// write by address do not stay pending.
@@ -481,7 +489,16 @@ public:
 	[[nodiscard]] PreparedBindings& BindingsOf(const ShaderStageRuntime& stage, PreparedBindings& own) const;
 	void PrepareBindings(const ShaderStageRuntime& runtime, PreparedBindings& prepared);
 	void                           FindBuffers(std::span<PreparedBindings* const> stages);
-	void                           RebindBuffers(PreparedBindings& bindings);
+	// gpuBackend.repeatDispatches: what a dispatch leaves for the one behind it in its run, see TakesShortWay.
+	struct LastDispatch {
+		const NotedDraw*        noted    = nullptr; // Null: nothing.
+		const PreparedBindings* bindings = nullptr; // Of that.
+		uint64_t                module = 0, window = 0, tick = 0;
+		uint64_t                table = 0, changes = 0; // BufferCache::PageTableChanges, WriteChanges
+	};
+	[[nodiscard]] int              RepeatsDispatches() const noexcept { return m_repeat_dispatches; }
+	// last: written ranges that are those of that dispatch are only noted again.
+	void                           RebindBuffers(PreparedBindings& bindings, const LastDispatch* last = nullptr);
 	void                           RebindImages(PreparedBindings& bindings);
 	// For g_depth_writer: the view its writes to a depth image go to, or null to bind as usual.
 	// FinishDepthWrites, after the dispatch, stores them into the depth image.
@@ -604,6 +621,10 @@ private:
 	[[nodiscard]] bool TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 	                                        CommandBuffer& command, uint32_t group_x,
 	                                        uint32_t group_y, uint32_t group_z, uint32_t mode);
+	// Whether all that the last dispatch did for its buffers still holds, and at most one range of this one is
+	// another. Changes nothing but the counts.
+	[[nodiscard]] bool        TakesShortWay(const LastDispatch& last, const ShaderComputeInputInfo& input,
+	                                        const PreparedBindings& bindings, const NotedDraw* noted) const;
 	[[nodiscard]] bool        Upscale(vk::CommandBuffer command, const Pssr::Request& request,
 	                                  Dlss::Inputs& inputs);
 	// Upscales with DLSS or FSR; PSSR falls back to linear scaling. False if nothing was written.
@@ -637,6 +658,8 @@ private:
 
 	RenderContext&                        m_context;
 	const int                             m_parallel_draws = g_parallel_draws;
+	const int                             m_repeat_dispatches = g_repeat_dispatches;
+	LastDispatch                          m_last_dispatch;
 	DrawRecipe                            m_recipe; // Of the draw at hand.
 	DrawCount                             m_count;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();

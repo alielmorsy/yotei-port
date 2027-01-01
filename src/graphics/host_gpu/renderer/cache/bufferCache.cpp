@@ -374,15 +374,37 @@ bool BufferCache::RepeatsKnownWrite(uint64_t vaddr, uint64_t size) {
 		}
 		return false;
 	}
+	NoteRepeatedWrite(vaddr, size);
+	return true;
+}
+
+void BufferCache::NoteRepeatedWrite(uint64_t vaddr, uint64_t size) {
 	if (m_graphics.transfer_queue != nullptr) {
 		// The draw being prepared can still get a later tick than the one the range is noted for.
 		(void)UnstampedWrites();
-		m_repeated_tick = tick;
+		m_repeated_tick = m_scheduler.CurrentTick();
 		m_repeated_writes.emplace_back(vaddr, size);
 		NoteSectionWrite(vaddr, size);
 		PerfDiag::RecordGpuWrite(vaddr, size);
 	}
-	return true;
+}
+
+void BufferCache::RepeatWrite(uint64_t vaddr, uint64_t size) {
+	if (ImageStamps::s_on) [[unlikely]] m_work_counts.card_writes.fetch_add(1, std::memory_order_release);
+	if (WaitLog::g_enabled) [[unlikely]] {
+		WaitLog::NoteWrite(vaddr, size, m_scheduler.CurrentTick(), m_scheduler.GuestQueue());
+	}
+	m_known_writes++;
+	ForgetEarlyResults(vaddr, size);
+	NoteRepeatedWrite(vaddr, size);
+}
+
+bool BufferCache::IsNotedWrite(uint64_t vaddr, uint64_t size) {
+	const bool dated = m_graphics.transfer_queue == nullptr || UnstampedWrites().Contains(vaddr, size) ||
+	                   (!m_write_log.empty() && m_write_log.back().tick == m_scheduler.CurrentTick() &&
+	                    m_write_log.back().ranges.Contains(vaddr, size));
+	return dated && m_gpu_modified_ranges.Contains(vaddr, size) &&
+	       !m_any_checked_color_metadata.Intersects(vaddr, size) && !m_expected_unwritten.Intersects(vaddr, size);
 }
 
 RangeSet& BufferCache::UnstampedWrites() {
@@ -428,6 +450,9 @@ void BufferCache::NoteWriteToImages(uint64_t vaddr, uint64_t size) {
 
 bool BufferCache::LogGpuWrites() {
 	bool awaited = false;
+	if (const auto kept = std::exchange(m_kept_tick, 0u); kept != 0) {
+		DispatchRepeats::g_short.late += kept != m_scheduler.CurrentTick() ? 1u : 0u;
+	}
 	if (std::exchange(m_wrote_for_processor, false)) [[unlikely]] {
 		m_processor_tick = m_scheduler.CurrentTick();
 	}

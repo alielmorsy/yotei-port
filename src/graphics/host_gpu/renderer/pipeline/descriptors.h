@@ -114,7 +114,15 @@ struct PreparedBindings {
 		bool                     ready  = false;
 	};
 	std::vector<FinishedBuffer>           finished;
+	bool                                  in_parts = false; // RebindBuffers noted only parts of a written range.
 };
+
+// Tests of gpuBackend.repeatDispatches: every range counts as the one before, also one that moved.
+inline bool g_plants_same_ranges = false;
+[[nodiscard]] inline bool SameRange(const PreparedBindings::BufferSource& a,
+                                    const PreparedBindings::BufferSource& b) noexcept {
+	return (a.address == b.address && a.size == b.size) || g_plants_same_ranges;
+}
 
 // The shader with which Ghost of Yotei compresses the levels of cube faces: each thread writes the
 // texel of its own number. Not constant for the tests, which name one of their own.

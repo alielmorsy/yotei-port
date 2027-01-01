@@ -123,6 +123,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.finishBuffers", Kind::Number, "--gpu-finish-buffers"},
     {"gpuBackend.runsPastWaits", Kind::Number, "--gpu-runs-past-waits"},
     {"gpuBackend.parallelDraws", Kind::Number, "--gpu-parallel-draws"},
+    {"gpuBackend.repeatDispatches", Kind::Number, "--gpu-repeat-dispatches"},
     {"gpuBackend.processorListsFirst", Kind::Number, "--gpu-processor-lists-first"},
     {"gpuBackend.drawPipe", Kind::Flag, "--gpu-draw-pipe"},
     {"gpuBackend.submitBetweenPasses", Kind::Flag, "--gpu-submit-between-passes"},

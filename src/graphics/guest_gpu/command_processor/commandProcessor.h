@@ -24,6 +24,7 @@ namespace Libs::Graphics {
 
 bool TestWaitRegMemValue(uint64_t value, uint64_t ref, uint64_t mask, uint32_t func);
 
+struct DispatchArgs;
 struct EarlyList;
 struct NotedDraw;
 struct NotedFlushes;
@@ -191,8 +192,11 @@ private:
 	// Whether such a list takes its turn now. One without a hurry waits first, counted from the first call in
 	// this list for one.
 	[[nodiscard]] bool      HasTurn(ReadyList ready);
-	// What the GPU thread does between two packets, or two draws of a run.
-	void ProcessBetweenPackets();
+	// What the GPU thread does between two packets, or two draws of a run. keeps_writes: what was written before
+	// does not get its tick yet, see KeepsWrites.
+	void ProcessBetweenPackets(bool keeps_writes = false);
+	// gpuBackend.repeatDispatches: whether the writes of the dispatches before this one can wait for it.
+	[[nodiscard]] bool KeepsWrites(const DispatchArgs& dispatch);
 	void FinishCloses(const uint32_t* packet, uint32_t opcode);
 	// Notes the packet behind the noted draws if it is a label or short store that can wait there. The guest
 	// sees it once they are recorded, as without a run. Returns false if it has to end the run.

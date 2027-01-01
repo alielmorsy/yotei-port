@@ -46,6 +46,10 @@ struct GpuV2Config {
 	// Draws that could be recorded by any thread go through a recipe, which holds all they need: 0 off, 1 on, 2 also
 	// counts how many of them a draw thread could have settled beforehand, and whether it would have been right.
 	uint32_t parallel_draws    = 0;
+	// A noted dispatch whose buffer ranges are all but one those of the dispatch before it takes over what was done
+	// for these, and the writes of dispatches get their submission once for about 16 of them: 0 off, 1 on, 2 checked:
+	// everything is done the usual way and the first is compared with it.
+	uint32_t repeat_dispatches = 0;
 	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
 	// Submits recorded work at a change between two consecutive render passes once enough work has
 	// gathered and the card is about to run dry, never inside an open pass. Off by default.

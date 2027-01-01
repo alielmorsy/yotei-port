@@ -2816,6 +2816,212 @@ void CheckParallelDraws(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", "ParallelDraws");
 }
 
+// gpuBackend.repeatDispatches: rows of dispatches of one shader that all write one range again and another one that moves
+// must store the same with 0, 1 and 2. In between: a table that the command list rewrites, so that only a read moves, a
+// dispatch that changes no range, a read of what the one before it has just written, a buffer that is made and one that
+// is joined, a label, and a table that a dispatch writes and the CPU has to read back. With plants every range counts as
+// the same, which the check has to find.
+void RepeatDispatches(VulkanHarness &vulkan, int mode, bool plants) {
+  constexpr const char *name = "RepeatedDispatches";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x400000, step = 0x40;
+  constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+  constexpr uint64_t commands_at = base + 0x10000, table = base + 0x40000, label_at = base + 0x50000;
+  constexpr uint64_t again = base + 0x60000, output = base + 0x100000, sources = base + 0x200000, made = base + 0x300000;
+  constexpr u32 count = 100, rounds = 4;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  g_repeat_dispatches = mode;
+  g_plants_same_ranges = plants;
+  auto &counts = DispatchRepeats::g_short;
+  counts = {};
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+  // s_load_dwordx4 s[8:11], s[0:1]; stores s2 plus the word of s[8:11] to s[4:7] and s[12:15].
+  std::vector<u32> code{EncodeSmem0(0x02, 8, 0), EncodeSmem1(0, 125), EncodeVop1(0x01, 0, InlineU32(0)),
+                        EncodeMubuf0(0x0cu, 0, false, false), EncodeMubuf1(1, 2, 0), EncodeVop2(0x25, 1, 2, 1),
+                        EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 1, 0),
+                        EncodeMubuf0(0x1cu, 0, false, false), EncodeMubuf1(1, 3, 0)};
+  AppendEnd(&code);
+  std::memcpy(mapped, code.data(), code.size() * sizeof(u32));
+  ShaderMapUserData(base, {.type = Prospero::ShaderBinaryType::kCs,
+                           .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+  const auto low = [](uint64_t address) { return static_cast<u32>(address); };
+  const auto high = [](uint64_t address) { return static_cast<u32>(address >> 32u); };
+  const auto source = [](u32 i) { return sources + i * step; };
+  // Bounds mode 3, as in CheckFinishedBuffers.
+  constexpr u32 format = DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | 3u << 28u;
+  auto *ahead = context.GetPipelineCache().GetReadAhead();
+  auto *runs = context.GetDrawRuns();
+  Require(name, "threads", ahead != nullptr && runs != nullptr, "nothing prepares dispatches");
+  std::map<uint64_t, u32> words; // What memory has to hold.
+  for (u32 i = 0; i < 4; ++i) {
+    words[source(i)] = 100u * (i + 1u);
+    *reinterpret_cast<u32 *>(source(i)) = words[source(i)];
+  }
+  for (u32 round = 0; round < rounds; ++round) {
+    const bool last_round = round + 1 == rounds;
+    // As the guest does, whose stores wait for what the GPU wrote.
+    const std::array<u32, 4> descriptor{low(source(0)), high(source(0)), 4u, format};
+    std::memcpy(reinterpret_cast<void *>(table), descriptor.data(), sizeof(descriptor));
+    words[table] = descriptor[0];
+    uint64_t from = source(0);
+    std::vector<u32> list{KYTY_PM4(4, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_LO, low(base >> 8u), low(base >> 40u),
+                          KYTY_PM4(3, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_PGM_RSRC2, 16u << 1u};
+    const auto dispatch = [&](uint64_t to, u32 number, u32 bytes = 4u) {
+      list.insert(list.end(), {KYTY_PM4(18, Pm4::IT_SET_SH_REG, 0), Pm4::COMPUTE_USER_DATA_0, low(table), high(table),
+                               number, 0u, low(to), high(to), bytes, format, 0u, 0u, 0u, 0u, low(again), high(again), 4u,
+                               format, KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, 0), 1, 1, 1, 0x41u});
+      const u32 value = number + words[from];
+      words[to] = words[again] = value;
+    };
+    const auto flush = [&] { list.insert(list.end(), {KYTY_PM4(2, Pm4::IT_EVENT_WRITE, 0), 0x407u}); };
+    const auto read_from = [&](uint64_t address) {
+      from = address;
+      list.insert(list.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0x100u, low(table), high(table), low(address)});
+      words[table] = low(address);
+    };
+    for (u32 i = 0; i < count; ++i) {
+      const auto to = output + i * step;
+      const u32 number = (round + 1u) * 1000u + i;
+      switch (i) {
+      case 20: // Only the range it reads moves, for which the table is rewritten.
+        flush();
+        read_from(source(1));
+        dispatch(to - step, number);
+        break;
+      case 30: // No range moves.
+        flush();
+        dispatch(to - step, number);
+        break;
+      case 40: // Written by this one alone, read by the next, which moves nothing else.
+        flush();
+        dispatch(to, number);
+        flush();
+        read_from(again);
+        dispatch(to, number + 7u);
+        flush();
+        read_from(source(2));
+        break;
+      case 50: dispatch(made + round * 4 * page, number); break;              // Without a buffer so far.
+      case 60: dispatch(output + page - step, number, 2 * step); break;       // Beyond the end of the buffer.
+      case 70: {
+        dispatch(to, number);
+        words[label_at] = number;
+        list.insert(list.end(), {KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0), 0x28u | 5u << 8u, 1u << 29u, low(label_at),
+                                 high(label_at), number, 0, 0});
+        break;
+      }
+      case 80:
+        // Writes the table of the next one. Only once, as its program is not noted after that.
+        if (last_round) {
+          flush();
+          dispatch(table, low(source(3)) - words[from]);
+          flush();
+          from = source(3);
+        }
+        dispatch(to, number);
+        break;
+      case count - 1: flush(); [[fallthrough]];
+      default: dispatch(to, number);
+      }
+    }
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      if (round == 0) context.MapMemory(base, size);
+      processor.GetShCtx().SetCsShader({.data_addr = base, .num_thread_x = 1, .num_thread_y = 1,
+                                        .num_thread_z = 1, .wave_size = 64, .user_sgpr = 16});
+      std::memcpy(reinterpret_cast<void *>(commands_at), list.data(), list.size() * sizeof(u32));
+      auto &cache = context.GetBufferCache();
+      cache.EndDrawWindow(); // As before every list.
+      cache.ApplyHostStores();
+      const std::span commands{reinterpret_cast<const u32 *>(commands_at), list.size()};
+      const auto submitted = ahead->Submit(0, commands);
+      ahead->Begin(submitted.get());
+      Pm4Execution execution;
+      Require(name, "packets", processor.Process(execution, commands) == Pm4ProcessResult::Complete,
+              "the command processor did not finish the packets");
+      ahead->End(true);
+      Require(name, "run end", runs->Empty(), "a list ended with dispatches that were not recorded");
+      for (const auto &[address, wanted] : words) {
+        cache.ReadMemory(address, sizeof(u32));
+        u32 got = 0;
+        LibKernel::Memory::TryReadBacking(address, &got, sizeof(got));
+        Require(name, "words", got == wanted,
+                "mode " + std::to_string(mode) + " round " + std::to_string(round) + " address +" + Hex(low(address - base)) +
+                    " expected " + Hex(wanted) + ", got " + Hex(got));
+      }
+    });
+  }
+  std::printf("%s: mode %d%s: %llu of %llu the short way, %llu writes repeated, %llu grouped, %llu joined notes, %llu late, "
+              "%llu wrong\n", name, mode, plants ? " planted" : "", static_cast<unsigned long long>(counts.why[0]),
+              static_cast<unsigned long long>(counts.dispatches), static_cast<unsigned long long>(counts.writes),
+              static_cast<unsigned long long>(counts.grouped), static_cast<unsigned long long>(counts.kept),
+              static_cast<unsigned long long>(counts.late), static_cast<unsigned long long>(counts.wrong));
+  const bool used = counts.why[0] != 0 && counts.grouped != 0 && counts.kept != 0;
+  Require(name, "use", mode == 0 ? counts.dispatches == 0 && counts.kept == 0 && counts.writes == 0
+                                 : used && (counts.writes != 0) == (mode == 1),
+          "no dispatch took the short way, or one did with it off or only checked");
+  Require(name, "check", (counts.wrong != 0) == plants, "the short way was wrong, or the check missed a wrong range");
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    auto &cache = context.GetBufferCache();
+    (void)cache.ObtainBuffer(output, sizeof(u32), true);
+    cache.KeepUnstamped();
+    Require(name, "waiting notes",
+            cache.IsNotedWrite(output, sizeof(u32)) && !cache.IsNotedWrite(output, 2 * sizeof(u32)) &&
+                (context.GetGraphics().transfer_queue == nullptr || cache.HasUnfinishedWrites(output, sizeof(u32))),
+            "a write without a tick was not seen, or more than it");
+    cache.ReadMemory(output, sizeof(u32));
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+  g_plants_same_ranges = false;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+}
+
+void CheckRepeatedDispatches(VulkanHarness &vulkan) {
+  const int repeats = g_repeat_dispatches;
+  for (const int mode : {0, 1, 2}) RepeatDispatches(vulkan, mode, false);
+  RepeatDispatches(vulkan, 2, true);
+  DispatchRepeats::g_short = {};
+  for (const int mode : {1, 2}) {
+    g_repeat_dispatches = mode;
+    CheckDispatchRuns(vulkan);
+    CheckDispatchRuns(vulkan, true);
+    CheckListsFromRuns(vulkan);
+    CheckStoresInRuns(vulkan);
+    CheckRunsWithHostWords(vulkan);
+    CheckReadbackRuns(vulkan);
+  }
+  g_repeat_dispatches = repeats;
+  Require("RepeatedDispatches", "other runs", DispatchRepeats::g_short.wrong == 0, "the short way was wrong");
+  std::printf("[gpu]     %-32s ok\n", "RepeatedDispatches");
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
   CheckDispatchRepeats();
@@ -2851,6 +3057,7 @@ void CheckRuns(VulkanHarness &vulkan) {
   CheckReadbackRuns(vulkan);
   const char *const ranges = std::getenv("KYTY_DRAW_RANGES");
   if (dispatches != 0 && looks != 0 && g_front_copies != 2 && (ranges == nullptr || std::strcmp(ranges, "0") != 0)) {
+    CheckRepeatedDispatches(vulkan);
     CheckFinishedBuffers(vulkan);
     const int finishes = g_finish_buffers;
     for (const int mode : {1, 2}) {

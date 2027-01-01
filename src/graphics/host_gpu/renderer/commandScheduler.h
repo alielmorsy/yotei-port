@@ -84,6 +84,10 @@ public:
 	// after this one. Many make a long pass, in which nothing is submitted. pass_change: the upcoming
 	// draw ends the open render pass and begins another, so submitting here adds no extra load/store.
 	void           CountWork(uint32_t following = 0, bool pass_change = false);
+	// Whether the next call may submit, if it is for a dispatch: it looks once for every 16 draws or dispatches.
+	[[nodiscard]] bool ChecksWork() const noexcept {
+		return m_early_submit && m_work_tick == CurrentTick() && m_work >= m_work_check;
+	}
 	// Maximum extra submissions per frame made at pass changes (tests may adjust).
 	static inline uint32_t s_max_pass_change_submits = 12;
 	// How often it was called: the same count again tells that no draw or dispatch was begun in between.
