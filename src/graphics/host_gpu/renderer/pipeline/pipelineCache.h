@@ -238,6 +238,7 @@ struct PreparedVertexBuffers {
 	std::array<vk::DeviceSize, MaxBuffers> sizes;
 	uint32_t                               count = 0;
 	uint64_t                               table = 0; // BufferCache::PageTableChanges for which a draw thread found them.
+	uint64_t                               section = 0; // CommandScheduler::SectionCount from before it looked.
 };
 
 enum class TessDropReason : uint8_t {
@@ -480,6 +481,16 @@ public:
 	// the guest that it may rewrite what they read.
 	[[nodiscard]] bool FinishGraphicsPrograms(const CommandBuffer& command, DrawTables& tables,
 	                                          DrawRenderState& state);
+	// GPU thread, for a draw that may go without that: how the words that no stamp tells of are now.
+	[[nodiscard]] TableReadAhead::Words CheckOpenTables(const DrawTables& tables, bool pixel) const {
+		const auto now = m_read_ahead->CheckOpen(tables.vertex.read);
+		return now == TableReadAhead::Words::Same && pixel ? m_read_ahead->CheckOpen(tables.pixel.read) : now;
+	}
+	// GPU thread, in place of that for a draw whose tables are known to hold: tells the read-ahead.
+	void TablesHeld(DrawTables& tables, bool pixel) const {
+		m_read_ahead->NoteUse(tables.vertex.read, true);
+		if (pixel) m_read_ahead->NoteUse(tables.pixel.read, true);
+	}
 	// The same for one stage.
 	[[nodiscard]] bool FinishStage(const DrawTables& tables, DrawTables::Stage& stage) const;
 	// Statistics: why FinishStage has just refused the stage.

@@ -1,4 +1,4 @@
-# Ghost of Yōtei PC Port
+# Ghost of Yōtei on PC (KytyPS5 fork)
 
 > [!IMPORTANT]
 > This is still very early in development, and contributing is very welcome. From 0.6.0 on, only version 02.002.000 of the game is supported. Thanks for your patience!
@@ -6,7 +6,9 @@
 Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
 > [!IMPORTANT]
-> Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 02.002.000).
+> Unofficial fan project, not affiliated with Sony Interactive Entertainment, Sucker Punch Productions or PlayStation. This is an emulator, not the game: you need your own legally obtained copy (PPSA26344, version 02.002.000). See the [legal notice](#legal-notice).
+>
+> As this is getting more popular: please do not ask me where to find dumps or to send you files. Use your own dump, at your own risk.
 
 ## Status
 
@@ -23,8 +25,6 @@ FSR 4 needs an AMD card and was tested by one player only, iko14. With an AMD ca
 - Output 3840x2160, rendered at 2560x1440 with FSR 4 Lite, full detail, ray tracing, no generated frames, even frame times. At one place in the field it held an even 34 FPS on a 240 Hz screen. Long sessions and fights are not measured.
 - On screens below 200 Hz the limit is 30 FPS. AMD cards slower than an RX 7900 or RX 9070 render at 1920x1080 for a 4K picture. Both are estimates, not tests.
 
-> [!INFO]
-> Help Needed, If you played long enough that made your shaderlist bigger be a good guy and open a PR for it to help new players with a smoother gameplay. Shader lists are named by GPU lane width (`<title>.v1.wave32.shaderlist` on 32-lane cards, `<title>.v1.wave64.shaderlist` on 64-lane cards) and are automatically adapted across 32-lane and 64-lane GPUs.
 ## Features
 
 **Picture**
@@ -51,14 +51,12 @@ FSR 4 needs an AMD card and was tested by one player only, iko14. With an AMD ca
 - The game's copies, command packets and bone matrices are written without an exception for each protected page
 - The finest level of large compressed textures is left out to save video memory (`--skip-texture-levels 0` turns this off)
 
-**Stability**
-- Broken texture descriptions are shown as empty textures instead of ending the game
-- A controller can be switched on before or after the start
+
 
 ## Running it
 
 1. Download the zip from the [releases](https://github.com/alielmorsy/yotei-port/releases) and unpack it into a folder of its own.
-2. Start `YoteiLauncher.exe`. Put your game into the empty `game` folder beside it, or choose the folder where you have it.
+2. Start `YoteiLauncher.exe`. Put your own legal game into the empty `game` folder beside it, or choose the folder where you have it.
 3. With an NVIDIA RTX card, get DLSS with the button on the launcher's Versions page. It comes from NVIDIA and is not part of the zip. FSR 4 for AMD cards is in the zip.
 4. Press Play.
 
@@ -75,75 +73,10 @@ Everything stays in that one folder:
 | `versions` | Other versions of the emulator |
 | `_SaveData`, `_PipelineCache` | Your saves; compiled shaders and the list of shaders. All versions share them. |
 
-### Without the launcher
 
-`kyty_emulator.exe` reads `config.json` in the folder it is started in. Environment variables win over that file, and options on the command line win over both. For example:
-
-```powershell
-.\kyty_emulator.exe --game "<path to your game>" --no-fullscreen
-```
-
-### Options
-
-| Option | What it does |
-|---|---|
-| `--config <file>` | Another settings file than `config.json` |
-| `--game <folder>` | The game's folder |
-| `--update-dir <folder>` | Folder with the files of an update, also `eboot.bin`. They are used in place of the game's. |
-| `--game-patch <file>` | One of the files in [game_patches](game_patches/README.md). Can be given several times. |
-| `--fsr3-to-dlss` | Runs DLSS in place of the game's FSR 3 |
-| `--dlss-preset <A-O>` | DLSS preset, the model's own by default |
-| `--native-rt` | Uses the GPU's ray tracing hardware |
-| `--frame-generation` | Shows generated frames between real ones. Delays the picture by half a frame. |
-| `--frame-generation-max <1-100>` | At most this many generated frames per 100 real ones, 20 by default |
-| `--shader-cache` | Keeps compiled shaders and pipelines |
-| `--shader-list` | Remembers shaders and rebuilds missing ones at the start |
-| `--no-background-shaders` | After an update, does not renew the stored shaders while you play |
-| `--auto-pause-on-compile` | Holds the game for large shaders only. Small ones can cause a hitch, or an object that shows up late. |
-| `--pause-on-compile` | Holds the game for every shader, so nothing is missed |
-| `--skip-texture-levels <0-4>` | How many of the finest levels of large textures are left out, 1 by default. 0 is the sharpest and needs the most video memory. |
-| `--readback-linear-images` | Lets the CPU see images the card wrote. Recommended for this game. |
-| `--no-splash`, `--skip-notice-screen` | Skip the splash screen and the logos at the start |
-| `--fullscreen`, `--hdr` | Borderless full screen, HDR10 output |
-| `--perf-overlay` | Shows FPS and transfers |
-| `--printf-direction <Silent, Console or File>` | The game's own log, off by default. It gets large. |
-
-`--help` lists all of them. Every on/off option has an opposite, such as `--no-fullscreen`.
 
 Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F7` lets the mouse move the camera, `F8` changes which player the keyboard controls.
 
-### Environment variables
-
-Most speed-ups are on by default. The launcher has the most useful switches under System, Advanced; they are kept in `config.json`. These are worth knowing:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `KYTY_READ_AHEAD=1` | off | A helper thread reads shader tables ahead. Recommended. |
-| `KYTY_ASYNC_COMPUTE=1` | off | Cloth and similar work on a separate compute queue. Recommended. |
-| `KYTY_AUTO_PAUSE_WAIT_WORDS` | 20000 | From which size on a shader pauses the game. Higher means fewer pauses and more hitches; we use 90000. |
-| `KYTY_AUTO_PAUSE_DRAW_WORDS` | 60000 | The same for draws that can be left out until their shader is ready; we use 90000. |
-| `KYTY_AUTO_PAUSE_SUM_WORDS` | 30000 per build thread | The same for all shaders that are waited for at once; we use 270000. |
-| `KYTY_PERF_LOG=0` | on | Turns off the statistics that are written to stderr every two seconds |
-| `KYTY_MEMORY_MAP=60` | off | Every so many seconds, writes to stderr what the game's 12.4 GB of memory are used for: how much is in RAM, unused, in textures or buffers, or still as it was read from a file. Values that need 30 s without a change are 0 at first. |
-| `KYTY_TRIM_TEXTURES=0` | on | Keeps textures in RAM that the graphics card has too. Without it, they make room while less than 8 GB are available. |
-| `KYTY_FAST_WRITES=0` | on | Goes back to exceptions for the game's copies. Try it if objects flicker. |
-| `KYTY_FULL_ROWS=0` | on | Lets the CPU read which table rows the tile shaders use. Try it if light is wrong. |
-| `KYTY_IMAGE_FILLS` | `0` | `3` clears the game's motion vectors as on the console. Under suspicion of turning the picture black for good. `1` also clears other images directly instead of loading them. `gpuBackend.imageFills` in `config.json` is the same as `3`; the launcher turns it on with an AMD card, where other pictures shone through moving things without it. |
-| `KYTY_UPSCALE_GUARD` | `1` | Replaces broken numbers (NaN, infinity) in what DLSS, FSR and frame generation are given. They can turn the scene black for good. `1` checks the motion vectors, `2` also colour and exposure, `0` nothing. |
-| `KYTY_HUDLESS=0` | on | With `--frame-generation`: gives AMD's library only the finished picture, so the game's UI moves along with the camera in generated frames |
-| `KYTY_SPARSE_BDA` | `1`, on AMD cards `0` | Gives memory only to the used parts of a table of addresses on the card. AMD's driver loses the device with it. `0` gives the whole table memory, 768 MB; `--skip-texture-levels` then does nothing. |
-| `KYTY_DEPTH_BIAS=0` | on | Goes back to the old depth bias of shadow maps |
-| `KYTY_SCENE_PACING=0` | on | With `--frame-generation`: shows each frame a fixed time after it is ready, and not as far apart as the game moved its scene |
-| `KYTY_FAST_FORMATTED=0` | on | Disables the fast grouped path for indirect formatted buffer loads. Try it if a formatted buffer shader hangs or renders wrong. |
-| `KYTY_NARROW_BARRIERS=0` | on | Restores full shader-barrier memory masks instead of narrowing `S_BARRIER` to accessed memory domains. |
-| `KYTY_VECTOR_STORES=0` | on | Disables coalescing multi-component raw buffer stores under robust buffer access. |
-| `KYTY_SURGICAL_FMA=1` | off | Opt-in taint-safe FMA fusion (applies `NoContraction` only to float ops feeding precision-sensitive consumers when full `KYTY_FUSE_MAD` is off; skipped for BVH/RayQuery shaders). |
-
-### Known problems
-
-- With frame generation, the game's UI is part of the generated picture.
-- 8 GB of video memory is only just enough. Textures can be reloaded when the scene changes.
-- The first minutes after a start are slower.
 
 ## Building
 
@@ -187,6 +120,16 @@ Thank you to everyone who made this port better:
 <a href="https://github.com/SAM33D" title="SAM33D"><img src="https://github.com/SAM33D.png?size=128" width="64" height="64" alt="SAM33D"></a>
 <a href="https://github.com/burdukowsky" title="burdukowsky"><img src="https://github.com/burdukowsky.png?size=128" width="64" height="64" alt="burdukowsky"></a>
 <a href="https://github.com/Jackich2" title="Jackich2"><img src="https://github.com/Jackich2.png?size=128" width="64" height="64" alt="Jackich2"></a>
+
+## Legal notice
+
+- This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Sony Interactive Entertainment, Sucker Punch Productions or PlayStation.
+- Names and trademarks belong to their owners. They are used only to say what the software works with.
+- This is an emulator, not the game. A copy of the game is not included, and the project does not link to one or help to find one.
+- You need your own legally obtained copy, and you have to follow the law of your country.
+- No support for piracy. Issues that ask for game files, keys or download links are closed.
+- Open source under [GPL-2.0](LICENSE), based on KytyPS5 and Kyty (see [Credits and license](#credits-and-license)).
+- Provided as is, without warranty.
 
 ## Credits and license
 

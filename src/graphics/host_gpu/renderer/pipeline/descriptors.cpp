@@ -1379,6 +1379,17 @@ void RenderExecutor::FetchAhead(const NotedDraw& draw) const {
 		}
 		for (const auto& range: ranges) m_context.GetBufferCache().FetchLookup(range.address);
 	};
+	if (m_parallel_draws == 1 && draw.look.made) [[unlikely]] {
+		// Another core wrote these, and the short way looks at little else.
+		const auto lines = [&](const void* data, size_t count) {
+			fetch(std::span {static_cast<const std::array<std::byte, 64>*>(data), count});
+		};
+		lines(&draw.look, 2);
+		lines(&draw.ahead, 5);
+		lines(&draw.ahead.recipe, 8);
+		lines(draw.ahead.recipe.Infos(), 8);
+		return;
+	}
 	const bool dispatch = std::holds_alternative<DispatchArgs>(draw.args);
 	stage(draw.tables.vertex, draw.vertex_stage_buffers,
 	      dispatch ? draw.compute.stage.ahead : draw.state.vertex_info[0].stage.ahead);
@@ -1570,6 +1581,7 @@ void RenderExecutor::LookUpAhead(const ShaderStageRuntime& runtime, uint64_t win
 		}
 		prepared.buffers_table = all ? table : 0u;
 		if (all && finishes && !ranges.empty()) {
+			prepared.finished_section = m_context.GetCommandScheduler().SectionCount();
 			FinishBuffers(m_context, buffers, runtime, prepared);
 		}
 	}
@@ -1651,6 +1663,148 @@ void RenderExecutor::CheckAhead(const ShaderStageRuntime& runtime, const Prepare
 	ReportAhead(wrong, "images or samplers", program.shader_hash);
 }
 
+// Any thread: the words that a stage gets beside its descriptors, but for those about its buffers, which stay 0.
+// registers(): those of the draw, which few stages need.
+template <typename Registers>
+static void FillShaderData(const GraphicContext& graphics, const ShaderStageRuntime& runtime, Registers&& registers,
+                           PreparedBindings& prepared) {
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	prepared.shader_data.clear();
+	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
+	for (const auto reg: program.info.user_data_registers) {
+		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
+	}
+	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
+	if (const auto dword = program.bindings.table_offset_dword;
+	    dword != ShaderRecompiler::IR::PushData::NoStart) {
+		EXIT_IF(dword + snapshot.table_offsets.size() > program.bindings.memory_offset_dword);
+		std::ranges::copy(snapshot.table_offsets, prepared.shader_data.begin() + dword);
+	}
+	if (const auto dword = program.bindings.clip_space_dword;
+	    dword != ShaderRecompiler::IR::PushData::NoStart && program.stage == ShaderType::TessellationControl)
+	    [[unlikely]] {
+		prepared.shader_data[dword]      = std::bit_cast<uint32_t>(registers().GetHosMinTessLevel());
+		prepared.shader_data[dword + 1u] = std::bit_cast<uint32_t>(registers().GetHosMaxTessLevel());
+	} else if (dword != ShaderRecompiler::IR::PushData::NoStart) [[unlikely]] {
+		const auto& viewport = registers().GetScreenViewport().viewports[0];
+		// The host viewport that CLIP_DISABLE draws use, see UpdateGraphicsDynamicState.
+		const auto&           limits = graphics.GetPhysicalDeviceProperties().limits;
+		const std::array      scale {viewport.xscale, viewport.yscale};
+		const std::array      offset {viewport.xoffset, viewport.yoffset};
+		for (uint32_t axis = 0; axis < 2u; ++axis) {
+			const auto half_extent =
+			    static_cast<float>(std::min(limits.maxViewportDimensions[axis], 16384u)) * 0.5f;
+			prepared.shader_data[dword + axis * 2u]      = std::bit_cast<uint32_t>(scale[axis] / half_extent);
+			prepared.shader_data[dword + axis * 2u + 1u] =
+			    std::bit_cast<uint32_t>(offset[axis] / half_extent - 1.0f);
+		}
+	}
+}
+
+// Of an upload of flattened words. The shader declares whole vec4s; the upload is aligned to 256 bytes, so they are
+// in it.
+static vk::DescriptorBufferInfo UniformPart(const vk::DescriptorBufferInfo& words) {
+	return {words.buffer, words.offset,
+	        std::min<vk::DeviceSize>(Common::AlignUp(words.range, vk::DeviceSize {16}),
+	                                 ShaderRecompiler::IR::UniformBufferBytes)};
+}
+
+static vk::ImageLayout SampledLayout(ImageStamps::Layout layout) noexcept {
+	switch (layout) {
+		case ImageStamps::Layout::Depth: return vk::ImageLayout::eDepthStencilReadOnlyOptimal;
+		case ImageStamps::Layout::General: return vk::ImageLayout::eGeneral;
+		default: return vk::ImageLayout::eShaderReadOnlyOptimal;
+	}
+}
+
+// For the log: why LookUpAhead did not find all images of a stage.
+static DrawLook::Unknown WhyUnknown(ResolveCache& cache, const ShaderStageRuntime& runtime, const PreparedBindings& found) {
+	const auto& images = runtime.module->info.info.images;
+	const auto& values = runtime.resources->images;
+	StageImages stage_images {runtime};
+	for (uint32_t i = 0; i < std::min({images.size(), values.size(), found.image_sources.size()}); ++i) {
+		if (!images[i].heap && !IsPlainNull(images[i], values[i]) && found.image_sources[i].module == 0) {
+			return cache.WhyUnknown(stage_images.Resource(i), values[i]);
+		}
+	}
+	return DrawLook::Unknown::ClearKeys;
+}
+
+bool RenderExecutor::FinishStage(const ShaderStageRuntime& runtime, const HW::Context& registers, DrawRanges& ranges,
+                                 PreparedBindings& found, AheadRecipe& ahead, DrawLook& look) const {
+	const auto& program  = runtime.module->info;
+	const auto& snapshot = *runtime.resources;
+	const auto& layout   = program.bindings;
+	const auto& graphics = m_context.GetGraphics();
+	const auto  count_of = [&](BindingKind kind) { return layout.descriptor_counts[static_cast<size_t>(kind)]; };
+	found.runtime        = &runtime;
+	if (!program.info.images.empty()) {
+		if (!found.images_cache_valid) {
+			look.unknown = WhyUnknown(m_context.GetResolveCache(), runtime, found);
+			return false;
+		}
+		if (found.images_has_clear_keys) {
+			if (ahead.clear_keys && ahead.tick != found.images_tick) {
+				look.unknown = DrawLook::Unknown::ClearKeys;
+				return false;
+			}
+			ahead.clear_keys = true;
+			ahead.tick       = found.images_tick;
+		}
+		for (auto& image: found.images) {
+			if (!image.image_id) continue;
+			if (image.image_view == nullptr) {
+				look.unknown = DrawLook::Unknown::View;
+				return false;
+			}
+			if (ahead.image_count == ahead.images.size()) [[unlikely]] return false;
+			// A guess for one that was never settled. ShortTest compares it.
+			auto now = ImageStamps::LastLayout(image.image_id.index);
+			if (now == ImageStamps::Layout::Unknown) {
+				now = image.desc.view_info.aspect & vk::ImageAspectFlagBits::eColor ? ImageStamps::Layout::Color
+				                                                                   : ImageStamps::Layout::Depth;
+			}
+			image.layout = SampledLayout(now);
+			ahead.images[ahead.image_count++] = {image.image_id.index, now};
+		}
+	}
+	if (found.sampler_module != runtime.module->id) {
+		look.unknown = DrawLook::Unknown::Sampler;
+		return false;
+	}
+	FillShaderData(graphics, runtime, [&]() -> const HW::Context& { return registers; }, found);
+	found.buffers.assign(count_of(BindingKind::Buffers), vk::DescriptorBufferInfo {nullptr, 0, vk::WholeSize});
+	const auto alignment    = graphics.StorageMinAlignment();
+	const auto max_range    = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
+	auto       stride_dword = layout.MemoryStrideDword();
+	for (size_t i = 0; i < program.info.buffers.size(); ++i) {
+		const auto& resource = program.info.buffers[i];
+		const auto  index    = resource.descriptor_index;
+		if (index == UINT32_MAX) continue;
+		if (resource.packed_stride == ShaderRecompiler::IR::BufferResource::RuntimeStride) {
+			found.shader_data[stride_dword++] = DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[i]).Stride();
+		}
+		const auto& [address, size, id] = found.buffer_sources[index];
+		uint32_t    rest                = 0;
+		if (address != 0 && size != 0) { // As NativeStorageBuffer.
+			vk::Buffer buffer;
+			uint64_t   offset = 0;
+			if (!ranges.Place(address, size, ReadsTexels(resource), buffer, offset)) return false;
+			rest = static_cast<uint32_t>(offset - Common::AlignDown(offset, alignment));
+			if (rest >= 256 || size > max_range || size > max_range - rest) [[unlikely]] return false;
+			found.buffers[index] = {buffer, offset - rest, size + rest};
+		}
+		found.shader_data[layout.memory_offset_dword + index / 4u] |= rest << (index % 4u) * 8u;
+		found.shader_data[layout.MemorySizeDword() + index] = static_cast<uint32_t>(size + rest);
+	}
+	if (count_of(BindingKind::FlattenedSrt) != 0 || count_of(BindingKind::FlattenedSrtUniform) != 0) {
+		if (!ranges.Write(snapshot.flattened_srt, found.flattened_srt)) return false;
+		found.flattened_srt_uniform = UniformPart(found.flattened_srt);
+	}
+	return count_of(BindingKind::ShaderData) == 0 || ranges.Write(found.shader_data, found.shader_data_buffer);
+}
+
 static void WriteHtileForReads(TextureCache& cache, const ShaderStageRuntime& runtime) {
 	const auto& info = runtime.module->info.info;
 	for (uint32_t i = 0; i < info.buffers.size(); i++) {
@@ -1685,7 +1839,6 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	prepared.flattened_srt = prepared.flattened_srt_uniform = {};
 	prepared.shader_data_buffer = {};
 	prepared.shared_memory = {};
-	prepared.shader_data.clear();
 	// LookUpAhead kept these for this very snapshot, so its descriptors need no comparison.
 	const bool from_ahead  = runtime.ahead == &prepared;
 	const auto image_count = program.info.images.size();
@@ -1854,37 +2007,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	if (g_look_ahead == 2 && runtime.ahead == &prepared && program.shader_hash != g_depth_writer) [[unlikely]] {
 		CheckAhead(runtime, prepared);
 	}
-	prepared.shader_data.reserve(program.bindings.ShaderDataDwords());
-	for (const auto reg: program.info.user_data_registers) {
-		prepared.shader_data.push_back(snapshot.user_data[reg - program.user_data_base]);
-	}
-	prepared.shader_data.resize(program.bindings.ShaderDataDwords());
-	if (const auto dword = program.bindings.table_offset_dword;
-	    dword != ShaderRecompiler::IR::PushData::NoStart) {
-		EXIT_IF(dword + snapshot.table_offsets.size() > program.bindings.memory_offset_dword);
-		std::ranges::copy(snapshot.table_offsets, prepared.shader_data.begin() + dword);
-	}
-	if (const auto dword = program.bindings.clip_space_dword;
-	    dword != ShaderRecompiler::IR::PushData::NoStart && program.stage == ShaderType::TessellationControl)
-	    [[unlikely]] {
-		const auto& registers = m_context.GetCommandScheduler().Buffer().GetRegisters();
-		prepared.shader_data[dword]      = std::bit_cast<uint32_t>(registers.GetHosMinTessLevel());
-		prepared.shader_data[dword + 1u] = std::bit_cast<uint32_t>(registers.GetHosMaxTessLevel());
-	} else if (dword != ShaderRecompiler::IR::PushData::NoStart) [[unlikely]] {
-		const auto& viewport =
-		    m_context.GetCommandScheduler().Buffer().GetRegisters().GetScreenViewport().viewports[0];
-		// The host viewport that CLIP_DISABLE draws use, see UpdateGraphicsDynamicState.
-		const auto&           limits = m_context.GetGraphics().GetPhysicalDeviceProperties().limits;
-		const std::array      scale {viewport.xscale, viewport.yscale};
-		const std::array      offset {viewport.xoffset, viewport.yoffset};
-		for (uint32_t axis = 0; axis < 2u; ++axis) {
-			const auto half_extent =
-			    static_cast<float>(std::min(limits.maxViewportDimensions[axis], 16384u)) * 0.5f;
-			prepared.shader_data[dword + axis * 2u]      = std::bit_cast<uint32_t>(scale[axis] / half_extent);
-			prepared.shader_data[dword + axis * 2u + 1u] =
-			    std::bit_cast<uint32_t>(offset[axis] / half_extent - 1.0f);
-		}
-	}
+	FillShaderData(m_context.GetGraphics(), runtime,
+	               [&]() -> const HW::Context& { return m_context.GetCommandScheduler().Buffer().GetRegisters(); }, prepared);
 	if (program.bindings.descriptor_counts[static_cast<size_t>(BindingKind::Gds)] != 0) {
 		prepared.gds.buffer = m_context.GetBufferCache().GetGdsBuffer()->Handle();
 	}
@@ -2126,8 +2250,12 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, const LastDispatc
 		if (ahead == nullptr || resource.written || prepared.buffer_sources[resource.descriptor_index].size == 0) {
 			return nullptr;
 		}
-		const auto& found = ahead->finished[resource.descriptor_index];
-		if (!found.ready || ahead->buffers_table != m_context.GetBufferCache().PageTableChanges()) {
+		const auto& found  = ahead->finished[resource.descriptor_index];
+		const auto& source = prepared.buffer_sources[resource.descriptor_index];
+		if (!found.ready || ahead->buffers_table != m_context.GetBufferCache().PageTableChanges() ||
+		    // As in ShortTest: an upload could go ahead of this draw.
+		    (ahead->finished_section != m_context.GetCommandScheduler().SectionCount() &&
+		     m_context.GetBufferCache().IsRegionCpuModified(source.address, source.size))) {
 			left++;
 			return nullptr;
 		}
@@ -2219,11 +2347,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared, const LastDispatc
 			CopyParticleCount(m_context.GetBufferCache(), *prepared.runtime,
 			                  prepared.flattened_srt.offset);
 		}
-		// The shader declares whole vec4s; the upload is aligned to 256 bytes, so they are in it.
-		prepared.flattened_srt_uniform       = prepared.flattened_srt;
-		prepared.flattened_srt_uniform.range = std::min<vk::DeviceSize>(
-		    Common::AlignUp(prepared.flattened_srt.range, vk::DeviceSize {16}),
-		    ShaderRecompiler::IR::UniformBufferBytes);
+		prepared.flattened_srt_uniform = UniformPart(prepared.flattened_srt);
 	}
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
 		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
@@ -2733,7 +2857,11 @@ bool RenderExecutor::SettleBindings(CommandBuffer&                     buffer,
 					settled(binding.image_id);
 					continue;
 				}
-				queue_image_barriers(image, read_layout, vk::AccessFlagBits2::eShaderRead, range);
+				// A part alone would leave the image in parts for good, and each draw that samples it with a look at all of
+				// them. Those that were recorded ahead need the whole of it in one state.
+				const bool whole = ImageStamps::s_on && pipeline_bind_point == vk::PipelineBindPoint::eGraphics;
+				queue_image_barriers(image, read_layout, vk::AccessFlagBits2::eShaderRead,
+				                     whole ? std::optional<ImageSubresourceRange> {} : range);
 			}
 			binding.layout = image.backing.state.layout;
 			settled(binding.image_id);
@@ -2763,7 +2891,11 @@ void RenderExecutor::SettleBindings(CommandBuffer& buffer, const PipelineCache::
 	if (!pipeline.uses_push_descriptors) {
 		recipe.set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
 	}
-	const BoundStages bound {m_context.GetBufferCache(), prepared_bindings};
+	FillInfos(prepared_bindings, recipe);
+}
+
+void RenderExecutor::FillInfos(std::span<PreparedBindings* const> bindings, DrawRecipe& recipe) const {
+	const BoundStages bound {m_context.GetBufferCache(), bindings};
 	auto* const       infos = recipe.Infos();
 	recipe.info_count       = static_cast<uint32_t>(FillDescriptorInfos(&bound, infos) - infos);
 	EXIT_IF(recipe.info_count > DrawRecipe::MaxInfos);

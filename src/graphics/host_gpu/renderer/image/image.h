@@ -240,12 +240,13 @@ public:
 		uint64_t   serial = 0;
 	};
 
-	// For ImageStamps, after a change that whoever binds the image could notice.
-	void Changed() const noexcept {
+	// For ImageStamps, after a change that whoever binds the image could notice. found: lookups may give another image
+	// or view now.
+	void Changed(bool found = false) const noexcept {
 		if (ImageStamps::s_on) [[unlikely]] {
-			ImageStamps::Change(slot);
+			ImageStamps::Change(slot, found);
 			if (depth_id) { // A stencil plane, which is bound with its depth image.
-				ImageStamps::Change(depth_id.index);
+				ImageStamps::Change(depth_id.index, found);
 			}
 		}
 	}
@@ -254,6 +255,10 @@ public:
 	// contents, tracking, identity or layout, which queues a heap change.
 	void HeapChanged() const {
 		Changed();
+		QueueHeapChange();
+	}
+	// Without a change of the image itself.
+	void QueueHeapChange() const {
 		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
 			heap_changes.push_back({info.data, serial});

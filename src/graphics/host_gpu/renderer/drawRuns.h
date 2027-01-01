@@ -5,6 +5,8 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/regionDefinitions.h"
 #include "graphics/host_gpu/renderer/drawCount.h"
+#include "graphics/host_gpu/renderer/drawRecipe.h"
+#include "graphics/host_gpu/renderer/drawStream.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
@@ -104,7 +106,11 @@ struct NotedDraw {
 	// What RenderExecutor::LookUpAhead found; the stages point to them. That of a dispatch is the first.
 	PreparedBindings                          vertex_bindings;
 	PreparedBindings                          pixel_bindings;
-	DrawLook                                  look; // Of a draw, with ImageStamps::s_on.
+	// With gpuBackend.parallelDraws: what a draw thread can say of the draw, its recipe, and the window for copies of
+	// guest memory. That has another number after a drop, as the packets read again can then come with other bytes.
+	DrawLook                                  look;
+	AheadRecipe                               ahead;
+	uint64_t                                  copies = 0;
 };
 
 // Draws that follow each other with nothing but register packets and flushes between them. The GPU thread notes
@@ -205,6 +211,7 @@ public:
 	// The next draw to record. It stays valid until Done.
 	[[nodiscard]] NotedDraw& Next();
 	void                Done() noexcept {
+		if (m_stream != nullptr) [[unlikely]] ReleaseStream(At(m_recorded).draw);
 		m_recorded++;
 		m_waking = false;
 	}
@@ -225,9 +232,18 @@ public:
 	void                CollectCounts();
 	// What the threads did since the last call. Only timed with ImageStamps::s_on. Time asleep counts once it ends.
 	[[nodiscard]] DrawCount::ThreadTimes TakeTimes() noexcept {
-		return {m_working.exchange(0, std::memory_order_relaxed), m_awake.exchange(0, std::memory_order_relaxed),
-		        m_asleep.exchange(0, std::memory_order_relaxed), m_threads.size()};
+		DrawCount::ThreadTimes times {m_working.exchange(0, std::memory_order_relaxed),
+		                              m_awake.exchange(0, std::memory_order_relaxed),
+		                              m_asleep.exchange(0, std::memory_order_relaxed), m_threads.size()};
+		if (m_stream != nullptr) {
+			times.bytes      = m_stream->TakeBytes();
+			times.blocks     = m_stream->BlocksInUse();
+			times.all_blocks = m_stream->BlockCount();
+		}
+		return times;
 	}
+	// Where the recipes' copies are. Null without gpuBackend.parallelDraws.
+	[[nodiscard]] const DrawStream* Stream() const noexcept { return m_stream.get(); }
 
 private:
 	friend struct DrawRunsTestAccess;
@@ -238,13 +254,13 @@ private:
 		NotedDraw             draw;
 	};
 
-	void               Work(const std::stop_token& stop, PipelineCache::Finder& finder);
+	// writer: of this thread, or null.
+	void               Work(const std::stop_token& stop, PipelineCache::Finder& finder, DrawStream::Writer* writer);
 	// Whether the draw reads by address.
-	[[nodiscard]] bool Prepare(uint64_t number, PipelineCache::Finder& finder) const;
+	[[nodiscard]] bool Prepare(uint64_t number, PipelineCache::Finder& finder, DrawStream::Writer* writer) const;
 	void               Describe(NotedDraw& draw) const;
 	void               LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings, bool finishes) const;
-	// For DrawCount, after LookUp of all stages: what is known of the draw and what is still to do for it.
-	void               Look(const NotedDraw& draw, DrawLook& look) const;
+	void               ReleaseStream(NotedDraw& draw) const noexcept;
 	// Closes the pages the guest wrote, for the first call of each draw window. It takes locks that the
 	// GPU thread and the guest's faults spin for, so the caller holds none.
 	void               CloseForReaders(uint64_t window);
@@ -255,6 +271,12 @@ private:
 	RenderContext&                                      m_context;
 	std::unique_ptr<Slot[]>                             m_slots;
 	std::vector<std::unique_ptr<PipelineCache::Finder>> m_finders; // One per thread.
+	// With gpuBackend.parallelDraws. The writers, one per thread, go first.
+	std::unique_ptr<DrawStream>                         m_stream;
+	std::vector<std::unique_ptr<DrawStream::Writer>>    m_writers;
+	uint64_t                                            m_drops = 0; // See NotedDraw::copies.
+	// Tests, for the check mode: 1 the draw call of recipes is wrong, 2 a word to push.
+	uint32_t                                            m_plants_recipe = 0;
 	// Draws are counted from the start. Those before m_claimed belong to one thread each.
 	uint64_t                                            m_added    = 0;
 	uint64_t                                            m_recorded = 0;

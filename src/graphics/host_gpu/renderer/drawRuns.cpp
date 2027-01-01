@@ -112,14 +112,20 @@ DrawRuns::DrawRuns(RenderContext& context, uint32_t threads)
 	if (const char* env = std::getenv("KYTY_DRAW_RANGES"); env != nullptr) {
 		m_describes = std::strcmp(env, "0") != 0;
 	}
+	if (g_parallel_draws != 0) [[unlikely]] {
+		m_stream = std::make_unique<DrawStream>(context.GetGraphics(), context.GetCommandScheduler(), g_parallel_draws == 2);
+	}
 	m_finders.reserve(threads);
+	m_writers.reserve(threads);
 	m_threads.reserve(threads);
 	for (uint32_t i = 0; i < threads; ++i) {
 		m_finders.push_back(context.GetPipelineCache().NewFinder());
+		m_writers.push_back(m_stream != nullptr ? std::make_unique<DrawStream::Writer>(*m_stream) : nullptr);
 	}
-	for (const auto& finder: m_finders) {
-		m_threads.emplace_back(
-		    [this, &own = *finder](const std::stop_token& stop) { Work(stop, own); });
+	for (uint32_t i = 0; i < threads; ++i) {
+		m_threads.emplace_back([this, &own = *m_finders[i], writer = m_writers[i].get()](const std::stop_token& stop) {
+			Work(stop, own, writer);
+		});
 	}
 }
 
@@ -165,6 +171,7 @@ void DrawRuns::Add(const NotedArgs& args, const TableReadAhead::Place& place, ui
 	draw.place       = place;
 	draw.opcode      = opcode;
 	draw.window      = Window();
+	if (m_stream != nullptr) [[unlikely]] draw.copies = draw.window | m_drops << 40u;
 	draw.stores      = m_stores_noted;
 	draw.tables.checked = m_past_wait && g_runs_past_waits == 2;
 	m_point_is_last  = m_point_is_last && m_flushes.count == 0;
@@ -279,9 +286,11 @@ void DrawRuns::Drop(const NotedFlushes& flushes) {
 	}
 	for (auto dropped = m_recorded; dropped < std::min(claimed, m_added); ++dropped) {
 		while (At(dropped).progress.load(std::memory_order_acquire) == Progress::Waiting) Pause();
+		if (m_stream != nullptr) [[unlikely]] ReleaseStream(At(dropped).draw);
 	}
 	m_recorded = m_added;
 	m_waking   = false;
+	m_drops++;
 	m_stores.resize(m_stores_done);
 	m_stores_noted  = m_stores_made.load(std::memory_order_relaxed);
 	m_flushes       = flushes;
@@ -409,82 +418,27 @@ void DrawRuns::LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindin
 	stage.ahead = &bindings;
 }
 
-void DrawRuns::Look(const NotedDraw& draw, DrawLook& look) const {
-	auto& buffers       = m_context.GetBufferCache();
-	look.done           = true;
-	look.buffers_known  = draw.state.vertex_ranges != nullptr;
-	look.images_known   = true;
-	look.images_settled = true;
-	const auto range = [&](uint64_t address, uint64_t size) {
-		vk::Buffer buffer;
-		uint64_t   offset = 0;
-		if (size == 0 || buffers.PeekReadable(address, size, buffer, offset)) {
-			return;
-		}
-		look.dirty_ranges++;
-		// Without a buffer one is made, but for small stored ones, which are bound as a copy.
-		look.buffers_known &= buffers.PeekBuffer(address, size) || (size <= BufferCache::CACHING_PAGESIZE &&
-		                                                            buffers.IsRegionCpuModified(address, size));
-	};
-	const auto stage = [&](const ShaderStageRuntime& runtime, const PreparedBindings& found) {
-		const auto& info = runtime.module->info.info;
-		if (runtime.buffer_ranges == nullptr || found.buffers_table == 0) {
-			look.buffers_known = false;
-		} else {
-			for (const auto& source: found.buffer_sources) range(source.address, source.size);
-		}
-		look.images_known &= info.samplers.empty() || found.sampler_module == runtime.module->id;
-		if (info.images.empty()) {
-			return;
-		}
-		look.images_known &= found.images_cache_valid;
-		for (const auto& image: found.images) {
-			if (image.image_id) {
-				look.images_known &= image.image_view != nullptr;
-				look.images_settled &= ImageStamps::IsSettled(image.image_id.index);
-			}
-		}
-	};
-	stage(draw.state.vertex_info[0].stage, draw.vertex_bindings);
-	if (draw.state.ps_active) {
-		stage(draw.state.ps_input_info.stage, draw.pixel_bindings);
-	}
-	if (const auto* vertices = draw.state.vertex_ranges) {
-		for (uint32_t i = 0; i < vertices->count; ++i) {
-			range(vertices->ranges[i].begin, vertices->ranges[i].end - vertices->ranges[i].begin);
-		}
-	}
-	DrawIndirectArgs records;
-	bool             indexed = false;
-	if (const auto* args = std::get_if<DrawIndexArgs>(&draw.args)) {
-		records          = args->indirect;
-		indexed          = true;
-		const auto type  = static_cast<Prospero::IndexType>(args->index_type_and_size);
-		const auto bytes = type == Prospero::IndexType::kIndex32 ? 4u : type == Prospero::IndexType::kIndex16 ? 2u : 1u;
-		range(reinterpret_cast<uint64_t>(args->index_addr), uint64_t {args->index_count} * bytes);
-	} else if (const auto* other = std::get_if<DrawAutoArgs>(&draw.args)) {
-		records = other->indirect;
-	}
-	if (records.address != 0 && records.count != 0) {
-		range(records.address, uint64_t {records.count - 1u} * records.stride +
-		                           (indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand)));
-	}
-	if (records.count_address != 0) {
-		range(records.count_address, sizeof(uint32_t));
-	}
+// The draw is recorded, or nobody will ask for it any more. What was recorded from its blocks is at most in this tick.
+void DrawRuns::ReleaseStream(NotedDraw& draw) const noexcept {
+	DrawStream::Release(draw.ahead.hold, m_context.GetCommandScheduler().CurrentTick());
+	draw.look.done = draw.look.made = false; // For a draw that gets the slot and no thread.
 }
 
-bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
+bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder, DrawStream::Writer* writer) const {
 	auto& slot               = At(number);
 	auto& draw               = slot.draw;
-	DrawLook look;
-	if (ImageStamps::s_on) [[unlikely]] {
+	auto& look               = draw.look;
+	if (writer != nullptr) [[unlikely]] {
+		look                    = {};
+		draw.ahead.image_count  = draw.ahead.range_count = draw.ahead.read_count = 0;
+		draw.ahead.uploads      = draw.ahead.clear_keys = false;
 		// Before anything is looked at.
 		const auto& work = m_context.GetBufferCache().GetWorkCounts();
 		look.images      = ImageStamps::Count();
 		look.card_writes = work.card_writes.load(std::memory_order_acquire);
 		look.own_stores  = work.own_stores.load(std::memory_order_acquire);
 		look.table       = m_context.GetBufferCache().PageTableChanges();
+		look.section     = m_context.GetCommandScheduler().SectionCount();
 		look.stores_made = m_stores_made.load(std::memory_order_acquire) >= draw.stores;
 	}
 	// Not while the GPU thread waits for this very draw.
@@ -526,14 +480,21 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 				auto& pixel = draw.state.ps_input_info.stage;
 				LookUp(draw.state.vertex_info[0].stage, draw.window, draw.vertex_bindings, finishes);
 				if (draw.state.ps_active) LookUp(pixel, draw.window, draw.pixel_bindings, finishes);
+				if (finishes) draw.finished_vertices.section = m_context.GetCommandScheduler().SectionCount();
 				if (finishes && draw.state.vertex_ranges != nullptr &&
 				    FinishVertexBuffers(m_context.GetBufferCache(), draw.state.vertex_info[0], draw.vertex_buffers,
 				                        draw.finished_vertices)) {
 					draw.state.vertex_buffers = &draw.finished_vertices;
 				}
-				if (ImageStamps::s_on) [[unlikely]] Look(draw, look);
+				if (writer != nullptr) [[unlikely]] {
+					look.done = true;
+					m_context.GetRenderExecutor().MakeRecipe(draw, *writer);
+					if (look.made && m_plants_recipe != 0) [[unlikely]] {
+						auto& recipe = draw.ahead.recipe;
+						(m_plants_recipe == 1 ? recipe.count : recipe.push_data.dwords.back()) ^= 1u;
+					}
+				}
 			}
-			if (ImageStamps::s_on) [[unlikely]] draw.look = look;
 			draw.ready = found;
 		}
 	} catch (const Common::CheckFailed&) {
@@ -566,7 +527,7 @@ void DrawRuns::Describe(NotedDraw& draw) const {
 	}
 }
 
-void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) {
+void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder, DrawStream::Writer* writer) {
 	KYTY_PROFILER_THREAD("Thread_DrawRuns");
 	ApplyWorkerPriority(m_priority);
 	Common::t_checks_throw                  = true;
@@ -593,7 +554,7 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 					const std::shared_lock lock {readers};
 					for (auto draw = first; draw < last; ++draw) {
 						const auto now = At(draw).draw.window;
-						if (Prepare(draw, finder)) window = now;
+						if (Prepare(draw, finder, writer)) window = now;
 					}
 				}
 				if (window && g_close_for_readers) CloseForReaders(*window);

@@ -140,7 +140,32 @@ public:
 	// Holds as long as that of PeekBuffer, also if the guest stores to the pages meanwhile: what the draw has to
 	// see was stored before its packet was read.
 	[[nodiscard]] bool PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset);
+	// Any thread: where a range lies, as far as a lookup noted it, also if pages of it wait for an upload. used: in this
+	// frame already. Holds as long as that of PeekBuffer.
+	[[nodiscard]] bool PeekPlace(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset, BufferId& id,
+	                             bool& used) noexcept;
+	// GPU thread: what ObtainBuffer does for a range that is only read and waits for no upload. id: of PeekPlace.
+	void TouchRead(uint64_t vaddr, BufferId id) {
+		const auto  page   = vaddr >> CACHING_PAGEBITS;
+		const auto& lookup = m_page_lookups[page % PAGE_LOOKUPS];
+		if (lookup.page == page && lookup.tick == m_gc_tick) [[likely]] {
+			return;
+		}
+		const auto& buffer = m_slot_buffers[id];
+		TouchBuffer(buffer);
+		NoteLookup(page, buffer, id, m_gc_tick);
+	}
+	// Check mode: whether a page of the range is open to stores and UploadFirst would not know it. Its upload could then
+	// go ahead of a draw that is recorded now and reads the range without one.
+	[[nodiscard]] bool MissesStore(uint64_t vaddr, uint64_t size) {
+		for (auto page = vaddr / TRACKER_PAGE_SIZE; g_front_copies != 0 && page <= (vaddr + size - 1u) / TRACKER_PAGE_SIZE; ++page) {
+			const auto address = page * TRACKER_PAGE_SIZE;
+			if (IsRegionCpuModified(address, TRACKER_PAGE_SIZE) && !StoredInSection(address, TRACKER_PAGE_SIZE)) return true;
+		}
+		return false;
+	}
 	// Any thread.
+	[[nodiscard]] bool       HasInPlaceRanges() const noexcept { return m_in_place_range_count != 0; }
 	[[nodiscard]] vk::Buffer NullHandle() const noexcept { return m_null_handle; }
 	// What the GPU thread did since the start: ranges that it let the card write, its own stores to guest memory and
 	// uploads. Only counted with ImageStamps::s_on.

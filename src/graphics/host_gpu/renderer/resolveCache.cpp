@@ -216,6 +216,28 @@ bool ResolveCache::PeekTexture(const ShaderRecompiler::IR::ImageResource&   reso
 	return false;
 }
 
+DrawLook::Unknown ResolveCache::WhyUnknown(const ShaderRecompiler::IR::ImageResource&   resource,
+                                           const ShaderRecompiler::IR::DescriptorValue& value) noexcept {
+	using Unknown = DrawLook::Unknown;
+	if (!IsPlain(resource)) {
+		return Unknown::Lists;
+	}
+	for (const auto& kept: std::span(m_textures).subspan(TexturePlace(resource, value), m_texture_ways)) {
+		const auto version = kept.version.load(std::memory_order_acquire);
+		if ((version & 1u) != 0 || kept.value != value || !SamePlain(kept.resource, resource)) {
+			continue;
+		}
+		const bool plain = kept.plain;
+		const auto stamp = kept.binding.desc.stamp;
+		std::atomic_thread_fence(std::memory_order_acquire);
+		if (kept.version.load(std::memory_order_relaxed) != version || stamp.epoch == 0) {
+			break;
+		}
+		return !plain ? Unknown::Lists : !Unchanged(stamp) ? Unknown::Replaced : Unknown::ClearKeys;
+	}
+	return Unknown::Lookup;
+}
+
 // Around a change of an entry that PeekTexture may be reading.
 template <typename Entry, typename Change>
 static void ChangeEntry(Entry& entry, Change&& change) {

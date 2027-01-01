@@ -1,6 +1,8 @@
 #include "graphics/host_gpu/renderer/drawRecipe.h"
 
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 
 #include <cstring>
@@ -59,6 +61,52 @@ void RecordRecipe(const GraphicContext& graphics, vk::CommandBuffer command, con
 			                                 recipe.count_offset, recipe.count, recipe.stride);
 			break;
 	}
+}
+
+bool DrawRanges::Place(uint64_t address, uint64_t size, bool texels, vk::Buffer& buffer, uint64_t& offset) {
+	using Kind           = DrawLook::Range;
+	using Work           = AheadRecipe::Range::Work;
+	const auto count     = [&](Kind kind) { m_look.ranges[static_cast<size_t>(kind)]++; };
+	BufferId   id;
+	bool       used      = false;
+	const bool found     = m_buffers.PeekPlace(address, size, buffer, offset, id, used);
+	const bool modified  = m_buffers.IsRegionCpuModified(address, size);
+	// As in BufferCache::ObtainBuffer. What the draw has to see was stored before its packet was read, and the game may
+	// not store there again before the draw is recorded.
+	if (modified && size <= BufferCache::CACHING_PAGESIZE && !m_buffers.IsRegionGpuModified(address, size)) {
+		count(Kind::Copied);
+		buffer      = m_writer.Handle();
+		m_look.room = m_writer.CopyGuest(m_ahead.hold, address, size, m_alignment, m_window, offset);
+		return m_look.room;
+	}
+	if (!found) [[unlikely]] {
+		count(Kind::Unknown);
+		m_look.buffers_known = false;
+		return false;
+	}
+	if (!modified && !texels) [[likely]] {
+		if (m_ahead.read_count == m_ahead.reads.size()) [[unlikely]] return false;
+		m_ahead.reads[m_ahead.read_count++] = {address, size};
+	}
+	if (!modified && !texels && used) [[likely]] {
+		count(Kind::Clean);
+		return true;
+	}
+	count(modified ? Kind::Upload : texels ? Kind::Texels : Kind::Untouched);
+	if (m_ahead.range_count == m_ahead.ranges.size()) [[unlikely]] {
+		return false;
+	}
+	m_ahead.ranges[m_ahead.range_count++] = {address, size, buffer, offset, id,
+	                                         texels ? Work::Texels : modified ? Work::Upload : Work::Touch};
+	m_ahead.uploads |= modified || texels;
+	return true;
+}
+
+bool DrawRanges::Write(std::span<const uint32_t> words, vk::DescriptorBufferInfo& info) {
+	uint64_t offset = 0;
+	m_look.room     = m_writer.Write(m_ahead.hold, words, offset);
+	info            = {m_writer.Handle(), offset, words.size_bytes()};
+	return m_look.room;
 }
 
 } // namespace Libs::Graphics

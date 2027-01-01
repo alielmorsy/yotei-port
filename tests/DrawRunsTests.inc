@@ -100,6 +100,17 @@ struct DrawRunsTestAccess {
   }
   // Only while the runs are empty.
   static void PlantDifference(DrawRuns &runs, bool plant) { runs.m_plants_difference = plant; }
+  // 1: another number of vertices, 2: another word to push, 0: none.
+  static void PlantInRecipes(DrawRuns &runs, u32 what) { runs.m_plants_recipe = what; }
+  // How many of the draws that wait have a recipe. open_tables: with table words that the GPU thread has to compare.
+  static u32 Made(const DrawRuns &runs, bool open_tables = false) {
+    u32 made = 0;
+    for (auto number = runs.m_recorded; number < runs.m_added; ++number) {
+      const auto &draw = runs.At(number).draw;
+      made += draw.ready && draw.look.made && (!open_tables || draw.ahead.open_tables) ? 1u : 0u;
+    }
+    return made;
+  }
   // Whether the last draw was in the run of the one before it, without a context register between them.
   static bool LastContinued(const DrawRuns &runs) {
     return runs.At(runs.m_added - 1u).draw.context_number == runs.At(runs.m_added - 2u).draw.context_number;
@@ -643,6 +654,11 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
           "other threads found something else than the GPU thread");
   Require(name, "kept pipelines", PerfDiag::GetStats().pipelines_kept != 0,
           "no draw kept the pipeline of the last one, so nothing was tested");
+  if (g_parallel_draws == 1 && g_worker_reads == 1 && g_look_ahead == 1 && g_finish_buffers != 2 && g_front_copies != 2) {
+    const auto shorts = context.GetRenderExecutor().GetDrawCount().sums.shorts;
+    std::printf("%s: %llu draws from recipes of the draw threads\n", name, static_cast<unsigned long long>(shorts));
+    Require(name, "short way", shorts != 0, "no draw was recorded from a recipe that a draw thread made");
+  }
   if (g_parallel_draws == 2) {
     const auto &drawn = context.GetRenderExecutor().GetDrawCount();
     const auto wrong = std::accumulate(drawn.wrong.begin(), drawn.wrong.end(), uint64_t{0});
@@ -2479,19 +2495,29 @@ void CheckFinishedBuffers(VulkanHarness &vulkan) {
 // gpuBackend.parallelDraws: 0, 1 and 2 have to draw the same. The draws go into two targets in turns of eight, one of
 // which the other's draws sample, with and without indices, directly and by records, with two pipelines, another
 // scissor and front face each time, and a constant that is stored anew now and then. Returns the pixels of both.
+// Then draws that the draw threads prepare, one pixel each and over many frames: with constants that the game stores
+// anew behind a label and behind a flush, a large range to upload, an image that the card clears and a buffer that is
+// made in between, and far more copies than the stream has room for. Then draws whose tables hold words that the card
+// wrote, draws between a store beside what they read and a later upload of that page, with a new section of the
+// submission in between, and draws behind a tessellation draw that is refused. The checks of the short test for the
+// first two are also left out once, which has to let the draws through (1) or show as wrong answers (2).
 // 1: a recipe is also recorded into a buffer of its own. 2: the short test has to doubt draws after each kind of
-// change since the draw threads looked, and a change that nobody noted has to show as a wrong answer.
+// change since the draw threads looked, and a change that nobody noted or another recipe has to show as a wrong answer.
 std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   constexpr const char *name = "ParallelDraws";
   constexpr uint64_t base = 0x0000000207b00000ull, size = 0x600000;
   constexpr uint64_t indices = base + 0x8000, records = base + 0xc000, constants = base + 0x40000;
   constexpr uint64_t texture = base + 0x100000, target = base + 0x200000, other = base + 0x300000;
+  constexpr uint64_t cleared = base + 0x180000; // Another texture, which the card clears in the end.
+  constexpr uint64_t host_table = base + 0x20000, card_table = base + 0x30000; // Of four words each.
   constexpr u32 side = 16, count = 64;
+  const bool few_blocks = DrawStream::s_blocks == 2u; // Too few for the draws, so that they run out.
 #if defined(_WIN32)
   _putenv_s("KYTY_READ_AHEAD", "1");
 #else
   setenv("KYTY_READ_AHEAD", "1", 1);
 #endif
+  Config::Load({.printf_direction = Config::LogDirection::Silent, .tessellation_enabled = true});
   RenderContext context(vulkan.RuntimeContext());
   context.InitializeGpu(nullptr);
   void *mapped = reinterpret_cast<void *>(base);
@@ -2527,6 +2553,10 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   const std::vector<u32> plain{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, false, false),
                                EncodeMubuf1(6, 2, 0), EncodeExp0(0x00, 0xf), EncodeExp1(6, 6, 6, 6),
                                EncodeSopp(0x01)};
+  // The four words of the table at s[0:1].
+  const std::vector<u32> loading{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125),    EncodeVop1(0x01, 0, 4),
+                                 EncodeVop1(0x01, 1, 5),  EncodeVop1(0x01, 2, 6), EncodeVop1(0x01, 3, 7),
+                                 EncodeExp0(0x00, 0xf),   EncodeExp1(0, 1, 2, 3), EncodeSopp(0x01)};
   static ShaderUserData vertex_user_data{};
   const auto store = [&](const std::vector<u32> &code, uint64_t offset, Prospero::ShaderBinaryType type) {
     std::memcpy(reinterpret_cast<void *>(base + offset), code.data(), code.size() * sizeof(u32));
@@ -2539,11 +2569,17 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   const auto vertex_address = store(vertex, 0, Prospero::ShaderBinaryType::kGs);
   const auto sampling_address = store(sampling, 0x1000, Prospero::ShaderBinaryType::kPs);
   const auto plain_address = store(plain, 0x2000, Prospero::ShaderBinaryType::kPs);
+  // At two addresses, as what a shader has learned of its tables goes by that.
+  const std::array<uint64_t, 2> loading_addresses{store(loading, 0x2800, Prospero::ShaderBinaryType::kPs),
+                                                  store(loading, 0x3000, Prospero::ShaderBinaryType::kPs)};
   const std::array<uint16_t, 3> triangle{0, 1, 2};
   std::memcpy(reinterpret_cast<void *>(indices), triangle.data(), sizeof(triangle));
   *reinterpret_cast<vk::DrawIndirectCommand *>(records) = vk::DrawIndirectCommand{3, 1, 0, 0};
   *reinterpret_cast<vk::DrawIndexedIndirectCommand *>(records + 0x40) = vk::DrawIndexedIndirectCommand{3, 1, 0, 0, 0};
-  for (u32 i = 0; i < side * side * 4; ++i) reinterpret_cast<float *>(texture)[i] = static_cast<float>(i + 1u);
+  for (u32 i = 0; i < side * side * 4; ++i) {
+    reinterpret_cast<float *>(texture)[i] = static_cast<float>(i + 1u);
+    reinterpret_cast<float *>(cleared)[i] = static_cast<float>(i + 50001u);
+  }
   const auto constant_at = [](u32 i) { return constants + i * 0x40ull; };
   const auto set_constant = [&](u32 i, float value) { *reinterpret_cast<float *>(constant_at(i)) = value; };
   for (u32 i = 0; i < count; ++i) set_constant(i, static_cast<float>(i * 16u + 1u));
@@ -2632,6 +2668,335 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
     const auto second = read(other);
     result.insert(result.end(), second.begin(), second.end());
 
+    auto *runs = context.GetDrawRuns();
+    Require(name, "threads", runs != nullptr, "nothing prepares draws");
+    auto &drawn = executor.GetDrawCount();
+    constexpr u32 group = 8; // Enough to wake the threads.
+    const auto wait = [&] {
+      Require(name, "prepared", DrawRunsTestAccess::WaitPrepared(*runs), "the draw threads did not come to a draw");
+    };
+    {
+      constexpr u32 rounds = 24, small_range = 0x4000, large = 0x8000;
+      u32 pixel = 0;
+      registers.SetColorBase(0, {.addr = target});
+      shaders.SetPsShaderBase(sampling_address);
+      for (const u32 bytes : {small_range, large}) { // The size may ask for another variant, whose pipeline has to be built.
+        use(texture, 0);
+        shaders.SetPsUserSgpr(10, bytes);
+        (void)draw(0);
+      }
+      (void)read(target);
+      drawn.sums = {};
+      // One pixel each, with a constant of its own. bytes: of the buffer that begins with it.
+      const auto add = [&](u32 first_constant, u32 bytes, uint64_t image) {
+        for (u32 i = 0; i < group; ++i, ++pixel) {
+          const auto x = static_cast<int>(pixel % side), y = static_cast<int>(pixel / side % side);
+          registers.SetGenericScissor(x, y, x + 1, y + 1, false);
+          use(image, first_constant + i);
+          shaders.SetPsUserSgpr(10, bytes);
+          const DrawRegisters noted{registers, processor.GetUcfg(), shaders};
+          if (i % 2u == 0) {
+            runs->Add(DrawAutoArgs{.vertex_count = 3, .instance_count = 1}, {}, Pm4::IT_DRAW_INDEX_AUTO, noted, true);
+          } else {
+            runs->Add(DrawIndexArgs{.index_count = 3, .index_addr = reinterpret_cast<const void *>(indices),
+                                    .instance_count = 1},
+                      {}, Pm4::IT_DRAW_INDEX_2, noted, true);
+          }
+        }
+      };
+      const auto record = [&](u32 draws) {
+        for (u32 i = 0; i < draws; ++i) {
+          auto &noted = runs->Next();
+          for (u32 flush = 0; flush < noted.flushes.count; ++flush) buffers.EndDrawWindow();
+          runs->FlushesDone(noted.flushes.count);
+          scheduler.BindRegisters(*noted.context, noted.user_config, noted.shaders);
+          if (const auto *indexed = std::get_if<DrawIndexArgs>(&noted.args)) {
+            (void)executor.DrawIndex(scheduler.Current(), *indexed, &noted);
+          } else {
+            (void)executor.DrawAuto(scheduler.Current(), std::get<DrawAutoArgs>(noted.args), &noted);
+          }
+          runs->Done();
+        }
+        scheduler.BindRegisters(registers, processor.GetUcfg(), shaders);
+      };
+      const auto store = [&](u32 first_constant, u32 round, u32 part) {
+        for (u32 i = 0; i < group; ++i) {
+          set_constant(first_constant + i, static_cast<float>(round * 1000u + part * 100u + i));
+        }
+      };
+      const u32 packet = 0;
+      for (u32 round = 0; round < rounds; ++round) {
+        // A label that the game waits for before it stores the constants of the second half.
+        store(0, round, 1);
+        add(0, small_range, texture);
+        wait();
+        Require(name, "label", runs->NoteStore(&packet, {base + 0xf000, sizeof(u32)}), "there was no room for the label");
+        add(0, small_range, texture);
+        wait();
+        record(group);
+        Require(name, "turn of the label", runs->NextStore() != nullptr, "the label did not come behind its draws");
+        buffers.EndDrawWindow();
+        runs->StoreDone();
+        store(0, round, 2);
+        runs->StoreMade();
+        record(group);
+        // The same with a flush, behind which the draw threads copy the same bytes again.
+        store(16, round, 3);
+        add(16, small_range, texture);
+        wait();
+        runs->NoteFlush(false);
+        record(group);
+        store(16, round, 4);
+        add(16, small_range, texture);
+        wait();
+        record(group);
+        // A range that is uploaded, and after it none.
+        store(32, round, 5);
+        add(32, large, texture);
+        wait();
+        record(group);
+        add(32, large, texture);
+        wait();
+        record(group);
+        // A buffer that is made while the draws wait, and in the last round a clear of their image.
+        store(48, round, 6);
+        add(48, small_range, cleared);
+        wait();
+        record(group / 2);
+        (void)buffers.FindBuffer(base + 0x400000 + round * 0x10000, 0x10000);
+        if (round + 1u == rounds) {
+          auto &cache = context.GetTextureCache();
+          const auto image = cache.FindImageFromRange(cleared, side * side * 16u, false);
+          Require(name, "image", static_cast<bool>(image), "the texture has no image");
+          TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), image,
+                                             {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+        }
+        record(group / 2);
+        // Few submissions end in between, so that the blocks of the stream run out now and then.
+        scheduler.Current().EndRendering();
+        if (round % 6u == 5u) {
+          scheduler.Finish();
+        } else {
+          scheduler.Flush();
+        }
+        context.RunGarbageCollector();
+      }
+      buffers.EndDrawWindow();
+      const auto last = read(target);
+      result.insert(result.end(), last.begin(), last.end());
+      const auto of = [&](DrawCount::Doubt doubt) { return drawn.sums.doubts[static_cast<size_t>(doubt)]; };
+      const auto ranges = [&](DrawLook::Range range) { return drawn.sums.ranges[static_cast<size_t>(range)]; };
+      const auto times = runs->TakeTimes();
+      const auto faults = std::accumulate(drawn.wrong.begin(), drawn.wrong.end(), uint64_t{0});
+      std::printf("%s %d: %llu of %llu draws from recipes made ahead, %llu without room, %llu behind a label | %llu KB in "
+                  "blocks, %u of %u in use\n",
+                  name, mode, static_cast<unsigned long long>(drawn.sums.shorts),
+                  static_cast<unsigned long long>(drawn.sums.movable),
+                  static_cast<unsigned long long>(of(DrawCount::Doubt::NoRoom)),
+                  static_cast<unsigned long long>(of(DrawCount::Doubt::StoreToCome)),
+                  static_cast<unsigned long long>(times.bytes / 1024u), times.blocks, times.all_blocks);
+      const bool looks = g_worker_reads == 1 && g_look_ahead == 1 && g_finish_buffers != 2 && g_front_copies != 2;
+      Require(name, "short way", (drawn.sums.shorts != 0) == (mode == 1 && looks),
+              "no draw was recorded from a recipe made ahead, or one was with it off");
+      Require(name, "short way", mode != 2 || faults == 0, "a recipe or an answer of the short test was wrong");
+      if (mode != 0 && looks) {
+        Require(name, "ranges", ranges(DrawLook::Range::Copied) != 0 && ranges(DrawLook::Range::Upload) != 0,
+                "no small range was copied by a draw thread, or no large one was left to be uploaded");
+        Require(name, "label", of(DrawCount::Doubt::StoreToCome) == rounds * group,
+                "a draw thread made recipes of draws behind a label that was not made");
+        Require(name, "buffer in between", of(DrawCount::Doubt::BufferChanged) != 0,
+                "the draws behind a new buffer were not told from others");
+        Require(name, "blocks",
+                !few_blocks || (of(DrawCount::Doubt::NoRoom) != 0 &&
+                              times.bytes > times.all_blocks * DrawStream::BlockSize),
+                "the blocks of the stream did not run out, or none was used again");
+      }
+
+      // From here on a group of draws without indices, each on a pixel of its own.
+      const auto plot = [&](u32 first_pixel) {
+        for (u32 at = first_pixel; at < first_pixel + group; ++at) {
+          const auto x = static_cast<int>(at % side), y = static_cast<int>(at / side);
+          registers.SetGenericScissor(x, y, x + 1, y + 1, false);
+          runs->Add(DrawAutoArgs{.vertex_count = 3, .instance_count = 1}, {}, Pm4::IT_DRAW_INDEX_AUTO,
+                    {registers, processor.GetUcfg(), shaders}, true);
+        }
+        wait();
+      };
+      const auto require_pixels = [&](const char *what, const std::vector<u32> &pixels, u32 first_pixel, u32 draws,
+                                      std::array<float, 4> wanted) {
+        for (u32 i = 0; i < draws * 4u; ++i) {
+          const auto got = std::bit_cast<float>(pixels.at(first_pixel * 4u + i));
+          Require(name, what, got == wanted[i % 4u],
+                  "mode " + std::to_string(mode) + ", pixel " + std::to_string(first_pixel + i / 4u) + " has " +
+                      std::to_string(got) + " and not " + std::to_string(wanted[i % 4u]));
+        }
+      };
+      const auto wrong_of = [&](DrawCount::Wrong wrong) { return drawn.wrong[static_cast<size_t>(wrong)]; };
+      const auto all_wrong = [&] { return std::accumulate(drawn.wrong.begin(), drawn.wrong.end(), uint64_t{0}); };
+      const auto before = all_wrong();
+      const bool checks = mode == 2 && looks;
+      const bool recipes = mode != 0 && looks && !few_blocks; // Each draw that can have a recipe gets one.
+      const auto require_made = [&](const char *what, u32 wanted, bool open_tables = false) {
+        const auto made = DrawRunsTestAccess::Made(*runs, open_tables);
+        Require(name, what, !recipes || made == wanted,
+                "mode " + std::to_string(mode) + ", draws with a recipe: " + std::to_string(made) + " and not " +
+                    std::to_string(wanted));
+      };
+      const auto require_count = [&](const char *what, uint64_t got, uint64_t wanted) {
+        std::string all;
+        for (const auto number : drawn.sums.doubts) all += " " + std::to_string(number);
+        Require(name, what, !recipes || got == wanted,
+                "mode " + std::to_string(mode) + ", " + std::to_string(got) + " draws and not " +
+                    std::to_string(wanted) + ", doubts:" + all + ", short: " + std::to_string(drawn.sums.shorts) +
+                    ", words of the card: " + std::to_string(drawn.sums.card_words));
+      };
+      // Records a group without one check of the short test. Nothing else may hold the draws back but for the first,
+      // which opens the pass: so it is that check that does.
+      const auto record_blind = [&](const char *what, DrawCount::Wrong wrong) {
+        const auto known = wrong_of(wrong);
+        drawn.sums = {};
+        DrawCount::s_plants_blind = true;
+        record(group);
+        DrawCount::s_plants_blind = false;
+        require_count(what, mode == 1 ? drawn.sums.shorts : wrong_of(wrong) - known, group - 1);
+      };
+      // Twice, as the draw threads can read the tables of a shader from its second use on.
+      const auto warm_up = [&] {
+        registers.SetGenericScissor(side - 1, side - 1, side, side, false);
+        for (u32 i = 0; i < 2; ++i) (void)draw(0);
+      };
+
+      // Words of tables that the card wrote before the draws were noted. The draw threads read the old ones from guest
+      // memory, and only this thread can tell. The draws that go the usual way have to teach the draw threads to leave
+      // them to the card.
+      const auto load = [&](uint64_t shader, uint64_t table) {
+        shaders.SetPsShaderBase(shader);
+        shaders.SetPsUserSgpr(0, static_cast<u32>(table));
+        shaders.SetPsUserSgpr(1, static_cast<u32>(table >> 32u));
+      };
+      const auto write_by_card = [&](float first) {
+        (void)buffers.ObtainBuffer(card_table, 4 * sizeof(float), true);
+        for (u32 i = 0; i < 4; ++i) {
+          buffers.FillBuffer(card_table + i * 4u, 4, std::bit_cast<u32>(first + static_cast<float>(i)), false);
+        }
+      };
+      const auto teach = [&](uint64_t shader) { // Its program and pipeline, with a table that no one writes.
+        load(shader, host_table);
+        warm_up();
+        (void)read(target);
+      };
+      drawn.sums = {};
+      teach(loading_addresses[0]);
+      const char *assumes = std::getenv("KYTY_ASSUME_GPU_WORDS");
+      for (u32 part = 0; part < 3; ++part) {
+        write_by_card(static_cast<float>(part * 10u + 20u));
+        load(loading_addresses[0], card_table);
+        plot(part * 16u);
+        if (part == 0) require_made("recipes with old table words", group, true);
+        if (part == 2 && g_worker_reads == 1 && (assumes == nullptr || assumes[0] != '0')) {
+          const auto &noted = runs->Next();
+          Require(name, "learned words", noted.ready && !noted.tables.pixel.resources.gpu_srt_words.empty(),
+                  "the draw threads did not learn which words the card writes");
+        }
+        record(group);
+        if (part == 0) require_count("words of the card", drawn.sums.card_words, group);
+      }
+      if (recipes) {
+        teach(loading_addresses[1]);
+        write_by_card(60);
+        load(loading_addresses[1], card_table);
+        plot(224);
+        require_made("recipes with old table words", group, true);
+        record_blind("draws without the check of table words", DrawCount::Wrong::CardWords);
+      }
+      const auto loaded = read(target);
+      for (u32 part = 0; part < 3; ++part) {
+        const auto first = static_cast<float>(part * 10u + 20u);
+        require_pixels("words of the card", loaded, part * 16u, group, {first, first + 1, first + 2, first + 3});
+      }
+      Require(name, "old table words", !recipes || (std::bit_cast<float>(loaded.at(225 * 4)) == 60.0f) == (mode == 2),
+              "the short way drew with the card's words without the check, or the usual way did not");
+
+      // The draws read a clean range. The game stores beside it, and another section of the submission begins. Once a
+      // label lets it, the game stores to the range too, and something uploads the page: behind the draws.
+      shaders.SetPsShaderBase(sampling_address);
+      const auto store_around = [&](u32 first_pixel, bool submits, bool blind) {
+        set_constant(8, 100.0f);
+        (void)buffers.ObtainBuffer(constants, 0x10000, false);
+        use(texture, 8);
+        warm_up();
+        plot(first_pixel);
+        require_made("recipes of an open page", group);
+        set_constant(9, 1.0f);
+        if (submits) {
+          scheduler.Flush();
+        } else {
+          scheduler.BeginSection();
+        }
+        if (blind) {
+          record_blind("draws without the check of open pages", DrawCount::Wrong::Unclosed);
+        } else {
+          drawn.sums = {};
+          record(group);
+          require_count("open page", of(DrawCount::Doubt::Reopened), group - 1); // The first opens the pass.
+        }
+        scheduler.NoteGuestSignal();
+        buffers.EndDrawWindow();
+        set_constant(8, 900.0f);
+        (void)buffers.ObtainBuffer(constants, 0x8000, false);
+        const auto pixels = read(target);
+        if (mode == 1 && blind) { // What the check is for. Without a transfer queue no upload goes ahead.
+          u32 late = 0;
+          for (u32 i = 0; i < group; ++i) {
+            late += std::bit_cast<float>(pixels.at((first_pixel + i) * 4u)) == 901.0f ? 1u : 0u;
+          }
+          std::printf("%s: without the check of open pages %u of %u draws saw a later upload\n", name, late, group);
+          return;
+        }
+        require_pixels("upload behind the draws", pixels, first_pixel, group, {101, 2, 3, 4});
+      };
+      for (const bool submits : {true, false}) {
+        store_around(submits ? 64 : 80, submits, false);
+        if (recipes) store_around(240, submits, true);
+      }
+
+      // A tessellation draw without its shaders is dropped before its targets are looked at. The draws behind it share
+      // its context and need the other target.
+      set_constant(10, 3.0f);
+      use(texture, 10);
+      plot(96);
+      record(group);
+      registers.SetColorBase(0, {.addr = other});
+      registers.SetGenericScissor(8, 6, 9, 7, false);
+      for (u32 i = 0; i < group; ++i) {
+        processor.GetUcfg().SetPrimitiveType(i == 0 ? Prospero::PrimitiveType::kPatch
+                                                    : Prospero::PrimitiveType::kTriList);
+        runs->Add(DrawAutoArgs{.vertex_count = 3, .instance_count = 1}, {}, Pm4::IT_DRAW_INDEX_AUTO,
+                  {registers, processor.GetUcfg(), shaders}, i == 0);
+      }
+      wait();
+      require_made("recipes behind a refused draw", group - 1);
+      const auto dropped = RenderExecutorTestAccess::ShadowCounts(executor)[1];
+      const auto pass = scheduler.Current().OpenPass();
+      record(1);
+      // With the pass of the old target still open only the registers tell the next draw that it needs another.
+      Require(name, "refused draw",
+              RenderExecutorTestAccess::ShadowCounts(executor)[1] == dropped + 1 && pass != 0 &&
+                  scheduler.Current().OpenPass() == pass,
+              "the tessellation draw was not dropped, or the pass before it ended, so nothing was tested");
+      drawn.sums = {};
+      record(group - 1);
+      require_count("other targets", of(DrawCount::Doubt::Targets), 1);
+      require_count("short way behind a refused draw", mode == 1 ? drawn.sums.shorts : of(DrawCount::Doubt::None), group - 2);
+      require_pixels("targets behind a refused draw", read(other), 6 * side + 8, 1, {4, 2, 3, 4});
+      Require(name, "wrong answers", !checks || all_wrong() - before ==
+                                                    wrong_of(DrawCount::Wrong::CardWords) + wrong_of(DrawCount::Wrong::Unclosed),
+              "another answer of the short test was wrong than those that had to be");
+      auto behind = read(target);
+      behind.resize(size_t{side} * 14u * 4u); // The last two rows are of draws without a check.
+      result.insert(result.end(), behind.begin(), behind.end());
+    }
+
     registers.SetGenericScissor(0, 0, side, side, false);
     registers.SetColorBase(0, {.addr = target});
     shaders.SetPsShaderBase(sampling_address);
@@ -2663,11 +3028,8 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
       scheduler.Finish();
     }
 
-    auto *runs = context.GetDrawRuns();
-    Require(name, "threads", runs != nullptr, "nothing prepares draws");
     if (mode != 2 || g_worker_reads != 1 || g_look_ahead != 1) return;
     using Doubt = DrawCount::Doubt;
-    auto &drawn = executor.GetDrawCount();
     auto &cache = context.GetTextureCache();
     Require(name, "movable draws", drawn.sums.movable != 0, "no draw counted as one that can move");
     drawn.row = 16;
@@ -2675,7 +3037,6 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
     drawn.EndRow();
     Require(name, "rows", drawn.sums.in_rows == std::array<uint64_t, 3>{16, 16, 0} && drawn.row == 0,
             "a row of draws was counted wrong");
-    constexpr u32 group = 8; // Enough to wake the threads.
     const DrawAutoArgs args{.vertex_count = 3, .instance_count = 1};
     ImageId sampled;
     use(texture, 1);
@@ -2683,9 +3044,6 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
       for (u32 i = 0; i < draws; ++i) {
         runs->Add(args, {}, Pm4::IT_DRAW_INDEX_AUTO, {registers, processor.GetUcfg(), shaders}, false);
       }
-    };
-    const auto wait = [&] {
-      Require(name, "prepared", DrawRunsTestAccess::WaitPrepared(*runs), "the draw threads did not come to a draw");
     };
     const auto record = [&] {
       auto &noted = runs->Next();
@@ -2705,6 +3063,7 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
         while (!runs->Empty()) record();
       }
     };
+    DrawCount::Sums seen; // Of the last check.
     // So many draws have this doubt, and so many answers are wrong.
     const auto check = [&](const char *what, Doubt doubt, uint64_t draws, uint64_t faults, auto &&before,
                            auto &&between) {
@@ -2722,6 +3081,7 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
                   wrong() - faults_before == faults,
               "doubts:" + all + ", wrong: " + std::to_string(wrong() - faults_before) + ", could move: " +
                   std::to_string(drawn.sums.movable));
+      seen = drawn.sums;
       settle();
     };
     const auto nothing = [] {};
@@ -2734,8 +3094,9 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
     clean();
     settle();
     check("nothing changed", Doubt::None, group, 0, nothing, nothing);
-    check("image state", Doubt::ImageChanged, group, 0, nothing, change_state);
-    check("image written", Doubt::ImageChanged, group, 0, nothing, [&] {
+    // The first draw settles the image again, and what the draw threads found holds for the others.
+    check("image state", Doubt::ImageUnsettled, 1, 0, nothing, change_state);
+    check("image written", Doubt::ImageUnsettled, 1, 0, nothing, [&] {
       TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sampled,
                                          {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
     });
@@ -2746,11 +3107,26 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
           [&] { (void)buffers.ObtainBuffer(constants - 0x4000, 0x18000, false); });
     check("write of the card", Doubt::CardWrite, group, 0, nothing,
           [&] { (void)buffers.ObtainBuffer(constants + 0x8000, sizeof(u32), true); });
-    check("range to upload", Doubt::DirtyRange, group, 0, [&] { set_constant(1, 5.0f); }, nothing);
+    const auto ranges = [&](DrawLook::Range range) { return seen.ranges[static_cast<size_t>(range)]; };
+    check("small range to upload", Doubt::None, group, 0, [&] { set_constant(1, 5.0f); }, nothing);
+    Require(name, "small copies", ranges(DrawLook::Range::Copied) == group && seen.stored == 0,
+            "a small range was not copied by the draw threads, or with other bytes");
+    check("stored anew after the copy", Doubt::None, group, 0, [&] { set_constant(1, 7.0f); }, [&] { set_constant(1, 8.0f); });
+    Require(name, "other bytes", seen.stored == group, "a store after the copy did not show");
+    clean();
+    settle();
+    shaders.SetPsUserSgpr(10, 0x8000u);
+    check("large range to upload", Doubt::DirtyRange, group, 0, [&] { set_constant(1, 9.0f); }, nothing);
+    Require(name, "uploads", ranges(DrawLook::Range::Upload) == group, "a large range was not left to the GPU thread");
+    shaders.SetPsUserSgpr(10, 4u);
     check("stored after the look", Doubt::None, group, 0, [&] { clean(); settle(); }, [&] { set_constant(1, 6.0f); });
     clean();
     settle();
-    check("missing stamp", Doubt::None, 1, 1, nothing, [&] {
+    for (const u32 plant : {1u, 2u}) {
+      check(plant == 1 ? "another draw call" : "another word", Doubt::None, group, group,
+            [&] { DrawRunsTestAccess::PlantInRecipes(*runs, plant); }, [&] { DrawRunsTestAccess::PlantInRecipes(*runs, 0); });
+    }
+    check("missing stamp", Doubt::None, group, 1, nothing, [&] {
       ImageStamps::s_plants_missing = true;
       change_state();
       ImageStamps::s_plants_missing = false;
@@ -2799,9 +3175,11 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
 void CheckParallelDraws(VulkanHarness &vulkan) {
   const int parallel = g_parallel_draws;
   std::vector<u32> usual;
-  for (const int mode : {0, 1, 2}) {
+  for (const auto [mode, few] : {std::pair{0, false}, {1, true}, {1, false}, {2, false}}) {
     g_parallel_draws = mode;
+    const auto blocks = std::exchange(DrawStream::s_blocks, few ? 2u : DrawStream::s_blocks); // So that they run out.
     const auto pixels = DrawParallel(vulkan, mode);
+    DrawStream::s_blocks = blocks;
     if (mode == 0) {
       usual = pixels;
       Require("ParallelDraws", "draws show", std::ranges::any_of(usual, [&](u32 word) { return word != usual[0]; }),

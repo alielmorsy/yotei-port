@@ -5,6 +5,7 @@
 #include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/cache/resolveStamp.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
+#include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
 
 #include <array>
@@ -76,6 +77,9 @@ public:
 	[[nodiscard]] bool PeekTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                               const ShaderRecompiler::IR::DescriptorValue& value,
 	                               TextureBinding& binding, bool& whole);
+	// Any thread, for the log: why it returned false.
+	[[nodiscard]] DrawLook::Unknown WhyUnknown(const ShaderRecompiler::IR::ImageResource&   resource,
+	                                           const ShaderRecompiler::IR::DescriptorValue& value) noexcept;
 	// Fetches what FindTexture will look at.
 	void PrefetchTexture(const ShaderRecompiler::IR::ImageResource&   resource,
 	                     const ShaderRecompiler::IR::DescriptorValue& value) const;

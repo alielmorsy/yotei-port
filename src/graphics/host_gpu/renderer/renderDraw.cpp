@@ -1012,6 +1012,12 @@ static const PreparedVertexBuffers* TakeVertexBuffers(CommandBuffer& buffer, con
 	if (found == nullptr || found->table != cache.PageTableChanges()) {
 		return nullptr;
 	}
+	const auto read = std::span(state.vertex_ranges->ranges).first(state.vertex_ranges->count);
+	// As in ShortTest: an upload could go ahead of this draw.
+	if (found->section != buffer.GetContext().GetCommandScheduler().SectionCount() &&
+	    std::ranges::any_of(read, [&](const auto& range) { return cache.IsRegionCpuModified(range.begin, range.end - range.begin); })) {
+		return nullptr;
+	}
 	auto& stats = PerfDiag::GetStats();
 	stats.finished_vertices.fetch_add(1, std::memory_order_relaxed);
 	if (g_finish_buffers != 2) [[likely]] {
@@ -1022,8 +1028,7 @@ static const PreparedVertexBuffers* TakeVertexBuffers(CommandBuffer& buffer, con
 	const auto same = [&](const auto& a, const auto& b) { return std::equal(a.begin(), a.begin() + own.count, b.begin()); };
 	if (own.count != found->count || !same(own.buffers, found->buffers) || !same(own.offsets, found->offsets) ||
 	    !same(own.sizes, found->sizes)) {
-		const auto ranges = std::span(state.vertex_ranges->ranges).first(state.vertex_ranges->count);
-		const bool stored = std::ranges::any_of(ranges, [&](const auto& range) {
+		const bool stored = std::ranges::any_of(read, [&](const auto& range) {
 			return cache.IsRegionCpuModified(range.begin, range.end - range.begin);
 		});
 		(stored ? stats.finished_stored : stats.finished_wrong).fetch_add(1, std::memory_order_relaxed);
@@ -1084,31 +1089,41 @@ static bool GetDrawTopology(const HW::UserConfig& ucfg, vk::PrimitiveTopology& t
 	return true;
 }
 
-static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
-                                    const DrawIndexBufferSource& source) {
-	const auto control = buffer.GetUserConfig().GetPrimitiveResetControl();
+// Without a look at the indices, which nothing tells if one has to restart at an unusual one.
+static std::optional<bool> KnownPrimitiveRestart(const HW::Context& hw, const HW::UserConfig& ucfg,
+                                                 uint32_t element_size) {
+	const auto control = ucfg.GetPrimitiveResetControl();
 	EXIT_NOT_IMPLEMENTED((control & ~0x3u) != 0);
 	if ((control & 0x1u) == 0) {
 		return false;
 	}
-	switch (buffer.GetUserConfig().GetPrimType()) {
+	switch (ucfg.GetPrimType()) {
 		case Prospero::PrimitiveType::kLineStrip:
 		case Prospero::PrimitiveType::kTriFan:
 		case Prospero::PrimitiveType::kTriStrip: break;
 		default: return false;
 	}
 
-	const auto element_size = source.guest_element_size;
-	const auto index_mask   = UINT32_MAX >> ((4 - element_size) * 8);
-	const auto reset_index  = buffer.GetRegisters().GetPrimitiveResetIndex();
+	const auto index_mask  = UINT32_MAX >> ((4 - element_size) * 8);
+	const auto reset_index = hw.GetPrimitiveResetIndex();
 	if ((control & 0x2u) != 0 && (reset_index & ~index_mask) != 0) {
 		return false;
 	}
-	const auto restart_index = reset_index & index_mask;
-	if (restart_index == index_mask) {
+	if ((reset_index & index_mask) == index_mask) {
 		// Use native restart; the 8-bit path widens its marker to 0xffff.
 		return true;
 	}
+	return std::nullopt;
+}
+
+static bool ResolvePrimitiveRestart(const CommandBuffer& buffer,
+                                    const DrawIndexBufferSource& source) {
+	const auto element_size = source.guest_element_size;
+	if (const auto known = KnownPrimitiveRestart(buffer.GetRegisters(), buffer.GetUserConfig(), element_size)) {
+		return *known;
+	}
+	const auto restart_index =
+	    buffer.GetRegisters().GetPrimitiveResetIndex() & (UINT32_MAX >> ((4 - element_size) * 8));
 
 	// A game can set a custom reset value without using it in the index buffer.
 	// Keep restart off in that case; fail if we actually find the value.
@@ -1184,6 +1199,25 @@ bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
 	if (!SameTargetRegisters(hw, mrt_mask)) {
 		return false;
 	}
+	KeepStencilMasks(hw);
+	auto&      resolve_cache = m_context.GetResolveCache();
+	const auto colors        = std::span {m_targets.colors, m_targets.color_count};
+	const auto kept          = [&](const auto& target) {
+		return resolve_cache.Reuse(target.image_id, target.desc.stamp);
+	};
+	if (!std::ranges::all_of(colors, kept) || (m_targets.depth.image_id && !kept(m_targets.depth))) {
+		return false;
+	}
+	for (const auto& color: colors) {
+		BindRenderTarget(color.image_id);
+	}
+	if (m_targets.depth.image_id) {
+		BindRenderTarget(m_targets.depth.image_id);
+	}
+	return true;
+}
+
+void RenderExecutor::KeepStencilMasks(const HW::Context& hw) {
 	if (const auto& sm = hw.GetStencilMask();
 	    m_targets.depth.stencil_test_enable && !SameBytes(m_target_registers.stencil_mask, sm)) {
 		const bool ops_disabled =
@@ -1202,21 +1236,6 @@ bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
 		}
 		std::memcpy(&m_target_registers.stencil_mask, &sm, sizeof(sm));
 	}
-	auto&      resolve_cache = m_context.GetResolveCache();
-	const auto colors        = std::span {m_targets.colors, m_targets.color_count};
-	const auto kept          = [&](const auto& target) {
-		return resolve_cache.Reuse(target.image_id, target.desc.stamp);
-	};
-	if (!std::ranges::all_of(colors, kept) || (m_targets.depth.image_id && !kept(m_targets.depth))) {
-		return false;
-	}
-	for (const auto& color: colors) {
-		BindRenderTarget(color.image_id);
-	}
-	if (m_targets.depth.image_id) {
-		BindRenderTarget(m_targets.depth.image_id);
-	}
-	return true;
 }
 
 bool RenderExecutor::ChangesPass(const CommandBuffer& buffer, const NotedDraw* noted) const noexcept {
@@ -1354,7 +1373,7 @@ bool RenderExecutor::TargetsHold(ImageId& plane) const {
 	return true;
 }
 
-bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
+bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer, ImageId* plane_used) {
 	const auto& depth = m_targets.depth;
 	if (m_pass.number == 0 || m_pass.number != buffer.OpenPass() ||
 	    m_pass.epoch != m_context.GetResolveCache().Epoch() || depth.depth_clear_enable ||
@@ -1369,6 +1388,7 @@ bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
 	}
 	if (plane) {
 		cache.TouchImage(cache.m_slot_images[plane]);
+		if (plane_used != nullptr) *plane_used = plane;
 	}
 	if (depth.image_id) {
 		auto& image = cache.m_slot_images[depth.image_id];
@@ -1405,11 +1425,14 @@ static bool SelectPackedUnormViews(const HW::Context& hw, std::span<RenderColorI
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state, NotedDraw* noted) {
 	CommandTimes::Lap(CommandTimes::Step::Begin);
-	if (m_parallel_draws == 2) [[unlikely]] {
-		BeginCount(buffer, noted);
+	if (m_parallel_draws != 0) [[unlikely]] {
+		if (m_parallel_draws == 2) BeginCount(buffer, noted);
+		// The check mode asks of the targets what the short way would have asked.
+		m_held.known = m_held.known && m_parallel_draws == 2 &&
+		               (m_count.doubt == DrawCount::Doubt::None || m_count.doubt == DrawCount::Doubt::DirtyRange);
 	}
 	m_context.GetImageHeap().BeginDraw();
-	m_draw_context  = noted != nullptr ? noted->context_number : 0;
+	m_draw_context  = 0; // Until the targets are those of the draw, see ShortTest.
 	auto& pipelines = m_context.GetPipelineCache();
 	auto* tables    = noted != nullptr ? &noted->tables : nullptr;
 	PerfDiag::GetStats().draws_noted.fetch_add(noted != nullptr ? 1u : 0u, std::memory_order_relaxed);
@@ -1423,8 +1446,10 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	} else {
 		CommandTimes::PreparesItself();
-		if (m_parallel_draws == 2 && m_count.doubt == DrawCount::Doubt::None) [[unlikely]] {
+		if (m_parallel_draws == 2 && m_held.known) [[unlikely]] {
+			FindCardWords(*noted);
 			m_count.doubt = DrawCount::Doubt::Tables;
+			m_held.known  = false;
 		}
 		state = {.topology                 = state.topology,
 		         .primitive_restart_enable = state.primitive_restart_enable,
@@ -1447,6 +1472,7 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		state.tess_drop = TessDropReason::NoTarget;
 		return false;
 	}
+	m_draw_context      = noted != nullptr ? noted->context_number : 0;
 	auto&       targets = m_targets;
 	const auto& hw      = buffer.GetRegisters();
 	if (KeepTargets(hw, state.mrt_mask)) {
@@ -2080,10 +2106,8 @@ static bool TriesMixedPass(const GraphicContext& graphics) {
 	return mixed;
 }
 
-bool RenderExecutor::MovesToRecipe(const CommandBuffer& buffer, const DrawRenderState& state,
-                                   const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
-                                   uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
-                                   std::span<PreparedBindings* const> stages) const {
+// Whether the stage changes nothing between the draws and counts on no order, for MovesToRecipe. Any thread.
+static bool StageMoves(const ShaderStageRuntime& runtime) {
 	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
 	// Storage images end the pass for their barriers, GDS has one before each draw, and the pages that a shader
 	// reads by address are uploaded before the draw.
@@ -2099,42 +2123,55 @@ bool RenderExecutor::MovesToRecipe(const CommandBuffer& buffer, const DrawRender
 		}
 		return mask;
 	}();
-	const auto type = buffer.GetUserConfig().GetPrimType();
-	if (!m_pass.plain || m_context.QueryOpen() || emit.instance_count_address != 0 ||
-	    index_source.host_data != nullptr || vertex_buffers > DrawRecipe::MaxVertexBuffers ||
-	    pipeline.uses_image_heap || pipeline.Ready() == nullptr || state.VertexStages().size() != 1u ||
-	    state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
-	    type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy) {
-		return false;
-	}
-	// What these look at is only there on the usual way.
+	const auto& program = runtime.module->info;
+	return (program.bindings.descriptor_mask & Inline) == 0 && !program.info.uses_dma &&
+	       runtime.resources->gpu_srt_words.empty() && !HasShaderBufferWrites(runtime);
+}
+
+// Whether recipes are on. What these look at is only there on the usual way. GPU thread.
+static bool TakesRecipes([[maybe_unused]] RenderContext& context) {
 	if (CommandRecorder::g_record_build_writes != 1 || PassProbe::s_active || ChunkTrace::g_enabled ||
 	    DrawStats::Enabled() || DescriptorStatsEnabled() || GpuTimer::TimesGroups()) [[unlikely]] {
 		return false;
 	}
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	// The filter compares each push with the one before.
-	if (const auto* v2 = m_context.GetCommandScheduler().V2();
+	if (const auto* v2 = context.GetCommandScheduler().V2();
 	    v2 != nullptr && v2->Config().push_descriptor_mode != Kyty::GpuV2::PushDescriptorMode::Off) [[unlikely]] {
 		return false;
 	}
 #endif
+	return true;
+}
+
+bool RenderExecutor::MovesToRecipe(const CommandBuffer& buffer, const DrawRenderState& state,
+                                   const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                                   uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
+                                   std::span<PreparedBindings* const> stages) const {
+	const auto type = buffer.GetUserConfig().GetPrimType();
+	if (!m_pass.plain || m_context.QueryOpen() || emit.instance_count_address != 0 ||
+	    index_source.host_data != nullptr || vertex_buffers > DrawRecipe::MaxVertexBuffers ||
+	    pipeline.uses_image_heap || pipeline.Ready() == nullptr || state.VertexStages().size() != 1u ||
+	    state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
+	    type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy ||
+	    !TakesRecipes(m_context)) {
+		return false;
+	}
 	uint32_t infos = 0;
 	for (const auto& write: pipeline.set_writes) infos += write.count;
-	return infos <= DrawRecipe::MaxInfos && std::ranges::none_of(stages, [](const PreparedBindings* prepared) {
-		       const auto& runtime = *prepared->runtime;
-		       const auto& program = runtime.module->info;
-		       return (program.bindings.descriptor_mask & Inline) != 0 || program.info.uses_dma ||
-		              !runtime.resources->gpu_srt_words.empty() || HasShaderBufferWrites(runtime);
+	return infos <= DrawRecipe::MaxInfos && std::ranges::all_of(stages, [](const PreparedBindings* prepared) {
+		       return StageMoves(*prepared->runtime);
 	       });
 }
 
-static void FillRecipe(DrawRecipe& recipe, const PipelineCache::Pipeline& pipeline, const DrawCallInfo& draw,
-                       const DrawEmitInfo& emit, const PreparedVertexBuffers& vertices,
-                       const PreparedIndexBuffer& indices, const std::pair<Buffer*, uint64_t>& args,
-                       const std::pair<Buffer*, uint64_t>& counts) {
+// A buffer and an offset, or null.
+using BufferPlace = std::pair<vk::Buffer, uint64_t>;
+
+// All but the pipeline, the descriptors and the words to push.
+static void FillRecipe(DrawRecipe& recipe, const DrawCallInfo& draw, const DrawEmitInfo& emit,
+                       const PreparedVertexBuffers& vertices, const PreparedIndexBuffer& indices, const BufferPlace& args,
+                       const BufferPlace& counts) {
 	using Call          = DrawRecipe::Call;
-	recipe.pipeline     = &pipeline;
 	recipe.vertex_count = vertices.count;
 	std::copy_n(vertices.buffers.begin(), vertices.count, recipe.vertex_buffers.begin());
 	std::copy_n(vertices.offsets.begin(), vertices.count, recipe.vertex_offsets.begin());
@@ -2142,25 +2179,46 @@ static void FillRecipe(DrawRecipe& recipe, const PipelineCache::Pipeline& pipeli
 	recipe.index_buffer = indices.buffer;
 	recipe.index_offset = indices.offset;
 	recipe.index_type   = indices.type;
+	recipe.instances    = draw.instance_count;
 	if (args.first == nullptr) {
 		recipe.call           = draw.indexed ? Call::Indexed : Call::Auto;
 		recipe.count          = draw.index_count;
-		recipe.instances      = draw.instance_count;
 		recipe.first_vertex   = emit.vertex_offset;
 		recipe.first_instance = emit.first_instance;
 		return;
 	}
 	recipe.count       = emit.indirect.count;
 	recipe.stride      = emit.indirect.stride;
-	recipe.args_buffer = args.first->Handle();
+	recipe.args_buffer = args.first;
 	recipe.args_offset = args.second;
 	if (counts.first == nullptr) {
 		recipe.call = draw.indexed ? Call::IndexedIndirect : Call::Indirect;
 		return;
 	}
 	recipe.call         = draw.indexed ? Call::IndexedIndirectCount : Call::IndirectCount;
-	recipe.count_buffer = counts.first->Handle();
+	recipe.count_buffer = counts.first;
 	recipe.count_offset = counts.second;
+}
+
+// The words to push that are of the draw and not of a stage.
+static void AddDrawWords(DrawRecipe& recipe, const DrawRenderState& state, const HW::Context& hw,
+                         const HW::UserConfig& ucfg) {
+	using ShaderRecompiler::IR::PushData;
+	if (state.ps_input_info.object_primitive_id) {
+		recipe.push_data.dwords[PushData::ObjectIdDword] = ucfg.GetObjectId();
+		recipe.has_push_data                             = true;
+	}
+	if (const auto planes = state.VertexStages().back().user_clip_planes; planes != 0) {
+		std::copy_n(hw.GetUserClipPlanes().begin(), std::bit_width(planes) * 4u,
+		            recipe.push_data.dwords.begin() + PushData::UserClipPlaneDword);
+		recipe.has_push_data = true;
+	}
+}
+
+// Of the records of an indirect draw.
+static uint64_t RecordBytes(const DrawIndirectArgs& records, bool indexed) {
+	return uint64_t {records.count - 1u} * records.stride +
+	       (indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand));
 }
 
 void RenderExecutor::SettleDynamicState(const CommandBuffer& buffer, const ShaderVertexInputInfo& last_stage,
@@ -2400,26 +2458,21 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 
 	if (m_parallel_draws != 0 &&
 	    MovesToRecipe(buffer, state, emit, index_source, vertex_buffers->count, pipeline, stages)) {
-		using ShaderRecompiler::IR::PushData;
 		// What the draw shares with others is settled here, and the recipe gets the rest. Unlike below, all that is
 		// bound and set follows the begin of the pass, as it will in a secondary buffer.
-		auto& recipe = m_recipe;
-		FillRecipe(recipe, pipeline, draw, emit, *vertex_buffers, index_binding, args_buffer, count_buffer);
+		auto&      recipe = m_recipe;
+		const auto place  = [](const std::pair<Buffer*, uint64_t>& found) {
+			return found.first != nullptr ? BufferPlace {found.first->Handle(), found.second} : BufferPlace {};
+		};
+		FillRecipe(recipe, draw, emit, *vertex_buffers, index_binding, place(args_buffer), place(count_buffer));
+		recipe.pipeline = &pipeline;
 		(void)buffer.Handle(); // For the order after pending dispatches.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		laps.Lap(2);
 #endif
 		CommandTimes::Lap(CommandTimes::Step::Pass);
 		SettleBindings(buffer, pipeline, stages, recipe);
-		if (state.ps_input_info.object_primitive_id) {
-			recipe.push_data.dwords[PushData::ObjectIdDword] = ucfg.GetObjectId();
-			recipe.has_push_data                             = true;
-		}
-		if (const auto planes = vertex_stages.back().user_clip_planes; planes != 0) {
-			std::copy_n(buffer.GetRegisters().GetUserClipPlanes().begin(), std::bit_width(planes) * 4u,
-			            recipe.push_data.dwords.begin() + PushData::UserClipPlaneDword);
-			recipe.has_push_data = true;
-		}
+		AddDrawWords(recipe, state, buffer.GetRegisters(), ucfg);
 		CommandTimes::Lap(CommandTimes::Step::Commit);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 		laps.Lap(4);
@@ -2431,6 +2484,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		m_pass.epoch  = m_context.GetResolveCache().Epoch();
 		if (m_parallel_draws == 2) [[unlikely]] {
 			CheckCount(buffer, state, stages);
+		} else {
+			m_count.NoteMovable();
 		}
 		CommandTimes::Lap(CommandTimes::Step::Pass);
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
@@ -2794,12 +2849,8 @@ bool IndirectDrawMayNeedCpu(const HW::Context& hw, const HW::UserConfig& ucfg,
 	       (hw.GetShaderStages() & 0x20u) != 0 || shaders.GetVs().gs_regs.rsrc2.lds_size != 0;
 }
 
-static bool HasOnlyEmptyRecords(BufferCache& cache, const DrawIndirectArgs& records, bool indexed) {
-	const auto size = uint64_t {records.count - 1u} * records.stride +
-	                  (indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand));
-	if (records.count == 0 || cache.HasGpuDirtyBytes(records.address, size)) {
-		return false;
-	}
+// As guest memory has them. Any thread.
+static bool ReadsOnlyEmptyRecords(const DrawIndirectArgs& records) {
 	for (uint32_t i = 0; i < records.count; i++) {
 		// Both kinds of records begin with the index or vertex count and the instance count.
 		std::array<uint32_t, 2> counts {};
@@ -2810,6 +2861,11 @@ static bool HasOnlyEmptyRecords(BufferCache& cache, const DrawIndirectArgs& reco
 		}
 	}
 	return true;
+}
+
+static bool HasOnlyEmptyRecords(BufferCache& cache, const DrawIndirectArgs& records, bool indexed) {
+	return records.count != 0 && !cache.HasGpuDirtyBytes(records.address, RecordBytes(records, indexed)) &&
+	       ReadsOnlyEmptyRecords(records);
 }
 
 bool RenderExecutor::DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
@@ -2864,6 +2920,233 @@ bool RenderExecutor::DrawsNothing(const CommandBuffer& buffer, const DrawIndirec
 	return true;
 }
 
+// Whether the registers ask for a draw and nothing else: no clear, copy or resolve in its place, no clear of its pass.
+// Any thread.
+static bool IsPlainDraw(const HW::Context& hw, const HW::UserConfig& ucfg, const HW::Shader& shaders) {
+	const auto  mode     = hw.GetColorControl().mode;
+	const auto& override = hw.GetDepthRenderOverride();
+	const auto& control  = hw.GetRenderControl();
+	const auto& vp       = hw.GetScreenViewport();
+	const auto  type     = ucfg.GetPrimType();
+	return (mode == static_cast<uint8_t>(CbColorMode::Normal) ||
+	        (mode == static_cast<uint8_t>(CbColorMode::Disable) && !override.force_z_dirty &&
+	         !override.force_stencil_dirty)) &&
+	       !control.copy_depth_to_color && !control.depth_clear_enable && !control.stencil_clear_enable &&
+	       DrawHasValidVertexShader(shaders) && vp.screen_scissor_right > vp.screen_scissor_left &&
+	       vp.screen_scissor_bottom > vp.screen_scissor_top && type != Prospero::PrimitiveType::kPatch &&
+	       type != Prospero::PrimitiveType::kQuadListLegacy;
+}
+
+void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) const {
+	const auto& hw    = *noted.context;
+	const auto& ucfg  = noted.user_config;
+	auto&       look  = noted.look;
+	auto&       ahead = noted.ahead;
+	auto&       state = noted.state;
+	// What a store that is still to come changes cannot be read yet. The check modes of others look at the usual way.
+	if (!look.stores_made || !IsPlainDraw(hw, ucfg, noted.shaders) || noted.tables.checked || g_worker_reads == 2 ||
+	    g_look_ahead == 2 || g_finish_buffers == 2 || g_front_copies == 2 ||
+	    m_context.GetBufferCache().HasInPlaceRanges() || !GetDrawTopology(ucfg, state.topology)) {
+		return;
+	}
+	const auto* const   indexed = std::get_if<DrawIndexArgs>(&noted.args);
+	const auto* const   plain   = std::get_if<DrawAutoArgs>(&noted.args);
+	const auto&         records = indexed != nullptr ? indexed->indirect : plain->indirect;
+	DrawIndexBufferSource source;
+	state.primitive_restart_enable = false;
+	if (indexed != nullptr) {
+		switch (static_cast<Prospero::IndexType>(indexed->index_type_and_size)) {
+			case Prospero::IndexType::kIndex16: source.guest_element_size = 2; break;
+			case Prospero::IndexType::kIndex32: source.guest_element_size = 4; break;
+			default: return; // Bytes are widened by the GPU thread.
+		}
+		source.address     = reinterpret_cast<uint64_t>(indexed->index_addr);
+		source.size        = uint64_t {indexed->index_count} * source.guest_element_size;
+		const auto restart = KnownPrimitiveRestart(hw, ucfg, source.guest_element_size);
+		if (!restart || source.address == 0) return;
+		state.primitive_restart_enable = *restart;
+	}
+	const DrawCallInfo draw = indexed != nullptr ? DrawCallInfo {true, indexed->index_count, indexed->instance_count}
+	                                             : DrawCallInfo {false, plain->vertex_count, plain->instance_count};
+	const auto&        vertex = state.vertex_info[0];
+	if ((records.address == 0 ? draw.index_count == 0 || draw.instance_count == 0
+	                          : records.count == 0 || (draw.indexed && draw.index_count == 0) ||
+	                                (records.count_address == 0 && ReadsOnlyEmptyRecords(records))) ||
+	    (plain != nullptr &&
+	     (plain->instance_count_address != 0 ||
+	      // Such a draw is left out.
+	      (Prospero::IsRectList(ucfg.GetPrimType()) && vertex.buffers_num == 0 &&
+	       vertex.stage.module->info.param_export_mask == 0 && state.ps_input_info.input_num != 0))) ||
+	    state.VertexStages().size() != 1u || vertex.stage.module->info.stage == ShaderType::Mesh ||
+	    static_cast<uint32_t>(vertex.buffers_num) > DrawRecipe::MaxVertexBuffers) {
+		return;
+	}
+	const auto emit = indexed != nullptr
+	                      ? ResolveDrawEmit(ucfg, state, indexed->offset_source, indexed->base_vertex,
+	                                        indexed->first_instance, records)
+	                      : ResolveDrawEmit(ucfg, state, plain->offset_source, static_cast<int32_t>(plain->first_vertex),
+	                                        plain->first_instance, records);
+	if (!emit) {
+		return;
+	}
+
+	std::array<std::pair<const ShaderStageRuntime*, PreparedBindings*>, 2> both {
+	    {{&vertex.stage, &noted.vertex_bindings}, {&state.ps_input_info.stage, &noted.pixel_bindings}}};
+	const auto stages = std::span {both}.first(state.ps_active ? 2u : 1u);
+	uint32_t   infos  = 0;
+	for (const auto& [runtime, found]: stages) {
+		const auto& program = runtime->module->info;
+		if (!StageMoves(*runtime) || program.info.uses_image_heap) return;
+		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
+			infos += program.bindings.descriptor_counts[static_cast<size_t>(std::countr_zero(mask))];
+		}
+		// Looked up with another table, or not at all.
+		look.buffers_known &= found->buffers_table != 0 && found->buffers_table == look.table;
+	}
+	look.buffers_known &= state.vertex_ranges != nullptr;
+	ahead.open_tables = !noted.tables.vertex.read.open.empty() || (state.ps_active && !noted.tables.pixel.read.open.empty());
+	if (infos > DrawRecipe::MaxInfos || !look.buffers_known) {
+		return;
+	}
+
+	auto&      buffers   = m_context.GetBufferCache();
+	const auto alignment = std::max<uint64_t>({m_context.GetGraphics().StorageMinAlignment(),
+	                                           m_context.GetGraphics().physical_device_properties.limits
+	                                               .minUniformBufferOffsetAlignment, 16});
+	auto&      recipe    = ahead.recipe;
+	DrawRanges ranges(buffers, writer, noted.copies, alignment, ahead, look);
+	recipe.push_data     = {};
+	recipe.has_push_data = false;
+	std::array<PreparedBindings*, 2> finished {};
+	for (size_t i = 0; i < stages.size(); ++i) {
+		const auto& [runtime, found] = stages[i];
+		if (!FinishStage(*runtime, hw, ranges, *found, ahead, look)) return;
+		if (const auto& bindings = runtime->module->info.bindings; bindings.UsesPushData()) {
+			std::ranges::copy(found->shader_data, recipe.push_data.dwords.begin() + bindings.push_data_start_dword);
+			recipe.has_push_data = true;
+		}
+		finished[i] = found;
+	}
+	AddDrawWords(recipe, state, hw, ucfg);
+	FillInfos(std::span {finished}.first(stages.size()), recipe);
+
+	std::array<BufferPlace, ShaderVertexInputInfo::RES_MAX> places;
+	const auto&                                             vertices = *state.vertex_ranges;
+	for (uint32_t i = 0; i < vertices.count; ++i) {
+		const auto [begin, end] = vertices.ranges[i];
+		if (!ranges.Place(begin, end - begin, false, places[i].first, places[i].second)) return;
+	}
+	PreparedVertexBuffers prepared;
+	PlaceVertexBuffers(vertex, vertices, places, buffers.NullHandle(), prepared);
+	PreparedIndexBuffer index;
+	if (source.size != 0) {
+		index.type = source.guest_element_size == 4 ? vk::IndexType::eUint32 : vk::IndexType::eUint16;
+		if (!ranges.Place(source.address, source.size, false, index.buffer, index.offset)) return;
+	}
+	BufferPlace args {}, counts {};
+	if (records.address != 0 &&
+	    (!ranges.Place(records.address, RecordBytes(records, draw.indexed), false, args.first, args.second) ||
+	     (args.second & 3u) != 0)) {
+		return;
+	}
+	if (records.count_address != 0 &&
+	    !ranges.Place(records.count_address, sizeof(uint32_t), false, counts.first, counts.second)) {
+		return;
+	}
+	FillRecipe(recipe, draw, *emit, prepared, index, args, counts);
+	writer.Finish();
+	look.made = true;
+}
+
+// The way of a draw whose recipe a draw thread made. Nothing of it is looked up again. What is left to do in the order
+// of the draws: uploads of single ranges, the first use of its images and buffers in a frame, the pipeline, a
+// descriptor set if the pipeline needs one, and the dynamic state.
+bool RenderExecutor::DrawFromRecipe(CommandBuffer& buffer, NotedDraw* noted, const DrawCallInfo& draw) {
+	using Doubt = DrawCount::Doubt;
+	using Work  = AheadRecipe::Range::Work;
+	auto& count = m_count;
+	CommandTimes::Lap(CommandTimes::Step::Begin);
+	count.doubt = TakesRecipes(m_context) && !m_context.QueryOpen() ? ShortTest(buffer, noted) : Doubt::NoRecipe;
+	CommandTimes::Lap(CommandTimes::Step::Tables);
+	if (count.doubt != Doubt::None && count.doubt != Doubt::DirtyRange) {
+		return false;
+	}
+	auto& ahead     = noted->ahead;
+	auto& recipe    = ahead.recipe;
+	auto& buffers   = m_context.GetBufferCache();
+	auto& scheduler = m_context.GetCommandScheduler();
+	for (const auto& range: std::span {ahead.ranges}.first(ahead.range_count)) {
+		if (range.work == Work::Touch) {
+			buffers.TouchRead(range.address, range.id);
+			continue;
+		}
+		const auto [found, offset] =
+		    buffers.ObtainBuffer(range.address, range.size, false, range.work == Work::Texels, range.id);
+		if (found->Handle() != range.buffer || offset != range.offset) [[unlikely]] {
+			count.doubt = Doubt::RangeMoved;
+			return false;
+		}
+	}
+	if (ahead.uploads && (m_pass.number != buffer.OpenPass() || noted->look.table != buffers.PageTableChanges() ||
+	                      (ahead.clear_keys && ahead.tick != scheduler.CurrentTick()))) [[unlikely]] {
+		count.doubt = Doubt::RangeMoved; // An upload in place ended the pass.
+		return false;
+	}
+	CommandTimes::Lap(CommandTimes::Step::Buffers);
+
+	const auto& hw    = buffer.GetRegisters();
+	const auto& state = noted->state;
+	uc_check(buffer.GetUserConfig());
+	if (noted->context_number != m_draw_context) hw_check(buffer);
+	KeepStencilMasks(hw);
+	m_draw_context            = noted->context_number;
+	const bool same_registers = m_draw_context == m_fixed_state.context && m_target_changes == m_fixed_state.targets &&
+	                            m_target_registers.known;
+	const auto& pipeline = m_context.GetPipelineCache().GetGraphicsPipeline(buffer, state, m_targets, same_registers);
+	if (pipeline.Ready() == nullptr || pipeline.uses_image_heap) [[unlikely]] {
+		count.doubt = Doubt::NoPipeline;
+		return false;
+	}
+	CommandTimes::Lap(CommandTimes::Step::Pipeline);
+	recipe.pipeline = &pipeline;
+	recipe.set      = pipeline.set_writes.empty() || pipeline.uses_push_descriptors
+	                      ? vk::DescriptorSet {}
+	                      : m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
+	auto& cache = m_context.GetTextureCache();
+	for (const auto& used: std::span {ahead.images}.first(ahead.image_count)) {
+		if (ImageStamps::FirstUse(used.id, cache.m_gc_tick)) [[unlikely]] {
+			auto& image              = cache.m_slot_images[ImageId {used.id}];
+			image.tick_accessed_last = cache.m_gc_tick;
+			cache.TouchImage(image);
+		}
+	}
+	CommandTimes::Lap(CommandTimes::Step::Bindings);
+	SettleDynamicState(buffer, state.VertexStages().back(), same_registers, {});
+	CommandTimes::Lap(CommandTimes::Step::State);
+	ListDraw(buffer, draw, state, m_targets, state.indirect_draw, "drawn");
+
+	auto&       timer    = scheduler.GetGpuTimer();
+	const auto& viewport = hw.GetScreenViewport().viewports[0];
+	const auto  timed_as = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+	                                       : state.vertex_info[0].stage.module->info.shader_hash;
+	timer.NoteDraw(timed_as, viewport.xscale, viewport.yscale);
+	const auto span = timer.BeginSpan(timed_as, false, buffer.OpenPass());
+	RecordRecipe(m_context.GetGraphics(), buffer.Handle(), recipe, scheduler.GetDynamicState());
+	timer.EndSpan(span);
+	m_context.GetPipelineCache().TablesHeld(noted->tables, state.ps_active);
+	PerfDiag::GetStats().draws_noted.fetch_add(1, std::memory_order_relaxed);
+	PerfDiag::GetStats().draws_prepared.fetch_add(1, std::memory_order_relaxed);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+	if (state.ps_active) {
+		NoteFrameGenerationPass(state.ps_input_info.stage);
+	}
+	count.NoteMovable();
+	count.way = DrawCount::Way::Short;
+	count.sums.shorts++;
+	return true;
+}
+
 static std::string_view DrawKindName(bool indirect, bool noted) {
 	return indirect ? (noted ? "indirect draw of a run" : "indirect draw") : noted ? "draw of a run" : "draw";
 }
@@ -2879,6 +3162,10 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	auto& sh_ctx = buffer.GetShaders();
 
 	Common::LockGuard lock(m_context.GetMutex());
+	const DrawCount::Draw counted(m_count, m_parallel_draws != 0);
+	if (m_parallel_draws == 1 && DrawFromRecipe(buffer, noted, {true, args.index_count, args.instance_count})) [[unlikely]] {
+		return true;
+	}
 	if (args.index_count == 0 || (args.instance_count == 0 && args.indirect.address == 0)) {
 		if (DrawStats::Enabled() && args.offset_source == DrawOffsetSource::IndirectArgs &&
 		    args.instance_count == 0) [[unlikely]] {
@@ -3000,9 +3287,6 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	ListDraw(buffer, draw, state, m_targets, state.indirect_draw, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
-		if (m_parallel_draws == 2) [[unlikely]] {
-			EndCount();
-		}
 		if (is_patch) [[unlikely]] {
 			m_shadow_probes.NoteTessDraw(buffer, draw.index_count, draw.instance_count, state,
 			                             m_targets, emit->indirect.address != 0,
@@ -3028,6 +3312,10 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	auto& sh_ctx = buffer.GetShaders();
 
 	Common::LockGuard lock(m_context.GetMutex());
+	const DrawCount::Draw counted(m_count, m_parallel_draws != 0);
+	if (m_parallel_draws == 1 && DrawFromRecipe(buffer, noted, {false, args.vertex_count, args.instance_count})) [[unlikely]] {
+		return true;
+	}
 	if (args.indirect.address == 0 &&
 	    (args.vertex_count == 0 ||
 	     (args.instance_count == 0 && args.instance_count_address == 0))) {
@@ -3142,9 +3430,6 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	         state.indirect_draw || args.instance_count_address != 0, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
-		if (m_parallel_draws == 2) [[unlikely]] {
-			EndCount();
-		}
 		if (is_patch) [[unlikely]] {
 			m_shadow_probes.NoteTessDraw(
 			    buffer, draw.index_count, draw.instance_count, state, m_targets,

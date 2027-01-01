@@ -114,6 +114,7 @@ struct PreparedBindings {
 		bool                     ready  = false;
 	};
 	std::vector<FinishedBuffer>           finished;
+	uint64_t                              finished_section = 0; // CommandScheduler::SectionCount from before that.
 	bool                                  in_parts = false; // RebindBuffers noted only parts of a written range.
 };
 

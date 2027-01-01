@@ -599,7 +599,7 @@ void TextureCache::RegisterImage(ImageId id) {
 
 void TextureCache::NoteOverlaps(const GuestRange& range) {
 	if (ImageStamps::s_on) [[unlikely]] {
-		ForEachImageInRegion(range.address, range.size, [](ImageId, const Image& image) { image.Changed(); });
+		ForEachImageInRegion(range.address, range.size, [](ImageId, const Image& image) { image.Changed(true); });
 	}
 }
 
@@ -693,7 +693,7 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_total_used_memory -= image.AccountedSize();
 	image.registered = false;
 	m_resolve_cache.Invalidate(image.info.data);
-	image.Changed();
+	image.Changed(true);
 	NoteOverlaps(image.info.data);
 }
 
@@ -2241,7 +2241,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		std::scoped_lock lock {m_lock};
 		auto& image         = m_slot_images[id];
 		if (std::exchange(image.info.metadata, desc.info.metadata) != desc.info.metadata) {
-			image.Changed();
+			image.Changed(true);
 		}
 		// Native color metadata must not retain a reused HTile clear flag.
 		if (m_surface_metas.erase(range.address) != 0) {
@@ -2517,7 +2517,7 @@ ImageId TextureCache::ReleaseStencil(ImageId id, const char* cause) {
 		                               plane->info.resources.layers};
 		m_resolve_cache.Invalidate(plane->info.data);
 		NoteOverlaps(plane->info.data);
-		depth.Changed();
+		depth.Changed(true);
 	} else {
 		auto info         = plane->info;
 		info.pixel_format = vk::Format::eR8Uint;
@@ -2616,7 +2616,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		record.depth_id             = depth_id;
 		record.stencil_subresources = depth.stencil_subresources;
 		NoteOverlaps(stencil);
-		depth.Changed();
+		depth.Changed(true);
 	}
 
 	return association;
@@ -2909,23 +2909,47 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return image.FindView(view);
 }
 
-void TextureCache::NoteSettled(ImageId id) const {
-	const auto  stamp = ImageStamps::At(id.index); // First, as the game's threads outdate images meanwhile.
-	const auto& image = m_slot_images[id];
-	const auto  clean = [](const Image& owner) {
-		return owner.registered && owner.track_addr == owner.info.data.address &&
-		       owner.track_addr_end == owner.info.data.End() && !owner.IsCpuDirty() && !owner.IsBufferModified();
-	};
+TextureCache::Unsettled TextureCache::WhyUnsettled(const Image& image, ImageStamps::Layout& layout) const {
 	const auto& state       = image.backing.state;
 	const auto  read_layout = image.StaysGeneral() ? vk::ImageLayout::eGeneral : image.ReadLayout();
-	if (clean(image) && !image.depth_id && image.backing.image != nullptr &&
-	    image.backing.subresource_states.empty() && state.layout == read_layout &&
-	    state.access_mask == vk::AccessFlagBits2::eShaderRead &&
-	    // As in ResolveCache::Reuse: such a one may have to be made anew with all its levels.
-	    (image.backing.first_level == 0 || (!image.block_alias && !image.IsGpuModified())) &&
-	    std::ranges::all_of(image.stencil_ids, [&](ImageId plane) { return clean(m_slot_images[plane]); })) {
-		ImageStamps::NoteSettled(id.index, stamp);
+	layout = read_layout == vk::ImageLayout::eGeneral                 ? ImageStamps::Layout::General
+	         : read_layout == vk::ImageLayout::eShaderReadOnlyOptimal ? ImageStamps::Layout::Color
+	                                                                  : ImageStamps::Layout::Depth;
+	if (!image.registered || image.depth_id || image.backing.image == nullptr) return Unsettled::Gone;
+	if (image.IsCpuDirty()) return Unsettled::GuestStore;
+	if (image.IsBufferModified()) return Unsettled::CardWrite;
+	if (image.track_addr != image.info.data.address || image.track_addr_end != image.info.data.End()) {
+		return Unsettled::Watch;
 	}
+	if (!image.backing.subresource_states.empty()) return Unsettled::Parts;
+	if (state.layout != read_layout || state.access_mask != vk::AccessFlagBits2::eShaderRead) return Unsettled::Layout;
+	// As in ResolveCache::Reuse: such a one may have to be made anew with all its levels.
+	if (image.backing.first_level != 0 && (image.block_alias || image.IsGpuModified())) return Unsettled::Levels;
+	if (std::ranges::any_of(image.stencil_ids, [&](ImageId id) {
+		    const auto& plane = m_slot_images[id];
+		    return !plane.registered || plane.track_addr != plane.info.data.address ||
+		           plane.track_addr_end != plane.info.data.End() || plane.IsCpuDirty() || plane.IsBufferModified();
+	    })) {
+		return Unsettled::Plane;
+	}
+	// FindTexture would apply a clear that waits for one of its layers.
+	if (image.info.metadata.kind == ImageMetadataKind::Htile) {
+		const auto found = m_surface_metas.find(image.info.metadata.range.address);
+		if (found != m_surface_metas.end() && found->second.owner.index == image.slot && found->second.by_fill.any()) {
+			return Unsettled::Clear;
+		}
+	}
+	return Unsettled::Since;
+}
+
+TextureCache::Unsettled TextureCache::NoteSettled(ImageId id) const {
+	const auto  stamp  = ImageStamps::At(id.index); // First, as the game's threads outdate images meanwhile.
+	auto        layout = ImageStamps::Layout::Unknown;
+	const auto  why    = WhyUnsettled(m_slot_images[id], layout);
+	if (why == Unsettled::Since) [[likely]] {
+		ImageStamps::NoteSettled(id.index, stamp, layout);
+	}
+	return why;
 }
 
 bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
@@ -3004,7 +3028,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, b
 	}
 	image.info.metadata = desc.info.metadata;
 	if (changes) {
-		image.Changed();
+		image.Changed(true);
 	}
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
@@ -3067,7 +3091,7 @@ void TextureCache::LoadStencil(ImageId id, const ImageDesc& desc) {
 	    })) {
 		image.stencil_subresources = StencilPlaneRange(image.info, desc.info);
 		image.info.stencil         = stencil;
-		image.Changed();
+		image.Changed(true);
 		RefreshImage(AssociateStencil(id, stencil));
 	}
 }
@@ -3933,7 +3957,8 @@ bool TextureCache::ClearMeta(uint64_t address, uint64_t size, HtileFill fill) {
 		meta.words_old |= first < last && fill != HtileFill::Expand;
 		if (const auto* owner = m_slot_images.try_get(meta.owner)) {
 			// A resident heap samples the image without a lookup that would apply the clear.
-			owner->HeapChanged();
+			owner->QueueHeapChange();
+			if (first < last) owner->Changed(); // Most of these surfaces only begin before the range.
 		}
 	}
 	return cleared;

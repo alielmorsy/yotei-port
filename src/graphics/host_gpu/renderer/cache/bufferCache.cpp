@@ -1943,7 +1943,15 @@ void BufferCache::NoteLookup(uint64_t page, const Buffer& buffer, BufferId id, u
 }
 
 bool BufferCache::PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset) {
-	if (vaddr == 0 || size == 0 || m_in_place_range_count != 0) [[unlikely]] {
+	BufferId id;
+	bool     used = false;
+	return m_in_place_range_count == 0 && PeekPlace(vaddr, size, buffer, offset, id, used) && used &&
+	       !m_memory_tracker.IsRegionCpuModified(vaddr, size);
+}
+
+bool BufferCache::PeekPlace(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset, BufferId& id,
+                            bool& used) noexcept {
+	if (vaddr == 0 || size == 0) [[unlikely]] {
 		return false;
 	}
 	const auto page    = vaddr >> CACHING_PAGEBITS;
@@ -1953,18 +1961,19 @@ bool BufferCache::PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer
 	const bool same    = std::atomic_ref(lookup.page).load(std::memory_order_relaxed) == page;
 	const auto end     = std::atomic_ref(lookup.end).load(std::memory_order_relaxed);
 	const auto tick    = std::atomic_ref(lookup.tick).load(std::memory_order_relaxed);
+	const auto index   = std::atomic_ref(lookup.id.index).load(std::memory_order_relaxed);
 	const auto handle  = std::atomic_ref(found.handle).load(std::memory_order_relaxed);
 	const auto begin   = std::atomic_ref(found.begin).load(std::memory_order_relaxed);
 	std::atomic_thread_fence(std::memory_order_acquire);
 	const bool stable = (version & 1u) == 0 &&
 	                    std::atomic_ref(lookup.version).load(std::memory_order_relaxed) == version;
-	// The tick changes only at the end of a frame, when no draw waits.
-	if (!stable || !same || size - 1 >= end - vaddr || tick != m_gc_tick || handle == nullptr ||
-	    m_memory_tracker.IsRegionCpuModified(vaddr, size)) {
+	if (!stable || !same || size - 1 >= end - vaddr || handle == nullptr) {
 		return false;
 	}
 	buffer = vk::Buffer(handle);
 	offset = vaddr - begin;
+	id     = BufferId {index};
+	used   = tick == m_gc_tick; // That changes only at the end of a frame, when no draw waits.
 	return true;
 }
 

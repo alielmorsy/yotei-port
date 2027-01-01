@@ -808,12 +808,18 @@ bool TableReadAhead::Holds(const Origin& read) {
 	    })) [[unlikely]] {
 		return false;
 	}
+	return CheckOpen(read) == Words::Same && GpuWrote(read.assumed, m_taker.counts);
+}
+
+TableReadAhead::Words TableReadAhead::CheckOpen(const Origin& read) const {
 	std::span<const uint32_t> words {read.open_words};
-	return std::ranges::all_of(read.open, [&](const Range& range) {
-		const auto part = words.first(range.count);
-		words           = words.subspan(range.count);
-		return m_memory.compare(range.address, part) == Words::Same;
-	}) && GpuWrote(read.assumed, m_taker.counts);
+	for (const auto& range: read.open) {
+		if (const auto now = m_memory.compare(range.address, words.first(range.count)); now != Words::Same) [[unlikely]] {
+			return now;
+		}
+		words = words.subspan(range.count);
+	}
+	return Words::Same;
 }
 
 void TableReadAhead::NoteUse(Origin& read, bool used) {

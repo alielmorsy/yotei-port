@@ -171,9 +171,14 @@ public:
 	// Accesses sampled textures whose views are known. False if FindTexture would do more for one of
 	// them; the caller then calls it for all.
 	[[nodiscard]] bool AccessTextures(std::span<const TextureBinding> textures);
+	// What a shader that samples an image would have to wait for, the first of these. Since: nothing now, but it
+	// changed after it was last noted as settled.
+	enum class Unsettled : uint8_t { Since, Gone, GuestStore, CardWrite, Watch, Parts, Layout, Levels, Plane, Clear, Count };
 	// GPU thread, for ImageStamps, once the barriers of a command that samples the image are made: notes whether
-	// the next one has nothing to do for it.
-	void NoteSettled(ImageId id) const;
+	// the next one has nothing to do for it, and returns why not, or Since.
+	Unsettled NoteSettled(ImageId id) const;
+	// Without noting it. layout: gets that in which shaders sample it.
+	[[nodiscard]] Unsettled WhyUnsettled(const Image& image, ImageStamps::Layout& layout) const;
 	// For messages: the address and layout, and what became of an image.
 	[[nodiscard]] static std::string Describe(const ImageInfo& info);
 	[[nodiscard]] std::string        Describe(ImageId id) const;

@@ -43,8 +43,9 @@ struct GpuV2Config {
 	// Runs of noted draws or dispatches go on past a WAIT_REG_MEM that holds already: 0 off, 1 on, 2 checked, which
 	// also does by itself what was prepared behind one and compares.
 	uint32_t runs_past_waits   = 1;
-	// Draws that could be recorded by any thread go through a recipe, which holds all they need: 0 off, 1 on, 2 also
-	// counts how many of them a draw thread could have settled beforehand, and whether it would have been right.
+	// The draw threads make whole recipes of the draws they prepare, with memory of their own for small copies (48 MB).
+	// The GPU thread only looks whether one still holds and records it: 0 off, 1 on, 2 checked: draws as with 0, and
+	// compares the recipes and the answers about them with what it did itself.
 	uint32_t parallel_draws    = 0;
 	// A noted dispatch whose buffer ranges are all but one those of the dispatch before it takes over what was done
 	// for these, and the writes of dispatches get their submission once for about 16 of them: 0 off, 1 on, 2 checked:

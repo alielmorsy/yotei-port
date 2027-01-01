@@ -444,7 +444,7 @@ class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context)
 	    : m_context(context), m_shadow_probes(&context) {
-		ImageStamps::Start(m_parallel_draws == 2);
+		ImageStamps::Start(m_parallel_draws != 0);
 	}
 	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
@@ -484,6 +484,9 @@ public:
 	// finishes: also the buffers that are only read. Then all stores before the draw have to be made.
 	void LookUpAhead(const ShaderStageRuntime& runtime, uint64_t window, PreparedBindings& prepared,
 	                 bool finishes = false) const;
+	// gpuBackend.parallelDraws, any thread, after LookUpAhead of all stages: makes the recipe of a noted draw, as far as
+	// no other thread is needed for it, and fills its look.
+	void MakeRecipe(NotedDraw& draw, DrawStream::Writer& writer) const;
 	// The bindings to prepare for a stage: those of LookUpAhead if their images still hold, else own, which
 	// keeps the images of a whole stage from one draw to the next.
 	[[nodiscard]] PreparedBindings& BindingsOf(const ShaderStageRuntime& stage, PreparedBindings& own) const;
@@ -516,6 +519,12 @@ public:
 	// The same for a draw, with what the other half needs put into the recipe.
 	void SettleBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
 	                    std::span<PreparedBindings* const> bindings, DrawRecipe& recipe);
+	// Any thread: puts the descriptors of finished bindings into the recipe.
+	void FillInfos(std::span<PreparedBindings* const> bindings, DrawRecipe& recipe) const;
+	// Any thread, for MakeRecipe: what PrepareBindings and RebindBuffers do for a stage that LookUpAhead looked up.
+	// False if something is not known or has no room, which is then in the look.
+	[[nodiscard]] bool FinishStage(const ShaderStageRuntime& runtime, const HW::Context& registers, DrawRanges& ranges,
+	                               PreparedBindings& found, AheadRecipe& ahead, DrawLook& look) const;
 	// Without CommandRecorder::BuildAndBindSet: the writes of all stages into `set`, in m_descriptor_writes.
 	// They point into the bindings, m_descriptor_images and address_buffers.
 	std::span<const vk::WriteDescriptorSet>
@@ -580,12 +589,23 @@ private:
 	// Gives the scheduler's dynamic state the values of this draw.
 	void SettleDynamicState(const CommandBuffer& buffer, const ShaderVertexInputInfo& last_stage, bool same_registers,
 	                        vk::ImageAspectFlags feedback_aspects);
-	// For DrawCount, in this order: before a draw, once one that moves is settled, and after each.
+	// Records the draw from the recipe that a draw thread made, if the short test holds. Else false, and the draw goes
+	// the usual way.
+	[[nodiscard]] bool              DrawFromRecipe(CommandBuffer& buffer, NotedDraw* noted, const DrawCallInfo& draw);
+	// Whether nothing is left to be settled for the draw but single ranges (DirtyRange), or what may be. Only compares,
+	// but behind a draw of the usual way it does what ContinuesPass does.
+	[[nodiscard]] DrawCount::Doubt  ShortTest(const CommandBuffer& buffer, const NotedDraw* noted);
+	// For parallelDraws=2, before a draw and once one that moves is settled.
 	void                            BeginCount(const CommandBuffer& buffer, const NotedDraw* noted);
 	void                            CheckCount(const CommandBuffer& buffer, const DrawRenderState& state,
 	                                           std::span<PreparedBindings* const> stages);
-	void                            EndCount();
-	[[nodiscard]] DrawCount::Doubt  ShortTest(const CommandBuffer& buffer, const NotedDraw* noted) const;
+	// For the same: counts and logs a wrong answer. And finds one if the tables of a draw that passed do not hold, as
+	// the card wrote words of them.
+	void                            TellWrong(DrawCount::Wrong wrong, const char* what, const DrawRenderState& state);
+	void                            FindCardWords(const NotedDraw& noted);
+	// How the recipe made ahead differs from m_recipe, or null. stored: set if the game stored to bytes of it since.
+	[[nodiscard]] const char*       CompareRecipes(const NotedDraw& noted, std::span<PreparedBindings* const> stages,
+	                                               bool& stored) const;
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,
 	                                               vk::ImageAspectFlags& feedback_aspects,
@@ -599,14 +619,16 @@ private:
 	[[nodiscard]] bool        SameTargetRegisters(const HW::Context& hw, uint32_t mrt_mask) const;
 	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
 	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
+	// The part of that for what goes into the dynamic state.
+	void                      KeepStencilMasks(const HW::Context& hw);
 	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps);
 	// Whether an indirect draw can be left out: the host can read its records, none has vertices and
 	// instances, and all that recording it would do besides was done for the last draw.
 	[[nodiscard]] bool        DrawsNothing(const CommandBuffer& buffer, const DrawIndirectArgs& records,
 	                                       bool indexed);
 	// Whether the last draw's pass goes on, so that AcquireRenderTargets would change nothing and
-	// give m_pass.rendering again; accesses the images as it does if so.
-	[[nodiscard]] bool        ContinuesPass(const CommandBuffer& buffer);
+	// give m_pass.rendering again; accesses the images as it does if so. plane: see TargetsHold.
+	[[nodiscard]] bool        ContinuesPass(const CommandBuffer& buffer, ImageId* plane = nullptr);
 	// The part of that which looks at the images. The lock of the texture cache is held. plane: gets the stencil
 	// plane that the draw uses with its depth target, if any.
 	[[nodiscard]] bool        TargetsHold(ImageId& plane) const;
@@ -710,6 +732,14 @@ private:
 	};
 	FixedState                            m_fixed_state;
 	TargetPass                            m_pass;
+	// For ShortTest: the targets were found ready for the open pass, and hold as long as no image gets a later stamp.
+	struct HeldTargets {
+		bool     known = false; // No draw went the usual way since.
+		uint64_t count = 0;     // ImageStamps::Count
+		uint64_t frame = 0;     // Of the texture cache, which asks for a use in each.
+		ImageId  plane;         // The stencil plane that belongs to the depth target, if any.
+	};
+	HeldTargets                           m_held;
 	uint64_t                              m_frame      = 0;
 	LeaveOut::Stats                       m_leave_out_stats;
 	ShadowProbes                          m_shadow_probes;

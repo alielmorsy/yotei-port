@@ -219,6 +219,8 @@ public:
 	bool ReadHere(Taker& taker, const ResourcePlan& plan, const SrtRuntime& runtime,
 	              Snapshot& resources, Specialization& specialization, Origin& read,
 	              uint64_t* hash = nullptr);
+	// GPU thread: how the words without a stamp compare now. Those that the card wrote only this thread can tell.
+	[[nodiscard]] Words CheckOpen(const Origin& read) const;
 	// GPU thread: false if what was read has changed since.
 	[[nodiscard]] bool Holds(const Origin& read);
 	// GPU thread, for the draw at hand: acquires the image heaps of a stage that another thread took or read,
