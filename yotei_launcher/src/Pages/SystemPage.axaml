@@ -6,6 +6,9 @@
         <ui:Row x:Name="UiLanguage" Title="{ui:Tr system.uiLanguage}">
           <ComboBox ItemsSource="{x:Static ui:SystemPage.OwnLanguages}" ui:Pick.Value="{Binding S.UiLanguage}"/>
         </ui:Row>
+        <ui:Row x:Name="Discord" Title="Discord">
+          <Button Content="{ui:Tr system.open}" Click="OnDiscord" AutomationProperties.Name="{ui:Tr system.discord.spoken}"/>
+        </ui:Row>
         <ui:Row x:Name="EmulatorDir" Title="{ui:Tr system.emulatorDir}" Help="{Binding EmulatorPlace}" Warn="{Binding EmulatorMissing}">
           <Button Content="{ui:Tr system.open}" Click="OnFolder" AutomationProperties.Name="{ui:Tr system.open.spoken}"/>
         </ui:Row>

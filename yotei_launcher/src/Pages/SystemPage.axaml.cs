@@ -26,6 +26,7 @@ public partial class SystemPage : Page
     readonly Dictionary<string, (Row Row, CheckBox Box)> patches = [];
 
     public SystemPage() => InitializeComponent();
+    async void OnDiscord(object? sender, RoutedEventArgs e) => await M.Browse("https://discord.gg/YFV6MTaXEX");
     public override void Shown()
     {
         // A saved number above this PC's own must not be cut down just by looking at it.

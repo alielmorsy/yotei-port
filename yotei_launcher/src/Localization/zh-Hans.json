@@ -485,6 +485,7 @@
   "system.newest": "始终用最新版",
   "system.uiLanguage": "启动器语言",
   "system.emulatorDir": "文件夹",
+  "system.discord.spoken": "打开 Discord 服务器",
   "system.open": "打开",
   "system.open.spoken": "打开文件夹",
   "system.emulatorExe": "模拟器版本",
