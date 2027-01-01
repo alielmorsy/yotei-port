@@ -1,8 +1,10 @@
 <ui:Page xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:ui="using:Yotei" x:Class="Yotei.PlayPage" x:DataType="ui:Model">
   <StackPanel x:Name="Hero" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="0,0,0,12">
     <!-- Two blocks: a LineHeight below the font's own would cut the second line. -->
-    <TextBlock x:Name="Title1" Classes="title" Text="Ghost of" Margin="-2,0,0,0"/>
-    <TextBlock x:Name="Title2" Classes="title" Text="Yōtei" Margin="-2,-38,0,-12"/>
+    <TextBlock x:Name="Title1" Classes="title" Text="GHOST OF" Margin="-2,0,0,0"/>
+    <TextBlock x:Name="Title2" Classes="title" Text="YŌTEI" Margin="-2,-22,0,-6"/>
+    <Path Data="{StaticResource BrushLine}"
+          Fill="{StaticResource Ginkgo}" Margin="0,10,0,0" HorizontalAlignment="Left" IsHitTestVisible="False"/>
     <TextBlock x:Name="Intro" FontSize="19" Margin="0,26,0,0" TextWrapping="Wrap"/>
     <Grid x:Name="Summary" Margin="0,28,0,0" ColumnDefinitions="30,Auto,Auto" RowDefinitions="Auto,Auto,Auto,Auto" RowSpacing="8" HorizontalAlignment="Left">
       <Grid.Styles>

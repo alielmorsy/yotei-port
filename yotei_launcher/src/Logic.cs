@@ -48,7 +48,10 @@ public static class Logic
     };
     public static bool Knows(string version) => Known.ContainsKey(version);
 
-    public static readonly Output[] Outputs = [new("1280x720", 1280, 720, "720p"), new("1920x1080", 1920, 1080, "1080p"), new("2560x1440", 2560, 1440, "1440p"), new("3840x2160", 3840, 2160, "4K")];
+    public const string Ultrawide = "3440x1440";
+    // The bundled 43:18 patch uses these eight-pixel-aligned increments.
+    static readonly Pixels UltrawideStep = new(344, 144);
+    public static readonly Output[] Outputs = [new("1280x720", 1280, 720, "720p"), new("1920x1080", 1920, 1080, "1080p"), new("2560x1440", 2560, 1440, "1440p"), new(Ultrawide, 3440, 1440, "Ultrawide"), new("3840x2160", 3840, 2160, "4K")];
     public static readonly Scale[] Scales = [new("native", 1), new("quality", 0.7), new("twothirds", 2 / 3.0), new("balanced", 0.6), new("performance", 0.5)];
     public static readonly Detail[] Details = [new("full", "Full"), new("reduced", "Reduced", 0.7f, 3), new("low", "Low", 0.2f, 2, true)];
     // Played for hours by the owner, and the last one by iko14 on an RX 7900 XT; every other pair is offered as untested.
@@ -101,8 +104,9 @@ public static class Logic
     // Whole steps of 128x72, like the game's own size table.
     public static Pixels RenderSize(Settings s, string? scale = null)
     {
-        var steps = (int)Math.Floor(OutputOf(s).W * Scales.First(x => x.Id == (scale ?? s.Scale)).Ratio / 128 + 0.5);
-        return new(steps * 128, steps * 72);
+        var step = s.Output == Ultrawide ? UltrawideStep : new Pixels(128, 72);
+        var steps = (int)Math.Floor(OutputOf(s).W * Scales.First(x => x.Id == (scale ?? s.Scale)).Ratio / step.W + 0.5);
+        return new(steps * step.W, steps * step.H);
     }
     public static bool IsTested(Settings s) => Tested.Contains(s.Output + "/" + s.Scale) && s.Detail == "full";
 
@@ -161,6 +165,13 @@ public static class Logic
     static string F32(float n) => Convert.ToHexString(BitConverter.GetBytes(n));
     static string Table(IEnumerable<Pixels> sizes) => string.Concat(sizes.Select(p => U32(p.W) + U32(p.H)));
 
+    static Pixels FitUltrawide(Pixels stock, Output output)
+    {
+        var step = UltrawideStep;
+        var count = Math.Min(Math.Min(stock.W, output.W) / step.W, Math.Min(stock.H, output.H) / step.H);
+        return new(count * step.W, count * step.H);
+    }
+
     public static JsonObject BuildPatch(Settings s, string version = GameVersion)
     {
         var at = Known.GetValueOrDefault(version) ?? Known[GameVersion];
@@ -171,8 +182,10 @@ public static class Logic
         var output = OutputOf(s);
         var render = RenderSize(s);
         var stock = Enumerable.Range(0, 16).Select(i => new Pixels(3840 - i * 128, 2160 - i * 72)).ToArray();
-        var sizes = stock.Select(p => p.W > output.W ? new Pixels(output.W, output.H) : p).ToArray();
-        var index = Array.FindLastIndex(sizes, p => p.W == render.W);
+        var sizes = stock.Select(p => output.Id == Ultrawide
+            ? FitUltrawide(p, output)
+            : p.W > output.W ? new Pixels(output.W, output.H) : p).ToArray();
+        var index = Array.LastIndexOf(sizes, render);
         if (index < 0) { index = 15; sizes[15] = render; }
         if (Table(sizes) != Table(stock)) Mod($"Size table: at most {output.W}x{output.H}", Write(at.Table, Table(stock), Table(sizes)));
         if (output.W != 3840)

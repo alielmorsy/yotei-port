@@ -3,11 +3,14 @@
   <!-- Two colours, so it shows on the mist and on the night. Only appears for keyboard use. -->
   <FocusAdornerTemplate x:Key="Ring">
     <Panel AdornerLayer.IsClipEnabled="False">
-      <Border BorderThickness="2" BorderBrush="#16181B" CornerRadius="10" Margin="-5">
-        <Border BorderThickness="2" BorderBrush="#F2B01E" CornerRadius="8"/>
+      <Border BorderThickness="2" BorderBrush="#0D0D0C" CornerRadius="10" Margin="-5">
+        <Border BorderThickness="2" BorderBrush="#E6C84E" CornerRadius="8"/>
       </Border>
     </Panel>
   </FocusAdornerTemplate>
+
+  <StreamGeometry x:Key="ButtonStroke">M2 5 L9 3 L33 2 L64 3 L86 1 L98 2 L95 5 L100 6 L97 8 L100 10 L98 28 L93 29 L99 30 L83 31 L61 30 L32 32 L9 31 L2 30 L5 28 L0 27 L2 9 L0 7 Z</StreamGeometry>
+  <StreamGeometry x:Key="BrushLine">M0 5 L13 3 L38 3 L54 2 L73 3 L96 1 L114 2 L102 3 L121 3 L96 4 L79 5 L95 5 L66 6 L49 5 L19 7 Z</StreamGeometry>
 
   <!-- Classes: (none) outlined, ink, play, plain, link, nav, win -->
   <ControlTheme x:Key="{x:Type Button}" TargetType="Button">
@@ -26,17 +29,24 @@
     <Setter Property="FocusAdorner" Value="{StaticResource Ring}"/>
     <Setter Property="Template">
       <ControlTemplate>
+        <Panel>
         <ContentPresenter x:Name="PART_ContentPresenter" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
                           CornerRadius="{TemplateBinding CornerRadius}" Padding="{TemplateBinding Padding}" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
                           HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}">
           <ContentPresenter.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.15"/><BrushTransition Property="BorderBrush" Duration="0:0:0.15"/></Transitions></ContentPresenter.Transitions>
         </ContentPresenter>
+        <Path x:Name="ButtonUnderline" Data="{StaticResource BrushLine}" Fill="{StaticResource Ginkgo}"
+              Width="24" Height="4" Margin="0,0,0,2" HorizontalAlignment="Center" VerticalAlignment="Bottom" Stretch="Fill" IsVisible="False" IsHitTestVisible="False"/>
+        </Panel>
       </ControlTemplate>
     </Setter>
     <Style Selector="^:pointerover"><Setter Property="Background" Value="{DynamicResource Hover}"/><Setter Property="BorderBrush" Value="{DynamicResource Edge}"/></Style>
     <Style Selector="^:pressed"><Setter Property="Background" Value="{DynamicResource Pressed}"/><Setter Property="RenderTransform" Value="translateY(1px)"/></Style>
     <Style Selector="^:disabled"><Setter Property="Opacity" Value="0.48"/></Style>
 
+    <Style Selector="^.brush /template/ Path#ButtonUnderline, ^.nav.here /template/ Path#ButtonUnderline">
+      <Setter Property="IsVisible" Value="True"/>
+    </Style>
     <Style Selector="^.ink">
       <Setter Property="Background" Value="{DynamicResource Chosen}"/>
       <Setter Property="Foreground" Value="{DynamicResource ChosenText}"/>
@@ -56,11 +66,15 @@
       <Setter Property="Padding" Value="36,14"/>
       <Setter Property="Template">
         <ControlTemplate>
-          <Border x:Name="PART_Border" Background="{TemplateBinding Background}" CornerRadius="{TemplateBinding CornerRadius}" Padding="{TemplateBinding Padding}" BoxShadow="0 4 14 0 #2A000000">
-            <Border.Transitions><Transitions><BrushTransition Property="Background" Duration="0:0:0.15"/></Transitions></Border.Transitions>
+          <Panel Background="Transparent">
+            <Canvas IsHitTestVisible="False">
+              <Path Data="{StaticResource ButtonStroke}" Stretch="Fill" Fill="{TemplateBinding Background}"
+                    Width="{Binding $parent[Canvas].Bounds.Width}" Height="{Binding $parent[Canvas].Bounds.Height}"/>
+            </Canvas>
             <ContentPresenter x:Name="PART_ContentPresenter" Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
-                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}" VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"/>
-          </Border>
+                              Padding="{TemplateBinding Padding}" HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}"/>
+          </Panel>
         </ControlTemplate>
       </Setter>
       <Style Selector="^:pointerover"><Setter Property="Background" Value="{StaticResource GinkgoHot}"/></Style>
@@ -69,7 +83,6 @@
         <Setter Property="Opacity" Value="1"/>
         <Setter Property="Background" Value="{DynamicResource Sunk}"/>
         <Setter Property="Foreground" Value="{DynamicResource Soft}"/>
-        <Style Selector="^ /template/ Border#PART_Border"><Setter Property="BoxShadow" Value="0 0 0 0 #00000000"/></Style>
       </Style>
       <Style Selector="^.playing:disabled">
         <Setter Property="Background" Value="{DynamicResource Chosen}"/>

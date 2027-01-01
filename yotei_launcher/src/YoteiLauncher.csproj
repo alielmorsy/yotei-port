@@ -26,7 +26,11 @@
     <PackageReference Include="Avalonia" Version="11.3.23" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.23" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.23" />
-    <AvaloniaResource Include="Assets/**" />
+    <Compile Include="../../tools/save-import/Importer.cs" Link="SaveImport/Importer.cs" />
+    <Compile Include="../../tools/save-import/SaveFormat.cs" Link="SaveImport/SaveFormat.cs" />
+    <AvaloniaResource Include="../../assets/fonts/AlegreyaSans-Medium.ttf" Link="Assets/Fonts/Body/AlegreyaSans-Medium.ttf" />
+    <AvaloniaResource Include="../../assets/fonts/Marcellus-Regular.ttf" Link="Assets/Fonts/Display/Marcellus-Regular.ttf" />
+    <AvaloniaResource Include="../../assets/fonts/*-LICENSE.txt" Link="Assets/Fonts/%(Filename)%(Extension)" />
     <AvaloniaResource Include="launcher.ico" />
     <EmbeddedResource Include="Localization/*.json" LogicalName="Localization/%(Filename)%(Extension)" />
     <InternalsVisibleTo Include="Tests" />

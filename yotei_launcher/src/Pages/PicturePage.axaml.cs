@@ -6,7 +6,7 @@ namespace Yotei;
 
 public partial class PicturePage : Page
 {
-    public static readonly Choice[] Outputs = Logic.Outputs.Select(o => new Choice(o.Id, o.Name, new Pixels(o.W, o.H).ToString())).ToArray();
+    public static Choice[] Outputs => Logic.Outputs.Select(o => new Choice(o.Id, o.Id == Logic.Ultrawide ? Tr("picture.ultrawide") : o.Name, new Pixels(o.W, o.H).ToString())).ToArray();
     public static Choice[] Scales => Logic.Scales.Select(x => new Choice(x.Id, x.Name)).ToArray();
     public static readonly Choice[] Limits = [new(30, "30"), new(60, "60")];
     public static Choice[] Syncs => [new("Mailbox", "Mailbox"), new("Fifo", Tr("picture.fifo")), new("Immediate", "Immediate")];
@@ -33,6 +33,19 @@ public partial class PicturePage : Page
     void OnStopDownload(object? sender, RoutedEventArgs e) => M.StopJob();
     async void OnStreamlineLicence(object? sender, RoutedEventArgs e) => await M.Browse(Updates.StreamlineLicence);
     async void OnLicence(object? sender, RoutedEventArgs e) { if ((sender as Avalonia.Controls.Control)?.Tag is Kit kit) await M.Browse(kit.Licence); }
+
+    void OnPreset(object? sender, RoutedEventArgs e)
+    {
+        if (!M.AllPatches || sender is not Avalonia.Controls.Button { Tag: string scale }) return;
+        var (model, before) = (M, M.S);
+        var next = before.Copy();
+        next.Scale = scale;
+        next.Detail = scale == "performance" ? "reduced" : "full";
+        next.GpuTrueCardTimes = scale != "native";
+        model.Use(next);
+        model.Save();
+        model.Toast(Tr("picture.preset.applied"), Tr("message.undo"), () => { model.Use(before); model.Save(); });
+    }
 
     void OnSuggest(object? sender, RoutedEventArgs e)
     {

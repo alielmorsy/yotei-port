@@ -10,15 +10,15 @@
       <Border IsVisible="{Binding Art, Converter={x:Static ObjectConverters.IsNotNull}}">
         <Border.Background>
           <LinearGradientBrush StartPoint="0%,50%" EndPoint="66%,50%">
-            <GradientStop Offset="0" Color="#F2E0E2E1"/>
-            <GradientStop Offset="0.52" Color="#EAE0E2E1"/>
-            <GradientStop Offset="0.74" Color="#98E0E2E1"/>
-            <GradientStop Offset="1" Color="#00E0E2E1"/>
+            <GradientStop Offset="0" Color="#F2ECEAE4"/>
+            <GradientStop Offset="0.52" Color="#EAECEAE4"/>
+            <GradientStop Offset="0.74" Color="#98ECEAE4"/>
+            <GradientStop Offset="1" Color="#00ECEAE4"/>
           </LinearGradientBrush>
         </Border.Background>
       </Border>
       <Border Height="96" VerticalAlignment="Top" IsVisible="{Binding Art, Converter={x:Static ObjectConverters.IsNotNull}}">
-        <Border.Background><LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%"><GradientStop Offset="0" Color="#C8E0E2E1"/><GradientStop Offset="1" Color="#00E0E2E1"/></LinearGradientBrush></Border.Background>
+        <Border.Background><LinearGradientBrush StartPoint="0%,0%" EndPoint="0%,100%"><GradientStop Offset="0" Color="#C8ECEAE4"/><GradientStop Offset="1" Color="#00ECEAE4"/></LinearGradientBrush></Border.Background>
       </Border>
     </Panel>
 
@@ -73,7 +73,7 @@
       </Border>
     </ThemeVariantScope>
     <ThemeVariantScope RequestedThemeVariant="Dark" HorizontalAlignment="Left" VerticalAlignment="Bottom" Margin="38,0,0,28">
-      <Border x:Name="ToastBox" IsVisible="False" Background="#16181B" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="18,12" MaxWidth="640" BoxShadow="0 8 24 0 #48000000" AutomationProperties.LiveSetting="Polite">
+      <Border x:Name="ToastBox" IsVisible="False" Background="#0D0D0C" BorderBrush="{DynamicResource Line}" BorderThickness="1" CornerRadius="10" Padding="18,12" MaxWidth="640" BoxShadow="0 8 24 0 #48000000" AutomationProperties.LiveSetting="Polite">
         <DockPanel>
           <Button x:Name="ToastAction" DockPanel.Dock="Right" Classes="link" Margin="18,0,0,0" VerticalAlignment="Center" Foreground="{StaticResource Ginkgo}"/>
           <TextBlock x:Name="ToastText" FontWeight="Bold" TextWrapping="Wrap" Foreground="{DynamicResource Text}" VerticalAlignment="Center"/>
