@@ -6,6 +6,7 @@
 #include "common/slotVector.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/image/imageInfo.h"
+#include "graphics/host_gpu/renderer/image/imageStamps.h"
 #include "graphics/host_gpu/renderer/leaveOut.h"
 
 #include <algorithm>
@@ -152,8 +153,17 @@ public:
 	[[nodiscard]] bool WasFilled() const noexcept { return m_filled; }
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = gpu_written = true; }
-	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
+	void               MarkGpuModified() noexcept {
+		gpu_written = true;
+		if (!std::exchange(m_gpu_modified, true)) {
+			Changed();
+		}
+	}
+	void               ClearGpuModified() noexcept {
+		if (std::exchange(m_gpu_modified, false)) {
+			Changed();
+		}
+	}
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
 	void               MarkBufferModified() noexcept {
@@ -230,9 +240,20 @@ public:
 		uint64_t   serial = 0;
 	};
 
+	// For ImageStamps, after a change that whoever binds the image could notice.
+	void Changed() const noexcept {
+		if (ImageStamps::s_on) [[unlikely]] {
+			ImageStamps::Change(slot);
+			if (depth_id) { // A stencil plane, which is bound with its depth image.
+				ImageStamps::Change(depth_id.index);
+			}
+		}
+	}
+
 	// Resident image heaps sample an image without rediscovering it until it changes its
 	// contents, tracking, identity or layout, which queues a heap change.
 	void HeapChanged() const {
+		Changed();
 		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
 			heap_changes.push_back({info.data, serial});
@@ -255,6 +276,8 @@ public:
 
 	// Unique per image, unlike ImageId: freed slots are reused.
 	const uint64_t   serial = serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	// The index of its ImageId, for ImageStamps. Images outside the cache share one place.
+	uint32_t         slot   = UINT32_MAX;
 	ImageInfo        info;
 	VulkanImage      backing;
 	std::vector<CachedImageView> views;

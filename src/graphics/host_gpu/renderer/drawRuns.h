@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/regionDefinitions.h"
+#include "graphics/host_gpu/renderer/drawCount.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/tableReadAhead.h"
@@ -103,6 +104,7 @@ struct NotedDraw {
 	// What RenderExecutor::LookUpAhead found; the stages point to them. That of a dispatch is the first.
 	PreparedBindings                          vertex_bindings;
 	PreparedBindings                          pixel_bindings;
+	DrawLook                                  look; // Of a draw, with ImageStamps::s_on.
 };
 
 // Draws that follow each other with nothing but register packets and flushes between them. The GPU thread notes
@@ -221,6 +223,11 @@ public:
 	static void         CountSame(const NotedDraw& draw, const NotedDraw& before);
 	// Hands what the threads counted to the read-ahead. Only while the run is empty.
 	void                CollectCounts();
+	// What the threads did since the last call. Only timed with ImageStamps::s_on. Time asleep counts once it ends.
+	[[nodiscard]] DrawCount::ThreadTimes TakeTimes() noexcept {
+		return {m_working.exchange(0, std::memory_order_relaxed), m_awake.exchange(0, std::memory_order_relaxed),
+		        m_asleep.exchange(0, std::memory_order_relaxed), m_threads.size()};
+	}
 
 private:
 	friend struct DrawRunsTestAccess;
@@ -236,6 +243,8 @@ private:
 	[[nodiscard]] bool Prepare(uint64_t number, PipelineCache::Finder& finder) const;
 	void               Describe(NotedDraw& draw) const;
 	void               LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindings& bindings, bool finishes) const;
+	// For DrawCount, after LookUp of all stages: what is known of the draw and what is still to do for it.
+	void               Look(const NotedDraw& draw, DrawLook& look) const;
 	// Closes the pages the guest wrote, for the first call of each draw window. It takes locks that the
 	// GPU thread and the guest's faults spin for, so the caller holds none.
 	void               CloseForReaders(uint64_t window);
@@ -279,6 +288,7 @@ private:
 	std::atomic<uint32_t>             m_sleeping {0};
 	std::atomic<uint64_t>             m_closed_before {0}; // Windows from here on have to be closed for.
 	alignas(64) std::atomic<uint64_t> m_at {0}; // The draw the GPU thread is at.
+	alignas(64) std::atomic<uint64_t> m_working {0}, m_awake {0}, m_asleep {0}; // See TakeTimes.
 	alignas(64) std::vector<std::jthread> m_threads;
 };
 

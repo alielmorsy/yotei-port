@@ -7,9 +7,11 @@
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/commandRecorder.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
+#include "graphics/host_gpu/renderer/render.h"
 
 #include <array>
 #include <atomic>
+#include <utility>
 
 namespace Libs::Graphics {
 
@@ -63,6 +65,14 @@ vk::CommandBuffer ChunkBuffers::BeginInPass(uint32_t worker, const PassFormats& 
 	                     .pInheritanceInfo = &inheritance});
 }
 
+vk::CommandBuffer ChunkBuffers::BeginInPass(uint32_t worker, const RenderState& pass) {
+	const auto command = Begin(worker);
+	CommandBuffer::BeginPass(command, pass,
+	                         vk::RenderingFlagBits::eResuming | vk::RenderingFlagBits::eSuspending);
+	m_workers[worker].resumed = true;
+	return command;
+}
+
 vk::CommandBuffer ChunkBuffers::Open(uint32_t worker, const vk::CommandBufferBeginInfo& begin) {
 	auto& own = m_workers[worker];
 	if (own.pools.empty() || own.pools[own.active]->used == BuffersPerPool) [[unlikely]] {
@@ -78,6 +88,9 @@ ChunkBuffers::Buffer ChunkBuffers::End(uint32_t worker) {
 	auto&      own     = m_workers[worker];
 	auto&      pool    = *own.pools[own.active];
 	const auto command = pool.buffers[pool.used - 1u];
+	if (std::exchange(own.resumed, false)) {
+		command.endRendering();
+	}
 	RequireVulkanSuccess(command.end(), "end chunk commands");
 	return {command, &pool};
 }

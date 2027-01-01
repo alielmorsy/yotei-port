@@ -126,7 +126,7 @@ TEST_F(ConfigFile, FullExample) {
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "texturePriority": 25, "forceDescriptorPool": true, "imageHeapSlots": 2048,
     "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "storeSites": 1, "storeSiteLimit": 50, "readSites": 1, "bufferReservePercent": 10, "bufferGrowth": 1, "keptTexturesMb": 700, "moveBlocks": 2, "oldTargetFrames": 20, "uploadQueue": 1, "earlyResults": 1,
-    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "processorListsFirst": 0, "drawPipe": true, "submitBetweenPasses": false, "faultWindowKb": 32
+    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "parallelDraws": 2, "processorListsFirst": 0, "drawPipe": true, "submitBetweenPasses": false, "faultWindowKb": 32
   },
   "shaders": {
     "cache": true, "list": true, "otherLists": { "seconds": 90, "minKb": 4, "background": false }, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
@@ -206,6 +206,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(gpu.draw_priority, 0u);
 	EXPECT_EQ(gpu.finish_buffers, 1u);
 	EXPECT_EQ(gpu.runs_past_waits, 2u);
+	EXPECT_EQ(gpu.parallel_draws, 2u);
 	EXPECT_EQ(gpu.processor_lists_first, 0u);
 	EXPECT_TRUE(gpu.draw_pipe);
 	EXPECT_FALSE(gpu.submit_between_passes);

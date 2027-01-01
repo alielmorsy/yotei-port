@@ -269,18 +269,7 @@ void CommandBuffer::End() const {
 	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 }
 
-void CommandBuffer::BeginRendering(const RenderState& state, bool mixed) const {
-	EXIT_IF(mixed && !m_graphics.maintenance7_enabled);
-	const bool same = m_rendering && m_render_state == state;
-	if (same && (m_mixed || !mixed)) {
-		return;
-	}
-	EndRendering();
-	if (same) [[unlikely]] {
-		// Nothing else orders the loads of the targets after their stores just before.
-		(void)SyncAll(PerfDiag::ComputeBarrier::Command);
-	}
-
+void CommandBuffer::BeginPass(vk::CommandBuffer buffer, const RenderState& state, vk::RenderingFlags flags) {
 	std::array<vk::RenderingAttachmentInfo, RENDER_COLOR_ATTACHMENTS_MAX> colors {};
 	for (uint32_t i = 0; i < state.num_color_attachments; i++) {
 		const auto& attachment = state.color_attachments[i];
@@ -308,17 +297,35 @@ void CommandBuffer::BeginRendering(const RenderState& state, bool mixed) const {
 	stencil.clearValue.depthStencil.stencil = depth_stencil.clear_value[1];
 
 	vk::RenderingInfo rendering {};
-	if (mixed) [[unlikely]] {
-		rendering.flags = vk::RenderingFlagBits::eContentsSecondaryCommandBuffers |
-		                  vk::RenderingFlagBits::eContentsInlineKHR;
-	}
+	rendering.flags                = flags;
 	rendering.renderArea.extent    = {state.width, state.height};
 	rendering.layerCount           = state.num_layers;
 	rendering.colorAttachmentCount = state.num_color_attachments;
 	rendering.pColorAttachments    = colors.data();
 	rendering.pDepthAttachment     = depth_stencil.has_depth ? &depth : nullptr;
 	rendering.pStencilAttachment   = depth_stencil.has_stencil ? &stencil : nullptr;
-	Handle().beginRendering(rendering);
+	buffer.beginRendering(rendering);
+}
+
+void CommandBuffer::BeginRendering(const RenderState& state, Pieces pieces) const {
+	EXIT_IF(pieces == Pieces::Secondary && !m_graphics.maintenance7_enabled);
+	const bool same = m_rendering && m_render_state == state;
+	if (same && (m_pieces == pieces || pieces == Pieces::None)) {
+		return;
+	}
+	EndRendering();
+	if (same) [[unlikely]] {
+		// Nothing else orders the loads of the targets after their stores just before.
+		(void)SyncAll(PerfDiag::ComputeBarrier::Command);
+	}
+	vk::RenderingFlags flags {};
+	if (pieces == Pieces::Secondary) [[unlikely]] {
+		flags = vk::RenderingFlagBits::eContentsSecondaryCommandBuffers |
+		        vk::RenderingFlagBits::eContentsInlineKHR;
+	} else if (pieces == Pieces::Primary) [[unlikely]] {
+		flags = vk::RenderingFlagBits::eSuspending;
+	}
+	BeginPass(Handle(), state, flags);
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::BeginPass(state);
 	}
@@ -326,9 +333,18 @@ void CommandBuffer::BeginRendering(const RenderState& state, bool mixed) const {
 	// The open pass holds the cleared contents, so a later clear begins a new pass.
 	m_render_state.depth_stencil_attachment.depth_clear   = false;
 	m_render_state.depth_stencil_attachment.stencil_clear = false;
+	m_depth_cleared                                       = state.depth_stencil_attachment.depth_clear;
+	m_stencil_cleared                                     = state.depth_stencil_attachment.stencil_clear;
 	m_rendering                                           = true;
-	m_mixed                                               = mixed;
+	m_pieces                                              = pieces;
 	m_pass                                                = ++s_passes;
+}
+
+RenderState CommandBuffer::PassState() const {
+	auto state                                   = m_render_state;
+	state.depth_stencil_attachment.depth_clear   = m_depth_cleared;
+	state.depth_stencil_attachment.stencil_clear = m_stencil_cleared;
+	return state;
 }
 
 void CommandBuffer::EndRendering() const {
@@ -337,6 +353,11 @@ void CommandBuffer::EndRendering() const {
 	}
 	Handle().endRendering();
 	m_rendering = false;
+	if (m_pieces == Pieces::Primary) [[unlikely]] {
+		// That only suspended the pass. A part that does not suspend it again ends it.
+		BeginPass(m_buffer, PassState(), vk::RenderingFlagBits::eResuming);
+		m_buffer.endRendering();
+	}
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		ChunkTrace::EndPass();
 	}

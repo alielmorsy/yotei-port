@@ -1447,6 +1447,7 @@ void BufferCache::InvalidateRange(uint64_t vaddr, uint64_t size, Queue&& queue) 
 	// Also the GPU thread's own stores, which what it has recorded must not see.
 	if (GuestGpu::IsGpuThread()) {
 		m_scheduler.DrainUploads();
+		if (ImageStamps::s_on) [[unlikely]] m_work_counts.own_stores.fetch_add(1, std::memory_order_release);
 	}
 	bool flushed = false;
 	// Queued before the pages open: another thread could store to an open page and submit work
@@ -1551,6 +1552,7 @@ void BufferCache::CloseAhead(uint64_t vaddr, uint64_t size) {
 }
 
 void BufferCache::NoteOwnStore(uint64_t vaddr, uint64_t size) {
+	if (ImageStamps::s_on) [[unlikely]] m_work_counts.own_stores.fetch_add(1, std::memory_order_release);
 	m_memory_tracker.MarkRegionAsStored(
 	    vaddr, size, [this](uint64_t addr, uint64_t bytes) { QueueBdaSync(addr, bytes); });
 }
@@ -2823,6 +2825,7 @@ void BufferCache::UploadCopies(std::span<const BufferUpload> uploads,
 	if (copies.empty()) {
 		return;
 	}
+	if (ImageStamps::s_on) [[unlikely]] m_work_counts.uploads.fetch_add(1, std::memory_order_relaxed);
 	auto& counts = PerfDiag::GetStats().uploads_for[static_cast<size_t>(use)];
 	counts.uploads.fetch_add(1, std::memory_order_relaxed);
 	counts.bytes.fetch_add(total_size, std::memory_order_relaxed);
@@ -3082,6 +3085,7 @@ std::pair<Buffer*, uint64_t> BufferCache::ObtainBuffer(uint64_t vaddr, uint64_t 
 	(void)SynchronizeBuffer(buffer, vaddr, size, whole, is_texel_buffer);
 	const auto note = [&](uint64_t address, uint64_t bytes) {
 		const DispatchRepeats::PartScope noting(DispatchRepeats::Part::Writes);
+		if (ImageStamps::s_on) [[unlikely]] m_work_counts.card_writes.fetch_add(1, std::memory_order_release);
 		if (WaitLog::g_enabled) [[unlikely]] {
 			WaitLog::NoteWrite(address, bytes, m_scheduler.CurrentTick(), m_scheduler.GuestQueue());
 		}

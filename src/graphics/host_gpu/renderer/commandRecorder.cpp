@@ -1652,6 +1652,20 @@ bool BuildAndBindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBi
 	return true;
 }
 
+void BindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBindPoint point, vk::PipelineLayout layout,
+             vk::DescriptorSet set, std::span<const SetWrite> writes, const DescriptorInfo* infos) {
+	const auto count = static_cast<uint32_t>(writes.size());
+	EXIT_IF(count > MaxSetWrites);
+	std::array<VkWriteDescriptorSet, MaxSetWrites> built; // Only the first `count` are used.
+	ExpandWrites(static_cast<VkDescriptorSet>(set), writes.data(), count, infos, built.data());
+	const auto* native = reinterpret_cast<const vk::WriteDescriptorSet*>(built.data());
+	if (set) {
+		WriteAndBindSet(device, buffer, point, layout, set, {native, count});
+	} else {
+		buffer.pushDescriptorSetKHR(point, layout, 0, count, native);
+	}
+}
+
 BuiltSets GetBuiltSets() noexcept {
 	return g_recorder != nullptr ? g_recorder->Built() : BuiltSets {};
 }

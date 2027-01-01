@@ -171,6 +171,9 @@ public:
 	// Accesses sampled textures whose views are known. False if FindTexture would do more for one of
 	// them; the caller then calls it for all.
 	[[nodiscard]] bool AccessTextures(std::span<const TextureBinding> textures);
+	// GPU thread, for ImageStamps, once the barriers of a command that samples the image are made: notes whether
+	// the next one has nothing to do for it.
+	void NoteSettled(ImageId id) const;
 	// For messages: the address and layout, and what became of an image.
 	[[nodiscard]] static std::string Describe(const ImageInfo& info);
 	[[nodiscard]] std::string        Describe(ImageId id) const;
@@ -442,6 +445,9 @@ private:
 	void                      RegisterImage(ImageId id);
 	void                      NoteBlockUser(ImageId id); // See BlockMover.
 	void                      UnregisterImage(ImageId id);
+	// For ImageStamps, once an image over the range came, went or became another: bindings of the others there may
+	// find this one now, or the other way round. The caller holds m_lock.
+	void                      NoteOverlaps(const GuestRange& range);
 	void                      DeleteImage(ImageId id, bool retire = false);
 	// alias: another use of its address replaces it.
 	void FreeImage(ImageId id, bool alias = false,

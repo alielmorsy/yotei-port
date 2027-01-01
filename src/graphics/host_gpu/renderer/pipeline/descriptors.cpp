@@ -26,6 +26,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
 #include "graphics/host_gpu/renderer/dispatchRepeats.h"
+#include "graphics/host_gpu/renderer/drawRecipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -2555,18 +2556,20 @@ static CommandRecorder::DescriptorInfo* FillDescriptorInfos(const void*         
 	return next;
 }
 
-void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+bool RenderExecutor::SettleBindings(CommandBuffer&                     buffer,
                                     vk::PipelineBindPoint              pipeline_bind_point,
                                     const PipelineCache::Pipeline&     pipeline,
-                                    std::span<PreparedBindings* const> prepared_bindings) {
-	KYTY_PROFILER_FUNCTION();
-	auto                           vk_buffer = buffer.Native();
-	ShaderRecompiler::IR::PushData push_data;
-	bool                           has_push_data = false;
+                                    std::span<PreparedBindings* const> prepared_bindings,
+                                    ShaderRecompiler::IR::PushData&    push_data) {
+	auto vk_buffer     = buffer.Native();
+	bool has_push_data = false;
 	for (const auto* prepared: prepared_bindings) {
 		const auto& program = prepared->runtime->module->info;
 		if (program.has_address_writes) [[unlikely]] {
 			m_context.GetCommandScheduler().NoteAddressWrites();
+			if (ImageStamps::s_on) [[unlikely]] {
+				m_context.GetBufferCache().GetWorkCounts().card_writes.fetch_add(1, std::memory_order_release);
+			}
 		}
 		EXIT_IF(!(pipeline.push_stages & NativeShaderStage(program.stage)));
 	}
@@ -2637,6 +2640,9 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	};
 
 	const bool general_layouts = m_context.GetTextureCache().m_general_layouts;
+	const auto settled         = [&](ImageId id) {
+		if (ImageStamps::s_on) [[unlikely]] m_context.GetTextureCache().NoteSettled(id);
+	};
 	for (auto* prepared: prepared_bindings) {
 		const auto& program     = prepared->runtime->module->info;
 		auto&       descriptors = *prepared;
@@ -2699,11 +2705,13 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 				    state.access_mask == vk::AccessFlagBits2::eShaderRead) [[likely]] {
 					binding.layout = read_layout;
 					if (PerfDiag::g_enabled) [[unlikely]] image.NoteUse();
+					settled(binding.image_id);
 					continue;
 				}
 				queue_image_barriers(image, read_layout, vk::AccessFlagBits2::eShaderRead, range);
 			}
 			binding.layout = image.backing.state.layout;
+			settled(binding.image_id);
 		}
 
 		if (program.bindings.UsesPushData()) {
@@ -2714,7 +2722,36 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 	}
 
 	flush_barriers();
+	return has_push_data;
+}
 
+void RenderExecutor::SettleBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
+                                    std::span<PreparedBindings* const> prepared_bindings, DrawRecipe& recipe) {
+	recipe.push_data     = {};
+	recipe.has_push_data = SettleBindings(buffer, vk::PipelineBindPoint::eGraphics, pipeline, prepared_bindings,
+	                                      recipe.push_data);
+	recipe.set           = nullptr;
+	recipe.info_count    = 0;
+	if (pipeline.set_writes.empty()) {
+		return;
+	}
+	if (!pipeline.uses_push_descriptors) {
+		recipe.set = m_context.GetDescriptorHeap().Commit(pipeline.descriptor_set_layout);
+	}
+	const BoundStages bound {m_context.GetBufferCache(), prepared_bindings};
+	auto* const       infos = recipe.Infos();
+	recipe.info_count       = static_cast<uint32_t>(FillDescriptorInfos(&bound, infos) - infos);
+	EXIT_IF(recipe.info_count > DrawRecipe::MaxInfos);
+}
+
+void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
+                                    vk::PipelineBindPoint              pipeline_bind_point,
+                                    const PipelineCache::Pipeline&     pipeline,
+                                    std::span<PreparedBindings* const> prepared_bindings) {
+	KYTY_PROFILER_FUNCTION();
+	ShaderRecompiler::IR::PushData push_data;
+	const bool has_push_data = SettleBindings(buffer, pipeline_bind_point, pipeline, prepared_bindings, push_data);
+	const auto vk_buffer     = buffer.Native();
 	if (has_push_data) {
 		vk_buffer.pushConstants(pipeline.pipeline_layout, pipeline.push_stages, 0,
 		                        sizeof(push_data), push_data.dwords.data());

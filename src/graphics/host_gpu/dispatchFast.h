@@ -266,6 +266,23 @@ inline RunsPastWaitsSetting g_runs_past_waits;
 inline int g_runs_past_waits = 0;
 #endif
 
+// See parallel_draws in gpu_v2/public/config.h. Read when a renderer is created. Tests may assign it before.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+struct ParallelDrawsSetting {
+	int forced = -1;
+	operator int() const {
+		return forced >= 0 ? forced : static_cast<int>(Config::GetGpuBackendConfig().parallel_draws);
+	}
+	ParallelDrawsSetting& operator=(int value) {
+		forced = value;
+		return *this;
+	}
+};
+inline ParallelDrawsSetting g_parallel_draws;
+#else
+inline int g_parallel_draws = 0;
+#endif
+
 // See processor_lists_first in gpu_v2/public/config.h. Tests may assign it.
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 struct ProcessorListsSetting {

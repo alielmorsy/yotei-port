@@ -6,7 +6,10 @@
 #include "common/common.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/dispatchFast.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
+#include "graphics/host_gpu/renderer/drawCount.h"
+#include "graphics/host_gpu/renderer/drawRecipe.h"
 #include "graphics/host_gpu/renderer/leaveOut.h"
 #include "graphics/host_gpu/renderer/passProbe.h"
 #include "graphics/host_gpu/renderer/treeCheck.h"
@@ -224,10 +227,22 @@ public:
 
 	[[nodiscard]] bool IsInvalid() const noexcept { return m_buffer == nullptr; }
 
-	// mixed: the pass also takes the buffers of CommandScheduler::RunInPass between the draws recorded here,
-	// for which the device needs maintenance7_enabled. An open one goes on for who does not ask for it.
-	void BeginRendering(const RenderState& state, bool mixed = false) const;
+	// The buffers of CommandScheduler::RunInPass that a pass takes between the draws recorded here.
+	enum class Pieces : uint8_t {
+		None,
+		Secondary, // It is a mixed pass, for which the device needs maintenance7_enabled.
+		Primary,   // It is suspended and resumed around them, which any device can.
+	};
+	// An open pass that takes pieces goes on for who asks for none.
+	void BeginRendering(const RenderState& state, Pieces pieces) const;
+	void BeginRendering(const RenderState& state, bool mixed = false) const {
+		BeginRendering(state, mixed ? Pieces::Secondary : Pieces::None);
+	}
 	void EndRendering() const;
+	// What the open pass began with, its clears too, as all that resumes a pass has to name the same.
+	[[nodiscard]] RenderState PassState() const;
+	// Begins a pass, or with the flags a part of one, in any buffer.
+	static void BeginPass(vk::CommandBuffer buffer, const RenderState& state, vk::RenderingFlags flags);
 	// The number of the pass being recorded, which no other pass has, or 0.
 	[[nodiscard]] uint64_t OpenPass() const noexcept { return m_rendering ? m_pass : 0; }
 
@@ -300,7 +315,8 @@ private:
 	vk::CommandBuffer   m_buffer = nullptr;
 	mutable RenderState m_render_state;
 	mutable bool        m_rendering   = false;
-	mutable bool        m_mixed       = false; // The open pass, see BeginRendering.
+	mutable Pieces      m_pieces      = Pieces::None; // Of the open pass.
+	mutable bool        m_depth_cleared = false, m_stencil_cleared = false; // When it began.
 	mutable uint64_t    m_pass        = 0;
 	static inline uint64_t s_passes   = 0; // GPU thread.
 	// Dispatches recorded since the last barrier.
@@ -419,7 +435,9 @@ private:
 class RenderExecutor {
 public:
 	explicit RenderExecutor(RenderContext& context)
-	    : m_context(context), m_shadow_probes(&context) {}
+	    : m_context(context), m_shadow_probes(&context) {
+		ImageStamps::Start(m_parallel_draws == 2);
+	}
 	~RenderExecutor();
 	KYTY_CLASS_NO_COPY(RenderExecutor);
 
@@ -447,6 +465,7 @@ public:
 	[[nodiscard]] const ShadowProbes& GetShadowProbes() const { return m_shadow_probes; }
 	[[nodiscard]] ShadowProbes&       GetShadowProbes() { return m_shadow_probes; }
 	[[nodiscard]] const UpscaleGuard& GetUpscaleGuard() const { return m_upscale_guard; }
+	[[nodiscard]] DrawCount&          GetDrawCount() { return m_count; }
 	void ProcessPssr(CommandBuffer& buffer, const Pssr::Request& request);
 
 	// Fetches what recording a prepared draw or dispatch of a run will look up. Changes nothing.
@@ -471,6 +490,15 @@ public:
 	void CommitBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
 	                    const PipelineCache::Pipeline&     pipeline,
 	                    std::span<PreparedBindings* const> bindings);
+	// The first half of that: the layouts of the images with their barriers, and the words to push. Returns whether
+	// there are any.
+	[[nodiscard]] bool SettleBindings(CommandBuffer& buffer, vk::PipelineBindPoint pipeline_bind_point,
+	                                  const PipelineCache::Pipeline&     pipeline,
+	                                  std::span<PreparedBindings* const> bindings,
+	                                  ShaderRecompiler::IR::PushData&    push_data);
+	// The same for a draw, with what the other half needs put into the recipe.
+	void SettleBindings(CommandBuffer& buffer, const PipelineCache::Pipeline& pipeline,
+	                    std::span<PreparedBindings* const> bindings, DrawRecipe& recipe);
 	// Without CommandRecorder::BuildAndBindSet: the writes of all stages into `set`, in m_descriptor_writes.
 	// They point into the bindings, m_descriptor_images and address_buffers.
 	std::span<const vk::WriteDescriptorSet>
@@ -526,6 +554,21 @@ private:
 	void               ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
 	                                       const DrawRenderState& state, const DrawEmitInfo& emit,
 	                                       const DrawIndexBufferSource& index_source);
+	// Whether the draw at hand, whose pass is chosen, can be recorded from a recipe and so by any thread. The others
+	// change something between the draws or count on their order.
+	[[nodiscard]] bool MovesToRecipe(const CommandBuffer& buffer, const DrawRenderState& state,
+	                                 const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+	                                 uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
+	                                 std::span<PreparedBindings* const> stages) const;
+	// Gives the scheduler's dynamic state the values of this draw.
+	void SettleDynamicState(const CommandBuffer& buffer, const ShaderVertexInputInfo& last_stage, bool same_registers,
+	                        vk::ImageAspectFlags feedback_aspects);
+	// For DrawCount, in this order: before a draw, once one that moves is settled, and after each.
+	void                            BeginCount(const CommandBuffer& buffer, const NotedDraw* noted);
+	void                            CheckCount(const CommandBuffer& buffer, const DrawRenderState& state,
+	                                           std::span<PreparedBindings* const> stages);
+	void                            EndCount();
+	[[nodiscard]] DrawCount::Doubt  ShortTest(const CommandBuffer& buffer, const NotedDraw* noted) const;
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,
 	                                               vk::ImageAspectFlags& feedback_aspects,
@@ -534,6 +577,9 @@ private:
 	[[nodiscard]] bool        ConsumeMetadataColorOperation(CommandBuffer& buffer);
 	void                      BindImage(ImageId id, bool storage);
 	void                      BindRenderTarget(ImageId id);
+	// Whether the registers of the targets are those of the last draw, or differ only in masks and references of the
+	// stencil test that go into the dynamic state.
+	[[nodiscard]] bool        SameTargetRegisters(const HW::Context& hw, uint32_t mrt_mask) const;
 	// Whether m_targets, found for the last draw, are the targets of this one; binds them if so.
 	[[nodiscard]] bool        KeepTargets(const HW::Context& hw, uint32_t mrt_mask);
 	void                      RememberTargets(const HW::Context& hw, uint32_t mrt_mask, bool has_ps);
@@ -544,6 +590,9 @@ private:
 	// Whether the last draw's pass goes on, so that AcquireRenderTargets would change nothing and
 	// give m_pass.rendering again; accesses the images as it does if so.
 	[[nodiscard]] bool        ContinuesPass(const CommandBuffer& buffer);
+	// The part of that which looks at the images. The lock of the texture cache is held. plane: gets the stencil
+	// plane that the draw uses with its depth target, if any.
+	[[nodiscard]] bool        TargetsHold(ImageId& plane) const;
 	void                      ResetBindings();
 	// Whether to leave out the draw that is recorded but for its draw command, as its pipeline is not
 	// ready. If not, the pipeline is built before those of draws that are.
@@ -587,6 +636,9 @@ private:
 	};
 
 	RenderContext&                        m_context;
+	const int                             m_parallel_draws = g_parallel_draws;
+	DrawRecipe                            m_recipe; // Of the draw at hand.
+	DrawCount                             m_count;
 	bool                                  m_lod_stats = Config::LodStatsEnabled();
 	GraphicsBindings                     m_graphics_bindings;
 	// What the targets of a draw are resolved from. The colors are those in mrt_mask.

@@ -67,10 +67,12 @@ public:
 	// through Buffer(). Where this thread's own commands, those through Current(), meet them, a full
 	// barrier is put in.
 	void           PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffers);
-	// Runs finished secondary buffers of ChunkBuffers in this order, after all that was recorded in the open
-	// pass, which has to be a mixed one (CommandBuffer::BeginRendering). Vulkan then forgets all that was
-	// bound or set here, so the next draw has to bind and set everything; GetDynamicState() knows. What the
-	// buffers use is the caller's to note, as for its own draws.
+	// Runs finished buffers of ChunkBuffers::BeginInPass in this order, after all that was recorded in the open
+	// pass, which goes on behind them. It has to take their kind (CommandBuffer::Pieces). All that was bound or
+	// set here is gone then, so the next draw has to bind and set everything; GetDynamicState() knows. What the
+	// buffers use is the caller's to note, as for its own draws. With primary ones the pass goes on in another
+	// command buffer, so no query, conditional rendering or vk::CommandBuffer of before may be in use; many in
+	// one call cost less than many calls.
 	void           RunInPass(std::span<const ChunkBuffers::Buffer> buffers);
 	// Command buffers that the next submission takes beside the open one.
 	[[nodiscard]] size_t PendingBuffers() const noexcept { return m_pending_buffers.size(); }

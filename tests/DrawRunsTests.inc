@@ -87,6 +87,17 @@ void CheckBufferRanges(const char *name, const GraphicContext &graphics, uint64_
 
 struct DrawRunsTestAccess {
   static void Close(DrawRuns &runs, uint64_t window) { runs.CloseForReaders(window); }
+  // Returns whether the threads came to all that is noted, within some seconds.
+  static bool WaitPrepared(const DrawRuns &runs) {
+    const auto start = std::chrono::steady_clock::now();
+    for (auto number = runs.m_recorded; number < runs.m_added; ++number) {
+      while (runs.At(number).progress.load(std::memory_order_acquire) != DrawRuns::Progress::Done) {
+        if (std::chrono::steady_clock::now() - start > std::chrono::seconds(5)) return false;
+        std::this_thread::yield();
+      }
+    }
+    return true;
+  }
   // Only while the runs are empty.
   static void PlantDifference(DrawRuns &runs, bool plant) { runs.m_plants_difference = plant; }
   // Whether the last draw was in the run of the one before it, without a context register between them.
@@ -632,6 +643,15 @@ void CheckDrawRuns(VulkanHarness &vulkan, bool long_runs = false) {
           "other threads found something else than the GPU thread");
   Require(name, "kept pipelines", PerfDiag::GetStats().pipelines_kept != 0,
           "no draw kept the pipeline of the last one, so nothing was tested");
+  if (g_parallel_draws == 2) {
+    const auto &drawn = context.GetRenderExecutor().GetDrawCount();
+    const auto wrong = std::accumulate(drawn.wrong.begin(), drawn.wrong.end(), uint64_t{0});
+    std::printf("%s: %llu draws could move, nothing to do for %llu, wrong %llu\n", name,
+                static_cast<unsigned long long>(drawn.sums.movable),
+                static_cast<unsigned long long>(drawn.sums.doubts[0]), static_cast<unsigned long long>(wrong));
+    Require(name, "short test", drawn.sums.movable != 0 && wrong == 0,
+            "no draw counted as one that can move, or a draw had work left that the short test did not see");
+  }
   CheckLookedAhead(name, true);
   const auto passed = PerfDiag::GetStats().run_waits_noted.load(), behind = PerfDiag::GetStats().run_lists_behind.load(),
              back = PerfDiag::GetStats().run_goes_back.load();
@@ -2456,6 +2476,346 @@ void CheckFinishedBuffers(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// gpuBackend.parallelDraws: 0, 1 and 2 have to draw the same. The draws go into two targets in turns of eight, one of
+// which the other's draws sample, with and without indices, directly and by records, with two pipelines, another
+// scissor and front face each time, and a constant that is stored anew now and then. Returns the pixels of both.
+// 1: a recipe is also recorded into a buffer of its own. 2: the short test has to doubt draws after each kind of
+// change since the draw threads looked, and a change that nobody noted has to show as a wrong answer.
+std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
+  constexpr const char *name = "ParallelDraws";
+  constexpr uint64_t base = 0x0000000207b00000ull, size = 0x600000;
+  constexpr uint64_t indices = base + 0x8000, records = base + 0xc000, constants = base + 0x40000;
+  constexpr uint64_t texture = base + 0x100000, target = base + 0x200000, other = base + 0x300000;
+  constexpr u32 side = 16, count = 64;
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "1");
+#else
+  setenv("KYTY_READ_AHEAD", "1", 1);
+#endif
+  RenderContext context(vulkan.RuntimeContext());
+  context.InitializeGpu(nullptr);
+  void *mapped = reinterpret_cast<void *>(base);
+  int64_t direct = -1;
+  Require(name, "allocation",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x33, 0x10, direct, 0x10000) == 0,
+          "guest allocation failed");
+  std::memset(mapped, 0, size);
+  LibKernel::Memory::InstallGpuResources(&context);
+
+  // A triangle over the whole target.
+  std::vector<u32> vertex;
+  AppendVMovLiteral(&vertex, 1, 0xbf800000u);
+  AppendVMovLiteral(&vertex, 2, 0x40400000u);
+  vertex.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+  vertex.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+  vertex.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+  vertex.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+  AppendVMovU32(&vertex, 0, 0);
+  AppendVMovLiteral(&vertex, 6, 0x3f800000u);
+  vertex.push_back(EncodeExp0(0x0c, 0xf));
+  vertex.push_back(EncodeExp1(3, 4, 0, 6));
+  AppendEnd(&vertex);
+  // The first texel of the image in s[0:7], with the word of the buffer in s[8:11] added to its first channel.
+  const std::vector<u32> sampling{
+      EncodeVop1(0x01, 0, InlineU32(0)),      EncodeVop1(0x01, 1, InlineU32(0)), EncodeMimg0(0x00, 0xf),
+      EncodeMimg1(2, 0, 0),                   EncodeMubuf0(0x0cu, 0, false, false), EncodeMubuf1(6, 2, 0),
+      EncodeVop2(0x03, 2, Vgpr(2), 6),        EncodeExp0(0x00, 0xf),             EncodeExp1(2, 3, 4, 5),
+      EncodeSopp(0x01)};
+  // The word alone.
+  const std::vector<u32> plain{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, false, false),
+                               EncodeMubuf1(6, 2, 0), EncodeExp0(0x00, 0xf), EncodeExp1(6, 6, 6, 6),
+                               EncodeSopp(0x01)};
+  static ShaderUserData vertex_user_data{};
+  const auto store = [&](const std::vector<u32> &code, uint64_t offset, Prospero::ShaderBinaryType type) {
+    std::memcpy(reinterpret_cast<void *>(base + offset), code.data(), code.size() * sizeof(u32));
+    ShaderMapUserData(base + offset,
+                      {.type = type,
+                       .user_data = type == Prospero::ShaderBinaryType::kGs ? &vertex_user_data : nullptr,
+                       .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+    return base + offset;
+  };
+  const auto vertex_address = store(vertex, 0, Prospero::ShaderBinaryType::kGs);
+  const auto sampling_address = store(sampling, 0x1000, Prospero::ShaderBinaryType::kPs);
+  const auto plain_address = store(plain, 0x2000, Prospero::ShaderBinaryType::kPs);
+  const std::array<uint16_t, 3> triangle{0, 1, 2};
+  std::memcpy(reinterpret_cast<void *>(indices), triangle.data(), sizeof(triangle));
+  *reinterpret_cast<vk::DrawIndirectCommand *>(records) = vk::DrawIndirectCommand{3, 1, 0, 0};
+  *reinterpret_cast<vk::DrawIndexedIndirectCommand *>(records + 0x40) = vk::DrawIndexedIndirectCommand{3, 1, 0, 0, 0};
+  for (u32 i = 0; i < side * side * 4; ++i) reinterpret_cast<float *>(texture)[i] = static_cast<float>(i + 1u);
+  const auto constant_at = [](u32 i) { return constants + i * 0x40ull; };
+  const auto set_constant = [&](u32 i, float value) { *reinterpret_cast<float *>(constant_at(i)) = value; };
+  for (u32 i = 0; i < count; ++i) set_constant(i, static_cast<float>(i * 16u + 1u));
+
+  std::vector<u32> result;
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.MapMemory(base, size);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &executor = context.GetRenderExecutor();
+    auto &buffers = context.GetBufferCache();
+    auto &registers = processor.GetCtx();
+    auto &shaders = processor.GetShCtx();
+    registers.SetViewportTransformControl(0x300);
+    registers.SetViewportScaleOffset(0, side / 2, side / 2, side / 2, side / 2, 1, 0);
+    registers.SetViewportZMax(0, 1);
+    registers.SetScreenScissor(0, 0, side, side);
+    registers.SetWindowScissor(0, 0, side, side, false);
+    registers.SetGenericScissor(0, 0, side, side, false);
+    registers.SetRenderTargetMask(0xf);
+    registers.SetShaderMask(0xf);
+    registers.SetTargetOutputMode(0, 4);
+    registers.SetPsInputEna(2);
+    registers.SetPsInputAddr(2);
+    registers.SetPsInControl(1);
+    registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                               .channel_type = Prospero::ChannelType::kFloat,
+                               .channel_order = Prospero::ChannelOrder::kStandard});
+    registers.SetColorAttrib2(0, {.height = side - 1, .width = side - 1});
+    registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+    processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+    shaders.SetEsShaderBase(vertex_address);
+    shaders.SetPsShaderResource2({.user_sgpr = 12});
+    const auto use = [&](uint64_t image, u32 constant) {
+      const std::array<u32, 12> data{
+          static_cast<u32>(image >> 8u),
+          static_cast<u32>(Prospero::BufferFormat::k32_32_32_32Float) << 20u | (side - 1u) << 30u,
+          (side - 1u) >> 2u | (side - 1u) << 14u,
+          static_cast<u32>(Prospero::ImageType::kColor2D) << 28u |
+              static_cast<u32>(Prospero::TileMode::kLinear) << 20u | DstSel(4, 5, 6, 7),
+          0, 0, 0, 0,
+          static_cast<u32>(constant_at(constant)), static_cast<u32>(constant_at(constant) >> 32u), 4u,
+          DstSel(4, 5, 6, 7) | static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u | 3u << 28u};
+      for (u32 i = 0; i < data.size(); ++i) shaders.SetPsUserSgpr(i, data[i]);
+    };
+    const auto draw = [&](u32 kind) {
+      auto &command = scheduler.Current();
+      const auto *const index = reinterpret_cast<const void *>(indices);
+      const DrawIndirectArgs packed{.address = kind == 2 ? records : records + 0x40, .count = 1, .stride = 0x20};
+      switch (kind) {
+      case 0: return executor.DrawAuto(command, {.vertex_count = 3, .instance_count = 1});
+      case 1: return executor.DrawIndex(command, {.index_count = 3, .index_addr = index, .instance_count = 1});
+      case 2: return executor.DrawAuto(command, {.indirect = packed});
+      default: return executor.DrawIndex(command, {.index_count = 3, .index_addr = index, .indirect = packed});
+      }
+    };
+    const auto read = [&](uint64_t address) {
+      registers.SetColorBase(0, {.addr = address});
+      RenderColorInfo resolved{};
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), resolved, 0);
+      RenderExecutorTestAccess::ResetBindings(executor);
+      return vulkan.ReadCachedTexel(name, context, resolved.image_id, {}, {side, side, 1});
+    };
+    // Twice, as draws whose pipeline is still built do not go through a recipe.
+    for (u32 number = 0; number < 2 * count; ++number) {
+      const u32 i = number % count;
+      if (number == count) (void)read(target);
+      const bool first = i / 8u % 2u == 0;
+      registers.SetColorBase(0, {.addr = first ? target : other});
+      registers.SetGenericScissor(static_cast<int>(i * 5u % side), static_cast<int>(i * 3u % side), side, side, false);
+      registers.SetModeControl({.face = i % 3u == 0});
+      shaders.SetPsShaderBase(i % 5u == 2u ? plain_address : sampling_address);
+      // Every sixth draw takes the constant of the one before, with another value.
+      const u32 constant = i % 6u == 5u ? i - 1u : i;
+      if (constant != i) {
+        buffers.EndDrawWindow();
+        set_constant(constant, static_cast<float>(i * 100u));
+      }
+      use(!first && i % 2u != 0 ? target : texture, constant);
+      Require(name, "draw", draw(i % 4u), "a draw was left to the CPU");
+    }
+    Require(name, "recipe", (RenderExecutorTestAccess::Recipe(executor).pipeline != nullptr) == (mode != 0),
+            "no draw went through a recipe, or one did with it off");
+    result = read(target);
+    const auto second = read(other);
+    result.insert(result.end(), second.begin(), second.end());
+
+    registers.SetGenericScissor(0, 0, side, side, false);
+    registers.SetColorBase(0, {.addr = target});
+    shaders.SetPsShaderBase(sampling_address);
+    if (mode == 1 && context.GetGraphics().maintenance7_enabled) {
+      // The recipe of the first draw runs again behind the second, from a buffer that has no state yet.
+      use(texture, 3);
+      (void)draw(1);
+      const auto recipe = RenderExecutorTestAccess::Recipe(executor);
+      auto state = scheduler.GetDynamicState();
+      state.Invalidate();
+      use(texture, 7);
+      (void)draw(0);
+      ChunkBuffers chunks(context.GetGraphics(), scheduler.GetMasterSemaphore(), 1, vk::CommandBufferLevel::eSecondary);
+      PassFormats formats;
+      formats.colors[0] = vk::Format::eR32G32B32A32Sfloat;
+      formats.color_count = 1;
+      RecordRecipe(context.GetGraphics(), chunks.BeginInPass(0, formats), recipe, state);
+      const auto piece = chunks.End(0);
+      scheduler.Current().BeginRendering(RenderExecutorTestAccess::Rendering(executor), true);
+      scheduler.RunInPass({&piece, 1});
+      const auto pixels = read(target);
+      float word = 0;
+      std::memcpy(&word, reinterpret_cast<const void *>(constant_at(3)), sizeof(word));
+      const std::array<u32, 4> wanted{std::bit_cast<u32>(1.0f + word), std::bit_cast<u32>(2.0f),
+                                      std::bit_cast<u32>(3.0f), std::bit_cast<u32>(4.0f)};
+      bool same = true;
+      for (size_t i = 0; i < pixels.size(); ++i) same &= pixels[i] == wanted[i % 4];
+      Require(name, "recipe in a buffer of its own", same, "the draw gave other pixels than through the scheduler");
+      scheduler.Finish();
+    }
+
+    auto *runs = context.GetDrawRuns();
+    Require(name, "threads", runs != nullptr, "nothing prepares draws");
+    if (mode != 2 || g_worker_reads != 1 || g_look_ahead != 1) return;
+    using Doubt = DrawCount::Doubt;
+    auto &drawn = executor.GetDrawCount();
+    auto &cache = context.GetTextureCache();
+    Require(name, "movable draws", drawn.sums.movable != 0, "no draw counted as one that can move");
+    drawn.row = 16;
+    drawn.sums = {};
+    drawn.EndRow();
+    Require(name, "rows", drawn.sums.in_rows == std::array<uint64_t, 3>{16, 16, 0} && drawn.row == 0,
+            "a row of draws was counted wrong");
+    constexpr u32 group = 8; // Enough to wake the threads.
+    const DrawAutoArgs args{.vertex_count = 3, .instance_count = 1};
+    ImageId sampled;
+    use(texture, 1);
+    const auto add = [&](u32 draws) {
+      for (u32 i = 0; i < draws; ++i) {
+        runs->Add(args, {}, Pm4::IT_DRAW_INDEX_AUTO, {registers, processor.GetUcfg(), shaders}, false);
+      }
+    };
+    const auto wait = [&] {
+      Require(name, "prepared", DrawRunsTestAccess::WaitPrepared(*runs), "the draw threads did not come to a draw");
+    };
+    const auto record = [&] {
+      auto &noted = runs->Next();
+      scheduler.BindRegisters(*noted.context, noted.user_config, noted.shaders);
+      (void)executor.DrawAuto(scheduler.Current(), args, &noted);
+      if (!noted.pixel_bindings.images.empty()) sampled = noted.pixel_bindings.images[0].image_id;
+      runs->Done();
+      scheduler.BindRegisters(registers, processor.GetUcfg(), shaders);
+    };
+    const auto wrong = [&] { return std::accumulate(drawn.wrong.begin(), drawn.wrong.end(), uint64_t{0}); };
+    // Uploads the constants for good: a buffer holds them, and their pages are closed.
+    const auto clean = [&] { (void)buffers.ObtainBuffer(constants, 0x10000, false); };
+    const auto settle = [&] {
+      for (u32 round = 0; round < 2; ++round) {
+        add(group);
+        wait();
+        while (!runs->Empty()) record();
+      }
+    };
+    // So many draws have this doubt, and so many answers are wrong.
+    const auto check = [&](const char *what, Doubt doubt, uint64_t draws, uint64_t faults, auto &&before,
+                           auto &&between) {
+      before();
+      const auto faults_before = wrong();
+      drawn.sums = {};
+      add(group);
+      wait();
+      between();
+      while (!runs->Empty()) record();
+      std::string all;
+      for (const auto number : drawn.sums.doubts) all += " " + std::to_string(number);
+      Require(name, what,
+              drawn.sums.movable == group && drawn.sums.doubts[static_cast<size_t>(doubt)] == draws &&
+                  wrong() - faults_before == faults,
+              "doubts:" + all + ", wrong: " + std::to_string(wrong() - faults_before) + ", could move: " +
+                  std::to_string(drawn.sums.movable));
+      settle();
+    };
+    const auto nothing = [] {};
+    // Takes the image out of the access it is sampled in, without a command, so that the pass stays open.
+    const auto change_state = [&] {
+      auto &image = cache.GetImage(sampled);
+      (void)image.GetBarriers(image.ReadLayout(), vk::AccessFlagBits2::eMemoryRead,
+                              vk::PipelineStageFlagBits2::eAllCommands, {});
+    };
+    clean();
+    settle();
+    check("nothing changed", Doubt::None, group, 0, nothing, nothing);
+    check("image state", Doubt::ImageChanged, group, 0, nothing, change_state);
+    check("image written", Doubt::ImageChanged, group, 0, nothing, [&] {
+      TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), sampled,
+                                         {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+    });
+    check("pass ended", Doubt::PassEnded, 1, 0, nothing, [&] { scheduler.Current().EndRendering(); });
+    check("new buffer", Doubt::BufferChanged, group, 0, nothing,
+          [&] { (void)buffers.FindBuffer(base + 0x80000, 0x10000); });
+    check("joined buffer", Doubt::BufferChanged, group, 0, nothing,
+          [&] { (void)buffers.ObtainBuffer(constants - 0x4000, 0x18000, false); });
+    check("write of the card", Doubt::CardWrite, group, 0, nothing,
+          [&] { (void)buffers.ObtainBuffer(constants + 0x8000, sizeof(u32), true); });
+    check("range to upload", Doubt::DirtyRange, group, 0, [&] { set_constant(1, 5.0f); }, nothing);
+    check("stored after the look", Doubt::None, group, 0, [&] { clean(); settle(); }, [&] { set_constant(1, 6.0f); });
+    clean();
+    settle();
+    check("missing stamp", Doubt::None, 1, 1, nothing, [&] {
+      ImageStamps::s_plants_missing = true;
+      change_state();
+      ImageStamps::s_plants_missing = false;
+    });
+    // A store that waits behind half of the draws. Those behind it cannot know what it changes.
+    drawn.sums = {};
+    add(group / 2);
+    wait();
+    const u32 packet = 0;
+    Require(name, "noted store", runs->NoteStore(&packet, {constants + 0x9000, sizeof(u32)}), "there was no room for it");
+    add(group / 2);
+    wait();
+    for (u32 i = 0; i < group / 2; ++i) record();
+    Require(name, "turn of the store", runs->NextStore() != nullptr, "the store did not come behind its draws");
+    runs->StoreDone();
+    runs->StoreMade();
+    while (!runs->Empty()) record();
+    Require(name, "store in between",
+            drawn.sums.doubts[static_cast<size_t>(Doubt::None)] == group / 2 &&
+                drawn.sums.doubts[static_cast<size_t>(Doubt::StoreToCome)] == group / 2,
+            "the draws behind a noted store were not told from those before it");
+    const auto times = runs->TakeTimes();
+    Require(name, "thread times", times.working != 0 && times.awake != 0 && times.threads != 0,
+            "the work of the draw threads was not timed");
+  });
+  context.GetGpu().SendCommandSync([&] {
+    CommandProcessor processor(context, 0);
+    processor.BufferInit();
+    context.UnmapMemory(base, size);
+    context.GetCommandScheduler().Finish();
+  });
+  LibKernel::Memory::InstallGpuResources(nullptr);
+  context.ShutdownGpu();
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+          "guest allocation release failed");
+#if defined(_WIN32)
+  _putenv_s("KYTY_READ_AHEAD", "");
+#else
+  unsetenv("KYTY_READ_AHEAD");
+#endif
+  return result;
+}
+
+void CheckParallelDraws(VulkanHarness &vulkan) {
+  const int parallel = g_parallel_draws;
+  std::vector<u32> usual;
+  for (const int mode : {0, 1, 2}) {
+    g_parallel_draws = mode;
+    const auto pixels = DrawParallel(vulkan, mode);
+    if (mode == 0) {
+      usual = pixels;
+      Require("ParallelDraws", "draws show", std::ranges::any_of(usual, [&](u32 word) { return word != usual[0]; }),
+              "all pixels are the same, so nothing was tested");
+      continue;
+    }
+    Require("ParallelDraws", "pixels", pixels == usual, "mode " + std::to_string(mode) + " drew something else than 0");
+    CheckDrawRuns(vulkan);
+    CheckDrawRuns(vulkan, true);
+  }
+  g_parallel_draws = parallel;
+  std::printf("[gpu]     %-32s ok\n", "ParallelDraws");
+}
+
 // Both, also with the GPU thread checking what the others found.
 void CheckRuns(VulkanHarness &vulkan) {
   CheckDispatchRepeats();
@@ -2486,6 +2846,7 @@ void CheckRuns(VulkanHarness &vulkan) {
     DrawRuns::s_breaks_points = 0;
     g_runs_past_waits = past;
   }
+  CheckParallelDraws(vulkan);
   CheckRunsWithHostWords(vulkan);
   CheckReadbackRuns(vulkan);
   const char *const ranges = std::getenv("KYTY_DRAW_RANGES");

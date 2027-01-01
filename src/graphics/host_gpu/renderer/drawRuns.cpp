@@ -6,6 +6,7 @@
 #include "common/longFrames.h"
 #include "common/profiler.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/host_gpu/renderer/commandTimes.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/pipeline/descriptors.h"
@@ -408,9 +409,84 @@ void DrawRuns::LookUp(ShaderStageRuntime& stage, uint64_t window, PreparedBindin
 	stage.ahead = &bindings;
 }
 
+void DrawRuns::Look(const NotedDraw& draw, DrawLook& look) const {
+	auto& buffers       = m_context.GetBufferCache();
+	look.done           = true;
+	look.buffers_known  = draw.state.vertex_ranges != nullptr;
+	look.images_known   = true;
+	look.images_settled = true;
+	const auto range = [&](uint64_t address, uint64_t size) {
+		vk::Buffer buffer;
+		uint64_t   offset = 0;
+		if (size == 0 || buffers.PeekReadable(address, size, buffer, offset)) {
+			return;
+		}
+		look.dirty_ranges++;
+		// Without a buffer one is made, but for small stored ones, which are bound as a copy.
+		look.buffers_known &= buffers.PeekBuffer(address, size) || (size <= BufferCache::CACHING_PAGESIZE &&
+		                                                            buffers.IsRegionCpuModified(address, size));
+	};
+	const auto stage = [&](const ShaderStageRuntime& runtime, const PreparedBindings& found) {
+		const auto& info = runtime.module->info.info;
+		if (runtime.buffer_ranges == nullptr || found.buffers_table == 0) {
+			look.buffers_known = false;
+		} else {
+			for (const auto& source: found.buffer_sources) range(source.address, source.size);
+		}
+		look.images_known &= info.samplers.empty() || found.sampler_module == runtime.module->id;
+		if (info.images.empty()) {
+			return;
+		}
+		look.images_known &= found.images_cache_valid;
+		for (const auto& image: found.images) {
+			if (image.image_id) {
+				look.images_known &= image.image_view != nullptr;
+				look.images_settled &= ImageStamps::IsSettled(image.image_id.index);
+			}
+		}
+	};
+	stage(draw.state.vertex_info[0].stage, draw.vertex_bindings);
+	if (draw.state.ps_active) {
+		stage(draw.state.ps_input_info.stage, draw.pixel_bindings);
+	}
+	if (const auto* vertices = draw.state.vertex_ranges) {
+		for (uint32_t i = 0; i < vertices->count; ++i) {
+			range(vertices->ranges[i].begin, vertices->ranges[i].end - vertices->ranges[i].begin);
+		}
+	}
+	DrawIndirectArgs records;
+	bool             indexed = false;
+	if (const auto* args = std::get_if<DrawIndexArgs>(&draw.args)) {
+		records          = args->indirect;
+		indexed          = true;
+		const auto type  = static_cast<Prospero::IndexType>(args->index_type_and_size);
+		const auto bytes = type == Prospero::IndexType::kIndex32 ? 4u : type == Prospero::IndexType::kIndex16 ? 2u : 1u;
+		range(reinterpret_cast<uint64_t>(args->index_addr), uint64_t {args->index_count} * bytes);
+	} else if (const auto* other = std::get_if<DrawAutoArgs>(&draw.args)) {
+		records = other->indirect;
+	}
+	if (records.address != 0 && records.count != 0) {
+		range(records.address, uint64_t {records.count - 1u} * records.stride +
+		                           (indexed ? sizeof(vk::DrawIndexedIndirectCommand) : sizeof(vk::DrawIndirectCommand)));
+	}
+	if (records.count_address != 0) {
+		range(records.count_address, sizeof(uint32_t));
+	}
+}
+
 bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 	auto& slot               = At(number);
 	auto& draw               = slot.draw;
+	DrawLook look;
+	if (ImageStamps::s_on) [[unlikely]] {
+		// Before anything is looked at.
+		const auto& work = m_context.GetBufferCache().GetWorkCounts();
+		look.images      = ImageStamps::Count();
+		look.card_writes = work.card_writes.load(std::memory_order_acquire);
+		look.own_stores  = work.own_stores.load(std::memory_order_acquire);
+		look.table       = m_context.GetBufferCache().PageTableChanges();
+		look.stores_made = m_stores_made.load(std::memory_order_acquire) >= draw.stores;
+	}
 	// Not while the GPU thread waits for this very draw.
 	const auto looks_up      = [&] { return g_look_ahead != 0 && m_at.load(std::memory_order_relaxed) < number; };
 	// A noted store that is still to come may go to one of the buffers.
@@ -455,7 +531,9 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder) const {
 				                        draw.finished_vertices)) {
 					draw.state.vertex_buffers = &draw.finished_vertices;
 				}
+				if (ImageStamps::s_on) [[unlikely]] Look(draw, look);
 			}
+			if (ImageStamps::s_on) [[unlikely]] draw.look = look;
 			draw.ready = found;
 		}
 	} catch (const Common::CheckFailed&) {
@@ -495,12 +573,21 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 	LibKernel::Memory::t_reads_backing_only = true;
 	auto& readers = m_context.GetPipelineCache().Readers();
 	auto  idle    = std::chrono::steady_clock::now();
+	// The time since the last call goes to the sum.
+	auto  spend   = [since = idle](std::atomic<uint64_t>& sum) mutable {
+		if (ImageStamps::s_on) [[unlikely]] {
+			const auto now = std::chrono::steady_clock::now();
+			sum.fetch_add(static_cast<uint64_t>(std::chrono::nanoseconds(now - since).count()), std::memory_order_relaxed);
+			since = now;
+		}
+	};
 	while (!stop.stop_requested()) {
 		auto       first = m_claimed.load(std::memory_order_relaxed);
 		const auto end   = m_published.load(std::memory_order_acquire);
 		if (first < end) {
 			const auto last = std::min(end, first + m_batch_size);
 			if (m_claimed.compare_exchange_weak(first, last, std::memory_order_acquire)) {
+				spend(m_awake);
 				std::optional<uint64_t> window; // Of a draw that reads by address.
 				{
 					const std::shared_lock lock {readers};
@@ -511,6 +598,7 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 				}
 				if (window && g_close_for_readers) CloseForReaders(*window);
 				idle = std::chrono::steady_clock::now();
+				spend(m_working);
 			}
 			continue;
 		}
@@ -525,7 +613,9 @@ void DrawRuns::Work(const std::stop_token& stop, PipelineCache::Finder& finder) 
 		const auto wake = m_wake.load();
 		m_sleeping.fetch_add(1);
 		if (m_claimed.load() >= m_published.load() && !stop.stop_requested()) {
+			spend(m_awake);
 			m_wake.wait(wake);
+			spend(m_asleep);
 		}
 		m_sleeping.fetch_sub(1);
 		idle = std::chrono::steady_clock::now();

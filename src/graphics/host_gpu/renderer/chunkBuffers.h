@@ -43,8 +43,9 @@ struct PassFormats {
 };
 
 // The command buffers that worker threads record themselves, straight with the driver: primary ones for
-// CommandScheduler::PlaceBuffers, or secondary ones for CommandScheduler::RunInPass. Each worker has pools
-// of its own, which no other thread touches; the others only tell a pool which submission took its buffers.
+// CommandScheduler::PlaceBuffers, and primary or secondary ones for CommandScheduler::RunInPass, as the pass
+// asks for (CommandBuffer::Pieces). Each worker has pools of its own, which no other thread touches; the
+// others only tell a pool which submission took its buffers.
 class ChunkBuffers {
 public:
 	static constexpr uint32_t BuffersPerPool = 32;
@@ -64,9 +65,13 @@ public:
 	KYTY_CLASS_NO_COPY(ChunkBuffers);
 
 	// All on the thread of worker `worker` only, which has at most one buffer open. Begin is for primary
-	// buffers, BeginInPass for secondary ones. Those begin inside the pass, with nothing bound or set.
+	// buffers outside of passes. Those of BeginInPass begin inside the pass, with nothing bound or set.
 	[[nodiscard]] vk::CommandBuffer Begin(uint32_t worker);
+	// Secondary ones.
 	[[nodiscard]] vk::CommandBuffer BeginInPass(uint32_t worker, const PassFormats& pass);
+	// Primary ones, which fit only the pass that began with this state, see CommandBuffer::PassState. If that one
+	// clears, they do not fit what goes on with it after a submission.
+	[[nodiscard]] vk::CommandBuffer BeginInPass(uint32_t worker, const RenderState& pass);
 	[[nodiscard]] Buffer            End(uint32_t worker);
 	// The submission of `tick` takes the buffer, or with 0 nothing ever will.
 	static void Release(const Buffer& buffer, uint64_t tick);
@@ -78,6 +83,7 @@ private:
 		std::vector<std::unique_ptr<Pool>> pools;
 		size_t                             active = 0; // Of pools, the one handing out buffers.
 		uint32_t                           resets = 0;
+		bool                               resumed = false; // The open buffer goes on with a pass.
 	};
 
 	[[nodiscard]] vk::CommandBuffer Open(uint32_t worker, const vk::CommandBufferBeginInfo& begin);

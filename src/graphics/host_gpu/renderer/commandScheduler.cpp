@@ -859,7 +859,7 @@ void CommandScheduler::PlaceBuffers(std::span<const ChunkBuffers::Buffer> buffer
 
 void CommandScheduler::RunInPass(std::span<const ChunkBuffers::Buffer> buffers) {
 	CheckActive();
-	EXIT_IF(m_command.OpenPass() == 0 || !m_command.m_mixed);
+	EXIT_IF(m_command.OpenPass() == 0 || m_command.m_pieces == CommandBuffer::Pieces::None);
 	if (buffers.empty()) {
 		return;
 	}
@@ -867,6 +867,21 @@ void CommandScheduler::RunInPass(std::span<const ChunkBuffers::Buffer> buffers) 
 	for (const auto& buffer: buffers) {
 		m_run_scratch.push_back(buffer.command);
 		m_in_passes.push_back(buffer);
+	}
+	if (m_command.m_pieces == CommandBuffer::Pieces::Primary) {
+		// Until the pass is resumed Vulkan allows no command at all, so no barrier and no stamp of the timer, and
+		// all its parts have to be in one submission. It is resumed at once for that: whoever submits, places
+		// buffers or begins a section later ends it first (CommandBuffer::EndRendering).
+		m_command.Handle().endRendering();
+		m_command.m_rendering = false; // End() is not to end the pass, and Begin() expects none.
+		m_command.End();
+		m_pending_buffers.push_back(std::exchange(m_command.m_buffer, nullptr));
+		m_pending_buffers.insert(m_pending_buffers.end(), m_run_scratch.begin(), m_run_scratch.end());
+		OpenBuffer(false); // Knows that nothing is bound or set.
+		CommandBuffer::BeginPass(m_command.Handle(), m_command.PassState(),
+		                         vk::RenderingFlagBits::eResuming | vk::RenderingFlagBits::eSuspending);
+		m_command.m_rendering = true;
+		return;
 	}
 	m_command.Handle().executeCommands(static_cast<uint32_t>(m_run_scratch.size()), m_run_scratch.data());
 	// All else that draws need they bind each time.

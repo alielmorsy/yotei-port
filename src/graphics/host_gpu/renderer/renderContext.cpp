@@ -1065,6 +1065,10 @@ void RenderContext::FinishFrame() {
 		const auto diag_frames = PerfDiag::GetStats().gc_calls.load(std::memory_order_relaxed);
 		m_command_scheduler.GetGpuTimer().Print(out, diag_sec, diag_frames);
 		CommandTimes::Print(out, static_cast<double>(diag_frames));
+		if (ImageStamps::s_on) [[unlikely]] {
+			m_render_executor.GetDrawCount().Print(out, std::max(static_cast<double>(diag_frames), 1.0),
+			                                       m_draw_runs ? m_draw_runs->TakeTimes() : DrawCount::ThreadTimes {});
+		}
 		PerfDiag::PrintReadWaits(out, std::max(static_cast<double>(diag_frames), 1.0));
 		std::fprintf(out, "  GAME_THREAD, that ends the game's frames, ms per frame: %s\n",
 		             Common::LongFrames::TakeGameParts().c_str());

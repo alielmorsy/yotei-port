@@ -301,6 +301,9 @@ Image::Barriers Image::GetBarriers(vk::ImageLayout                      destinat
 		m_moved_tick = m_scheduler.CurrentTick();
 	}
 	state = {destination_stage, destination_access, destination_layout, by_dispatch};
+	if (!barriers.empty()) {
+		Changed();
+	}
 	if (ChunkTrace::g_enabled) [[unlikely]] {
 		if (!barriers.empty()) {
 			ChunkTrace::Barriers(
@@ -648,6 +651,7 @@ std::pair<VulkanImage, std::vector<vk::ImageView>> Image::MoveTo(VulkanImage&& t
 		                                         vk::ImageLayout::eTransferDstOptimal,
 		                                         static_cast<uint32_t>(copies.size()), copies.data());
 	}
+	Changed(); // Whoever kept a view has that of the old image.
 	return {std::move(old), std::move(old_views)};
 }
 

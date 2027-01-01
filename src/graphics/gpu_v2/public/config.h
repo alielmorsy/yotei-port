@@ -43,6 +43,9 @@ struct GpuV2Config {
 	// Runs of noted draws or dispatches go on past a WAIT_REG_MEM that holds already: 0 off, 1 on, 2 checked, which
 	// also does by itself what was prepared behind one and compares.
 	uint32_t runs_past_waits   = 1;
+	// Draws that could be recorded by any thread go through a recipe, which holds all they need: 0 off, 1 on, 2 also
+	// counts how many of them a draw thread could have settled beforehand, and whether it would have been right.
+	uint32_t parallel_draws    = 0;
 	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
 	// Submits recorded work at a change between two consecutive render passes once enough work has
 	// gathered and the card is about to run dry, never inside an open pass. Off by default.

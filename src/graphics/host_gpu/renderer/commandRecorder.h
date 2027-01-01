@@ -159,6 +159,10 @@ inline int g_record_build_writes = [] {
                                    const void*                             source,
                                    std::span<const vk::WriteDescriptorSet> expected);
 
+// The same with the infos at hand, for a buffer that is not routed: the calling thread makes the writes.
+void BindSet(vk::Device device, vk::CommandBuffer buffer, vk::PipelineBindPoint point, vk::PipelineLayout layout,
+             vk::DescriptorSet set, std::span<const SetWrite> writes, const DescriptorInfo* infos);
+
 struct BuiltSets {
 	uint64_t sets  = 0; // Bound by BuildAndBindSet.
 	uint64_t wrong = 0; // Writes that were not as expected.

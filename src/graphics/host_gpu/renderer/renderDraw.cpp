@@ -24,6 +24,7 @@
 #include "graphics/host_gpu/renderer/pipeline/blendMapping.h"
 #include "graphics/host_gpu/renderer/pipeline/pipelineCache.h"
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
+#include "graphics/host_gpu/renderer/drawRecipe.h"
 #include "graphics/host_gpu/renderer/drawRuns.h"
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/render.h"
@@ -1129,7 +1130,7 @@ static bool SameBytes(const T& a, const T& b) {
 	return std::memcmp(&a, &b, sizeof(T)) == 0;
 }
 
-bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
+bool RenderExecutor::SameTargetRegisters(const HW::Context& hw, uint32_t mrt_mask) const {
 	const auto& last = m_target_registers;
 	if (!last.known || last.mrt_mask != mrt_mask || last.target_mask != hw.GetRenderTargetMask() ||
 	    !SameBytes(last.depth, hw.GetDepthRenderTarget()) ||
@@ -1169,23 +1170,37 @@ bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
 		     (back_write_mask == 0) != (m_targets.depth.stencil_back.writeMask == 0))) {
 			return false;
 		}
-		m_targets.depth.stencil_front.compareMask = sm.stencil_mask;
-		m_targets.depth.stencil_front.writeMask   = front_write_mask;
-		m_targets.depth.stencil_front.reference   = sm.stencil_testval;
-		if (dc.backface_enable) {
-			m_targets.depth.stencil_back.compareMask = sm.stencil_mask_bf;
-			m_targets.depth.stencil_back.writeMask   = back_write_mask;
-			m_targets.depth.stencil_back.reference   = sm.stencil_testval_bf;
-		} else {
-			m_targets.depth.stencil_back = m_targets.depth.stencil_front;
-		}
-		std::memcpy(&m_target_registers.stencil_mask, &sm, sizeof(sm));
 	}
 	for (auto mask = mrt_mask; mask != 0; mask &= mask - 1u) {
 		const auto slot = static_cast<uint32_t>(std::countr_zero(mask));
 		if (!SameBytes(last.colors[slot], hw.GetRenderTarget(slot))) {
 			return false;
 		}
+	}
+	return true;
+}
+
+bool RenderExecutor::KeepTargets(const HW::Context& hw, uint32_t mrt_mask) {
+	if (!SameTargetRegisters(hw, mrt_mask)) {
+		return false;
+	}
+	if (const auto& sm = hw.GetStencilMask();
+	    m_targets.depth.stencil_test_enable && !SameBytes(m_target_registers.stencil_mask, sm)) {
+		const bool ops_disabled =
+		    hw.GetRenderControl().stencil_clear_enable || hw.GetDepthRenderTarget().depth_view.stencil_write_disable;
+		auto& front       = m_targets.depth.stencil_front;
+		front.compareMask = sm.stencil_mask;
+		front.writeMask   = ops_disabled ? 0 : sm.stencil_writemask;
+		front.reference   = sm.stencil_testval;
+		auto& back        = m_targets.depth.stencil_back;
+		if (hw.GetDepthControl().backface_enable) {
+			back.compareMask = sm.stencil_mask_bf;
+			back.writeMask   = ops_disabled ? 0 : sm.stencil_writemask_bf;
+			back.reference   = sm.stencil_testval_bf;
+		} else {
+			back = front;
+		}
+		std::memcpy(&m_target_registers.stencil_mask, &sm, sizeof(sm));
 	}
 	auto&      resolve_cache = m_context.GetResolveCache();
 	const auto colors        = std::span {m_targets.colors, m_targets.color_count};
@@ -1302,15 +1317,9 @@ void RenderExecutor::RememberTargets(const HW::Context& hw, uint32_t mrt_mask, b
 	m_target_changes++;
 }
 
-bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
+bool RenderExecutor::TargetsHold(ImageId& plane) const {
 	const auto& depth = m_targets.depth;
-	if (m_pass.number == 0 || m_pass.number != buffer.OpenPass() ||
-	    m_pass.epoch != m_context.GetResolveCache().Epoch() || depth.depth_clear_enable ||
-	    depth.stencil_clear_enable || depth.load_clear_aspects) {
-		return false;
-	}
-	auto&            cache = m_context.GetTextureCache();
-	std::scoped_lock lock {cache.m_lock};
+	auto&       cache = m_context.GetTextureCache();
 	// Written by nothing since it was last refreshed.
 	const auto clean = [](const Image& image) {
 		return image.registered && image.track_addr == image.info.data.address &&
@@ -1329,23 +1338,44 @@ bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
 		return false;
 	}
 	if (depth.image_id) {
-		auto&       image = cache.m_slot_images[depth.image_id];
+		const auto& image = cache.m_slot_images[depth.image_id];
 		const auto& info  = depth.desc.info;
 		if (!holds(image) || image.info.metadata != info.metadata ||
 		    image.info.HasSeparateStencil() != info.HasSeparateStencil()) {
 			return false;
 		}
 		if (info.HasSeparateStencil() && depth.UsesStencil()) {
-			const auto plane = cache.FindStencilPlane(image, info.stencil);
+			plane = cache.FindStencilPlane(image, info.stencil);
 			if (image.info.stencil != info.stencil || !plane || !clean(cache.m_slot_images[plane])) {
 				return false;
 			}
-			cache.TouchImage(cache.m_slot_images[plane]);
 		}
+	}
+	return true;
+}
+
+bool RenderExecutor::ContinuesPass(const CommandBuffer& buffer) {
+	const auto& depth = m_targets.depth;
+	if (m_pass.number == 0 || m_pass.number != buffer.OpenPass() ||
+	    m_pass.epoch != m_context.GetResolveCache().Epoch() || depth.depth_clear_enable ||
+	    depth.stencil_clear_enable || depth.load_clear_aspects) {
+		return false;
+	}
+	auto&            cache = m_context.GetTextureCache();
+	std::scoped_lock lock {cache.m_lock};
+	ImageId          plane;
+	if (!TargetsHold(plane)) {
+		return false;
+	}
+	if (plane) {
+		cache.TouchImage(cache.m_slot_images[plane]);
+	}
+	if (depth.image_id) {
+		auto& image = cache.m_slot_images[depth.image_id];
 		cache.TouchImage(image);
 		if (PerfDiag::g_enabled) [[unlikely]] image.NoteUse();
 	}
-	for (const auto& color: colors) {
+	for (const auto& color: std::span {m_targets.colors, m_targets.color_count}) {
 		auto& image = cache.m_slot_images[color.image_id];
 		cache.TouchImage(image);
 		if (PerfDiag::g_enabled) [[unlikely]] image.NoteUse();
@@ -1375,6 +1405,9 @@ static bool SelectPackedUnormViews(const HW::Context& hw, std::span<RenderColorI
 bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
                                             DrawRenderState& state, NotedDraw* noted) {
 	CommandTimes::Lap(CommandTimes::Step::Begin);
+	if (m_parallel_draws == 2) [[unlikely]] {
+		BeginCount(buffer, noted);
+	}
 	m_context.GetImageHeap().BeginDraw();
 	m_draw_context  = noted != nullptr ? noted->context_number : 0;
 	auto& pipelines = m_context.GetPipelineCache();
@@ -1390,6 +1423,9 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 		}
 	} else {
 		CommandTimes::PreparesItself();
+		if (m_parallel_draws == 2 && m_count.doubt == DrawCount::Doubt::None) [[unlikely]] {
+			m_count.doubt = DrawCount::Doubt::Tables;
+		}
 		state = {.topology                 = state.topology,
 		         .primitive_restart_enable = state.primitive_restart_enable,
 		         .indirect_offsets         = state.indirect_offsets,
@@ -2044,6 +2080,109 @@ static bool TriesMixedPass(const GraphicContext& graphics) {
 	return mixed;
 }
 
+bool RenderExecutor::MovesToRecipe(const CommandBuffer& buffer, const DrawRenderState& state,
+                                   const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                                   uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
+                                   std::span<PreparedBindings* const> stages) const {
+	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
+	// Storage images end the pass for their barriers, GDS has one before each draw, and the pages that a shader
+	// reads by address are uploaded before the draw.
+	static constexpr uint64_t Inline = [] {
+		uint64_t mask = 0;
+		for (uint32_t kind = 0; kind < static_cast<uint32_t>(Kind::Count); ++kind) {
+			const bool storage = ShaderRecompiler::IR::ImageBindingResourceClass(static_cast<Kind>(kind)) ==
+			                     ShaderRecompiler::IR::ImageResourceClass::Storage;
+			mask |= storage ? uint64_t {1} << kind : 0u;
+		}
+		for (const auto kind: {Kind::Gds, Kind::BdaPagetable, Kind::FaultBuffer, Kind::SharedMemory}) {
+			mask |= uint64_t {1} << static_cast<uint32_t>(kind);
+		}
+		return mask;
+	}();
+	const auto type = buffer.GetUserConfig().GetPrimType();
+	if (!m_pass.plain || m_context.QueryOpen() || emit.instance_count_address != 0 ||
+	    index_source.host_data != nullptr || vertex_buffers > DrawRecipe::MaxVertexBuffers ||
+	    pipeline.uses_image_heap || pipeline.Ready() == nullptr || state.VertexStages().size() != 1u ||
+	    state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
+	    type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy) {
+		return false;
+	}
+	// What these look at is only there on the usual way.
+	if (CommandRecorder::g_record_build_writes != 1 || PassProbe::s_active || ChunkTrace::g_enabled ||
+	    DrawStats::Enabled() || DescriptorStatsEnabled() || GpuTimer::TimesGroups()) [[unlikely]] {
+		return false;
+	}
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+	// The filter compares each push with the one before.
+	if (const auto* v2 = m_context.GetCommandScheduler().V2();
+	    v2 != nullptr && v2->Config().push_descriptor_mode != Kyty::GpuV2::PushDescriptorMode::Off) [[unlikely]] {
+		return false;
+	}
+#endif
+	uint32_t infos = 0;
+	for (const auto& write: pipeline.set_writes) infos += write.count;
+	return infos <= DrawRecipe::MaxInfos && std::ranges::none_of(stages, [](const PreparedBindings* prepared) {
+		       const auto& runtime = *prepared->runtime;
+		       const auto& program = runtime.module->info;
+		       return (program.bindings.descriptor_mask & Inline) != 0 || program.info.uses_dma ||
+		              !runtime.resources->gpu_srt_words.empty() || HasShaderBufferWrites(runtime);
+	       });
+}
+
+static void FillRecipe(DrawRecipe& recipe, const PipelineCache::Pipeline& pipeline, const DrawCallInfo& draw,
+                       const DrawEmitInfo& emit, const PreparedVertexBuffers& vertices,
+                       const PreparedIndexBuffer& indices, const std::pair<Buffer*, uint64_t>& args,
+                       const std::pair<Buffer*, uint64_t>& counts) {
+	using Call          = DrawRecipe::Call;
+	recipe.pipeline     = &pipeline;
+	recipe.vertex_count = vertices.count;
+	std::copy_n(vertices.buffers.begin(), vertices.count, recipe.vertex_buffers.begin());
+	std::copy_n(vertices.offsets.begin(), vertices.count, recipe.vertex_offsets.begin());
+	std::copy_n(vertices.sizes.begin(), vertices.count, recipe.vertex_sizes.begin());
+	recipe.index_buffer = indices.buffer;
+	recipe.index_offset = indices.offset;
+	recipe.index_type   = indices.type;
+	if (args.first == nullptr) {
+		recipe.call           = draw.indexed ? Call::Indexed : Call::Auto;
+		recipe.count          = draw.index_count;
+		recipe.instances      = draw.instance_count;
+		recipe.first_vertex   = emit.vertex_offset;
+		recipe.first_instance = emit.first_instance;
+		return;
+	}
+	recipe.count       = emit.indirect.count;
+	recipe.stride      = emit.indirect.stride;
+	recipe.args_buffer = args.first->Handle();
+	recipe.args_offset = args.second;
+	if (counts.first == nullptr) {
+		recipe.call = draw.indexed ? Call::IndexedIndirect : Call::Indirect;
+		return;
+	}
+	recipe.call         = draw.indexed ? Call::IndexedIndirectCount : Call::IndirectCount;
+	recipe.count_buffer = counts.first->Handle();
+	recipe.count_offset = counts.second;
+}
+
+void RenderExecutor::SettleDynamicState(const CommandBuffer& buffer, const ShaderVertexInputInfo& last_stage,
+                                        bool same_registers, vk::ImageAspectFlags feedback_aspects) {
+	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
+	const FixedState fixed {.context    = m_draw_context,
+	                        .targets    = m_target_changes,
+	                        .last_stage = last_stage.stage.module->id,
+	                        .primitive  = buffer.GetUserConfig().GetPrimType(),
+	                        .width      = m_pass.rendering.width,
+	                        .height     = m_pass.rendering.height};
+	if (!same_registers || fixed != m_fixed_state) {
+		UpdateGraphicsDynamicState(buffer, dynamic_state, last_stage, m_targets.depth, m_pass.rendering,
+		                           m_shadow_probes);
+		m_fixed_state = fixed;
+	} else if (dynamic_state.depth_bias_enabled && m_targets.depth.image_id) {
+		m_shadow_probes.NoteDepthBias(m_targets.depth.desc.view_info.format,
+		                              buffer.GetRegisters().GetPolyOffset());
+	}
+	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
+}
+
 void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
                                          const DrawRenderState& state, const DrawEmitInfo& emit,
                                          const DrawIndexBufferSource& index_source) {
@@ -2259,6 +2398,64 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		m_pass_probe.Inputs(stages);
 	}
 
+	if (m_parallel_draws != 0 &&
+	    MovesToRecipe(buffer, state, emit, index_source, vertex_buffers->count, pipeline, stages)) {
+		using ShaderRecompiler::IR::PushData;
+		// What the draw shares with others is settled here, and the recipe gets the rest. Unlike below, all that is
+		// bound and set follows the begin of the pass, as it will in a secondary buffer.
+		auto& recipe = m_recipe;
+		FillRecipe(recipe, pipeline, draw, emit, *vertex_buffers, index_binding, args_buffer, count_buffer);
+		(void)buffer.Handle(); // For the order after pending dispatches.
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		laps.Lap(2);
+#endif
+		CommandTimes::Lap(CommandTimes::Step::Pass);
+		SettleBindings(buffer, pipeline, stages, recipe);
+		if (state.ps_input_info.object_primitive_id) {
+			recipe.push_data.dwords[PushData::ObjectIdDword] = ucfg.GetObjectId();
+			recipe.has_push_data                             = true;
+		}
+		if (const auto planes = vertex_stages.back().user_clip_planes; planes != 0) {
+			std::copy_n(buffer.GetRegisters().GetUserClipPlanes().begin(), std::bit_width(planes) * 4u,
+			            recipe.push_data.dwords.begin() + PushData::UserClipPlaneDword);
+			recipe.has_push_data = true;
+		}
+		CommandTimes::Lap(CommandTimes::Step::Commit);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		laps.Lap(4);
+#endif
+		SettleDynamicState(buffer, vertex_stages.back(), same_registers, feedback_aspects);
+		CommandTimes::Lap(CommandTimes::Step::State);
+		buffer.BeginRendering(rendering, TriesMixedPass(m_context.GetGraphics()));
+		m_pass.number = buffer.OpenPass();
+		m_pass.epoch  = m_context.GetResolveCache().Epoch();
+		if (m_parallel_draws == 2) [[unlikely]] {
+			CheckCount(buffer, state, stages);
+		}
+		CommandTimes::Lap(CommandTimes::Step::Pass);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		laps.Lap(2);
+#endif
+		auto&       scheduler = m_context.GetCommandScheduler();
+		auto&       timer     = scheduler.GetGpuTimer();
+		const auto& viewport  = buffer.GetRegisters().GetScreenViewport().viewports[0];
+		const auto  timed_as  = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash
+		                                        : state.vertex_info[0].stage.module->info.shader_hash;
+		timer.NoteDraw(timed_as, viewport.xscale, viewport.yscale);
+		const auto span = timer.BeginSpan(timed_as, false, buffer.OpenPass());
+		RecordRecipe(m_context.GetGraphics(), buffer.Native(), recipe, scheduler.GetDynamicState());
+		timer.EndSpan(span);
+#if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
+		laps.Lap(5);
+#endif
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::Draws);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawInstances, draw.instance_count);
+		if (state.ps_active) {
+			NoteFrameGenerationPass(state.ps_input_info.stage);
+		}
+		return;
+	}
+
 	// Resource preparation above may synchronously finish and restart the scheduler. From this
 	// point onward, every operation targets the current command buffer and cannot touch guest
 	// memory.
@@ -2310,22 +2507,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 		                        buffer.GetRegisters().GetUserClipPlanes().data());
 	}
 
+	SettleDynamicState(buffer, vertex_stages.back(), same_registers, feedback_aspects);
 	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
-	const FixedState fixed {.context    = m_draw_context,
-	                        .targets    = m_target_changes,
-	                        .last_stage = vertex_stages.back().stage.module->id,
-	                        .primitive  = ucfg.GetPrimType(),
-	                        .width      = rendering.width,
-	                        .height     = rendering.height};
-	if (!same_registers || fixed != m_fixed_state) {
-		UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
-		                           rendering, m_shadow_probes);
-		m_fixed_state = fixed;
-	} else if (dynamic_state.depth_bias_enabled && m_targets.depth.image_id) {
-		m_shadow_probes.NoteDepthBias(m_targets.depth.desc.view_info.format,
-		                              buffer.GetRegisters().GetPolyOffset());
-	}
-	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
 
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
@@ -2817,6 +3000,9 @@ bool RenderExecutor::DrawIndex(CommandBuffer& buffer, const DrawIndexArgs& args,
 	ListDraw(buffer, draw, state, m_targets, state.indirect_draw, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, index_source);
+		if (m_parallel_draws == 2) [[unlikely]] {
+			EndCount();
+		}
 		if (is_patch) [[unlikely]] {
 			m_shadow_probes.NoteTessDraw(buffer, draw.index_count, draw.instance_count, state,
 			                             m_targets, emit->indirect.address != 0,
@@ -2956,6 +3142,9 @@ bool RenderExecutor::DrawAuto(CommandBuffer& buffer, const DrawAutoArgs& args,
 	         state.indirect_draw || args.instance_count_address != 0, emit ? "drawn" : "by-cpu");
 	if (emit) {
 		ExecutePreparedDraw(buffer, draw, state, *emit, {});
+		if (m_parallel_draws == 2) [[unlikely]] {
+			EndCount();
+		}
 		if (is_patch) [[unlikely]] {
 			m_shadow_probes.NoteTessDraw(
 			    buffer, draw.index_count, draw.instance_count, state, m_targets,

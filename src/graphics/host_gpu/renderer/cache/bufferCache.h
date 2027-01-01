@@ -142,6 +142,12 @@ public:
 	[[nodiscard]] bool PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset);
 	// Any thread.
 	[[nodiscard]] vk::Buffer NullHandle() const noexcept { return m_null_handle; }
+	// What the GPU thread did since the start: ranges that it let the card write, its own stores to guest memory and
+	// uploads. Only counted with ImageStamps::s_on.
+	struct WorkCounts {
+		std::atomic<uint64_t> card_writes {0}, own_stores {0}, uploads {0};
+	};
+	[[nodiscard]] WorkCounts& GetWorkCounts() noexcept { return m_work_counts; }
 	// GPU thread, to check that: the buffer around the address by the table itself.
 	[[nodiscard]] BufferId OwnerOf(uint64_t vaddr) const {
 		const auto* owner = m_page_table.Find(vaddr >> PageTable::kPageBits);
@@ -654,6 +660,7 @@ private:
 	uint64_t                                          m_lookups_taken = 0;
 	uint64_t                                          m_draw_window = 0;
 	std::atomic<uint64_t>                             m_page_table_changes {1};
+	WorkCounts                                        m_work_counts;
 	RangeSet                                          m_gpu_closes; // Of the tick, for diagnostics.
 	uint64_t                                          m_gpu_closes_tick = 0;
 	TextureCache&                                     m_texture_cache;

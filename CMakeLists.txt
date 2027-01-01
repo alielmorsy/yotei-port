@@ -907,6 +907,10 @@ target_link_libraries(image_page_table_tests common fmt::fmt)
 target_include_directories(image_page_table_tests PRIVATE ${inc_headers})
 
 add_kyty_full_emulator_test(shader_recompiler_compute_tests "${KYTY_TESTS_DIR}/ShaderRecompilerComputeTests.cpp")
+if(MSVC)
+	# Some tests keep several renderers on the stack, about 300 KB each.
+	target_link_options(shader_recompiler_compute_tests PRIVATE /STACK:8388608)
+endif()
 
 set(gpu_test_generated_dir "${PROJECT_BINARY_DIR}/gpu_test_shaders")
 foreach(test_shader_file gpu_test_ms_depth.comp gpu_test_ray_query.comp gpu_test_queue_walk.comp

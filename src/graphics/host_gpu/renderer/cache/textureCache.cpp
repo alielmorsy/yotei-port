@@ -317,6 +317,7 @@ ImageId TextureCache::InsertImage(const ImageInfo& info, bool sampled) {
 		const bool taken   = native.image != nullptr;
 		const auto start   = std::chrono::steady_clock::now();
 		id = m_slot_images.insert(m_graphics, m_scheduler, info, std::move(native), shared);
+		m_slot_images[id].slot = id.index;
 		if (taken && !partial) {
 			m_reused_images++;
 			ZeroImage(m_slot_images[id]);
@@ -593,6 +594,13 @@ void TextureCache::RegisterImage(ImageId id) {
 			other.MarkBufferModified();
 		}
 	});
+	NoteOverlaps(data);
+}
+
+void TextureCache::NoteOverlaps(const GuestRange& range) {
+	if (ImageStamps::s_on) [[unlikely]] {
+		ForEachImageInRegion(range.address, range.size, [](ImageId, const Image& image) { image.Changed(); });
+	}
 }
 
 void TextureCache::NoteBlockUser([[maybe_unused]] ImageId id) {
@@ -685,6 +693,8 @@ void TextureCache::UnregisterImage(ImageId id) {
 	m_total_used_memory -= image.AccountedSize();
 	image.registered = false;
 	m_resolve_cache.Invalidate(image.info.data);
+	image.Changed();
+	NoteOverlaps(image.info.data);
 }
 
 void TextureCache::DeleteImage(ImageId id, bool retire) {
@@ -965,6 +975,7 @@ void TextureCache::UntrackImage(ImageId id) {
 	const auto size      = image.track_addr_end - image.track_addr;
 	image.track_addr     = 0;
 	image.track_addr_end = 0;
+	image.Changed();
 	if (size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(address, size);
 	}
@@ -2229,7 +2240,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 	{
 		std::scoped_lock lock {m_lock};
 		auto& image         = m_slot_images[id];
-		image.info.metadata = desc.info.metadata;
+		if (std::exchange(image.info.metadata, desc.info.metadata) != desc.info.metadata) {
+			image.Changed();
+		}
 		// Native color metadata must not retain a reused HTile clear flag.
 		if (m_surface_metas.erase(range.address) != 0) {
 			m_resolve_cache.NoteClears();
@@ -2503,6 +2516,8 @@ ImageId TextureCache::ReleaseStencil(ImageId id, const char* cause) {
 		plane->stencil_subresources = {0, plane->info.resources.levels, 0,
 		                               plane->info.resources.layers};
 		m_resolve_cache.Invalidate(plane->info.data);
+		NoteOverlaps(plane->info.data);
+		depth.Changed();
 	} else {
 		auto info         = plane->info;
 		info.pixel_format = vk::Format::eR8Uint;
@@ -2600,6 +2615,8 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 		record.info                 = plane;
 		record.depth_id             = depth_id;
 		record.stencil_subresources = depth.stencil_subresources;
+		NoteOverlaps(stencil);
+		depth.Changed();
 	}
 
 	return association;
@@ -2892,6 +2909,25 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	return image.FindView(view);
 }
 
+void TextureCache::NoteSettled(ImageId id) const {
+	const auto  stamp = ImageStamps::At(id.index); // First, as the game's threads outdate images meanwhile.
+	const auto& image = m_slot_images[id];
+	const auto  clean = [](const Image& owner) {
+		return owner.registered && owner.track_addr == owner.info.data.address &&
+		       owner.track_addr_end == owner.info.data.End() && !owner.IsCpuDirty() && !owner.IsBufferModified();
+	};
+	const auto& state       = image.backing.state;
+	const auto  read_layout = image.StaysGeneral() ? vk::ImageLayout::eGeneral : image.ReadLayout();
+	if (clean(image) && !image.depth_id && image.backing.image != nullptr &&
+	    image.backing.subresource_states.empty() && state.layout == read_layout &&
+	    state.access_mask == vk::AccessFlagBits2::eShaderRead &&
+	    // As in ResolveCache::Reuse: such a one may have to be made anew with all its levels.
+	    (image.backing.first_level == 0 || (!image.block_alias && !image.IsGpuModified())) &&
+	    std::ranges::all_of(image.stencil_ids, [&](ImageId plane) { return clean(m_slot_images[plane]); })) {
+		ImageStamps::NoteSettled(id.index, stamp);
+	}
+}
+
 bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
 	if (textures.empty()) {
 		return true; // Without the lock: most dispatches of a heavy scene have none.
@@ -2957,6 +2993,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, b
 	                            !FindStencilPlane(image, desc.info.stencil);
 	// The address of the plane and its layers go together: MarkGpuWritten uses both.
 	const bool keeps_other = leaves_stencil && image.info.HasStencil() && image.info.stencil != desc.info.stencil;
+	const bool changes     = image.info.metadata != desc.info.metadata ||
+	                         (desc.info.pixel_format == image.info.pixel_format && !keeps_other &&
+	                          image.info.stencil != desc.info.stencil);
 	if (desc.info.HasSeparateStencil() && !keeps_other) {
 		image.stencil_subresources = StencilPlaneRange(image.info, desc.info);
 	}
@@ -2964,6 +3003,9 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc, b
 		image.info.stencil = desc.info.stencil;
 	}
 	image.info.metadata = desc.info.metadata;
+	if (changes) {
+		image.Changed();
+	}
 	if (desc.info.HasMetadata()) {
 		const auto [metadata, inserted] = m_surface_metas.try_emplace(desc.info.metadata.range.address);
 		if (inserted) {
@@ -3025,6 +3067,7 @@ void TextureCache::LoadStencil(ImageId id, const ImageDesc& desc) {
 	    })) {
 		image.stencil_subresources = StencilPlaneRange(image.info, desc.info);
 		image.info.stencil         = stencil;
+		image.Changed();
 		RefreshImage(AssociateStencil(id, stencil));
 	}
 }

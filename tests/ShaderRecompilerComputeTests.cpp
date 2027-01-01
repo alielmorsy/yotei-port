@@ -847,6 +847,10 @@ struct RenderExecutorTestAccess {
     return executor.ContinuesPass(command);
   }
 
+  // Of the last draw that had one, and the pass of the last draw.
+  static const DrawRecipe &Recipe(const RenderExecutor &executor) { return executor.m_recipe; }
+  static const RenderState &Rendering(const RenderExecutor &executor) { return executor.m_pass.rendering; }
+
   static uint32_t ColorTargetCount(const RenderExecutor &executor) {
     return executor.m_targets.color_count;
   }
@@ -7880,6 +7884,18 @@ public:
   }
 
   void CheckBufferCacheDirtyGarbageCollection() {
+    // The sizes checked below are those without room for smaller buffers to grow.
+    EnsureConfigInitialized();
+    static const auto set_growth = [](uint32_t growth) {
+      Config::ConfigOptions options {.printf_direction = Config::LogDirection::Silent};
+      options.gpu_backend.fault_window_kb = 0;
+      options.gpu_backend.buffer_growth   = growth;
+      Config::Load(options);
+    };
+    set_growth(0);
+    const struct Restore {
+      ~Restore() { set_growth(1); }
+    } restore;
     constexpr const char *name = "BufferCacheDirtyGarbageCollection";
     constexpr uintptr_t base = 0x0000000200700000ull;
     constexpr uint64_t allocation_size = 0x5000000;
