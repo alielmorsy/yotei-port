@@ -1009,6 +1009,8 @@ private:
 	std::unordered_set<uint64_t>                  m_tess_drop_logged;
 	std::unordered_set<uint64_t>                  m_tess_code_logged;
 	uint32_t                                      m_tess_pipelines_created = 0;
+	// The emulator ends, so the driver cache is written without pauses. Outlives m_store's thread.
+	std::atomic_bool m_hurry = false;
 	// Records everything first created if a shader store is open, and writes the driver cache.
 	ShaderStoreWriter m_store;
 	// Compute shaders whose waves run as two subgroups, to find the one behind a wrong picture.
