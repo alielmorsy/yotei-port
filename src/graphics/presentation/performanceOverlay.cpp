@@ -6,6 +6,7 @@
 #include "common/hostStats.h"
 #include "common/localization.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/overlayTheme.h"
 #include "imgui.h"
 #include "kernel/memory.h"
 
@@ -64,10 +65,10 @@ struct Hitch {
 constexpr ImGuiTableFlags TABLE_FLAGS =
     ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoHostExtendX;
 
-constexpr ImU32 GOOD    = IM_COL32(96, 220, 120, 255);
-constexpr ImU32 MEDIUM  = IM_COL32(230, 195, 60, 255);
-constexpr ImU32 BAD     = IM_COL32(235, 80, 70, 255);
-constexpr ImU32 NEUTRAL = IM_COL32(160, 160, 160, 255);
+constexpr ImU32 GOOD    = OverlayTheme::MOSS;
+constexpr ImU32 MEDIUM  = OverlayTheme::GOLD;
+constexpr ImU32 BAD     = OverlayTheme::RED;
+constexpr ImU32 NEUTRAL = OverlayTheme::MUTED;
 
 struct FrameWindow {
 	std::array<float, FRAME_HISTORY> intervals_ms {};
@@ -964,8 +965,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 	    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 	    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoBringToFrontOnFocus |
 	    ImGuiWindowFlags_AlwaysAutoResize;
-	ImGui::PushFont(nullptr, (details ? 13.0f : 15.0f) * scale);
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
+	ImGui::PushFont(nullptr, (details ? 15.0f : 17.0f) * scale);
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {10.0f * scale, 8.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {8.0f * scale, 2.0f * scale});
 	ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, {4.0f * scale, 1.0f * scale});
@@ -1019,7 +1019,7 @@ float DrawPerformanceOverlay(const GraphicContext& graphics, vk::Extent2D extent
 	}
 	const float bottom = ImGui::GetWindowPos().y + ImGui::GetWindowSize().y;
 	ImGui::End();
-	ImGui::PopStyleVar(4);
+	ImGui::PopStyleVar(3);
 	ImGui::PopFont();
 	return bottom;
 }

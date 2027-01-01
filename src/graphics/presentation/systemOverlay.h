@@ -18,9 +18,22 @@ namespace Libs::Graphics {
 
 struct GraphicContext;
 
+namespace OverlayTheme {
+enum class PromptButtons : uint8_t;
+} // namespace OverlayTheme
+
 struct SystemOverlayVisualState {
 	bool     active;
 	uint64_t revision;
+};
+
+// How long the button that opens the quit menu has to be held.
+constexpr uint64_t QUIT_HOLD_MS = 2000;
+
+struct QuitMenuState {
+	bool                        open          = false;
+	bool                        quit_selected = false; // Else the entry that keeps playing.
+	OverlayTheme::PromptButtons buttons {}; // The keyboard's by default.
 };
 
 enum class ShaderWarmUpPhase : uint8_t {
@@ -83,6 +96,9 @@ void                     HideSplashScreen();
 void                     InitializeSystemOverlayInput(SDL_Window* window);
 void                     ShutdownSystemOverlayInput();
 bool                     ProcessSystemOverlayInput(const SDL_Event& event);
+void                     SetQuitMenu(QuitMenuState state) noexcept;
+// When the button that opens the quit menu went down, in SDL ticks. Zero when it is up.
+void                     SetQuitHold(uint64_t since) noexcept;
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept;
 void                     NotifyTrophyUnlocked(std::string_view name, int32_t grade,
                                               std::span<const std::byte> icon_png);

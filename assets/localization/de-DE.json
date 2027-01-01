@@ -1,4 +1,11 @@
 {
   "trophy.toast.earned": "Trophäe erhalten!",
-  "user.guest": "Gast"
+  "user.guest": "Gast",
+  "quit.title": "SPIEL BEENDEN?",
+  "quit.note": "Fortschritt seit dem letzten Speichern geht verloren.",
+  "quit.keep": "WEITERSPIELEN",
+  "quit.quit": "SPIEL BEENDEN",
+  "quit.select": "AUSWÄHLEN",
+  "quit.back": "ZURÜCK",
+  "quit.hold": "ZUM BEENDEN HALTEN"
 }

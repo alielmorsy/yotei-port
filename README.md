@@ -141,3 +141,20 @@ Thank you to everyone who made this port better:
 - [Erlou93/KytyPS5-Yotei](https://github.com/Erlou93/KytyPS5-Yotei) (Erlou): the command recorder and the resolution and performance patches.
 - [KytyPS5-GTA](https://github.com/simnJS/KytyPS5-GTA) (TheCruZ and contributors): `rangeSet.h`.
 - Ideas and findings from AnyKyty (Jan Slegl, Simon), AnyPS5 (TheBlenDed, Simon), Jetsku/KytyPS5 and others. The commit messages and source comments name them in each place.
+
+## Display and in-game overlay contributions
+
+[rix1337](https://github.com/rix1337) contributed the overlay typography and UI,
+hold-to-quit confirmation, Windows app icon, startup defaults, and automatic
+ultrawide selection. The ultrawide patch builds on resolution and rendering
+values from [Erlou’s KytyPS5-Yotei](https://github.com/Erlou93/KytyPS5-Yotei).
+
+The standalone runtime defaults to borderless fullscreen and skips startup logos
+and the in-game notice. Use `--hdr` to request HDR on supported displays. Use
+`--no-fullscreen`, `--splash`, or `--no-skip-notice-screen` to change the
+other defaults.
+
+On Windows, the runtime selects the bundled 3440×1440 patch for PPSA26344
+version 02.002.000 on a matching primary display, with fullscreen enabled,
+stretch disabled, and no explicitly supplied patch. Use `--no-auto-ultrawide`
+to disable automatic selection.
