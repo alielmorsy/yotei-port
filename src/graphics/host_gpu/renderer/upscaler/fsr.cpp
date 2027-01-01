@@ -282,9 +282,30 @@ Context* CreateContext(const Creation& creation) {
 	ffxContext context = nullptr;
 	if (const auto result = g_api.create(&context, &desc.header, nullptr);
 	    result != FFX_API_RETURN_OK) {
+		if (const auto answers = FsrModels::Answers(); !answers.empty()) {
+			Log::WriteToConsoleAndLog(fmt::format("FSR models: {}\n", answers));
+		}
+		if (const auto supported = FsrModels::SelectedSupported(); supported && !*supported) {
+			g_replaces_fsr3 = false;
+			const char* asked = std::getenv("KYTY_FSR_MODEL");
+			Warn(fmt::format("model {} is not supported by this GPU", asked != nullptr ? asked : ""));
+			return nullptr;
+		}
 		Warn(fmt::format("creating a {}x{} to {}x{} context failed ({})", creation.max_width,
 		                 creation.max_height, creation.output_width, creation.output_height,
 		                 result));
+		return nullptr;
+	}
+	if (const auto answers = FsrModels::Answers(); !answers.empty()) {
+		Log::WriteToConsoleAndLog(fmt::format("FSR models: {}\n", answers));
+	}
+	if (const auto supported = FsrModels::SelectedSupported();
+	    supported && !*supported && g_replaces_fsr3) {
+		g_api.destroy(&context, nullptr);
+		g_replaces_fsr3 = false;
+		const char* asked = std::getenv("KYTY_FSR_MODEL");
+		Warn(fmt::format("model {} is not supported by this GPU; turned off",
+		                 asked != nullptr ? asked : ""));
 		return nullptr;
 	}
 	ffxQueryGetProviderVersion provider {{FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION, nullptr}};
@@ -294,9 +315,6 @@ Context* CreateContext(const Creation& creation) {
 		                                      creation.max_width, creation.max_height,
 		                                      creation.output_width, creation.output_height,
 		                                      provider.versionName, provider.versionId));
-		if (const auto answers = FsrModels::Answers(); !answers.empty()) {
-			Log::WriteToConsoleAndLog(fmt::format("FSR models: {}\n", answers));
-		}
 	}
 	return static_cast<Context*>(context);
 }

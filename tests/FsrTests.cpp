@@ -2,6 +2,7 @@
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
+#include "graphics/host_gpu/renderer/upscaler/fsrModels.h"
 
 #include <api/include/vk/ffx_api_vk.h>
 #include <SDL3/SDL_filesystem.h>
@@ -148,6 +149,20 @@ TEST(FsrTest, Fsr4IsForAmdCardsOnly) {
 	}
 	for (const auto vendor: {AMD, NVIDIA, INTEL}) {
 		EXPECT_TRUE(Fsr::CanReplaceFsr3(vendor, "fsr3")) << vendor; // The library's own FSR 3.
+	}
+}
+
+TEST(FsrTest, NeverForcesUnsupportedModel) {
+	using FsrModels::Model;
+	for (const auto selected: {Model::Fp8, Model::Int8, Model::Int8Navi2, Model::Int8Lite}) {
+		EXPECT_TRUE(FsrModels::ShouldUse(selected, selected, true));
+		EXPECT_FALSE(FsrModels::ShouldUse(selected, selected, false));
+		for (const auto other: {Model::Fp8, Model::Int8, Model::Int8Navi2, Model::Int8Lite}) {
+			if (other != selected) {
+				EXPECT_FALSE(FsrModels::ShouldUse(selected, other, true));
+				EXPECT_FALSE(FsrModels::ShouldUse(selected, other, false));
+			}
+		}
 	}
 }
 

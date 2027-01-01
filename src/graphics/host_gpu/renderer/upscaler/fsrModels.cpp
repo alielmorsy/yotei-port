@@ -68,9 +68,8 @@ bool Answer(void* provider, void* device) {
 		if (hook.table == table) {
 			hook.own_answer = hook.own(provider, device);
 			hook.asked      = true;
-			// FP8 needs a device extension, so there the library's answer counts.
-			hook.answer = hook.entry->model == g_selected &&
-			              (hook.own_answer || hook.entry->model != Model::Fp8);
+			// Never force a model the library says this GPU does not support.
+			hook.answer = g_selected && ShouldUse(*g_selected, hook.entry->model, hook.own_answer);
 			return hook.answer;
 		}
 	}
@@ -168,6 +167,18 @@ bool Select(Model model) {
 	return has;
 }
 
+std::optional<bool> SelectedSupported() {
+	if (!g_selected) {
+		return std::nullopt;
+	}
+	for (const auto& hook: g_hooks) {
+		if (hook.entry->model == *g_selected && hook.asked) {
+			return hook.own_answer;
+		}
+	}
+	return std::nullopt;
+}
+
 std::string Answers() {
 	std::string text;
 	for (const auto& hook: g_hooks) {
@@ -185,6 +196,10 @@ std::string Answers() {
 
 bool Select(Model) {
 	return false;
+}
+
+std::optional<bool> SelectedSupported() {
+	return std::nullopt;
 }
 
 std::string Answers() {

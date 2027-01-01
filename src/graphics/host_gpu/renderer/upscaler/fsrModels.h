@@ -16,6 +16,12 @@ enum class Model { Fp8, Int8, Int8Navi2, Int8Lite };
 [[nodiscard]] const char*          Name(Model model);
 // Call once the library has loaded its upscalers. False when it lacks the model.
 bool Select(Model model);
+// True only when `candidate` is `selected` and AMD's library says the GPU supports it.
+[[nodiscard]] constexpr bool ShouldUse(Model selected, Model candidate, bool library_supports) {
+	return candidate == selected && library_supports;
+}
+// The library's own support answer for the selected model, once it has been asked.
+[[nodiscard]] std::optional<bool> SelectedSupported();
 // What each model answered so far, with the library's own answer.
 [[nodiscard]] std::string Answers();
 
