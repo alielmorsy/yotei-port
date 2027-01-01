@@ -1,3 +1,4 @@
+#include "graphics/guest_gpu/command_processor/guestMarkers.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/shader/shader.h"
@@ -532,6 +533,7 @@ TEST(Agc, WorkloadBlocksMatchDriver) {
 
 // The guest sizes its buffers by these, so a set marker takes what a push takes.
 TEST(Agc, MarkersKeepTheirSizes) {
+	const auto saved = std::exchange(Libs::Graphics::g_guest_markers, true);
 	for (const auto [marker, code]:
 	     {std::pair {&Agc::AgcDcbPushMarker, Pm4::R_PUSH_MARKER},
 	      std::pair {&Agc::AgcAcbPushMarker, Pm4::R_PUSH_MARKER},
@@ -548,6 +550,20 @@ TEST(Agc, MarkersKeepTheirSizes) {
 	Packet<2> pop;
 	Agc::AgcDcbPopMarker(pop.Buf());
 	EXPECT_EQ(pop.dw[0], KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER));
+
+	// Unless somebody reads them, nothing is written and the buffer stays where it was.
+	Libs::Graphics::g_guest_markers = false;
+	for (const auto marker: {&Agc::AgcDcbPushMarker, &Agc::AgcAcbPushMarker, &Agc::AgcDcbSetMarker, &Agc::AgcAcbSetMarker}) {
+		Packet<4> cb;
+		EXPECT_EQ(marker(cb.Buf(), "abc", 0), cb.dw.data());
+		EXPECT_EQ(cb.dw, (std::array<uint32_t, 4> {}));
+		EXPECT_EQ(cb.layout.cursor_up, cb.dw.data());
+	}
+	Packet<2> no_pop;
+	EXPECT_EQ(Agc::AgcDcbPopMarker(no_pop.Buf()), no_pop.dw.data());
+	EXPECT_EQ(no_pop.dw, (std::array<uint32_t, 2> {}));
+	EXPECT_EQ(no_pop.layout.cursor_up, no_pop.dw.data());
+	Libs::Graphics::g_guest_markers = saved;
 }
 
 TEST(Agc, IndexedMultiDrawsAreTagged) {
