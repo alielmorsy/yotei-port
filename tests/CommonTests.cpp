@@ -391,7 +391,7 @@ TEST(MappedOutput, HoldsWhatWasWrittenAndEndsWhereItIsCut) {
 	const auto byte = [](size_t i, unsigned seed) { return static_cast<uint8_t>(i * 31 + (i >> 9) + seed); };
 
 	// The second file is shorter than the first and replaces it.
-	for (const size_t size: {size_t {3'000'001}, size_t {70'000}}) {
+	for (const size_t size: {size_t {9'000'001}, size_t {70'000}}) {
 		Common::MappedOutput output;
 		ASSERT_TRUE(output.Create(path, size + 100'000));
 		const auto bytes = output.Bytes();
@@ -400,7 +400,8 @@ TEST(MappedOutput, HoldsWhatWasWrittenAndEndsWhereItIsCut) {
 			bytes[i] = byte(i, static_cast<unsigned>(size));
 		}
 		EXPECT_FALSE(output.Finish(size + 100'001));
-		EXPECT_TRUE(output.Finish(size));
+		const std::atomic_bool hurry = false; // In pieces, three for the first file.
+		EXPECT_TRUE(output.Finish(size, &hurry));
 		EXPECT_FALSE(output.Finish(size));
 		EXPECT_TRUE(output.Bytes().empty());
 		const auto content = read();

@@ -1,5 +1,9 @@
 #include "common/mappedOutput.h"
 
+#include <algorithm>
+#include <chrono>
+#include <thread>
+
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
 #else
@@ -10,6 +14,10 @@
 #endif
 
 namespace Common {
+
+// At most 67 MB/s, which an SSD keeps up without room in its fast cells.
+constexpr uint64_t PacedPiece = uint64_t {4} << 20u;
+constexpr auto     PacedPause = std::chrono::milliseconds {60};
 
 void MappedOutput::Close() noexcept {
 	Unmap();
@@ -55,9 +63,13 @@ bool MappedOutput::Create(const std::filesystem::path& path, uint64_t size) {
 	return true;
 }
 
-bool MappedOutput::Finish(uint64_t size) {
+bool MappedOutput::Finish(uint64_t size, const std::atomic_bool* hurry) {
 	if (m_data == nullptr || size > m_size) {
 		return false;
+	}
+	for (uint64_t at = 0; hurry != nullptr && !*hurry && at < size; at += PacedPiece) {
+		if (FlushViewOfFile(m_data + at, std::min(PacedPiece, size - at)) == 0) return false;
+		std::this_thread::sleep_for(PacedPause);
 	}
 	bool done = FlushViewOfFile(m_data, 0) != 0;
 	Unmap();
@@ -145,9 +157,13 @@ bool MappedOutput::Create(const std::filesystem::path& path, uint64_t size) {
 	return true;
 }
 
-bool MappedOutput::Finish(uint64_t size) {
+bool MappedOutput::Finish(uint64_t size, const std::atomic_bool* hurry) {
 	if (m_data == nullptr || size > m_size) {
 		return false;
+	}
+	for (uint64_t at = 0; hurry != nullptr && !*hurry && at < size; at += PacedPiece) {
+		if (msync(m_data + at, std::min(PacedPiece, size - at), MS_SYNC) != 0) return false;
+		std::this_thread::sleep_for(PacedPause);
 	}
 	bool done = msync(m_data, m_size, MS_SYNC) == 0;
 	Unmap();

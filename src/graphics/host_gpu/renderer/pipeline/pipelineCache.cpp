@@ -1726,6 +1726,7 @@ void PipelineCache::LoadStats::Note(const Load& load) {
 }
 
 void PipelineCache::Save() {
+	m_hurry = true;
 	FinishBuilds();
 	if (m_others != nullptr) {
 		m_others->stop.request_stop(); // Nobody waits for the driver here either.
@@ -1831,7 +1832,7 @@ bool PipelineCache::WriteMappedDriverCache() {
 		std::memcpy(output.Bytes().data(), signature.data(), signature.size());
 		std::memcpy(output.Bytes().data() + signature.size(), &payload_hash, sizeof(payload_hash));
 	}
-	const bool complete = output.Finish(usable ? prefix + size : 0) && usable &&
+	const bool complete = output.Finish(usable ? prefix + size : 0, &m_hurry) && usable &&
 	                      std::filesystem::file_size(temp_path, error) == prefix + size && !error;
 	if (complete) {
 		std::filesystem::rename(temp_path, m_driver_cache_path, error);

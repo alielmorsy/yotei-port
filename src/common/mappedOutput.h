@@ -3,6 +3,7 @@
 
 #include "common/common.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,8 +25,9 @@ public:
 		return {m_data, static_cast<size_t>(m_size)};
 	}
 	// Brings the first `size` bytes to the disk and closes the file at that size. False if that
-	// failed: the file is not complete then.
-	[[nodiscard]] bool Finish(uint64_t size);
+	// failed: the file is not complete then. With `hurry` the bytes go in small pieces with pauses, until
+	// that is true: many at once can stop a disk for seconds, and with it what the game reads.
+	[[nodiscard]] bool Finish(uint64_t size, const std::atomic_bool* hurry = nullptr);
 
 private:
 	void Unmap() noexcept;
