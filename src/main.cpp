@@ -212,7 +212,7 @@ static void PrintUsage() {
 	::printf("  --no-skip-notice-screen              Show startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-	::printf("  --redzone                            Protect the guest SysV red zone.\n");
+	::printf("  --no-redzone                         Do not protect the guest SysV red zone.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n"
 	         "                                       MouseLook=On starts with the mouse camera (F7) on.\n"

@@ -110,6 +110,9 @@ public static class Logic
     }
     public static bool IsTested(Settings s) => Tested.Contains(s.Output + "/" + s.Scale) && s.Detail == "full";
 
+    /// As the emulator's own default. More threads were reported to be less stable.
+    public static int UsualShaderThreads(int threads) => Math.Clamp(threads - 1, 1, 4);
+
     /// A starting point from the card's name, its memory and the screen. A rule of thumb, not a measurement.
     public static void Suggest(Settings s, Info info)
     {
@@ -128,7 +131,7 @@ public static class Logic
         s.FrameGenMethod = "fsr"; // The one that was tested.
         s.Reflex = "off"; // Not measured yet.
         s.Fps = 60;
-        s.ShaderThreads = Math.Max(1, info.Threads - 1);
+        s.ShaderThreads = UsualShaderThreads(info.Threads);
         if (s.MaxFps > 0) DropEven(s); // from another PC's card
         if (!IsAmd(info)) return;
         s.Upscaler = "fsr4";

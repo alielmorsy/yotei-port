@@ -108,7 +108,7 @@ int ReadAheadMode() noexcept {
 
 uint32_t AsyncShaderPoolSize() noexcept {
 	const uint32_t hw = std::thread::hardware_concurrency();
-	const uint32_t default_threads = hw > 2u ? hw - 1u : 2u;
+	const uint32_t default_threads = hw > 2u ? std::min(hw - 1u, 4u) : 2u; // As Common::ParallelThreads().
 	if (const char* env = std::getenv("KYTY_SHADER_THREADS"); env != nullptr && env[0] != '\0') {
 		const long parsed = std::strtol(env, nullptr, 10);
 		if (parsed > 0) {

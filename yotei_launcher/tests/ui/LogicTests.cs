@@ -41,7 +41,7 @@ static class LogicTests
         foreach (var (path, value) in new[]
         {
             ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""), ("display.reflex", "\"off\""),
-            ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "100"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", Math.Max(1, Environment.ProcessorCount - 1).ToString()),
+            ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "100"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", Logic.UsualShaderThreads(Environment.ProcessorCount).ToString()),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
             ("graphics.asyncCompute", "false"), ("graphics.tessellation", "true"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
@@ -113,7 +113,8 @@ static class LogicTests
             ("future", """{"a":[1,null]}"""), ("game.userName", "\"Atsu\""), ("display.vblankFrequency", "120"), ("display.hideCursor", "false"), ("display.hdr", "false"), ("graphics.asyncCompute", "true"), ("shaders.list", "false"),
             ("controller.keymap.TouchCursorImage", "\"x.png\""), ("log.output", "\"Console\""), ("arguments", """["--mic","a b"]"""), ("environment", """{"KYTY_X":"1"}"""), ("upscaling.dlss.enabled", "true"),
         }) Same(At(kept, path), value, "kept " + path);
-        Same(Config.Read(Config.Parse("""{"shaders":{"threads":0}}""")!).ShaderThreads, Math.Max(1.0, Environment.ProcessorCount - 1), "threads left to the emulator");
+        Same(Config.Read(Config.Parse("""{"shaders":{"threads":0}}""")!).ShaderThreads, (double)Logic.UsualShaderThreads(Environment.ProcessorCount), "threads left to the emulator");
+        Same(string.Join(" ", new[] { 1, 2, 4, 16 }.Select(Logic.UsualShaderThreads)), "1 1 3 4", "shader threads for small and large processors");
         read.Fullscreen = false;
         Same(At(Written(read, hand), "display.hideCursor"), "false", "pointer in a window");
         Same(Config.Read([]).ToJson(), With(x => x.Suggested = true).ToJson(), "an empty file");
@@ -461,7 +462,7 @@ static class LogicTests
         // AMD: what was played on an RX 7900 XT.
         static Settings Amd(string gpu, int vram, int w, int h, int hz) { var x = new Settings(); Logic.Suggest(x, new Info { Pc = new(gpu, "", vram, 32), Screen = new(w, h), Hz = hz, Threads = 16, FsrDir = "x", FsrUpscales = true }); return x; }
         var played = Amd("AMD Radeon RX 7900 XT", 20, 3840, 2160, 240);
-        Yes(played is { Output: "3840x2160", Scale: "twothirds", Detail: "full", Upscaler: "fsr4", FsrModel: "int8-lite", FrameGen: false, RayTracing: true, TextureSkip: 0, AsyncCompute: true, OcclusionQueries: false, GpuImageFills: true, FlipsWhenReady: true, MaxFps: 34, Fps: 60, ShaderThreads: 15 } && Logic.IsTested(played), "the tested setup");
+        Yes(played is { Output: "3840x2160", Scale: "twothirds", Detail: "full", Upscaler: "fsr4", FsrModel: "int8-lite", FrameGen: false, RayTracing: true, TextureSkip: 0, AsyncCompute: true, OcclusionQueries: false, GpuImageFills: true, FlipsWhenReady: true, MaxFps: 34, Fps: 60, ShaderThreads: 4 } && Logic.IsTested(played), "the tested setup");
         Yes(Amd("AMD Radeon RX 6800", 16, 3840, 2160, 60) is { Output: "3840x2160", Scale: "performance", MaxFps: 30, FrameGen: false }, "a slower AMD card");
         Yes(Amd("AMD Radeon RX 7900 XT", 20, 2560, 1440, 144) is { Output: "2560x1440", Scale: "quality", MaxFps: 30 }, "a 1440p screen");
         // Other cards: every value as it was before there was a setup for AMD.

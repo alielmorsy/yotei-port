@@ -10,10 +10,11 @@
 
 namespace Common {
 
-// Hardware threads minus one (minimum 1), with optional KYTY_SHADER_THREADS override.
+// Four, or hardware threads minus one on smaller processors (minimum 1): more were reported to be less stable.
+// KYTY_SHADER_THREADS overrides it.
 inline size_t ParallelThreads() {
 	const size_t hw = std::thread::hardware_concurrency();
-	const size_t default_threads = hw > 1 ? hw - 1 : 1;
+	const size_t default_threads = hw > 1 ? std::min<size_t>(hw - 1, 4) : 1;
 	if (const char* env = std::getenv("KYTY_SHADER_THREADS"); env != nullptr && env[0] != '\0') {
 		const long parsed = std::strtol(env, nullptr, 10);
 		if (parsed > 0) {

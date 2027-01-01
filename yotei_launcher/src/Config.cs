@@ -114,8 +114,8 @@ public static class Config
         // A file from before FSR 4 says nothing about it: AMD's cards take it then, and all others the game's own. See Logic.ChosenUpscaler.
         if (dlss == false || (dlss == null && fsr == true)) flat["upscaler"] = fsr == false ? "game" : "fsr4";
         if (Word(Get(from, "controller.lightColor")) is { Length: > 0 } color) { flat["lightMode"] = "mine"; flat["lightColor"] = color; }
-        // 0 leaves it to the emulator: one less than the processor has.
-        if (flat["shaderThreads"]?.ToString() == "0") flat["shaderThreads"] = Math.Max(1.0, Environment.ProcessorCount - 1);
+        // 0 leaves it to the emulator, which takes as many.
+        if (flat["shaderThreads"]?.ToString() == "0") flat["shaderThreads"] = (double)Logic.UsualShaderThreads(Environment.ProcessorCount);
         flat["logs"] = Logs(from);
         flat["extra"] = Extra(from);
 
