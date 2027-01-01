@@ -62,6 +62,18 @@ void Warn(std::string_view text) {
 	Log::WriteToConsoleAndLog(fmt::format("WARNING: DLSS frame generation: {}.\n", text));
 }
 
+// Full video memory is no reason to stop: it passes, and what was given up here stayed off until the next start.
+bool Done(int result) {
+	if (result == OUT_OF_VIDEO_MEMORY) {
+		static std::atomic<bool> told {false};
+		if (!told.exchange(true, std::memory_order_relaxed)) {
+			Log::WriteToConsoleAndLog("WARNING: Streamline: the video memory is full, DLSS goes on but may stutter.\n");
+		}
+		return true;
+	}
+	return result == OK;
+}
+
 void OnMessage(uint32_t type, const char* text) {
 	static std::atomic<int> left {50}; // Some problems come back with every frame.
 	if (type != 0 && text != nullptr && left.fetch_sub(1, std::memory_order_relaxed) > 0) {
@@ -220,7 +232,7 @@ Resource MakeResource(const Dlss::Resource& image) {
 void SetOptions(const DlssgOptions& options) {
 	if (options.mode != g_options.mode || options.flags != g_options.flags ||
 	    options.frames_to_generate != g_options.frames_to_generate) {
-		if (const int result = g_api.dlssg_set_options(VIEWPORT, options); result != OK) {
+		if (const int result = g_api.dlssg_set_options(VIEWPORT, options); !Done(result)) {
 			Warn(fmt::format("its options were refused, {}", Describe(result)));
 			g_failed = true;
 			return;
@@ -523,22 +535,23 @@ bool Upscale(vk::CommandBuffer command, const Frame& frame, const Dlss::Creation
 	}
 	const std::scoped_lock lock(g_mutex);
 	int                    result = g_api.dlss_set_options(VIEWPORT, options);
-	if (result == OK) {
+	if (Done(result)) {
 		result = g_api.evaluate_feature(DLSS, *frame.token, chain.data(), count + 1,
 		                                static_cast<VkCommandBuffer>(command));
 	}
-	if (result != OK) {
+	if (!Done(result)) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "WARNING: DLSS: evaluation through Streamline failed ({}); the game's FSR3 runs.\n", result));
+		return false;
 	}
-	return result == OK;
+	return true;
 }
 
 void BeforePresent(const Frame& frame) {
 	const std::scoped_lock lock(g_mutex);
 	if (g_most == 0) {
 		DlssgState state;
-		if (g_api.dlssg_get_state(VIEWPORT, state, nullptr) == OK && state.most_to_generate != 0) {
+		if (Done(g_api.dlssg_get_state(VIEWPORT, state, nullptr)) && state.most_to_generate != 0) {
 			g_most = state.most_to_generate;
 			if (g_most + 1 < Config::GetFrameGenerationMultiplier()) {
 				Warn(fmt::format("this card makes at most {}x", g_most + 1));
@@ -563,7 +576,7 @@ uint32_t AfterPresent(const Frame& frame) {
 		(void)g_api.pcl_set_marker(Marker::PresentEnd, *frame.token);
 	}
 	DlssgState state;
-	if (g_api.dlssg_get_state(VIEWPORT, state, nullptr) != OK || g_options.mode == 0) {
+	if (!Done(g_api.dlssg_get_state(VIEWPORT, state, nullptr)) || g_options.mode == 0) {
 		return 0;
 	}
 	// The first frames after a start may lack something; what stays wrong is shown under a pink veil.

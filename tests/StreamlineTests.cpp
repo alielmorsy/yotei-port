@@ -45,6 +45,7 @@ struct Library {
 	uint32_t                                    status     = 0;
 	int                                         evaluation = OK;
 	int                                         tagging    = OK;
+	int                                         generating = OK; // Of the options and the state.
 };
 Library                 g_library;
 std::map<uint32_t, uint32_t> g_tokens;
@@ -84,13 +85,13 @@ Functions Fake() {
 	};
 	api.dlssg_set_options = [](const Viewport&, const DlssgOptions& options) {
 		g_library.generation.push_back(options);
-		return OK;
+		return g_library.generating;
 	};
 	api.dlssg_get_state = [](const Viewport&, DlssgState& state, const DlssgOptions*) {
 		state.most_to_generate = g_library.most;
 		state.presented        = g_library.presented;
 		state.status           = g_library.status;
-		return OK;
+		return g_library.generating;
 	};
 	api.pcl_set_marker = [](Marker marker, const FrameToken& token) {
 		g_library.markers.emplace_back(marker, Index(token));
@@ -316,6 +317,34 @@ TEST_F(StreamlineTest, AFailedEvaluationIsToldToTheCaller) {
 	EXPECT_FALSE(Upscale(nullptr, frame, *mode, Request(), images));
 	g_library.tagging = 15;
 	EXPECT_FALSE(Tag(nullptr, frame, DEPTH, images.depth, 1, 1));
+}
+
+TEST_F(StreamlineTest, FullVideoMemoryStopsNothing) {
+	const auto images    = Images();
+	g_library.evaluation = OUT_OF_VIDEO_MEMORY;
+	g_library.generating = OUT_OF_VIDEO_MEMORY;
+	g_library.presented  = 2;
+	for (const bool whole: {true, false, true}) { // The one between is a menu.
+		auto frame  = Begin(SceneOf(0.0f));
+		frame.whole = whole;
+		EXPECT_TRUE(Upscale(nullptr, frame, *Choose(Request(), images), Request(), images));
+		BeforePresent(frame);
+		EXPECT_EQ(AfterPresent(frame), whole ? 1u : 0u);
+	}
+	ASSERT_EQ(g_library.generation.size(), 3u);
+	EXPECT_EQ(g_library.generation.back().mode, 1u);
+}
+
+TEST_F(StreamlineTest, RefusedOptionsStopTheGeneration) {
+	g_library.generating = 15;
+	for (int i = 0; i < 2; ++i) {
+		auto frame  = Begin(SceneOf(0.0f));
+		frame.whole = true;
+		BeforePresent(frame);
+		(void)AfterPresent(frame);
+	}
+	EXPECT_EQ(g_library.generation.size(), 1u) << "asked again";
+	EXPECT_FALSE(Generating());
 }
 
 TEST_F(StreamlineTest, DlssKeepsThePlayersPreset) {

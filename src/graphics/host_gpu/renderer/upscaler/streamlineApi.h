@@ -31,6 +31,7 @@ inline constexpr int WINDOWS_TOO_OLD       = 3;
 inline constexpr int GPU_SCHEDULING_OFF    = 4;
 inline constexpr int NO_SUPPORTED_ADAPTER  = 6;
 inline constexpr int ADAPTER_NOT_SUPPORTED = 7;
+inline constexpr int OUT_OF_VIDEO_MEMORY   = 39; // A warning: the call was done, but the card is over its budget.
 
 enum class Boolean : uint8_t { False, True, Invalid };
 // OnlyValidNow: Streamline copies the image in the command buffer it is given.
