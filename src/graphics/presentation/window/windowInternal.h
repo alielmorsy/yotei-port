@@ -6,6 +6,7 @@
 #include "common/threads.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/systemOverlay.h"
 
 #include <atomic>
 #include <cstdint>
@@ -26,6 +27,9 @@ struct SurfaceCapabilities {
 struct WindowLoopState {
 	SDL_Event             event {};
 	bool                  need_exit = false;
+	uint64_t              quit_hold_since = 0;
+	SDL_JoystickID        quit_hold_controller = 0; // Zero means keyboard.
+	QuitMenuState         quit_menu;
 	std::atomic<uint64_t> presented_frames {0};
 	std::atomic<uint64_t> generated_frames {0}; // Of the presented ones.
 };

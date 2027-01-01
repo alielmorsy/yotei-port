@@ -1,18 +1,19 @@
 """Makes the launcher's patches (output, render size, 60 FPS, world detail) for another version of the game:
     python find_patch.py <eboot.bin> <version, like 02.002.000> [--output 2560x1440] [--render 1792x1008] [--fps 60] [--detail full]
-Without --detail it writes one file for each: full, reduced, low. Render sizes are 16:9 in steps of 128x72, not above the output.
+Without --detail it writes one file for each: full, reduced, low. By default sizes are 16:9
+in steps of 128x72. --experimental-ultrawide selects 3440x1440 output and render size.
 Finds the places by the bytes around them, not by address. Only reads the eboot.bin; writes .json files into the current folder,
 and nothing when a place is missing or not the only one. Standard library only."""
-import argparse, json, re, struct, sys
+import argparse, hashlib, json, re, struct, sys
+from pathlib import Path
 
 # LOD scale, sun shadow views of 4, no shadows from very small objects and few lamp shadows. As in the launcher.
 DETAILS = {'full': None, 'reduced': (0.7, 3, False), 'low': (0.2, 2, True)}
 def u32(*n): return struct.pack(f'<{len(n)}I', *n)
 
 
-def load(path):
+def load(d):
     """[(address, bytes)] of the loaded segments, from a plain ELF or a SELF whose segments are not encrypted."""
-    d = open(path, 'rb').read()
     elf, places = 0, None
     if d[:4] != b'\x7fELF':
         count = struct.unpack_from('<H', d, 0x18)[0]
@@ -50,17 +51,52 @@ def size(text):
     return w, h
 
 
+def validate_writes(image, mods):
+    spans = []
+    for _, writes in mods:
+        for write in writes:
+            address = int(write['offset'], 16)
+            before = bytes.fromhex(write['off'])
+            after = bytes.fromhex(write['on'])
+            if not before or len(before) != len(after):
+                sys.exit(f'Invalid write size at {address:#x}. Nothing written.')
+            matches = [
+                data[address - base:address - base + len(before)]
+                for base, data in image
+                if base <= address and address + len(before) <= base + len(data)
+            ]
+            if matches != [before]:
+                sys.exit(f'Original bytes do not match at {address:#x}. Nothing written.')
+            spans.append((address, address + len(before)))
+    spans.sort()
+    if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+        sys.exit('Patch writes overlap. Nothing written.')
+
+
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('eboot')
     p.add_argument('version')
-    p.add_argument('--output', type=size, default=(2560, 1440))
-    p.add_argument('--render', type=size, default=(1792, 1008))
+    p.add_argument('--output', type=size)
+    p.add_argument('--render', type=size)
+    p.add_argument('--experimental-ultrawide', action='store_true',
+                   help='Try 3440x1440 render and output on your own game files')
     p.add_argument('--fps', type=int, choices=(30, 60), default=60)
     p.add_argument('--detail', choices=DETAILS)
+    p.add_argument('--verify-ultrawide', type=Path, metavar='PATCH',
+                   help='Check that an existing ultrawide patch is exactly what would be generated')
     a = p.parse_args()
+    if a.verify_ultrawide and (not a.experimental_ultrawide or a.detail is None):
+        p.error('--verify-ultrawide requires --experimental-ultrawide and an explicit --detail')
     if not re.fullmatch(r'\d\d\.\d\d\d\.\d\d\d', a.version):
         p.error('give the version like 02.002.000')
+    if a.experimental_ultrawide:
+        if a.output is not None or a.render is not None:
+            p.error('--experimental-ultrawide sets both output and render size')
+        a.output = a.render = (3440, 1440)
+    else:
+        a.output = a.output or (2560, 1440)
+        a.render = a.render or (1792, 1008)
     if a.render > a.output:
         p.error('the render size is above the output')
     return a
@@ -68,13 +104,28 @@ def arguments():
 
 def main():
     args = arguments()
-    image, esc = load(args.eboot), re.escape
+    executable = Path(args.eboot)
+    original = executable.read_bytes()
+    image, esc = load(original), re.escape
+    if args.experimental_ultrawide:
+        metadata_file = executable.parent / 'sce_sys' / 'param.json'
+        if metadata_file.is_file():
+            metadata = json.loads(metadata_file.read_text(encoding='utf-8-sig'))
+            if (metadata.get('titleId'), metadata.get('contentVersion')) != ('PPSA26344', args.version):
+                sys.exit('Game title or version does not match sce_sys/param.json. Nothing written.')
+        source_sha256 = hashlib.sha256(original).hexdigest()
     w4, h4, size4 = u32(3840), u32(2160), u32(3840, 2160)
     ow, oh, osize = u32(args.output[0]), u32(args.output[1]), u32(*args.output)
     writes = lambda *w: [{'offset': f'{va:X}', 'off': off.hex().upper(), 'on': on.hex().upper()} for va, off, on in w]
 
     stock = [(3840 - i * 128, 2160 - i * 72) for i in range(16)]
-    sizes = [min(s, args.output) for s in stock]
+    if args.experimental_ultrawide:
+        # Keep each table entry at 43:18, aligned to eight pixels, within the
+        # corresponding stock limits and the requested output dimensions.
+        factors = [min(w // 344, h // 144, 10) for w, h in stock]
+        sizes = [(344 * factor, 144 * factor) for factor in factors]
+    else:
+        sizes = [min(s, args.output) for s in stock]
     if args.render not in sizes:
         sizes[15] = args.render
     index = 15 - sizes[::-1].index(args.render)
@@ -145,10 +196,22 @@ def main():
             mods.append((f'World detail: {name}', writes(*memory)))
         file = 'v%d.%s-%sres%d-render%dx%d%s.json' % (int(args.version[:2]), args.version[3:6], 'q60-' if args.fps == 60 else '', args.output[1], *args.render,
                                                       '' if name == 'full' else '-' + name)
+        if args.experimental_ultrawide:
+            validate_writes(image, mods)
+            file = 'experimental-3440x1440-' + file
         body = {'name': 'Ghost of Yotei', 'id': 'PPSA26344', 'version': args.version, 'process': 'eboot.bin',
                 'credits': 'Places found by find_patch.py. Resolution lock and detail values from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou)',
                 'mods': [{'name': n, 'memory': w} for n, w in mods]}
-        with open(file, 'w', encoding='utf-8', newline='\n') as f:
+        if args.experimental_ultrawide:
+            body['sourceEbootSha256'] = source_sha256
+        if args.verify_ultrawide:
+            existing = json.loads(args.verify_ultrawide.read_text(encoding='utf-8-sig'))
+            if existing != body:
+                sys.exit('Patch does not match this executable and these settings.')
+            print('Verified exact executable fingerprint and regenerated patch contents.')
+            return
+        mode = 'x' if args.experimental_ultrawide else 'w'
+        with open(file, mode, encoding='utf-8', newline='\n') as f:
             json.dump(body, f, indent=2)
             f.write('\n')
         print('written:', file)

@@ -112,13 +112,13 @@ static void PrintUsage() {
 	         "                                       processor; 0 is off. Default: 64.\n");
 	::printf("  --gpu-sample-game-thread             With the performance log, sample the game frame thread's\n"
 	         "                                       RIP at 1 kHz when it runs long. Default: off.\n");
-	::printf("  --fullscreen                         Run in borderless desktop fullscreen.\n");
-	::printf("  --hdr                                Enable HDR10 output when supported.\n");
+	::printf("  --fullscreen                         Run in borderless desktop fullscreen (default).\n");
+	::printf("  --hdr                                Enable HDR10 output when supported (default).\n");
 	::printf(
 	    "  --hide-cursor                        Hide the cursor after 2 s idle. Default: off.\n");
 	::printf(
 	    "  --stretch                            Stretch the image to the window. Default: off.\n");
-	::printf("  --no-splash                          Disable the startup splash screen.\n");
+	::printf("  --splash                             Show the startup splash screen (skipped by default).\n");
 	::printf("  --vr                                 Enable the virtual VR headset.\n");
 	::printf("  --trinity                            Enable experimental PS5 Pro mode for\n"
 	         "                                       supported titles. Default: off.\n");
@@ -209,7 +209,7 @@ static void PrintUsage() {
 	    "  --trophy-duration <seconds>          Trophy toast duration, 5-10. Default: 6.\n");
 	::printf("  --perf-overlay                       Show the performance panel (F2 or Cmd+P).\n");
 	::printf("  --playgo-hack                        Report 1000 PlayGo chunks without chunk metadata.\n");
-	::printf("  --skip-notice-screen                 Skip startup logos and notices in supported games.\n");
+	::printf("  --no-skip-notice-screen              Show startup logos and notices in supported games.\n");
 	::printf("  --launch-activity <id>               Launch into this activity (1-32 printable ASCII chars).\n");
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	::printf("  --redzone                            Protect the guest SysV red zone.\n");
@@ -317,6 +317,7 @@ static constexpr Flag FLAGS[] = {
     {"--fullscreen", &ConfigOptions::fullscreen_enabled},
     {"--audio-3d", &ConfigOptions::audio_3d_enabled},
     {"--hdr", &ConfigOptions::hdr_enabled},
+    {"--auto-ultrawide", &ConfigOptions::auto_ultrawide_enabled},
     {"--hide-cursor", &ConfigOptions::hide_cursor_enabled},
     {"--stretch", &ConfigOptions::stretch_enabled},
     {"--flips-when-ready", &ConfigOptions::flips_when_ready},

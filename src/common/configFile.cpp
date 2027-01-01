@@ -37,6 +37,7 @@ constexpr Key KEYS[] = {
     {"display.fullscreen", Kind::Flag, "--fullscreen"},
     {"display.hideCursor", Kind::Flag, "--hide-cursor"},
     {"display.hdr", Kind::Flag, "--hdr"},
+    {"display.autoUltrawide", Kind::Flag, "--auto-ultrawide"},
     {"display.stretch", Kind::Flag, "--stretch"},
     {"display.presentMode", Kind::Text, "--present-mode"},
     {"display.gpu", Kind::Number, "--gpu"},

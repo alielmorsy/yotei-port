@@ -30,6 +30,8 @@
 #include "loader/runtimeLinker.h"
 #include "loader/systemContent.h"
 
+#include <SDL3/SDL.h>
+
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -177,6 +179,42 @@ static void WriteProfile() {
 }
 #endif
 
+static std::filesystem::path AutoUltrawidePatch(const RunOptions& options, std::string_view title_id) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (!options.config.auto_ultrawide_enabled || !options.config.fullscreen_enabled ||
+	    options.config.stretch_enabled || !options.game_patches.empty() || title_id != "PPSA26344") {
+		return {};
+	}
+	std::string version;
+	if (!Loader::SystemContentParamSfoGetString("APP_VER", &version) || version != "02.002.000") {
+		return {};
+	}
+
+	const bool video_active = (SDL_WasInit(SDL_INIT_VIDEO) & SDL_INIT_VIDEO) != 0;
+	if (!video_active && !SDL_InitSubSystem(SDL_INIT_VIDEO)) {
+		return {};
+	}
+	const auto* desktop = SDL_GetDesktopDisplayMode(SDL_GetPrimaryDisplay());
+	const bool matches = desktop != nullptr && desktop->w == 3440 && desktop->h == 1440;
+	if (!video_active) {
+		SDL_QuitSubSystem(SDL_INIT_VIDEO);
+	}
+	const auto* base = SDL_GetBasePath();
+	if (matches && base != nullptr) {
+		const auto patch = Common::PathFromUtf8(base) / "game_patches" /
+		                   "yotei-auto-3440x1440-v2.002.json";
+		if (Common::File::IsFileExisting(patch)) {
+			LOGF("Detected 3440x1440 desktop; checking bundled Yotei ultrawide patch\n");
+			return patch;
+		}
+	}
+#else
+	(void)options;
+	(void)title_id;
+#endif
+	return {};
+}
+
 static void Execute(const std::vector<std::filesystem::path>& game_patches) {
 	std::thread([game_patches] {
 		Common::Singleton<Loader::RuntimeLinker>::Instance()->Execute(game_patches);
@@ -252,7 +290,11 @@ void Run(const RunOptions& options) {
 
 	LoadElf(options.elf);
 
-	Execute(options.game_patches);
+	auto game_patches = options.game_patches;
+	if (auto patch = AutoUltrawidePatch(options, title_id); !patch.empty()) {
+		game_patches.push_back(std::move(patch));
+	}
+	Execute(game_patches);
 }
 
 } // namespace Emulator
