@@ -73,4 +73,4 @@ With the emulator's CMake: the target `yotei_launcher` puts the launcher next to
 
 The launcher takes its version from the top `CMakeLists.txt`. `tests/build.sh` and `tests/publish.sh` build with the output outside this folder. `tests/real/run.py` starts the finished program with two stand-in emulators, with and without a version, and measures memory. `YOTEI_LAUNCHER_DATA` sets another folder than the program's own, for tests.
 
-The size and detail patch values come from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou). Fonts: Dela Gothic One and Zen Kaku Gothic New (SIL Open Font License), reduced to Latin letters.
+The size and detail patch values come from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou). Fonts: Marcellus and Alegreya Sans (SIL Open Font License). The launcher embeds the same fonts and license files used by the in-game overlays.

@@ -320,6 +320,13 @@ namespace Yotei
         }
 
         public void Backup() => Alone(CopySave);
+        public string? ImportSave(string archive)
+        {
+            string? backup = null;
+            Alone(() => backup = Importer.Install(archive, Root));
+            return backup;
+        }
+
         void CopySave()
         {
             if (!Directory.Exists(Saves)) return; // nothing saved yet

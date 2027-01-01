@@ -430,7 +430,7 @@ static class LogicTests
         {
             var x = With(y => { y.Output = o.Id; y.Scale = c.Id; });
             var r = Logic.RenderSize(x);
-            Yes(r.W <= o.W && r.W * 9 == r.H * 16, o.Id + c.Id);
+            Yes(r.W <= o.W && r.H <= o.H && r.W * o.H == r.H * o.W, o.Id + c.Id);
             Bytes(Logic.BuildPatch(x));
         }
         Yes(JsonNode.Parse(Config.Text(Logic.BuildPatch(s)))!["id"]!.ToString() == "PPSA26344", "patch text");

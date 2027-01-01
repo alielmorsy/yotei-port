@@ -7,9 +7,9 @@ namespace Yotei;
 /// Mount Yōtei in ink and mist, the Play page without a game's picture. Drawn once per size, nothing moves.
 public class MistScene : Control
 {
-    static readonly Color Mist = Color.Parse("#E0E2E1"), Snow = Color.Parse("#F3F5F4"), Ink = Color.Parse("#16181B");
-    static readonly IBrush Gold = new SolidColorBrush(Color.Parse("#F2B01E")).ToImmutable(), Deep = new SolidColorBrush(Color.Parse("#D99508")).ToImmutable();
-    static readonly IPen Vein = new Pen(new SolidColorBrush(Color.Parse("#3C765000")), 0.8).ToImmutable();
+    static readonly Color Mist = Color.Parse("#ECEAE4"), Snow = Color.Parse("#F9F6EE"), Ink = Color.Parse("#0D0D0C");
+    static readonly IBrush Gold = new SolidColorBrush(Color.Parse("#E6C84E")).ToImmutable(), Deep = new SolidColorBrush(Color.Parse("#CBAB36")).ToImmutable();
+    static readonly IPen Vein = new Pen(new SolidColorBrush(Color.Parse("#3C705719")), 0.8).ToImmutable();
 
     // Place (right of the text), size, turn, and how much the leaf is seen from the side.
     static readonly (double X, double Y, double Size, double Turn, double Tilt, bool Deep)[] Leaves =
@@ -112,7 +112,7 @@ public class MistScene : Control
                     Point Mid(double t) { var d = from + (to - from) * t; var p = On(side, d); return new(p.X + h * 0.012 * Rough(d * 8 + wave, 41), p.Y); }
                     var steps = Enumerable.Range(0, 9).Select(i => i / 8.0).ToArray();
                     double Thick(double t) => half * Math.Pow(Math.Sin(Math.PI * Math.Pow(t, 0.7)), 0.8) + 0.15;
-                    Outline(g, steps.Select(t => Mid(t) + new Point(-Thick(t), 0)).Concat(steps.Reverse().Select(t => Mid(t) + new Point(Thick(t) * 0.8, 0))));
+                    Outline(g, steps.Select(t => Mid(t) + new Point(-Thick(t), 0)).Concat(steps.AsEnumerable().Reverse().Select(t => Mid(t) + new Point(Thick(t) * 0.8, 0))));
                 }
             }));
 

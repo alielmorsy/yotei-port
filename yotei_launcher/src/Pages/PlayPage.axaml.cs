@@ -17,7 +17,7 @@ public partial class PlayPage : Page
         var w = e.NewSize.Width;
         var titleSize = w > 1050 ? 106 : w < 640 ? 70 : 84;
         Title1.FontSize = Title2.FontSize = titleSize;
-        Title2.Margin = new(-2, -Math.Round(titleSize * 0.45), 0, -Math.Round(titleSize * 0.14));
+        Title2.Margin = new(-2, -Math.Round(titleSize * 0.27), 0, -Math.Round(titleSize * 0.07));
         PlayBtn.FontSize = w > 1050 ? 28 : w < 640 ? 22 : 25;
         PlayBtn.Padding = w > 1050 ? new(58, 22) : w < 640 ? new(42, 16) : new(48, 18);
     }

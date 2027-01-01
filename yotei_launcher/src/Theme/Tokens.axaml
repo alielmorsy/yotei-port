@@ -2,58 +2,58 @@
   <!-- Light = the mist, Dark = the night of the stage. Everything on the stage sits in a Dark ThemeVariantScope, so the same controls work on both. -->
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Light">
-      <SolidColorBrush x:Key="Ground" Color="#E0E2E1"/>
-      <SolidColorBrush x:Key="Surface" Color="#EAECEB"/>
-      <SolidColorBrush x:Key="Raised" Color="#F4F6F5"/>
+      <SolidColorBrush x:Key="Ground" Color="#ECEAE4"/>
+      <SolidColorBrush x:Key="Surface" Color="#F4F1E9"/>
+      <SolidColorBrush x:Key="Raised" Color="#F9F6EE"/>
       <SolidColorBrush x:Key="Hover" Color="#FFFFFF"/>
-      <SolidColorBrush x:Key="Pressed" Color="#D4D8D7"/>
-      <SolidColorBrush x:Key="Sunk" Color="#CFD3D2"/>
-      <SolidColorBrush x:Key="Line" Color="#C2C8C7"/>
-      <SolidColorBrush x:Key="Edge" Color="#747D7D"/>
-      <SolidColorBrush x:Key="Text" Color="#16181B"/>
-      <SolidColorBrush x:Key="Soft" Color="#43494D"/>
-      <SolidColorBrush x:Key="Chosen" Color="#16181B"/>
-      <SolidColorBrush x:Key="ChosenText" Color="#ECEEED"/>
-      <SolidColorBrush x:Key="Veil" Color="#1216181B"/>
+      <SolidColorBrush x:Key="Pressed" Color="#E3DED2"/>
+      <SolidColorBrush x:Key="Sunk" Color="#DFD9CB"/>
+      <SolidColorBrush x:Key="Line" Color="#CEC7B7"/>
+      <SolidColorBrush x:Key="Edge" Color="#797365"/>
+      <SolidColorBrush x:Key="Text" Color="#0D0D0C"/>
+      <SolidColorBrush x:Key="Soft" Color="#504B41"/>
+      <SolidColorBrush x:Key="Chosen" Color="#0D0D0C"/>
+      <SolidColorBrush x:Key="ChosenText" Color="#ECEAE4"/>
+      <SolidColorBrush x:Key="Veil" Color="#120D0D0C"/>
       <SolidColorBrush x:Key="Warn" Color="#9C2C1C"/>
       <SolidColorBrush x:Key="WarnBg" Color="#F6EAE7"/>
       <SolidColorBrush x:Key="Good" Color="#1E5A3E"/>
       <SolidColorBrush x:Key="GoodBg" Color="#DFEDE6"/>
     </ResourceDictionary>
     <ResourceDictionary x:Key="Dark">
-      <SolidColorBrush x:Key="Ground" Color="#15171A"/>
-      <SolidColorBrush x:Key="Surface" Color="#1C1F23"/>
-      <SolidColorBrush x:Key="Raised" Color="#24282D"/>
-      <SolidColorBrush x:Key="Hover" Color="#333940"/>
-      <SolidColorBrush x:Key="Pressed" Color="#191C20"/>
-      <SolidColorBrush x:Key="Sunk" Color="#1D2024"/>
-      <SolidColorBrush x:Key="Line" Color="#2E3339"/>
-      <SolidColorBrush x:Key="Edge" Color="#565E66"/>
-      <SolidColorBrush x:Key="Text" Color="#ECEEED"/>
-      <SolidColorBrush x:Key="Soft" Color="#A7AEB2"/>
-      <SolidColorBrush x:Key="Chosen" Color="#ECEEED"/>
-      <SolidColorBrush x:Key="ChosenText" Color="#16181B"/>
+      <SolidColorBrush x:Key="Ground" Color="#0D0D0C"/>
+      <SolidColorBrush x:Key="Surface" Color="#181714"/>
+      <SolidColorBrush x:Key="Raised" Color="#23211C"/>
+      <SolidColorBrush x:Key="Hover" Color="#353127"/>
+      <SolidColorBrush x:Key="Pressed" Color="#151410"/>
+      <SolidColorBrush x:Key="Sunk" Color="#1F1D18"/>
+      <SolidColorBrush x:Key="Line" Color="#383429"/>
+      <SolidColorBrush x:Key="Edge" Color="#736B59"/>
+      <SolidColorBrush x:Key="Text" Color="#ECEAE4"/>
+      <SolidColorBrush x:Key="Soft" Color="#A6A39B"/>
+      <SolidColorBrush x:Key="Chosen" Color="#ECEAE4"/>
+      <SolidColorBrush x:Key="ChosenText" Color="#0D0D0C"/>
       <SolidColorBrush x:Key="Veil" Color="#1AFFFFFF"/>
       <SolidColorBrush x:Key="Warn" Color="#FF9A83"/>
       <SolidColorBrush x:Key="WarnBg" Color="#2C1D1A"/>
-      <SolidColorBrush x:Key="Good" Color="#84CEA6"/>
+      <SolidColorBrush x:Key="Good" Color="#9EB87E"/>
       <SolidColorBrush x:Key="GoodBg" Color="#1A2B22"/>
     </ResourceDictionary>
   </ResourceDictionary.ThemeDictionaries>
 
-  <SolidColorBrush x:Key="Ink" Color="#16181B"/>
-  <SolidColorBrush x:Key="Snow" Color="#ECEEED"/>
+  <SolidColorBrush x:Key="Ink" Color="#0D0D0C"/>
+  <SolidColorBrush x:Key="Snow" Color="#ECEAE4"/>
   <!-- Only for Play, the moving part of a control, and "this one" in a drawing. -->
-  <SolidColorBrush x:Key="Ginkgo" Color="#F2B01E"/>
-  <SolidColorBrush x:Key="GinkgoHot" Color="#FFC443"/>
-  <SolidColorBrush x:Key="GinkgoPress" Color="#DC9D14"/>
-  <SolidColorBrush x:Key="GinkgoSoft" Color="#22F2B01E"/>
-  <SolidColorBrush x:Key="GinkgoInk" Color="#765000"/>
+  <SolidColorBrush x:Key="Ginkgo" Color="#E6C84E"/>
+  <SolidColorBrush x:Key="GinkgoHot" Color="#F4DA70"/>
+  <SolidColorBrush x:Key="GinkgoPress" Color="#D3B43E"/>
+  <SolidColorBrush x:Key="GinkgoSoft" Color="#22E6C84E"/>
+  <SolidColorBrush x:Key="GinkgoInk" Color="#705719"/>
 
-  <!-- One folder per family: a missing letter (the ō in the body font) is looked up in the same folder first. -->
-  <FontFamily x:Key="Body">avares://YoteiLauncher/Assets/Fonts/Body#Zen Kaku Gothic New, Segoe UI</FontFamily>
-  <FontFamily x:Key="Display">avares://YoteiLauncher/Assets/Fonts/Display#Dela Gothic One, Segoe UI Black</FontFamily>
-  <!-- MainWindow puts others in place of these three for a language with other letters. -->
+  <FontFamily x:Key="Body">avares://YoteiLauncher/Assets/Fonts/Body#Alegreya Sans, Segoe UI</FontFamily>
+  <FontFamily x:Key="Title">avares://YoteiLauncher/Assets/Fonts/Display#Marcellus</FontFamily>
+  <FontFamily x:Key="Display">avares://YoteiLauncher/Assets/Fonts/Display#Marcellus, Segoe UI</FontFamily>
+  <!-- MainWindow uses the system font specified by the locale for other scripts. -->
   <FontWeight x:Key="DisplayWeight">Normal</FontWeight>
   <FontFamily x:Key="Mono">Consolas</FontFamily>
 

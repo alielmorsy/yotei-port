@@ -285,7 +285,7 @@ public partial class MainWindow : Window
         foreach (var key in new[] { "Body", "Display", "DisplayWeight" }) look.Remove(key); // back to those of Tokens.axaml
         if (Localization.Font is { Length: > 0 } font)
         {
-            look["Body"] = new FontFamily($"avares://YoteiLauncher/Assets/Fonts/Body#Zen Kaku Gothic New, {font}, Segoe UI");
+            look["Body"] = new FontFamily($"avares://YoteiLauncher/Assets/Fonts/Body#Alegreya Sans, {font}, Segoe UI");
             look["Display"] = new FontFamily($"{font}, Segoe UI");
             look["DisplayWeight"] = FontWeight.Bold;
         }

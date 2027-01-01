@@ -78,7 +78,7 @@ Everything stays in that one folder:
 | `versions` | Other versions of the emulator |
 | `_SaveData`, `_PipelineCache` | Your saves; compiled shaders and the list of shaders. All versions share them. |
 
-To import a decrypted PS5 save ZIP, see the [Windows save importer](tools/save-import/README.md).
+On the launcher’s **Saves** tab, choose **Import from PS5** to import a decrypted GarlicSaves ZIP. See the [save importer guide](tools/save-import/README.md) for supported exports and backup recovery.
 
 
 
@@ -118,6 +118,7 @@ The first builds it next to `kyty_emulator.exe`, the second builds both and star
 
 Thank you to everyone who made this port better:
 
+<a href="https://github.com/rix1337" title="rix1337"><img src="https://github.com/rix1337.png?size=128" width="64" height="64" alt="rix1337"></a>
 <a href="https://github.com/iko14" title="iko14"><img src="https://github.com/iko14.png?size=128" width="64" height="64" alt="iko14"></a>
 <a href="https://github.com/WonderingViper" title="WonderingViper"><img src="https://github.com/WonderingViper.png?size=128" width="64" height="64" alt="WonderingViper"></a>
 <a href="https://github.com/havocrrr" title="havocrrr"><img src="https://github.com/havocrrr.png?size=128" width="64" height="64" alt="havocrrr"></a>
@@ -153,12 +154,4 @@ hold-to-quit confirmation, Windows app icon, startup defaults, and automatic
 ultrawide selection. The ultrawide patch builds on resolution and rendering
 values from [Erlou’s KytyPS5-Yotei](https://github.com/Erlou93/KytyPS5-Yotei).
 
-The standalone runtime defaults to borderless fullscreen and skips startup logos
-and the in-game notice. Use `--hdr` to request HDR on supported displays. Use
-`--no-fullscreen`, `--splash`, or `--no-skip-notice-screen` to change the
-other defaults.
-
-On Windows, the runtime selects the bundled 3440×1440 patch for PPSA26344
-version 02.002.000 on a matching primary display, with fullscreen enabled,
-stretch disabled, and no explicitly supplied patch. Use `--no-auto-ultrawide`
-to disable automatic selection.
+[rix1337](https://github.com/rix1337) also designed the launcher’s refreshed UI, including its typography, palette, and brush-stroke controls.
