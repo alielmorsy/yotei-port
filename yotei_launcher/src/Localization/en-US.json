@@ -540,6 +540,8 @@
   "system.overlay.help": "F2 switches while you play.",
   "system.minimize": "Rest the launcher while playing",
   "system.minimize.help": "Minimizes it and frees almost all of its memory until the game ends.",
+  "system.cheatMenu": "Cheat menu",
+  "system.cheatMenu.help": "Press Home or the PlayStation button in the game. For game version 02.002.000.",
   "system.above": "Give the game more priority",
   "system.above.help": "Helps only when other programs keep the processor busy.",
   "system.amdCpu": "AMD processor fix",

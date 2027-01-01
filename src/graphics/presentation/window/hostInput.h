@@ -56,6 +56,8 @@ void               HostInputSetTouchPadMode(bool enabled);
 void               HostInputToggleTouchPadMode();
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
 void               HostInputToggleMouseToJoystick();
+// While the cheat menu is open: nothing stays pressed, and the mouse is a pointer again.
+void               HostInputSetMenuOpen(bool open);
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
 
 } // namespace Libs::Graphics

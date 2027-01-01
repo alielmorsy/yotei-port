@@ -44,7 +44,7 @@ protected:
 		                        "KYTY_AUTO_PAUSE_SUM_WORDS", "KYTY_AUTO_PAUSE_SKIP",
 		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU",
 		                        "KYTY_BACKGROUND_SHADERS", "KYTY_PIPELINES_ON_DEMAND",
-		                        "KYTY_LAST_PARTICLE_COUNT",
+		                        "KYTY_LAST_PARTICLE_COUNT", "KYTY_CHEAT_MENU",
 		                        "KYTY_ASYNC_EARLY_LABELS",
 		                        "KYTY_UPSCALE_GUARD",
 		                        "KYTY_SNORM_IMAGE_CLEARS",
@@ -136,6 +136,7 @@ TEST_F(ConfigFile, FullExample) {
   "controller": { "lightColor": "", "vibration": 100, "speakerVolume": 50, "keyboardPlayer": 0, "keymap": { "Square": "Mouse:Left", "Pad:Square": "West", "MouseLook": "On" } },
   "trophies": { "notifications": true, "seconds": 6 },
   "cpu": { "amd": false },
+  "cheats": { "menu": true },
   "log": { "output": "Silent", "file": "_kyty.txt", "performance": false },
   "arguments": [],
   "environment": {},
@@ -234,6 +235,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_FSR4"), "1");
 	EXPECT_EQ(Variable("KYTY_FSR_MODEL"), "int8-lite");
 	EXPECT_EQ(Variable("KYTY_MAX_FPS"), "34");
+	EXPECT_EQ(Variable("KYTY_CHEAT_MENU"), "1");
 	EXPECT_EQ(Variable("KYTY_RT_EARLY"), "0");
 	EXPECT_EQ(Variable("KYTY_UNIFORM_DESCRIPTORS"), "1");
 	EXPECT_EQ(Variable("KYTY_VECTOR_LOADS"), "0");

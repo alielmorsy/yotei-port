@@ -184,6 +184,11 @@ void DrawProgress(ImDrawList* draw, ImVec2 position, float width, float height, 
 	DrawBrushStroke(draw, {join, position.y}, {position.x + done, position.y + height}, GOLD);
 }
 
+float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
+                       bool confirm, const std::string& text, float alpha) {
+	return DrawPrompt(draw, x, center_y, scale, buttons, confirm, text, alpha);
+}
+
 void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
                   PromptButtons buttons, float alpha) {
 	auto*       draw  = ImGui::GetForegroundDrawList();

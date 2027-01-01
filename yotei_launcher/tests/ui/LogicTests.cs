@@ -388,6 +388,9 @@ static class LogicTests
         Same(Tr("no.such.id"), "no.such.id", "an unknown id");
 
         Yes(Settings.Parse("""{"uiLanguage":"zh-Hans"}""").UiLanguage == "zh-Hans" && Settings.Parse("""{"uiLanguage":"nowhere"}""").UiLanguage == "", "the setting");
+        var cheats = new System.Text.Json.Nodes.JsonObject();
+        Config.Write(cheats, With(x => x.CheatMenu = true), "", false);
+        Yes(Config.Get(cheats, "cheats.menu")?.ToString() == "true" && Config.Read(cheats).CheatMenu && !new Settings().CheatMenu, "the cheat menu: off unless chosen");
         var file = new JsonObject();
         Config.Write(file, With(x => x.UiLanguage = "zh-Hans"), "", false);
         Yes(file["launcher"]!["language"]!.ToString() == "zh-Hans" && Config.Read(file).UiLanguage == "zh-Hans", "its place in config.json");
