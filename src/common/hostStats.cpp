@@ -4,13 +4,17 @@
 #include "common/timer.h"
 
 #include <algorithm>
+#include <string>
 #include <thread>
 #include <unordered_map>
+#include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 #include <windows.h> // IWYU pragma: keep
 // clang-format off
 #include <psapi.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 // clang-format on
 #elif defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
@@ -58,9 +62,63 @@ uint64_t FileTimeTo100Ns(const FILETIME& time) {
 	return (static_cast<uint64_t>(time.dwHighDateTime) << 32u) | time.dwLowDateTime;
 }
 
-struct PlatformState {};
+// Utilization of the 3D engines by this process, from the counter behind Task Manager's GPU column.
+// The first sample has no value, since PDH needs two collections for a rate.
+struct PlatformState {
+	PDH_HQUERY   query   = nullptr;
+	PDH_HCOUNTER counter = nullptr;
+	bool         tried   = false;
+	~PlatformState() {
+		if (query != nullptr) {
+			PdhCloseQuery(query);
+		}
+	}
+};
 
-void SamplePlatform(PlatformState& /*state*/, HostStats& stats, Counters& now) {
+void SampleGpu(PlatformState& state, HostStats& stats) {
+	if (!state.tried) {
+		state.tried = true;
+		if (PdhOpenQueryW(nullptr, 0, &state.query) != ERROR_SUCCESS) {
+			state.query = nullptr;
+			return;
+		}
+		const std::wstring path = L"\\GPU Engine(pid_" + std::to_wstring(GetCurrentProcessId()) +
+		                          L"_*engtype_3D)\\Utilization Percentage";
+		if (PdhAddEnglishCounterW(state.query, path.c_str(), 0, &state.counter) != ERROR_SUCCESS) {
+			PdhCloseQuery(state.query);
+			state.query   = nullptr;
+			state.counter = nullptr;
+			return;
+		}
+		PdhCollectQueryData(state.query);
+		return;
+	}
+	if (state.query == nullptr || PdhCollectQueryData(state.query) != ERROR_SUCCESS) {
+		return;
+	}
+	DWORD bytes = 0;
+	DWORD count = 0;
+	if (PdhGetFormattedCounterArrayW(state.counter, PDH_FMT_DOUBLE, &bytes, &count, nullptr) !=
+	    static_cast<PDH_STATUS>(PDH_MORE_DATA)) {
+		return;
+	}
+	std::vector<unsigned char> buffer(bytes);
+	auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+	if (PdhGetFormattedCounterArrayW(state.counter, PDH_FMT_DOUBLE, &bytes, &count, items) != ERROR_SUCCESS) {
+		return;
+	}
+	double sum = 0.0;
+	for (DWORD i = 0; i < count; i++) {
+		if (items[i].FmtValue.CStatus == PDH_CSTATUS_VALID_DATA ||
+		    items[i].FmtValue.CStatus == PDH_CSTATUS_NEW_DATA) {
+			sum += items[i].FmtValue.doubleValue;
+		}
+	}
+	stats.gpu_percent = std::min(100.0, sum);
+}
+
+void SamplePlatform(PlatformState& state, HostStats& stats, Counters& now) {
+	SampleGpu(state, stats);
 	const auto process = GetCurrentProcess();
 	FILETIME   creation {};
 	FILETIME   exit {};
