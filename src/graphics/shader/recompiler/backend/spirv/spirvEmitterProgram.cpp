@@ -263,6 +263,8 @@ bool ShouldShareUniformHalf(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 }
 
+} // namespace
+
 void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 	const auto op = inst.GetOpcode();
 	if (ctx.half != 0 && ShouldShareUniformHalf(ctx, inst)) {
@@ -279,6 +281,8 @@ void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst) {
 		default: ctx.Fail(inst, "has no direct SPIR-V emitter");
 	}
 }
+
+namespace {
 
 void EmitStructuredInstruction(ValueEmitContext& ctx, StructuredFunctionState& structured,
                                const IR::Inst& inst) {
@@ -551,7 +555,7 @@ void EmitStructuredFunction(ValueEmitContext& ctx) {
 		const auto* block = program.blocks[index];
 		EmitBlock(ctx, block, [&](ValueEmitContext& lane, const IR::Inst& inst) {
 			EmitPageEntries(lane, inst, 0);
-			EmitStructuredInstruction(lane, structured, inst);
+			if (!EmitMeshWalkStep(lane, inst)) EmitStructuredInstruction(lane, structured, inst);
 			EmitPageEntries(lane, inst, 1);
 		});
 		EmitMeshWalkTables(ctx, block);

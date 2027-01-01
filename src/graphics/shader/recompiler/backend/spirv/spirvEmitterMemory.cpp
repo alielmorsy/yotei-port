@@ -2,12 +2,17 @@
 
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/shader/recompiler/frontend/decode/ShaderDecoder.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <bit>
+#include <cinttypes>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <optional>
 #include <set>
+#include <unordered_set>
 #include <utility>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
@@ -3055,6 +3060,258 @@ static bool MeshWalkInputs(ValueEmitContext& ctx, const MeshWalk& walk, const Re
 	       std::ranges::all_of(walk.vertices, descriptor_ready);
 }
 
+// Off with KYTY_POINT_WALKS=0, to compare.
+static bool LooksUpPointWalks() {
+	static const bool enabled = EnvEnabledByDefault("KYTY_POINT_WALKS");
+	return enabled;
+}
+
+// Whether a round in which no lane finds its triangle can be left out, if a later one is done in which the triangle
+// is not degenerate. Header values are followed around the loop for a lane in EXEC and for one that is not, on
+// the way of a degenerate triangle and on the other one:
+//   - a lane out of EXEC keeps all of them,
+//   - the others keep nothing on the usual way, and on the degenerate one keep a value or replace it as a whole,
+//   - the lane masks lose the lanes that found theirs, which are none in such a round.
+template <class InLoop>
+static bool RoundsLeaveNothing(const MeshWalk& walk, const IR::Inst* goes_on, const IR::Inst* degenerate,
+                               const IR::Inst* inside, const InLoop& in_loop) {
+	using Op = IR::ValueOpcode;
+	const auto instruction = [](IR::Value value) -> const IR::Inst* { return value.Resolve().TryInstruction(); };
+	const auto is          = [&](const IR::Inst* inst, Op op) { return inst != nullptr && inst->GetOpcode() == op; };
+	const auto* header     = walk.triangle->Parent();
+	const auto  header_phi = [&](const IR::Inst* inst) { return is(inst, Op::Phi) && inst->Parent() == header; };
+	// EXEC and one of the two tests, in either order.
+	const auto tested = [&](const IR::Inst* inst, const IR::Inst* test) {
+		return is(inst, Op::LogicalAnd) &&
+		       ((instruction(inst->Arg(0)) == walk.active && instruction(inst->Arg(1)) == test) ||
+		        (instruction(inst->Arg(1)) == walk.active && instruction(inst->Arg(0)) == test));
+	};
+	const auto not_found = [&](const IR::Inst* inst) {
+		return is(inst, Op::LogicalNot) && tested(instruction(inst->Arg(0)), inside);
+	};
+	const auto around = [&](const IR::Inst* phi) -> IR::Value {
+		return phi->Arg(phi->PhiBlock(0) == walk.preheader ? 1u : 0u).Resolve();
+	};
+	// The value on one of the ways through the round, through merges and selects by EXEC.
+	const auto way = [&](auto&& self, IR::Value value, bool usual, bool active) -> std::optional<IR::Value> {
+		value = value.Resolve();
+		const auto* inst = value.TryInstruction();
+		if (inst == nullptr || !in_loop(inst) || header_phi(inst)) return value;
+		if (inst->GetOpcode() == Op::Phi) {
+			for (size_t arg = 0; arg < inst->NumArgs(); arg++) {
+				if (inst->PhiBlock(arg) == (usual ? inside->Parent() : degenerate->Parent())) {
+					return self(self, inst->Arg(arg), usual, active);
+				}
+			}
+			return std::nullopt;
+		}
+		if (inst->GetOpcode() == Op::SelectU32 || inst->GetOpcode() == Op::SelectU1) {
+			const auto condition = self(self, inst->Arg(0), usual, active);
+			if (!condition) return std::nullopt;
+			const auto* by = condition->TryInstruction();
+			if (by == walk.active) return self(self, inst->Arg(active ? 1u : 2u), usual, active);
+			// EXEC and something.
+			if (!active && is(by, Op::LogicalAnd) &&
+			    (instruction(by->Arg(0)) == walk.active || instruction(by->Arg(1)) == walk.active)) {
+				return self(self, inst->Arg(2), usual, active);
+			}
+		}
+		return value;
+	};
+	// Whether a value of an active lane needs a header value other than the counter and EXEC.
+	const auto fresh = [&](IR::Value start, bool usual) {
+		std::unordered_set<const IR::Inst*> seen;
+		std::vector<IR::Value>              work {start};
+		while (!work.empty()) {
+			const auto value = way(way, work.back(), usual, true);
+			work.pop_back();
+			if (!value) return false;
+			const auto* inst = value->TryInstruction();
+			if (inst == nullptr || !in_loop(inst) || inst == walk.triangle || inst == walk.active ||
+			    !seen.insert(inst).second) {
+				continue;
+			}
+			if (inst->GetOpcode() == Op::Phi) return false;
+			for (size_t arg = 0; arg < inst->NumArgs(); arg++) work.push_back(inst->Arg(arg));
+		}
+		return true;
+	};
+	const auto same = [&](IR::Value value, bool usual, bool active, const IR::Inst* wanted) {
+		const auto found = way(way, value, usual, active);
+		return found && found->TryInstruction() == wanted;
+	};
+	// EXEC loses the lanes that found their triangle, on the usual way only.
+	const auto usual_exec = way(way, IR::Value(const_cast<IR::Inst*>(goes_on)), true, true);
+	const auto* rest = usual_exec ? usual_exec->TryInstruction() : nullptr;
+	if (!same(IR::Value(const_cast<IR::Inst*>(goes_on)), false, true, walk.active) || !is(rest, Op::LogicalAnd) ||
+	    !((instruction(rest->Arg(0)) == walk.active && not_found(instruction(rest->Arg(1)))) ||
+	      (instruction(rest->Arg(1)) == walk.active && not_found(instruction(rest->Arg(0)))))) {
+		return false;
+	}
+	// The votes: nothing else may ask for the tests.
+	for (const auto* test: {degenerate, inside}) {
+		for (const auto& use: test->Uses()) {
+			if (!tested(use.user, test)) return false;
+		}
+	}
+	// The mask as the wave's two words or the lane's bit of them, and as a flag of the lane.
+	std::vector<const IR::Inst*> words, flags;
+	for (const auto& phi: *header) {
+		if (phi.GetOpcode() != Op::Phi) break;
+		if (phi.NumArgs() != 2u) return false;
+		if (&phi == walk.triangle || &phi == walk.active) continue;
+		const auto value = around(&phi);
+		if (same(value, true, false, &phi) && same(value, false, false, &phi) && fresh(value, true) &&
+		    (same(value, false, true, &phi) || fresh(value, false))) {
+			continue;
+		}
+		if (!same(value, false, true, &phi) || !same(value, false, false, &phi)) return false;
+		(phi.GetType() == IR::Type::U1 ? flags : words).push_back(&phi);
+	}
+	if (words.empty() && flags.empty()) return true;
+	const auto usual_of = [&](const IR::Inst* phi) { return way(way, around(phi), true, true); };
+	// bit = bit && !found
+	const auto bit = std::ranges::find_if(flags, [&](const IR::Inst* phi) {
+		const auto  value = usual_of(phi);
+		const auto* both  = value ? value->TryInstruction() : nullptr;
+		return is(both, Op::LogicalAnd) &&
+		       ((instruction(both->Arg(0)) == phi && not_found(instruction(both->Arg(1)))) ||
+		        (instruction(both->Arg(1)) == phi && not_found(instruction(both->Arg(0)))));
+	});
+	const bool lane_bit = words.empty() && flags.size() == 3u && bit != flags.end();
+	if (lane_bit) {
+		words.push_back(*bit);
+		flags.erase(bit);
+	}
+	if (words.size() != (lane_bit ? 1u : 2u) || flags.size() != 2u) return false;
+	// word &= ~ballot(found)
+	for (const auto* word: words) {
+		if (lane_bit) break;
+		const auto  value  = way(way, around(word), true, true);
+		const auto* both   = value ? value->TryInstruction() : nullptr;
+		if (!is(both, Op::BitwiseAnd32)) return false;
+		const auto* others = instruction(both->Arg(instruction(both->Arg(0)) == word ? 1u : 0u));
+		if ((instruction(both->Arg(0)) != word && instruction(both->Arg(1)) != word) || !is(others, Op::BitwiseNot32)) {
+			return false;
+		}
+		const auto* part   = instruction(others->Arg(0));
+		const auto* ballot = is(part, Op::CompositeExtractU32x4) ? instruction(part->Arg(0)) : nullptr;
+		if (!is(ballot, Op::Ballot) || !tested(instruction(ballot->Arg(0)), inside)) return false;
+	}
+	// flag = (valid ? flag : the lane's bit of the words) && !found; valid = true
+	const auto turns_true = [&](const IR::Inst* phi) {
+		const auto value = usual_of(phi);
+		return value && value->IsImmediate() && value->GetType() == IR::Type::U1 && value->U1();
+	};
+	if (turns_true(flags[0])) std::swap(flags[0], flags[1]);
+	const auto* flag  = flags[0];
+	const auto* valid = flags[1];
+	const auto  left  = usual_of(flag);
+	const auto* both  = left ? left->TryInstruction() : nullptr;
+	if (!turns_true(valid) || !is(both, Op::LogicalAnd)) return false;
+	const auto* chosen = instruction(both->Arg(not_found(instruction(both->Arg(1))) ? 0u : 1u));
+	if ((!not_found(instruction(both->Arg(0))) && !not_found(instruction(both->Arg(1)))) ||
+	    !is(chosen, Op::SelectU1) || instruction(chosen->Arg(0)) != valid || instruction(chosen->Arg(1)) != flag) {
+		return false;
+	}
+	// The bit comes from the words and the lane's number alone.
+	std::vector<const IR::Inst*> work {instruction(chosen->Arg(2))};
+	while (!work.empty()) {
+		const auto* inst = work.back();
+		work.pop_back();
+		if (inst == nullptr || !in_loop(inst) || std::ranges::find(words, inst) != words.end()) continue;
+		switch (inst->GetOpcode()) {
+			case Op::LaneId: break;
+			case Op::INotEqual32:
+			case Op::BitwiseAnd32:
+			case Op::ShiftRightLogical32:
+			case Op::SelectU32:
+			case Op::ULessThan32:
+				for (size_t arg = 0; arg < inst->NumArgs(); arg++) work.push_back(instruction(inst->Arg(arg)));
+				break;
+			default: return false;
+		}
+	}
+	return true;
+}
+
+// A walk that looks for the triangle around a point of each lane. All lanes test the same triangle in a round
+// and vote twice, so a mesh of 1500 took over a millisecond. What a round leaves in a lane that goes on is
+// written again by the next, so only these rounds matter: the one in which a lane finds its triangle, and for
+// lanes that find none the last one with a triangle that is not degenerate and the last one of all.
+static void FindPointWalk(const IR::Program& program, MeshWalk& walk) {
+	using Op            = IR::ValueOpcode;
+	const auto  place   = [&](const IR::Block* block) {
+		return std::ranges::find(program.blocks, block) - program.blocks.begin();
+	};
+	const auto* header  = walk.triangle->Parent();
+	const auto  begin   = place(header);
+	const auto  end     = place(header->terminator.merge_block);
+	const auto  in_loop = [&](const IR::Inst* inst) {
+		const auto at = place(inst->Parent());
+		return at >= begin && at < end;
+	};
+	const auto instruction = [](IR::Value value) -> const IR::Inst* { return value.Resolve().TryInstruction(); };
+	const auto around      = [&](const IR::Inst* phi) -> const IR::Inst* {
+		for (size_t arg = 0; arg < phi->NumArgs(); arg++) {
+			if (phi->PhiBlock(arg) != walk.preheader) return instruction(phi->Arg(arg));
+		}
+		return nullptr;
+	};
+	const auto immediate = [](IR::Value value, uint32_t bits) {
+		value = value.Resolve();
+		return value.IsImmediate() && value.GetType() == IR::Type::F32 && std::bit_cast<uint32_t>(value.F32Value()) == bits;
+	};
+	const auto* step    = around(walk.triangle);
+	const auto* goes_on = around(walk.active);
+	if (step == nullptr || step->GetOpcode() != Op::IAdd32 || instruction(step->Arg(0)) != walk.triangle ||
+	    !step->Arg(1).Resolve().IsImmediate() || step->Arg(1).Resolve().U32() != 1u || goes_on == nullptr ||
+	    !in_loop(goes_on) || place(goes_on->Parent()) >= place(step->Parent())) {
+		return;
+	}
+	const IR::Inst* degenerate = nullptr;
+	const IR::Inst* inside     = nullptr;
+	for (auto at = begin; at < end; at++) {
+		for (const auto& inst: *program.blocks[at]) {
+			if (inst.GetOpcode() == Op::FPOrdLessThan32 && immediate(inst.Arg(1), 0x358637bdu)) {
+				if (degenerate != nullptr) return;
+				degenerate = &inst;
+			}
+			if (inst.GetOpcode() == Op::FPOrdLessThanEqual32 && immediate(inst.Arg(0), 0xb8d1b717u)) {
+				if (inside != nullptr) return;
+				inside = &inst;
+			}
+		}
+	}
+	if (degenerate == nullptr || inside == nullptr ||
+	    !RoundsLeaveNothing(walk, goes_on, degenerate, inside, in_loop)) {
+		return;
+	}
+	std::unordered_set<const IR::Inst*> needed;
+	std::vector<const IR::Inst*>        work {degenerate, inside};
+	while (!work.empty()) {
+		const auto* inst = work.back();
+		work.pop_back();
+		if (inst == nullptr || !in_loop(inst) || inst == walk.triangle || inst == walk.active ||
+		    std::ranges::find(walk.vertices, inst) != walk.vertices.end() || !needed.insert(inst).second) {
+			continue;
+		}
+		if (inst->GetOpcode() == Op::Phi || IR::HasSideEffects(inst->GetOpcode())) return;
+		for (size_t arg = 0; arg < inst->NumArgs(); arg++) work.push_back(instruction(inst->Arg(arg)));
+	}
+	for (auto at = begin; at < end; at++) {
+		for (const auto& inst: *program.blocks[at]) {
+			if (IR::HasSideEffects(inst.GetOpcode()) && inst.GetOpcode() != Op::Reference) return;
+			if (needed.contains(&inst)) walk.tests.push_back(&inst);
+		}
+	}
+	std::fprintf(stderr, "ShaderRecompiler: 0x%016" PRIx64 ": looks up a point walk ahead\n", program.shader_hash);
+	walk.step       = step;
+	walk.goes_on    = goes_on;
+	walk.degenerate = degenerate;
+	walk.inside     = inside;
+}
+
 void FindMeshWalks(ValueEmitContext& ctx) {
 	using Op            = IR::ValueOpcode;
 	auto&       state   = ctx.state;
@@ -3071,9 +3328,10 @@ void FindMeshWalks(ValueEmitContext& ctx) {
 	for (const auto count: workgroup->threads_num) threads *= std::max(count, 1u);
 	if (threads > program.wave_size) return;
 	state.mesh_walk_lanes = state.lane_count == 2 ? 32u : static_cast<uint32_t>(threads);
-	// shortcut: 32 KiB with the guest's LDS, which every desktop GPU has. Triangles past the table are
-	// loaded in the loop as before; raise it to maxComputeSharedMemorySize for larger meshes.
-	constexpr uint32_t shared_bytes = 32u * 1024u;
+	// With the guest's LDS. Triangles past the table are loaded in the loop as before, which is slow: Ghost of
+	// Yotei's fires use a mesh of 1510, and 32 KiB hold 1344.
+	// shortcut: 48 KiB at most, enough for the meshes seen.
+	const uint32_t shared_bytes = std::clamp(g_shared_memory_bytes, 32u * 1024u, 48u * 1024u);
 	const auto lds_bytes = program.info.uses_lds ? workgroup->lds_size_dwords * 4u : 0u;
 	state.mesh_walk_capacity = (shared_bytes - std::min(lds_bytes, shared_bytes)) /
 	                           (MeshWalkTriangleDwords * 4u);
@@ -3190,11 +3448,102 @@ void FindMeshWalks(ValueEmitContext& ctx) {
 		state.mesh_walks.clear();
 		return;
 	}
+	if (LooksUpPointWalks() && IR::g_threads_reconverge) {
+		for (auto& walk: state.mesh_walks) FindPointWalk(program, walk);
+		if (std::ranges::any_of(state.mesh_walks, [](const MeshWalk& walk) { return walk.step != nullptr; })) {
+			state.builder.RequireCapability(spv::CapabilityGroupNonUniformArithmetic);
+		}
+	}
 	state.mesh_walk_table = state.builder.DefineGlobalVariable(
 	    TypeU32ArrayPointer(state, spv::StorageClassWorkgroup,
 	                        state.mesh_walk_capacity * MeshWalkTriangleDwords),
 	    spv::StorageClassWorkgroup);
 	state.builder.AddName(state.mesh_walk_table, "mesh_walk_table");
+}
+
+// Each lane tests the triangles of the table on its own, several per round and without a vote.
+static void LookUpPointWalk(ValueEmitContext& ctx, MeshWalk& walk) {
+	constexpr uint32_t PerRound = 4u;
+	auto&      state  = ctx.state;
+	const auto u32    = TypeU32(state);
+	const auto u1     = TypeBool(state);
+	const auto none   = ConstantU32(state, ~0u);
+	const auto entry  = state.current_label;
+	const auto header = state.builder.AllocateId();
+	const auto body   = state.builder.AllocateId();
+	const auto cont   = state.builder.AllocateId();
+	const auto merge  = state.builder.AllocateId();
+	const auto first  = state.builder.AllocateId();
+	const auto next   = state.builder.AllocateId();
+	std::array<uint32_t, 2> hit {}, solid {}, new_hit {}, new_solid {};
+	state.builder.AddFunction(spv::OpBranch, header);
+	EmitLabel(state, header);
+	state.builder.AddFunction(spv::OpPhi, u32, first, ConstantU32(state, 0u), entry, next, cont);
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		for (auto* id: {&hit[half], &solid[half], &new_hit[half], &new_solid[half]}) *id = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpPhi, u32, hit[half], none, entry, new_hit[half], cont);
+		state.builder.AddFunction(spv::OpPhi, u32, solid[half], ConstantU32(state, 0u), entry, new_solid[half], cont);
+	}
+	uint32_t open = Binary(state, spv::OpIEqual, u1, hit[0], none);
+	if (state.lane_count == 2u) {
+		open = EmitLogicalOrBool(state, open, Binary(state, spv::OpIEqual, u1, hit[1], none));
+	}
+	const auto more = EmitLogicalAndBool(state, open, Binary(state, spv::OpULessThan, u1, first, walk.limit));
+	state.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
+	state.builder.AddFunction(spv::OpBranchConditional, more, body, merge);
+	EmitLabel(state, body);
+	auto       now_hit   = hit;
+	auto       now_solid = solid;
+	const auto last      = EmitBinaryU32(state, spv::OpISub, walk.limit, ConstantU32(state, 1u));
+	for (uint32_t part = 0; part < PerRound; part++) {
+		const auto slot     = EmitAddU32(state, first, ConstantU32(state, part));
+		const auto in_table = Binary(state, spv::OpULessThan, u1, slot, walk.limit);
+		const auto dword    = EmitBinaryU32(state, spv::OpIMul, EmitUMin32(state, slot, last),
+		                                    ConstantU32(state, MeshWalkTriangleDwords));
+		std::array<uint32_t, 3> vertices {};
+		for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+			std::array<uint32_t, 4> values {};
+			for (uint32_t component = 0; component < 2u; component++) {
+				const auto pointer = state.builder.AllocateId();
+				values[component]  = state.builder.AllocateId();
+				state.builder.AddFunction(
+				    spv::OpAccessChain, TypeU32ElementPointer(state, spv::StorageClassWorkgroup), pointer,
+				    state.mesh_walk_table, EmitAddU32(state, dword, ConstantU32(state, vertex * 2u + component)));
+				state.builder.AddFunction(spv::OpLoad, u32, values[component], pointer);
+			}
+			vertices[vertex] = ConstructU32Composite(state, 2u, values);
+		}
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			auto& lane      = half == 0u ? ctx : *ctx.other_half;
+			state.lane_half = half;
+			for (uint32_t vertex = 0; vertex < 3u; vertex++) {
+				walk.vertices[vertex]->SetDefinition(half, vertices[vertex]);
+			}
+			for (const auto* inst: walk.tests) EmitDirectInstruction(lane, *inst);
+			const auto is_solid = EmitLogicalAndBool(
+			    state, in_table,
+			    EmitLogicalNotBool(state, lane.Def(IR::Value(const_cast<IR::Inst*>(walk.degenerate)))));
+			const auto is_hit = EmitLogicalAndBool(
+			    state, EmitLogicalAndBool(state, is_solid, lane.Def(IR::Value(const_cast<IR::Inst*>(walk.inside)))),
+			    Binary(state, spv::OpIEqual, u1, now_hit[half], none));
+			now_hit[half]   = Select(state, u32, is_hit, slot, now_hit[half]);
+			now_solid[half] = Select(state, u32, is_solid, slot, now_solid[half]);
+		}
+		state.lane_half = 0;
+		for (const auto* inst: walk.tests) inst->ResetDefinitions();
+		for (const auto* load: walk.vertices) load->ResetDefinitions();
+	}
+	state.builder.AddFunction(spv::OpBranch, cont);
+	EmitLabel(state, cont);
+	for (uint32_t half = 0; half < state.lane_count; half++) {
+		state.builder.AddFunction(spv::OpCopyObject, u32, new_hit[half], now_hit[half]);
+		state.builder.AddFunction(spv::OpCopyObject, u32, new_solid[half], now_solid[half]);
+	}
+	state.builder.AddFunction(spv::OpIAdd, u32, next, first, ConstantU32(state, PerRound));
+	state.builder.AddFunction(spv::OpBranch, header);
+	EmitLabel(state, merge);
+	walk.hit   = hit;
+	walk.solid = solid;
 }
 
 void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block) {
@@ -3289,7 +3638,49 @@ void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block) {
 		EmitLabel(state, merge);
 		barrier();
 		walk.limit = limit;
+		if (walk.step != nullptr) {
+			LookUpPointWalk(ctx, walk);
+			barrier(); // The threads were done after different rounds.
+		}
 	}
+}
+
+bool EmitMeshWalkStep(ValueEmitContext& ctx, const IR::Inst& inst) {
+	auto&      state = ctx.state;
+	const auto walk  = std::ranges::find(state.mesh_walks, &inst, &MeshWalk::step);
+	if (walk == state.mesh_walks.end() || walk->limit == 0u) return false;
+	if (ctx.half == 0u) {
+		const auto u32      = TypeU32(state);
+		const auto u1       = TypeBool(state);
+		const auto none     = ConstantU32(state, ~0u);
+		const auto triangle = ctx.Result(*walk->triangle);
+		const auto next     = EmitAddU32(state, triangle, ConstantU32(state, 1u));
+		const auto last     = EmitBinaryU32(state, spv::OpISub, walk->limit, ConstantU32(state, 1u));
+		const auto later    = [&](uint32_t round) {
+			return Binary(state, spv::OpUGreaterThan, u1, round, triangle);
+		};
+		uint32_t first = none;
+		for (uint32_t half = 0; half < state.lane_count; half++) {
+			auto&      lane = half == 0u ? ctx : *ctx.other_half;
+			const auto hit  = walk->hit[half];
+			// Without a triangle: the last solid one, then the last one of the table, then on past it.
+			auto wanted = Select(state, u32, later(last), last, next);
+			wanted      = Select(state, u32, later(walk->solid[half]), walk->solid[half], wanted);
+			// A lane that goes on after its own triangle: the test said something else, so test all.
+			const auto found = Select(state, u32, later(hit), hit, next);
+			wanted = Select(state, u32, Binary(state, spv::OpINotEqual, u1, hit, none), found, wanted);
+			wanted = Select(state, u32, lane.Def(IR::Value(const_cast<IR::Inst*>(walk->goes_on))), wanted, none);
+			first  = half == 0u ? wanted : EmitUMin32(state, first, wanted);
+		}
+		const auto common = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformUMin, u32, common, ConstantU32(state, spv::ScopeSubgroup),
+		                          spv::GroupOperationReduce, first);
+		const auto jumps = EmitLogicalAndBool(state, Binary(state, spv::OpULessThan, u1, next, walk->limit),
+		                                      Binary(state, spv::OpINotEqual, u1, common, none));
+		walk->next = Select(state, u32, jumps, common, next);
+	}
+	ctx.Define(inst, walk->next);
+	return true;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

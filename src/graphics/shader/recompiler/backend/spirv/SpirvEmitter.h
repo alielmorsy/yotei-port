@@ -69,6 +69,10 @@ constexpr bool PlacesMeshParticles(uint64_t shader_hash) {
 	       shader_hash == 0xc5423e10d3225ce2ull || shader_hash == 0x3c1ecbf1eaf43cf7ull;
 }
 
+// What the device has (maxComputeSharedMemorySize), for the tables of these walks; the shader store has a file
+// for each value. Set once, before the first shader is compiled.
+inline uint32_t g_shared_memory_bytes = 32u * 1024u;
+
 // How often a shader walks the triangles of a mesh as above, or 0 for all others.
 constexpr uint32_t MeshWalkCount(uint64_t shader_hash) {
 	// Of 02.002.000. Not in PlacesMeshParticles: where their srt words lie was not checked.
