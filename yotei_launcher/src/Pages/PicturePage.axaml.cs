@@ -14,6 +14,7 @@ public partial class PicturePage : Page
     public static readonly Choice[] Generators = [new("fsr", "FSR"), new("dlss", "DLSS")];
     public static readonly Choice[] Multipliers = [new(2, "2x"), new(3, "3x"), new(4, "4x")];
     public static Choice[] Details => Logic.Details.Select(d => new Choice(d.Id, d.Title)).ToArray();
+    public static Choice[] EffectsChoices => [new(false, Tr("picture.effects.full")), new(true, Tr("picture.effects.adaptive"))];
     public static Choice[] Textures => Enumerable.Range(0, 5).Select(i => new Choice(i, Tr($"picture.textures.{i}"))).ToArray();
 
     public PicturePage() => InitializeComponent();

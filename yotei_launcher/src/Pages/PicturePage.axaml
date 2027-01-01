@@ -83,6 +83,9 @@
         <ui:Row x:Name="Detail" Title="{ui:Tr picture.detail}" Help="{ui:Tr picture.detail.help}" Warn="{Binding VersionWarn}" Usable="{Binding AllPatches}">
           <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.Details}" ui:Pick.Value="{Binding S.Detail}"/>
         </ui:Row>
+        <ui:Row x:Name="Effects" Title="{ui:Tr picture.effects}" Help="{ui:Tr picture.effects.help}">
+          <ListBox Classes="seg" ItemsSource="{x:Static ui:PicturePage.EffectsChoices}" ui:Pick.Value="{Binding S.GpuTrueCardTimes}"/>
+        </ui:Row>
         <ui:Row x:Name="TextureSkip" Classes="last" Title="{ui:Tr picture.textureSkip}" Help="{ui:Tr picture.textureSkip.help}" Warn="{Binding TextureWarn}">
           <ComboBox ItemsSource="{x:Static ui:PicturePage.Textures}" ui:Pick.Value="{Binding S.TextureSkip}"/>
         </ui:Row>

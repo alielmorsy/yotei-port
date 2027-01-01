@@ -153,6 +153,7 @@ public sealed class Settings : INotifyPropertyChanged
     public double GpuImageHeapSlots { get => gpuImageHeapSlots; set => Set(ref gpuImageHeapSlots, Math.Round(value)); }
     public bool GpuLazyLinearReadback { get => gpuLazyLinearReadback; set => Set(ref gpuLazyLinearReadback, value); }
     public bool GpuImageFills { get => gpuImageFills; set => Set(ref gpuImageFills, value); }
+    /// On the Picture page: the game then draws smoke and fire smaller while the card is busy.
     public bool GpuTrueCardTimes { get => gpuTrueCardTimes; set => Set(ref gpuTrueCardTimes, value); }
     public bool GpuVmemLateCloses { get => gpuVmemLateCloses; set => Set(ref gpuVmemLateCloses, value); }
     public double GpuVmemProtectMaxGapPages { get => gpuVmemProtectMaxGapPages; set => Set(ref gpuVmemProtectMaxGapPages, Math.Round(value)); }
@@ -166,7 +167,7 @@ public sealed class Settings : INotifyPropertyChanged
     [
         "gpuDeviceBlockMb", "gpuStrictBudgetGc", "gpuKeepRenderTargets", "gpuVramBudgetMb", "gpuMemoryPriority",
         "gpuPipeCapacityMb", "gpuPipeSpinUs", "gpuAsyncCompute", "gpuPushDescriptorMode", "gpuForceDescriptorPool", "gpuImageHeapSlots",
-        "gpuLazyLinearReadback", "gpuImageFills", "gpuTrueCardTimes", "gpuVmemLateCloses", "gpuVmemProtectMaxGapPages", "gpuVmemLoadInPlace",
+        "gpuLazyLinearReadback", "gpuImageFills", "gpuVmemLateCloses", "gpuVmemProtectMaxGapPages", "gpuVmemLoadInPlace",
         "gpuVmemStoreInPlace", "gpuVmemFastWrites", "gpuProfileGroups", "gpuDebugLabels", "gpuCpuSampleStride",
     ];
 

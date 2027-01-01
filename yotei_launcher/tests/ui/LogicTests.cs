@@ -75,7 +75,7 @@ static class LogicTests
         full.PadKeys = new(full.PadKeys) { ["Cross"] = "East", ["Circle"] = "South" };
         Same(Config.Read(Written(full)).ToJson(), full.ToJson(), "round trip through config.json");
         var standard = new Settings().ToNode();
-        Yes(Settings.GpuBackend.Length == 22, "all GPU backend keys");
+        Yes(Settings.GpuBackend.Length == 21, "all GPU backend keys");
         foreach (var key in Settings.GpuBackend) Yes(!JsonNode.DeepEquals(full.ToNode()[key], standard[key]), "the round trip changes " + key);
         var older = Config.Read(Config.Parse("""{"graphics":{"asyncCompute":true}}""")!);
         foreach (var key in Settings.GpuBackend) Yes(JsonNode.DeepEquals(older.ToNode()[key], standard[key]), "a file without gpuBackend: " + key);
@@ -125,7 +125,7 @@ static class LogicTests
         before["environment"] = new JsonObject { ["KYTY_X"] = "1" };
         Yes(Config.Renew(before) && Config.Get(before, "gpuBackend") == null && Config.Get(before, "environment") == null, "old values are forgotten");
         var renewed = Config.Read(before);
-        Yes(!renewed.Suggested && renewed.Extra == "", "they are suggested again");
+        Yes(!renewed.Suggested && !renewed.GpuTrueCardTimes && renewed.Extra == "", "they are suggested again");
         foreach (var key in Settings.Advanced.Concat(Settings.GpuBackend)) Yes(JsonNode.DeepEquals(renewed.ToNode()[key], standard[key]), "renewed: " + key);
         foreach (var key in new[] { "gameDir", "updateDir", "dlssDir", "fsrDir", "keys", "padKeys", "language", "uiLanguage", "audio", "vibration", "patches", "hdr", "fullscreen" })
             Yes(JsonNode.DeepEquals(renewed.ToNode()[key], full.ToNode()[key]), "kept: " + key);

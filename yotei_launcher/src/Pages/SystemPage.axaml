@@ -255,9 +255,6 @@
             <ui:Row x:Name="GpuImageFills" Title="{ui:Tr system.gpuImageFills}" Help="{ui:Tr system.gpuImageFills.help}">
               <CheckBox IsChecked="{Binding S.GpuImageFills}"/>
             </ui:Row>
-            <ui:Row x:Name="GpuTrueCardTimes" Title="{ui:Tr system.gpuTrueCardTimes}" Help="{ui:Tr system.gpuTrueCardTimes.help}">
-              <CheckBox IsChecked="{Binding S.GpuTrueCardTimes}"/>
-            </ui:Row>
             <ui:Row x:Name="GpuVmemLateCloses" Title="{ui:Tr system.gpuVmemLateCloses}" Help="{ui:Tr system.gpuVmemLateCloses.help}">
               <CheckBox IsChecked="{Binding S.GpuVmemLateCloses}"/>
             </ui:Row>
