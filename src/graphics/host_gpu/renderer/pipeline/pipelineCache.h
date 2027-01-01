@@ -611,6 +611,7 @@ private:
 		[[nodiscard]] bool SharesModules() const;
 		// Makes a new variant's module serve later variants too.
 		void GeneralizeSpecialization(bool stand_ins);
+		[[nodiscard]] std::vector<const ShaderRecompiler::IR::ResourceSpecialization*> KnownVariants() const;
 	};
 
 	struct ProgramKey {
@@ -1103,11 +1104,11 @@ private:
 	                               std::vector<std::pair<uint64_t, uint64_t>>* missing = nullptr,
 	                               ProgramEntry** known = nullptr,
 	                               std::optional<Common::CheckFailed>* failed = nullptr);
-	// Null only with failed, as for GetProgram.
+	// Null only with failed, as for GetProgram. miss: from NameMiss, for the line of the pause.
 	ShaderModule* CompileModule(Program& program, const ProgramKey& key,
 	                            ShaderRecompiler::CompileOptions       options,
 	                            ShaderRecompiler::TranslateResult      translated,
-	                            ShaderRecompiler::IR::PushData::Window push_data,
+	                            ShaderRecompiler::IR::PushData::Window push_data, std::string_view miss,
 	                            std::optional<Common::CheckFailed>*    failed);
 	void LogTessDropOnce(TessDropReason reason, uint64_t ls_hash, uint64_t hs_hash, uint64_t tes_hash,
 	                     uint64_t ps_hash, uint32_t tf_param, const char* detail,

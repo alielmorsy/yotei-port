@@ -868,12 +868,18 @@ bool PipelineCache::Program::SharesModules() const {
 	        stage == ShaderType::TessellationEvaluation);
 }
 
+std::vector<const ShaderRecompiler::IR::ResourceSpecialization*>
+PipelineCache::Program::KnownVariants() const {
+	std::vector<const ShaderRecompiler::IR::ResourceSpecialization*> known;
+	for (const auto& module: modules) known.push_back(&module.specialization);
+	return known;
+}
+
 void PipelineCache::Program::GeneralizeSpecialization(bool stand_ins) {
 	if (!SharesModules() || (modules.empty() && !stand_ins)) return;
 	const auto wanted = specialization;
-	std::vector<const ShaderRecompiler::IR::ResourceSpecialization*> known;
-	for (const auto& module: modules) known.push_back(&module.specialization);
-	ShaderRecompiler::IR::MergeSpecializations(resource_plan, known, &resources, specialization, stand_ins);
+	ShaderRecompiler::IR::MergeSpecializations(resource_plan, KnownVariants(), &resources, specialization,
+	                                           stand_ins);
 	ShaderRecompiler::IR::FitSnapshot(resource_plan, specialization, wanted, resources);
 }
 
@@ -929,6 +935,7 @@ ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& k
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
                                            ShaderRecompiler::IR::PushData::Window push_data,
+                                           std::string_view                       miss,
                                            std::optional<Common::CheckFailed>*    failed) {
 	Common::DebugCounters::ScopedTimer timer(Common::DebugCounters::Counter::ShadersCompiled,
 	                                         Common::DebugCounters::Counter::ShaderCompileNs,
@@ -972,8 +979,8 @@ ShaderModule* PipelineCache::CompileModule(Program& program, const ProgramKey& k
 		return nullptr;
 	}
 	Common::GuestPause::NoteCompile(
-	    fmt::format("{} {:016x} variant {} translated", ShaderRecompiler::StageName(key.stage), key.hash,
-	                program.modules.size() + 1u),
+	    fmt::format("{} {:016x} variant {} translated{}{}{}", ShaderRecompiler::StageName(key.stage), key.hash,
+	                program.modules.size() + 1u, miss.empty() ? "" : " (", miss, miss.empty() ? "" : ")"),
 	    compiled.compile_ms);
 	Common::GuestPause::EndCompile(compile);
 	EndLiveShaderCompile(compiled.compile_ms, true);
@@ -1317,6 +1324,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	const ShaderModule*               matched = nullptr;
 	bool                              skipped = false;
 	bool                              reading = false; // Guest memory: a check that fails may hold later.
+	std::string                       miss;
 	const auto                        read    = [&] {
 		reading       = true;
 		auto& program = entry->second;
@@ -1393,6 +1401,9 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			if (matched != nullptr) return;
 		}
 		if (failed != nullptr) [[unlikely]] wanted = variant(entry->second);
+		// Empty for the first variant.
+		miss = ShaderRecompiler::IR::NameMiss(entry->second.resource_plan, entry->second.KnownVariants(),
+		                                      entry->second.specialization, entry->second.resources);
 		// Ghost of Yotei samples a 2D texture where a mesh lacks one of its 3D textures, and reads a
 		// buffer of stride 8 where the real one is not there yet.
 		entry->second.GeneralizeSpecialization(PipelineCacheTitleId() == "PPSA26344");
@@ -1415,7 +1426,7 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 	if (skipped) return nullptr;
 	if (matched != nullptr) return bind(*matched);
 	const auto* compiled = CompileModule(entry->second, entry->first, options, std::move(translated),
-	                                     push_data, failed);
+	                                     push_data, miss, failed);
 	if (compiled == nullptr) [[unlikely]] {
 		entry->second.failed.push_back(wanted);
 		return nullptr;

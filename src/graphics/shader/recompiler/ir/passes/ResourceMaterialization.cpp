@@ -2472,6 +2472,14 @@ std::span<const KnownBuffer> KnownBuffersOf(uint64_t shader) {
 	    KnownBuffer {20u, Blend},     KnownBuffer {21u, Weight},    KnownBuffer {22u, Settings},
 	    KnownBuffer {23u, AnyStride}, KnownBuffer {24u, Weight},    KnownBuffer {25u, Constants},
 	    KnownBuffer {26u, Links},     KnownBuffer {27u, Points}};
+	// 11 and 21 were always empty so far; they are where Longer2002 has 8 and 17.
+	static constexpr std::array Longest2002 {
+	    KnownBuffer {1u, Indices},    KnownBuffer {3u, Blend},      KnownBuffer {5u, AnyStride},
+	    KnownBuffer {11u, Weight},    KnownBuffer {12u, Counters},  KnownBuffer {16u, Points},
+	    KnownBuffer {17u, Weight},    KnownBuffer {21u, Weight},    KnownBuffer {22u, Weights},
+	    KnownBuffer {23u, Indices},   KnownBuffer {24u, Blend},     KnownBuffer {25u, Weight},
+	    KnownBuffer {26u, Settings},  KnownBuffer {27u, AnyStride}, KnownBuffer {28u, Weight},
+	    KnownBuffer {29u, Constants}, KnownBuffer {30u, Links},     KnownBuffer {32u, Points}};
 	switch (shader) {
 		case 0x1e2d63c83d26e17cull:
 		case 0x7368de33312c8441ull: return Longer;
@@ -2480,6 +2488,7 @@ std::span<const KnownBuffer> KnownBuffersOf(uint64_t shader) {
 		case 0x666c48a90778606cull: return Usual;
 		case 0x600b87890d8df145ull: return Shorter;
 		case 0xfa1d388fee13854bull: return Longer2002;
+		case 0x9d7131775f0cbbdaull: return Longest2002;
 		case 0x954024f4f04f71f9ull:
 		case 0x6540d35b864ba0a8ull:
 		case 0x9343b120cf56a68cull:
@@ -2509,12 +2518,41 @@ bool TakesEitherDimension(const ResourcePlan& program, uint32_t resource,
 	       !image.fmask && OnlyCoordinates(program, resource);
 }
 
+// FMASK images leave the snapshot, whose entries then no longer match the specialization's.
+const ResourceSnapshot* WithImages(const ResourceSpecialization& specialization,
+                                   const ResourceSnapshot*       snapshot) {
+	return std::ranges::any_of(specialization.images, &ResourceSpecialization::Image::fmask) ? nullptr : snapshot;
+}
+
+// Whether a null image reads the same through a module made for a bound one. The host binds a null
+// descriptor, whose texels are 0 in any class, dimension or cube. Only loads may differ in the class, as it
+// also chooses the sampler, and no shape may convert or swizzle the texels. Gathers and size and LOD
+// queries keep a module of their own. KYTY_IMAGE_SERVES_NULL=0 turns it off.
+bool ServesNullImage(const ResourcePlan& program, const ResourceSpecialization::Image& compiled,
+                     const ResourceSpecialization::Image& wanted, uint32_t resource,
+                     const ResourceSnapshot* snapshot) {
+	static const bool enabled = ReadMode("KYTY_IMAGE_SERVES_NULL") != 0;
+	const auto&       base    = program.info.images[resource];
+	const bool        loads   = base.unfiltered_access_only;
+	if (!enabled || snapshot == nullptr || compiled.indirect_root != NoRoot ||
+	    base.resource_class != ImageResourceClass::Sampled || base.mip_mode == ImageMipMode::Dynamic ||
+	    !(loads || base.sample_access_only) || (!loads && compiled.numeric_class != wanted.numeric_class) ||
+	    !NullImageDescriptor(snapshot->images[resource])) return false;
+	auto shape          = compiled;
+	shape.numeric_class = wanted.numeric_class;
+	shape.dimension     = wanted.dimension;
+	shape.cube          = wanted.cube;
+	return shape == wanted;
+}
+
 // Whether a module that selects from an image table serves a descriptor that needs none: without
-// keys, every selection takes the root. An image bound as either dimension serves both.
-bool ServesDirectImage(const ResourceSpecialization::Image& compiled,
+// keys, every selection takes the root. An image bound as either dimension serves both, and a null
+// image needs no shape of its own.
+bool ServesDirectImage(const ResourcePlan& program, const ResourceSpecialization::Image& compiled,
                        const ResourceSpecialization::Image& wanted, uint32_t root,
                        const ResourceSnapshot* snapshot) {
-	if (compiled.indirect_root != root || wanted.indirect_root != NoRoot) return false;
+	if (wanted.indirect_root != NoRoot) return false;
+	if (compiled.indirect_root != root) return ServesNullImage(program, compiled, wanted, root, snapshot);
 	if (compiled.heap) {
 		return snapshot != nullptr && NullImageDescriptor(snapshot->images[root]) && !wanted.fmask &&
 		       g_null_heap_slot.load(std::memory_order_relaxed) != 0u;
@@ -2689,6 +2727,18 @@ uint32_t RoomyCapacity(size_t count) {
 	return static_cast<uint32_t>(std::bit_ceil(std::max(count, size_t {16})));
 }
 
+// The entries of a buffer table of Ghost of Yotei. The shaders that read them take the driver up to 25 s,
+// and their tables grow from a few entries to 32, or from hundreds to almost 2048.
+uint32_t BufferCapacity(size_t count) {
+	return count > 256u && count <= 2048u ? RoomyCapacity(count) : std::max(TableCapacity(count), 32u);
+}
+
+// How many words the keys of such a table get, at least as many as 31 keys need.
+uint32_t BufferKeyCapacity(const TableKeys* table) {
+	const auto length = table == nullptr || table->length == NoRoot ? 0u : table->length;
+	return std::bit_ceil(std::max(length, 64u));
+}
+
 // How many words a table's keys get. The materials that a view selects from change with every place
 // and are few words each, so with roomy the tables of more than a few start at 256.
 uint32_t KeyCapacity(const TableKeys* table, bool roomy) {
@@ -2842,6 +2892,23 @@ bool ServesDirectSampler(const ResourceSpecialization::Sampler& compiled,
 	       compiled.force_unnormalized == wanted.force_unnormalized;
 }
 
+// Whether one resource of a module, apart from a table's entries, serves that of another variant.
+bool ServesSampler(const ResourceSpecialization::Sampler& compiled,
+                   const ResourceSpecialization::Sampler& wanted, uint32_t i) {
+	return ServesShape(compiled, wanted) || ServesDirectSampler(compiled, wanted, i);
+}
+bool ServesBuffer(const ResourcePlan& program, const ResourceSpecialization::Buffer& compiled,
+                  const ResourceSpecialization::Buffer& wanted, uint32_t i, const ResourceSnapshot* snapshot) {
+	return ServesShape(compiled, wanted) ||
+	       (compiled.packed_stride == BufferResource::RuntimeStride && PlainStride(program, i, wanted) &&
+	        EqualExceptStride(compiled, wanted)) ||
+	       (EmptyBuffer(program, i, wanted, snapshot) && SameWhenEmpty(program, i, compiled, wanted));
+}
+bool ServesImage(const ResourcePlan& program, const ResourceSpecialization::Image& compiled,
+                 const ResourceSpecialization::Image& wanted, uint32_t i, const ResourceSnapshot* images) {
+	return ServesShape(compiled, wanted) || ServesDirectImage(program, compiled, wanted, i, images);
+}
+
 } // namespace
 
 uint64_t HashSpecialization(const ResourceSpecialization& specialization) {
@@ -2884,19 +2951,14 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 		return false;
 	}
 	for (uint32_t i = 0; i < info.samplers.size(); ++i) {
-		if (!ServesShape(compiled.samplers[i], wanted.samplers[i]) &&
-		    !ServesDirectSampler(compiled.samplers[i], wanted.samplers[i], i)) return false;
+		if (!ServesSampler(compiled.samplers[i], wanted.samplers[i], i)) return false;
 	}
 	for (uint32_t i = 0; i < info.buffers.size(); ++i) {
-		const auto &ours = compiled.buffers[i], &needed = wanted.buffers[i];
-		if (!ServesShape(ours, needed) &&
-		    !(ours.packed_stride == BufferResource::RuntimeStride && PlainStride(program, i, needed) &&
-		      EqualExceptStride(ours, needed)) &&
-		    !(EmptyBuffer(program, i, needed, snapshot) && SameWhenEmpty(program, i, ours, needed))) return false;
+		if (!ServesBuffer(program, compiled.buffers[i], wanted.buffers[i], i, snapshot)) return false;
 	}
+	const auto* images = WithImages(wanted, snapshot);
 	for (uint32_t i = 0; i < info.images.size(); ++i) {
-		if (!ServesShape(compiled.images[i], wanted.images[i]) &&
-		    !ServesDirectImage(compiled.images[i], wanted.images[i], i, snapshot)) return false;
+		if (!ServesImage(program, compiled.images[i], wanted.images[i], i, images)) return false;
 	}
 	if (!PlaceChildren(compiled.buffers, wanted.buffers, info.buffers.size(), more_kinds) ||
 	    !PlaceChildren(compiled.images, wanted.images, info.images.size(), more_kinds) ||
@@ -2905,6 +2967,86 @@ bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecializat
 	if (std::ranges::any_of(wanted.images, &ResourceSpecialization::Image::fmask) &&
 	    !std::ranges::equal(compiled.images, wanted.images, ServesShape<ResourceSpecialization::Image>)) return false;
 	return true;
+}
+
+std::string NameMiss(const ResourcePlan& program, std::span<const ResourceSpecialization* const> known,
+                     const ResourceSpecialization& wanted, const ResourceSnapshot& snapshot) {
+	constexpr size_t     MaxNamed = 4;
+	constexpr std::array Classes {"none", "float", "uint", "sint"}; // TextureNumericClass
+	const auto&          info   = program.info;
+	const auto*          images = WithImages(wanted, &snapshot);
+	std::string          nearest;
+	size_t               fewest = SIZE_MAX;
+	for (size_t module = 0; module < known.size(); ++module) {
+		const auto& compiled = *known[module];
+		std::string text;
+		size_t      count = 0;
+		const auto  add   = [&](std::string_view kind, const auto& i, std::string_view what) {
+			if (count++ < MaxNamed) text += fmt::format("{} {} {}{}", text.empty() ? "" : ",", kind, i, what);
+		};
+		const auto field = [](std::string_view name, auto ours, auto needed) {
+			return ours == needed ? std::string {}
+			                      : fmt::format(" {} {:x}->{:x}", name, static_cast<uint32_t>(ours),
+			                                    static_cast<uint32_t>(needed));
+		};
+		const auto table = [&](const auto& ours, const auto& needed) -> std::string {
+			if (ours.indirect_root != needed.indirect_root)
+				return needed.indirect_root == NoRoot ? " table->direct" : " direct->table";
+			return field("steps", ours.indirect_search_iterations, needed.indirect_search_iterations);
+		};
+		const auto entries = [&](std::string_view kind, const auto& ours, const auto& needed, size_t roots) {
+			if (PlaceChildren(ours, needed, roots, true)) return;
+			const auto have = TableChildren(ours, roots), want = TableChildren(needed, roots);
+			bool       named = false;
+			for (size_t root = 0; root < roots; ++root) {
+				if (have[root].size() >= want[root].size()) continue;
+				named = true;
+				if (have[root].empty()) continue; // Its root says that it became a table.
+				add(kind, root, fmt::format(" entries {}->{}", have[root].size(), want[root].size()));
+			}
+			if (!named) add(kind, std::string_view {"table"}, " entries of another kind");
+		};
+		for (uint32_t i = 0; i < info.buffers.size(); ++i) {
+			const auto &ours = compiled.buffers[i], &needed = wanted.buffers[i];
+			if (ServesBuffer(program, ours, needed, i, &snapshot)) continue;
+			add("buffer", i, (EmptyDescriptor(program, i, snapshot) ? " (null)" : "") + table(ours, needed) +
+			                     field("stride", ours.packed_stride, needed.packed_stride) +
+			                     field("format", ours.descriptor_format, needed.descriptor_format) +
+			                     field("swizzle", ours.descriptor_swizzle, needed.descriptor_swizzle) +
+			                     field("zero stride", ours.zero_stride_oob, needed.zero_stride_oob) +
+			                     field("empty", ours.scalar_empty, needed.scalar_empty));
+		}
+		for (uint32_t i = 0; i < info.images.size(); ++i) {
+			const auto &ours = compiled.images[i], &needed = wanted.images[i];
+			if (ServesImage(program, ours, needed, i, images)) continue;
+			const bool null = images != nullptr && NullImageDescriptor(images->images[i]);
+			auto       what = (null ? " (null)" : "") + table(ours, needed);
+			if (ours.numeric_class != needed.numeric_class)
+				what += fmt::format(" class {}->{}", Classes[static_cast<size_t>(ours.numeric_class)],
+				                    Classes[static_cast<size_t>(needed.numeric_class)]);
+			add("image", i, what + field("dimension", ours.dimension, needed.dimension) +
+			                    field("cube", ours.cube, needed.cube) + field("heap", ours.heap, needed.heap) +
+			                    field("fmask", ours.fmask, needed.fmask) +
+			                    field("levels", ours.mip_count, needed.mip_count) +
+			                    field("format", ours.conversion_format, needed.conversion_format) +
+			                    field("srgb", ours.srgb_decode, needed.srgb_decode) +
+			                    field("swizzle", ours.shader_swizzle, needed.shader_swizzle));
+		}
+		for (uint32_t i = 0; i < info.samplers.size(); ++i) {
+			const auto &ours = compiled.samplers[i], &needed = wanted.samplers[i];
+			if (!ServesSampler(ours, needed, i))
+				add("sampler", i, table(ours, needed) + field("unnormalized", ours.force_unnormalized,
+				                                              needed.force_unnormalized));
+		}
+		entries("buffer", compiled.buffers, wanted.buffers, info.buffers.size());
+		entries("image", compiled.images, wanted.images, info.images.size());
+		entries("sampler", compiled.samplers, wanted.samplers, info.samplers.size());
+		if (count >= fewest) continue;
+		fewest  = count;
+		nearest = fmt::format("unlike {}:{}", module + 1u, count == 0u ? " push data or called code" : text);
+		if (count > MaxNamed) nearest += fmt::format(" and {} more", count - MaxNamed);
+	}
+	return nearest;
 }
 
 void ServingInputs(const ResourcePlan& program, const ResourceSnapshot& snapshot,
@@ -3004,6 +3146,7 @@ void MergeSpecializations(const ResourcePlan& program,
                           const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,
                           bool stand_ins) {
 	const auto& info   = program.info;
+	const auto* bound  = WithImages(specialization, snapshot);
 	auto        merged = specialization;
 	auto        keys   = Tables(program, specialization, FlatSize(snapshot));
 	const auto  count_kinds = []<typename T>(const std::vector<T>& resources, size_t roots) {
@@ -3026,7 +3169,9 @@ void MergeSpecializations(const ResourcePlan& program,
 		for (uint32_t root = 0; root < kinds.size(); ++root) {
 			auto& table = ours[root];
 			if constexpr (images) {
-				if (kinds[root].empty() && ServesDirectImage(theirs[root], table, root, snapshot)) {
+				// A null image takes the first shape that serves it, which a later null one must not undo.
+				if (kinds[root].empty() && ServesDirectImage(program, theirs[root], table, root, bound) &&
+				    (theirs[root].indirect_root == root || table == specialization.images[root])) {
 					table = theirs[root];
 					if (table.heap) kinds[root] = more[root];
 				}
@@ -3110,7 +3255,8 @@ void MergeSpecializations(const ResourcePlan& program,
 				}
 			}
 			for (const auto& kind: kinds[root]) {
-				const auto room = images && roomy ? RoomyCapacity(kind.count) : TableCapacity(kind.count);
+				const auto room = images ? (roomy ? RoomyCapacity(kind.count) : TableCapacity(kind.count))
+				                         : (stand_ins ? BufferCapacity(kind.count) : TableCapacity(kind.count));
 				ours.insert(ours.end(), CanPad(ours[root]) ? room : kind.count, *kind.shape);
 			}
 		}
@@ -3126,7 +3272,7 @@ void MergeSpecializations(const ResourcePlan& program,
 			auto& root = resources[i];
 			if (root.indirect_root != i) continue;
 			const auto* table = FindTable(keys, {.kind = kind, .root = i});
-			const auto  words = KeyCapacity(table, stand_ins && kind != 0u);
+			const auto  words = stand_ins && kind == 0u ? BufferKeyCapacity(table) : KeyCapacity(table, stand_ins);
 			root.indirect_mapping_offset = next;
 			if (root.indirect_search_iterations != 0u)
 				root.indirect_search_iterations = std::max<uint32_t>(root.indirect_search_iterations,

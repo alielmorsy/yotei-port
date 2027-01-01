@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdio>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace Libs::Graphics::ShaderRecompiler::IR {
@@ -143,13 +144,18 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
 
 // Whether a module compiled for one specialization gives what another asks for. It may differ in
 // the shape of a buffer whose descriptor is empty, since any shape reads and writes such a buffer
-// alike, in strides it takes at runtime, in where the keys of indirect tables start, and may have room
-// for more entries in those tables, whose entries of different kinds may come in another order. Without a snapshot, only shapes that are always empty count as such.
+// alike, or of a null image, in strides it takes at runtime, in where the keys of indirect tables
+// start, and may have room for more entries in those tables, whose entries of different kinds may come
+// in another order. Without a snapshot, only shapes that are always empty count as such.
 // With more_kinds, a module also serves that tells more kinds of images in a heap apart than there are.
 // It gives the same, but does more work at every access.
 bool ServesSpecialization(const ResourcePlan& program, const ResourceSpecialization& compiled,
                           const ResourceSpecialization& wanted, const ResourceSnapshot* snapshot,
                           bool more_kinds = false);
+
+// For the log: what keeps the nearest of the known modules, counted from 1, from serving a variant.
+std::string NameMiss(const ResourcePlan& program, std::span<const ResourceSpecialization* const> known,
+                     const ResourceSpecialization& wanted, const ResourceSnapshot& snapshot);
 
 // What ServesSpecialization reads of a snapshot. The same words, with the same specializations, give
 // the same answer.
@@ -161,15 +167,15 @@ void FitSnapshot(const ResourcePlan& program, const ResourceSpecialization& comp
                  const ResourceSpecialization& wanted, ResourceSnapshot& snapshot);
 
 // Changes a specialization that needs a new module so that the module also serves the known ones as
-// far as it can: an empty buffer takes the shape they have for it, strides that differ are taken at
-// runtime, and indirect tables get room to grow. A vertex program's image that is 2D here and 3D there
-// is bound as both. The module serves the original either way.
+// far as it can: an empty buffer or a null image takes the shape they have for it, strides that differ
+// are taken at runtime, and indirect tables get room to grow. A vertex program's image that is 2D here
+// and 3D there is bound as both. The module serves the original either way.
 // With stand_ins, the game is known to bind something else in place of what a draw lacks, so images
 // that the program samples as 3D are bound as both before a second variant asks, and the stride of a
 // stand-in buffer is taken at runtime. Its materials index tables of the textures that are near, so
 // tables that are read alike get the same kinds of images, and more room to grow. What it selects by
 // material but finds the same for all materials in view becomes a table, too, and its image heaps get
-// all kinds of images that the known ones have.
+// all kinds of images that the known ones have. Its buffer tables get more room, too.
 void MergeSpecializations(const ResourcePlan& program,
                           std::span<const ResourceSpecialization* const> known,
                           const ResourceSnapshot* snapshot, ResourceSpecialization& specialization,

@@ -23437,7 +23437,16 @@ public:
       AppendVMovLiteral(&writer, i, std::bit_cast<u32>(-1000000.0f));
     writer.insert(writer.end(), {EncodeMimg0(0x08, 0xf), EncodeMimg1(1, 21)});
     AppendEnd(&writer);
-    for (const auto *code : {&reader, &writer})
+    // Only loads, so the module of a bound integer texture serves a null one.
+    std::vector<u32> loader{
+        EncodeVop2(0x1a, 20, InlineU32(4), 0),
+        EncodeVop1(0x01, 21, InlineU32(0)),
+        EncodeVop1(0x01, 22, InlineU32(0)),
+        EncodeMimg0(0x00, 0xf), EncodeMimg1(1, 21),
+        0xbf8c3f70u,
+        EncodeMubuf0(0x1e), EncodeMubuf1(1, 3, 20)};
+    AppendEnd(&loader);
+    for (const auto *code : {&reader, &writer, &loader})
       ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
           {.type = Prospero::ShaderBinaryType::kCs,
            .code_size_bytes = static_cast<u32>(code->size() * sizeof(u32))});
@@ -23505,6 +23514,44 @@ public:
                   std::ranges::all_of(actual, [](u32 value) { return value == 0; }),
               "wave" + std::to_string(wave_size) + " phase" + std::to_string(phase) +
                   " returned nonzero load/sample components from an unbound texture");
+        }
+        // A 2x2 texture of signed bytes 0xa5 first, then none.
+        constexpr uintptr_t texture = base + 0xe000u;
+        const ShaderTextureResource bound{{static_cast<u32>(texture >> 8u),
+            (static_cast<u32>(Prospero::BufferFormat::k8_8_8_8SInt) << 20u) | (1u << 30u), 1u << 14u,
+            DstSel(4, 5, 6, 7) | (static_cast<u32>(Prospero::TileMode::kLinear) << 20u) |
+                (static_cast<u32>(Prospero::ImageType::kColor2D) << 28u),
+            0, 0x00700000u, 0, 0}};
+        const ShaderModule *module = nullptr;
+        for (const bool null : {false, true}) {
+          const auto address = base + 0xd000u + (wave_size == 64 ? 0x800u : 0u) + (null ? 0x400u : 0u);
+          for (u32 sgpr = 0; sgpr < 8; ++sgpr)
+            shaders.SetCsUserSgpr(sgpr, null ? 0u : bound.fields[sgpr]);
+          ShaderBufferResource output{};
+          output.UpdateAddress48(address);
+          output.fields[2] = wave_size * 4u * sizeof(u32);
+          output.fields[3] = DstSel(4, 5, 6, 7) |
+              (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+          for (u32 i = 0; i < 4; ++i)
+            shaders.SetCsUserSgpr(12 + i, output.fields[i]);
+          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(loader.data()),
+                               .num_thread_x = wave_size, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = static_cast<uint8_t>(wave_size), .user_sgpr = 16});
+          ShaderComputeInputInfo input{};
+          const auto *used = context.GetPipelineCache().GetComputeProgram(shaders.GetCs(), input);
+          Require(name, "integer module", used != nullptr && used->info.info.images.size() == 1u &&
+              used->info.info.images[0].numeric_class == Prospero::TextureNumericClass::Sint &&
+              (!null || used == module), "a null texture did not use the module of the integer one");
+          module = used;
+          processor.DispatchDirect(1, 1, 1, 0x41u |
+              (wave_size == 32u ? 1u << Pm4::COMPUTE_DISPATCH_INITIATOR_CS_W32_EN_SHIFT : 0u));
+          std::vector<u32> actual(wave_size * 4u);
+          context.GetBufferCache().ReadMemory(address, actual.size() * sizeof(u32));
+          Require(name, "integer texels",
+              LibKernel::Memory::TryReadBacking(address, actual.data(), actual.size() * sizeof(u32)) &&
+                  std::ranges::all_of(actual, [&](u32 value) { return value == (null ? 0u : 0xffffffa5u); }),
+              "wave" + std::to_string(wave_size) + (null ? " null" : " bound") +
+                  " integer texture loaded the wrong texels");
         }
       }
       context.UnmapMemory(base, size);

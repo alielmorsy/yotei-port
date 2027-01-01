@@ -2342,6 +2342,198 @@ void TestMaterialTablesShareModule() {
   Check(apart.samplers.size() == 1u && apart.images.size() == 2u + 16u, "another game got material tables");
 }
 
+// A null image reads zero through a module of any class or dimension, so it needs none of its own, and the
+// module of a variant that lacks an image takes the shape the known ones have for it.
+void TestNullImageSharesModule() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  using Libs::Graphics::ShaderRecompiler::Decoder::ImageDimension;
+  using Image = ResourceSpecialization::Image;
+  using Class = Prospero::TextureNumericClass;
+  const auto plan = [](bool loads, bool samples) {
+    ResourcePlan result;
+    result.stage = ShaderType::Compute;
+    result.info.images.resize(2u);
+    for (auto &image : result.info.images) {
+      image.resource_class = ImageResourceClass::Sampled;
+      image.dimension = ImageDimension::Dim2D;
+      image.unfiltered_access_only = loads;
+      image.sample_access_only = samples;
+    }
+    return result;
+  };
+  const auto loaded = plan(true, false), sampled = plan(false, true);
+  const Image null{.numeric_class = Class::Float, .dimension = ImageDimension::Dim2D};
+  const auto of = [&](const Image &first) { return ResourceSpecialization{.images = {first, null}}; };
+  const auto shape = [&](auto &&change) {
+    auto result = null;
+    change(result);
+    return result;
+  };
+  const Image integer = shape([](Image &image) { image.numeric_class = Class::Sint; });
+  const Image volume = shape([](Image &image) { image.dimension = ImageDimension::Dim3D; });
+  const Image cube = shape([](Image &image) { image.dimension = ImageDimension::Dim2DArray, image.cube = true; });
+  const DescriptorValue texture{.dwords = {5u}, .dword_count = 8u}, none{.dword_count = 8u};
+  const ResourceSnapshot absent{.images = {none, texture}}, present{.images = {texture, texture}};
+  const auto wanted = of(null);
+  const auto serves = [&](const ResourcePlan &program, const Image &compiled, const ResourceSnapshot *snapshot) {
+    return ServesSpecialization(program, of(compiled), wanted, snapshot);
+  };
+  for (const auto &compiled : {integer, volume, cube}) {
+    Check(serves(loaded, compiled, &absent), "a null image that is loaded needed its own module");
+    Check(!serves(loaded, compiled, &present) && !serves(loaded, compiled, nullptr),
+          "a bound image was read through another shape");
+    Check(!ServesSpecialization(loaded, wanted, of(compiled), &present), "the module of a null image served a bound one");
+  }
+  // The class chooses the sampler, so a sampled image keeps it.
+  Check(serves(sampled, volume, &absent) && serves(sampled, cube, &absent) && !serves(sampled, integer, &absent),
+        "a null image that is sampled shares the wrong modules");
+  // Gathers and queries, storage, and mips that are bound one by one.
+  auto other = plan(false, false);
+  Check(!serves(other, volume, &absent), "a null image that is queried changed its dimension");
+  other = plan(true, false);
+  other.info.images[0].resource_class = ImageResourceClass::Storage;
+  Check(!serves(other, integer, &absent), "a null storage image changed its class");
+  other = plan(true, false);
+  other.info.images[0].mip_mode = ImageMipMode::Dynamic;
+  Check(!serves(other, integer, &absent), "a null image with dynamic mips changed its class");
+  // What the shader does to the texels could make something else of a zero.
+  for (const auto &compiled : {shape([](Image &image) { image.conversion_format = Prospero::BufferFormat::k5_6_5UNorm; }),
+                               shape([](Image &image) { image.srgb_decode = Prospero::BufferFormat::k8Srgb; }),
+                               shape([](Image &image) { image.shader_swizzle = DstSel(4, 5, 6, 1); }),
+                               shape([](Image &image) { image.mip_count = 2u; }),
+                               shape([](Image &image) { image.fmask = true; })}) {
+    Check(!serves(loaded, compiled, &absent), "a null image was read through a shape that converts it");
+  }
+  // FMASK images leave the snapshot, so its entries are others' then.
+  {
+    const ResourceSnapshot compact{.images = {none}};
+    auto masked = wanted, compiled = of(integer);
+    masked.images[1].fmask = compiled.images[1].fmask = true;
+    Check(!ServesSpecialization(loaded, compiled, masked, &compact), "a null image beside FMASK shared a module");
+  }
+  // The order of the known variants does not matter, and a later null one changes nothing back.
+  const auto known_integer = of(integer), known_null = of(null);
+  for (const auto &known : {std::array{&known_integer, &known_null}, std::array{&known_null, &known_integer}}) {
+    auto merged = wanted;
+    MergeSpecializations(loaded, known, &absent, merged);
+    Check(merged == known_integer, "a null image did not take the known shape");
+    merged = wanted;
+    MergeSpecializations(loaded, known, &present, merged);
+    Check(merged == wanted, "a bound image took the shape of another");
+  }
+  // The log tells a null image from a bound one.
+  const std::array known{&known_integer};
+  Check(NameMiss(loaded, known, wanted, present) == "unlike 1: image 0 class sint->float" &&
+            NameMiss(sampled, known, wanted, absent) == "unlike 1: image 0 (null) class sint->float" &&
+            NameMiss(loaded, {}, wanted, absent).empty(),
+        "the log names the wrong difference");
+}
+
+// The buffer tables of Ghost of Yotei get room for more keys and entries than the variants so far have,
+// every key still finds its entry, and merging again asks for no more.
+void TestBufferTablesGetRoom() {
+  using namespace Libs::Graphics;
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  ResourcePlan plan;
+  plan.stage = ShaderType::Compute;
+  plan.info.buffers.resize(2u);
+  // Two tables of sorted {key, ordinal} pairs after one flattened word.
+  const auto tables = [](uint32_t count, ResourceSnapshot &snapshot) {
+    ResourceSpecialization result;
+    snapshot = {.flattened_srt = {77u}};
+    for (uint32_t root = 0; root < 2u; ++root) {
+      result.buffers.push_back({.packed_stride = 8u, .indirect_root = root,
+                                .indirect_mapping_offset = static_cast<uint32_t>(snapshot.flattened_srt.size()),
+                                .indirect_search_iterations = static_cast<uint32_t>(std::bit_width(count))});
+      snapshot.buffers.push_back(BufferDescriptor(8u, 1000u * (root + 1u)));
+      snapshot.flattened_srt.push_back(count);
+      for (uint32_t i = 0; i < count; ++i) {
+        snapshot.flattened_srt.push_back(i * 4u);
+        snapshot.flattened_srt.push_back(i);
+      }
+    }
+    for (uint32_t root = 0; root < 2u; ++root) {
+      for (uint32_t i = 1; i < count; ++i) {
+        result.buffers.push_back({.packed_stride = 8u, .indirect_root = root});
+        snapshot.buffers.push_back(BufferDescriptor(8u, 1000u * (root + 1u) + i));
+      }
+    }
+    return result;
+  };
+  ResourceSnapshot few_snapshot, some_snapshot;
+  const auto few = tables(3u, few_snapshot), some = tables(5u, some_snapshot);
+  const std::array known{&few};
+  auto plain = some;
+  MergeSpecializations(plan, known, &some_snapshot, plain);
+  Check(plain.buffers.size() == 2u + 2u * 16u && plain.buffers[0].indirect_search_iterations == 3u,
+        "the buffer tables of another game got more room");
+  auto merged = some;
+  MergeSpecializations(plan, known, &some_snapshot, merged, true);
+  Check(merged.buffers.size() == 2u + 2u * 32u && merged.buffers[0].indirect_search_iterations == 5u &&
+            merged.buffers[1].indirect_search_iterations == 5u,
+        "a buffer table got the wrong room");
+  for (const uint32_t count : {3u, 5u, 8u, 17u, 31u}) {
+    ResourceSnapshot snapshot;
+    const auto wanted = tables(count, snapshot);
+    Check(ServesSpecialization(plan, merged, wanted, &snapshot), "a grown buffer table needed its own module");
+    const auto before = snapshot;
+    FitSnapshot(plan, merged, wanted, snapshot);
+    Check(snapshot.buffers.size() == merged.buffers.size() && snapshot.table_offsets.size() == 2u,
+          "a buffer table has the wrong size");
+    const auto &flat = snapshot.flattened_srt;
+    for (uint32_t root = 0; root < 2u; ++root) {
+      std::vector<uint32_t> entries{root};
+      for (uint32_t i = 2; i < merged.buffers.size(); ++i)
+        if (merged.buffers[i].indirect_root == root) entries.push_back(i);
+      const auto base = snapshot.table_offsets[root];
+      // Search as the shader does; the keys between and behind those of the table have no entry.
+      for (uint32_t key = 0; key < 140u; key += 2u) {
+        uint32_t low = 0u, high = flat.at(base);
+        for (uint32_t step = 0; step < merged.buffers[root].indirect_search_iterations; ++step) {
+          const bool active = low < high;
+          const auto mid = (low + high) / 2u;
+          const bool less = flat.at(base + 1u + (active ? mid : 0u) * 2u) < key;
+          if (active && less) low = mid + 1u;
+          if (active && !less) high = mid;
+        }
+        const bool match = low < flat.at(base) && flat.at(base + 1u + low * 2u) == key;
+        Check(match == (key % 4u == 0u && key / 4u < count), "a key of a buffer table was lost");
+        if (!match) continue;
+        const auto entry = key / 4u;
+        const auto &old = before.buffers.at(entry == 0u ? root : 2u + root * (count - 1u) + entry - 1u);
+        Check(snapshot.buffers.at(entries.at(flat.at(base + 2u + low * 2u))) == old,
+              "a key of a buffer table found another buffer");
+      }
+    }
+  }
+  ResourceSnapshot large_snapshot;
+  const auto large = tables(32u, large_snapshot);
+  Check(!ServesSpecialization(plan, merged, large, &large_snapshot), "32 keys were searched in five steps");
+  const std::array roomy{&merged};
+  Check(NameMiss(plan, roomy, large, large_snapshot) == "unlike 1: buffer 0 steps 5->6, buffer 1 steps 5->6",
+        "the log does not name the steps");
+  const std::array narrow{&plain};
+  ResourceSnapshot next_snapshot;
+  Check(NameMiss(plan, narrow, tables(18u, next_snapshot), next_snapshot) ==
+            "unlike 1: buffer 0 steps 3->5, buffer 1 steps 3->5, buffer 0 entries 16->17, buffer 1 entries 16->17",
+        "the log does not name the entries");
+  // As every start does with the listed variants, with and without the rules of the game.
+  for (const bool stand_ins : {false, true}) {
+    auto again = few;
+    const std::array<const ResourceSpecialization *, 2> all{&merged, &some};
+    MergeSpecializations(plan, all, nullptr, again, stand_ins);
+    Check(ServesSpecialization(plan, merged, again, nullptr), "buffer tables grow with every start");
+  }
+  // Tables of hundreds of entries double, and much larger ones do not.
+  for (const auto [count, room] : {std::pair{300u, 512u}, std::pair{1100u, 2048u}, std::pair{2100u, 2560u}}) {
+    ResourceSnapshot snapshot;
+    auto wanted = tables(count + 1u, snapshot);
+    MergeSpecializations(plan, known, &snapshot, wanted, true);
+    Check(wanted.buffers.size() == 2u + 2u * room, "a large buffer table got the wrong room");
+  }
+}
+
 // A vertex program that samples a 3D texture in one draw and a 2D one in another binds both, and a
 // word says which one to read.
 void TestEitherDimensionSharesModule() {
@@ -2483,7 +2675,7 @@ void TestKnownBuffersShareModule() {
   constexpr uint32_t runtime = BufferResource::RuntimeStride;
   Check(KnowsBuffers(solver) && !KnowsBuffers(0x8ad8ff5709db5098ull), "another shader has known buffers");
   for (const uint64_t hash : {0xfa1d388fee13854bull, 0x954024f4f04f71f9ull, 0x6540d35b864ba0a8ull,
-                              0x9343b120cf56a68cull, 0x9d041667a02720e3ull})
+                              0x9343b120cf56a68cull, 0x9d041667a02720e3ull, 0x9d7131775f0cbbdaull})
     Check(KnowsBuffers(hash), "a solver of 02.002.000 has no known buffers");
   ResourcePlan plan;
   plan.stage = ShaderType::Compute;
@@ -2843,6 +3035,8 @@ int main() {
   TestHeapWithMoreKinds();
   TestKnownBuffersShareModule();
   TestEitherDimensionSharesModule();
+  TestNullImageSharesModule();
+  TestBufferTablesGetRoom();
   TestLargeTableSharesEqualDescriptors();
   TestShaderCacheRecords();
   std::puts("ResourceMaterializationTests: all cases passed");
