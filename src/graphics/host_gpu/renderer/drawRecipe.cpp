@@ -84,21 +84,26 @@ bool DrawRanges::Place(uint64_t address, uint64_t size, bool texels, vk::Buffer&
 		m_look.buffers_known = false;
 		return false;
 	}
-	if (!modified && !texels) [[likely]] {
-		if (m_ahead.read_count == m_ahead.reads.size()) [[unlikely]] return false;
-		m_ahead.reads[m_ahead.read_count++] = {address, size};
+	if (!modified) [[likely]] {
+		if (m_ahead.read_count == m_ahead.reads.size()) [[unlikely]] {
+			m_look.refusal = DrawLook::Refusal::Full;
+			return false;
+		}
+		m_ahead.reads[m_ahead.read_count++] = {address, size, texels};
+		m_ahead.texels |= texels;
+		if (used) [[likely]] {
+			count(Kind::Clean);
+			return true;
+		}
 	}
-	if (!modified && !texels && used) [[likely]] {
-		count(Kind::Clean);
-		return true;
-	}
-	count(modified ? Kind::Upload : texels ? Kind::Texels : Kind::Untouched);
+	count(modified ? Kind::Upload : Kind::Untouched);
 	if (m_ahead.range_count == m_ahead.ranges.size()) [[unlikely]] {
+		m_look.refusal = DrawLook::Refusal::Full;
 		return false;
 	}
 	m_ahead.ranges[m_ahead.range_count++] = {address, size, buffer, offset, id,
-	                                         texels ? Work::Texels : modified ? Work::Upload : Work::Touch};
-	m_ahead.uploads |= modified || texels;
+	                                         !modified ? Work::Touch : texels ? Work::Texels : Work::Upload};
+	m_ahead.uploads |= modified;
 	return true;
 }
 

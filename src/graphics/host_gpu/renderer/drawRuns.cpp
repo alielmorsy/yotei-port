@@ -431,7 +431,7 @@ bool DrawRuns::Prepare(uint64_t number, PipelineCache::Finder& finder, DrawStrea
 	if (writer != nullptr) [[unlikely]] {
 		look                    = {};
 		draw.ahead.image_count  = draw.ahead.range_count = draw.ahead.read_count = 0;
-		draw.ahead.uploads      = draw.ahead.clear_keys = false;
+		draw.ahead.uploads      = draw.ahead.clear_keys = draw.ahead.texels = false;
 		// Before anything is looked at.
 		const auto& work = m_context.GetBufferCache().GetWorkCounts();
 		look.images      = ImageStamps::Count();

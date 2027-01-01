@@ -5032,6 +5032,15 @@ public:
       const auto in_container = find(array(0xe4000, 1));
       Require(name, "layer of an image", in_container.first == container && in_container.second.epoch &&
           resolve_cache.Reuse(container, in_container.second), "a lookup of one layer was not kept");
+      auto first_layer = array(0xe0000, 1);
+      const bool texture_kept_there = find(first_layer).second.epoch != 0;
+      first_layer.type = TextureCache::BindingType::RenderTarget;
+      const bool stamps = std::exchange(ImageStamps::s_on, true); // As with gpuBackend.parallelDraws.
+      const auto first_target = find(first_layer);
+      ImageStamps::s_on = stamps;
+      Require(name, "target at the begin of an image", !texture_kept_there && first_target.first == container &&
+          first_target.second.epoch && resolve_cache.Reuse(container, first_target.second),
+          "a target that is the first layer of an image was not kept, or a texture there was");
       TextureCacheTestAccess::DeleteImage(cache, container);
       Require(name, "layer of an image gone", !resolve_cache.Reuse(container, in_container.second),
           "a lookup of one layer was kept without its image");

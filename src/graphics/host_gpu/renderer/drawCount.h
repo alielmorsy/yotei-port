@@ -4,6 +4,7 @@
 #include "common/common.h"
 #include "graphics/host_gpu/renderer/cache/textureCache.h"
 #include "graphics/host_gpu/renderer/image/image.h"
+#include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 
 #include <array>
@@ -27,8 +28,7 @@ struct DrawLook {
 		Untouched, // The same, but the buffer was not used in this frame yet.
 		Copied,    // Small and waiting for an upload: the draw thread copied it.
 		Upload,    // Large, or the card wrote beside it.
-		Texels,    // An image could hold newer ones, which only the GPU thread can tell.
-		Unknown,   // No lookup tells where it lies.
+		Unknown,   // No buffer holds all of it.
 		Count
 	};
 	// Why an image or sampler is not known.
@@ -42,13 +42,27 @@ struct DrawLook {
 		Sampler,
 		Count
 	};
-	static constexpr size_t Ranges = static_cast<size_t>(Range::Count), Unknowns = static_cast<size_t>(Unknown::Count);
+	// Why no recipe was made, if nothing else here tells it.
+	enum class Refusal : uint8_t {
+		None,
+		Mode,    // A clear, copy or resolve, a quad list or a patch, or a check mode of another option.
+		Indices, // Of one byte, or with a restart index that the host does not have.
+		Empty,   // Nothing to draw.
+		Shape,   // Several stages before the pixels, many vertex buffers, or an offset or count that needs more work.
+		Stays,   // Its shaders write, or read by address or words of the card, or choose from all images.
+		Full,    // More descriptors, images or ranges than a recipe has places for.
+		Place,   // A range begins where no descriptor or record can.
+		Count
+	};
+	static constexpr size_t Ranges = static_cast<size_t>(Range::Count), Unknowns = static_cast<size_t>(Unknown::Count),
+	                        Refusals = static_cast<size_t>(Refusal::Count);
 
 	uint64_t                     images = 0, card_writes = 0, own_stores = 0; // ImageStamps::Count, BufferCache::WorkCounts
 	uint64_t                     table = 0;                                   // BufferCache::PageTableChanges
 	uint64_t                     section = 0;                                 // CommandScheduler::SectionCount
 	std::array<uint16_t, Ranges> ranges {};
 	Unknown                      unknown       = Unknown::None;
+	Refusal                      refusal       = Refusal::None;
 	bool                         done          = false;
 	bool                         stores_made   = false; // All noted stores before the draw.
 	bool                         buffers_known = true;
@@ -56,7 +70,7 @@ struct DrawLook {
 	bool                         made          = false; // The recipe. Else one of these tells why, or the draw stays.
 };
 
-// How the draws that can move to another thread (RenderExecutor::MovesToRecipe) went: for how many a few compares told
+// How the draws that can move to another thread (RenderExecutor::WhyStays) went: for how many a few compares told
 // that only the recipe of a draw thread is left to be recorded, what was in the way for the others, and the time both
 // took. With parallelDraws=2 all are done the usual way, and if that had something to do after such an answer, or came
 // to another recipe, the answer was wrong. GPU thread.
@@ -77,6 +91,7 @@ public:
 		NoRoom,
 		NoRecipe,      // For another reason.
 		CardWords,     // The card wrote words of its tables.
+		Texels,        // An image could hold newer ones than a buffer that it reads.
 		ImageChanged,
 		ImageUnsettled,
 		ImageWindow,   // It has color metadata, which each draw window looks at again.
@@ -95,6 +110,22 @@ public:
 	static constexpr size_t Doubts = static_cast<size_t>(Doubt::Count), Wrongs = static_cast<size_t>(Wrong::Count);
 	// The ways a draw goes: from the recipe of a draw thread, the usual way though it could move, and the others.
 	enum class Way : uint8_t { Short, Usual, Stays, Count };
+	// Why a draw cannot move.
+	enum class Stay : uint8_t {
+		No,
+		Left,     // It ended before that was asked: dropped, empty, or a clear, copy or resolve.
+		Sampled,  // It samples its target.
+		Patch,    // Or a mesh, or a quad list.
+		Shape,    // Indices or a count from the host, an open query, too many buffers or descriptors.
+		Heap,     // Its shaders choose from all images.
+		Pipeline, // It is still built.
+		Address,  // Its shaders read by address, whose pages are uploaded before it.
+		Words,    // Words of its tables are copied on the card before it.
+		Stores,   // Its shaders write.
+		Off,      // Some measuring option needs the usual way.
+		Count
+	};
+	static constexpr size_t Stays = static_cast<size_t>(Stay::Count);
 
 	// Tests: the short test leaves out what CardWords and Reopened stand for.
 	static inline bool s_plants_blind = false;
@@ -114,6 +145,9 @@ public:
 		std::array<uint64_t, DrawLook::Unknowns>                              unknown {};   // For ImageUnknown.
 		std::array<uint64_t, static_cast<size_t>(TextureCache::Unsettled::Count)> unsettled {}; // For ImageUnsettled.
 		uint64_t                               card_words = 0; // Draws with CardWords. Most count as those that stay.
+		std::array<uint64_t, DrawLook::Refusals> refusals {}; // For NoRecipe.
+		// Draws without a doubt whose targets the usual way looked up again, and found the same.
+		uint64_t                               targets_again = 0;
 		// No fault: the game stored to a range or changed an image after the look. The draw need not see that. The
 		// second are those of them where this thread had made stores of its own too.
 		uint64_t                               stored = 0, own_stored = 0;
@@ -121,6 +155,8 @@ public:
 			uint64_t ns = 0, draws = 0;
 		};
 		std::array<Time, static_cast<size_t>(Way::Count)> times {}; // Of one draw in so many.
+		std::array<uint64_t, Stays>                       stays {};
+		std::array<Time, Stays>                           stay_times {};
 	};
 
 	// Around a draw, if on.
@@ -149,6 +185,7 @@ public:
 		way = Way::Usual;
 		sums.movable++;
 		sums.doubts[static_cast<size_t>(doubt)]++;
+		if (doubt == Doubt::NoRecipe) sums.refusals[static_cast<size_t>(refusal)]++;
 		if (doubt == Doubt::None) {
 			row++;
 		} else {
@@ -164,12 +201,15 @@ public:
 	// Of the draw at hand.
 	Doubt                                          doubt      = Doubt::None;
 	Way                                            way        = Way::Stays;
+	Stay                                           stay       = Stay::Left;
+	DrawLook::Refusal                              refusal    = DrawLook::Refusal::None; // With NoRecipe.
 	// Of the draw at hand, from when its short test was made, only with 2.
 	const NotedDraw*                               noted      = nullptr;
 	uint64_t                                       own_images = 0, all_images = 0, table = 0, uploads = 0;
 	uint64_t                                       own_stores = 0; // From the look of the draw thread.
 	uint64_t                                       pass = 0, tick = 0, targets = 0;
 	std::vector<std::pair<ImageId, vk::ImageView>> images;
+	RenderState                                    rendering; // Of the pass.
 	uint64_t                                       row = 0; // Draws without a doubt so far.
 
 private:
@@ -178,18 +218,25 @@ private:
 	void Begin() noexcept {
 		doubt   = Doubt::NotNoted;
 		way     = Way::Stays;
+		stay    = Stay::Left;
+		refusal = DrawLook::Refusal::None;
 		m_timed = m_draws++ % TimedDraws == 0;
 		if (m_timed) [[unlikely]] m_begun = std::chrono::steady_clock::now();
 	}
 	void End() noexcept {
 		if (way == Way::Stays) {
 			sums.stay++;
+			sums.stays[static_cast<size_t>(stay)]++;
 			EndRow();
 		}
 		if (m_timed) [[unlikely]] {
-			auto& time = sums.times[static_cast<size_t>(way)];
-			time.ns += static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - m_begun).count());
-			time.draws++;
+			const auto ns   = static_cast<uint64_t>(std::chrono::nanoseconds(std::chrono::steady_clock::now() - m_begun).count());
+			const auto note = [ns](Sums::Time& time) {
+				time.ns += ns;
+				time.draws++;
+			};
+			note(sums.times[static_cast<size_t>(way)]);
+			if (way == Way::Stays) note(sums.stay_times[static_cast<size_t>(stay)]);
 		}
 	}
 

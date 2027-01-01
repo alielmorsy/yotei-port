@@ -1758,7 +1758,10 @@ bool RenderExecutor::FinishStage(const ShaderStageRuntime& runtime, const HW::Co
 				look.unknown = DrawLook::Unknown::View;
 				return false;
 			}
-			if (ahead.image_count == ahead.images.size()) [[unlikely]] return false;
+			if (ahead.image_count == ahead.images.size()) [[unlikely]] {
+				look.refusal = DrawLook::Refusal::Full;
+				return false;
+			}
 			// A guess for one that was never settled. ShortTest compares it.
 			auto now = ImageStamps::LastLayout(image.image_id.index);
 			if (now == ImageStamps::Layout::Unknown) {
@@ -1792,7 +1795,10 @@ bool RenderExecutor::FinishStage(const ShaderStageRuntime& runtime, const HW::Co
 			uint64_t   offset = 0;
 			if (!ranges.Place(address, size, ReadsTexels(resource), buffer, offset)) return false;
 			rest = static_cast<uint32_t>(offset - Common::AlignDown(offset, alignment));
-			if (rest >= 256 || size > max_range || size > max_range - rest) [[unlikely]] return false;
+			if (rest >= 256 || size > max_range || size > max_range - rest) [[unlikely]] {
+				look.refusal = DrawLook::Refusal::Place;
+				return false;
+			}
 			found.buffers[index] = {buffer, offset - rest, size + rest};
 		}
 		found.shader_data[layout.memory_offset_dword + index / 4u] |= rest << (index % 4u) * 8u;

@@ -582,10 +582,10 @@ private:
 	                                       const DrawIndexBufferSource& index_source);
 	// Whether the draw at hand, whose pass is chosen, can be recorded from a recipe and so by any thread. The others
 	// change something between the draws or count on their order.
-	[[nodiscard]] bool MovesToRecipe(const CommandBuffer& buffer, const DrawRenderState& state,
-	                                 const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
-	                                 uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
-	                                 std::span<PreparedBindings* const> stages) const;
+	[[nodiscard]] DrawCount::Stay WhyStays(const CommandBuffer& buffer, const DrawRenderState& state,
+	                                       const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+	                                       uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
+	                                       std::span<PreparedBindings* const> stages) const;
 	// Gives the scheduler's dynamic state the values of this draw.
 	void SettleDynamicState(const CommandBuffer& buffer, const ShaderVertexInputInfo& last_stage, bool same_registers,
 	                        vk::ImageAspectFlags feedback_aspects);
@@ -601,10 +601,10 @@ private:
 	                                           std::span<PreparedBindings* const> stages);
 	// For the same: counts and logs a wrong answer. And finds one if the tables of a draw that passed do not hold, as
 	// the card wrote words of them.
-	void                            TellWrong(DrawCount::Wrong wrong, const char* what, const DrawRenderState& state);
+	void                            TellWrong(DrawCount::Wrong wrong, const std::string& what, const DrawRenderState& state);
 	void                            FindCardWords(const NotedDraw& noted);
-	// How the recipe made ahead differs from m_recipe, or null. stored: set if the game stored to bytes of it since.
-	[[nodiscard]] const char*       CompareRecipes(const NotedDraw& noted, std::span<PreparedBindings* const> stages,
+	// How the recipe made ahead differs from m_recipe, or nothing. stored: set if the game stored to bytes of it since.
+	[[nodiscard]] std::string       CompareRecipes(const NotedDraw& noted, std::span<PreparedBindings* const> stages,
 	                                               bool& stored) const;
 	[[nodiscard]] RenderState AcquireRenderTargets(CommandBuffer& buffer, RenderColorInfo* colors,
 	                                               uint32_t color_count, RenderDepthInfo& depth,

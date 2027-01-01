@@ -140,8 +140,10 @@ public:
 	// Holds as long as that of PeekBuffer, also if the guest stores to the pages meanwhile: what the draw has to
 	// see was stored before its packet was read.
 	[[nodiscard]] bool PeekReadable(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset);
-	// Any thread: where a range lies, as far as a lookup noted it, also if pages of it wait for an upload. used: in this
-	// frame already. Holds as long as that of PeekBuffer.
+	// The buffer that came or went last, for reports. Only noted with ImageStamps::s_on.
+	[[nodiscard]] GuestRange LastTableChange() const noexcept { return m_last_table_change; }
+	// Any thread: where a range lies, also if pages of it wait for an upload. Without gpuBackend.parallelDraws only if a
+	// lookup noted it. used: in this frame already, as far as that is known. Holds as long as that of PeekBuffer.
 	[[nodiscard]] bool PeekPlace(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, uint64_t& offset, BufferId& id,
 	                             bool& used) noexcept;
 	// GPU thread: what ObtainBuffer does for a range that is only read and waits for no upload. id: of PeekPlace.
@@ -698,6 +700,11 @@ private:
 		uint64_t begin  = 0;
 	};
 	std::vector<PageBuffer>                           m_page_buffers = std::vector<PageBuffer>(PAGE_LOOKUPS);
+	// The same by the id of a registered buffer, for PeekPlace. Empty without gpuBackend.parallelDraws. A large scene has
+	// 2,200 buffers. Those with a higher id are only found by a noted lookup.
+	static constexpr size_t                           MaxBufferPlaces = 16384;
+	std::vector<PageBuffer>                           m_buffer_places;
+	GuestRange                                        m_last_table_change;
 	vk::Buffer                                        m_null_handle;
 	// ObtainBuffer's reads of this frame, for diagnostics: by a noted lookup, without one, and those of them
 	// whose slot another page used in this frame.

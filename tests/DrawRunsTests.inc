@@ -2553,6 +2553,9 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   const std::vector<u32> plain{EncodeVop1(0x01, 0, InlineU32(0)), EncodeMubuf0(0x0cu, 0, false, false),
                                EncodeMubuf1(6, 2, 0), EncodeExp0(0x00, 0xf), EncodeExp1(6, 6, 6, 6),
                                EncodeSopp(0x01)};
+  // The same, read with its format, as texels of an image could be.
+  auto formatted = plain;
+  formatted[1] = EncodeMubuf0(0x00u, 0, false, false);
   // The four words of the table at s[0:1].
   const std::vector<u32> loading{EncodeSmem0(0x02, 4, 0), EncodeSmem1(0, 125),    EncodeVop1(0x01, 0, 4),
                                  EncodeVop1(0x01, 1, 5),  EncodeVop1(0x01, 2, 6), EncodeVop1(0x01, 3, 7),
@@ -2569,6 +2572,7 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
   const auto vertex_address = store(vertex, 0, Prospero::ShaderBinaryType::kGs);
   const auto sampling_address = store(sampling, 0x1000, Prospero::ShaderBinaryType::kPs);
   const auto plain_address = store(plain, 0x2000, Prospero::ShaderBinaryType::kPs);
+  const auto formatted_address = store(formatted, 0x3800, Prospero::ShaderBinaryType::kPs);
   // At two addresses, as what a shader has learned of its tables goes by that.
   const std::array<uint64_t, 2> loading_addresses{store(loading, 0x2800, Prospero::ShaderBinaryType::kPs),
                                                   store(loading, 0x3000, Prospero::ShaderBinaryType::kPs)};
@@ -3037,7 +3041,7 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
     drawn.EndRow();
     Require(name, "rows", drawn.sums.in_rows == std::array<uint64_t, 3>{16, 16, 0} && drawn.row == 0,
             "a row of draws was counted wrong");
-    const DrawAutoArgs args{.vertex_count = 3, .instance_count = 1};
+    DrawAutoArgs args{.vertex_count = 3, .instance_count = 1};
     ImageId sampled;
     use(texture, 1);
     const auto add = [&](u32 draws) {
@@ -3076,6 +3080,8 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
       while (!runs->Empty()) record();
       std::string all;
       for (const auto number : drawn.sums.doubts) all += " " + std::to_string(number);
+      all += ", stay by cause:";
+      for (const auto number : drawn.sums.stays) all += " " + std::to_string(number);
       Require(name, what,
               drawn.sums.movable == group && drawn.sums.doubts[static_cast<size_t>(doubt)] == draws &&
                   wrong() - faults_before == faults,
@@ -3131,6 +3137,48 @@ std::vector<u32> DrawParallel(VulkanHarness &vulkan, int mode) {
       change_state();
       ImageStamps::s_plants_missing = false;
     });
+    clean();
+    settle();
+    // In the same buffer, on a page that no read has begun on.
+    check("page without a lookup", Doubt::None, group, 0, [&] { use(texture, 256); }, nothing);
+    use(texture, 1);
+    // Only an image at the address of a formatted read can hold newer texels.
+    shaders.SetPsShaderBase(formatted_address);
+    settle();
+    scheduler.Finish(); // Its pipeline is new, and draws stay while it is built.
+    check("formatted read", Doubt::None, group, 0, settle, nothing);
+    shaders.SetPsUserSgpr(8, static_cast<u32>(other));
+    shaders.SetPsUserSgpr(9, static_cast<u32>(other >> 32u));
+    shaders.SetPsUserSgpr(10, 0x8000u); // Too large for a copy.
+    check("newer texels in an image", Doubt::Texels, group, 0, settle, nothing);
+    shaders.SetPsShaderBase(sampling_address);
+    use(texture, 1);
+    // A target with fewer layers than the image at its address, as the first maps of a shadow map array are.
+    const uint64_t layered = base + 0x580000;
+    registers.SetColorBase(0, {.addr = layered});
+    registers.SetColorView(0, {.last_array_slice_index = 1});
+    (void)draw(0);
+    registers.SetColorView(0, {});
+    check("target in an array", Doubt::None, group, 0, settle, nothing);
+    Require(name, "target in an array", seen.targets_again == 0,
+            "a target was looked up again by " + std::to_string(seen.targets_again) + " draws, though nothing changed");
+    // The same image found again is no wrong answer.
+    check("target looked up again", Doubt::None, group, 0, nothing,
+          [&] { context.GetResolveCache().Invalidate({layered, side * side * 16u}); });
+    Require(name, "target looked up again", seen.targets_again == 1,
+            std::to_string(seen.targets_again) + " draws looked their target up again and not 1");
+    registers.SetColorBase(0, {.addr = target});
+    // Records that only the card has. Guest memory has none there.
+    const uint64_t card_records = base + 0x38000;
+    const vk::DrawIndirectCommand written{3, 1, 0, 0};
+    (void)buffers.ObtainBuffer(card_records, sizeof(written), true);
+    for (u32 i = 0; i < 4; ++i) {
+      buffers.FillBuffer(card_records + i * 4u, 4, std::bit_cast<std::array<u32, 4>>(written)[i], false);
+    }
+    args.indirect = {.address = card_records, .count = 1, .stride = sizeof(written)};
+    check("records of the card", Doubt::None, group, 0, settle, nothing);
+    args.indirect = {};
+    settle();
     // A store that waits behind half of the draws. Those behind it cannot know what it changes.
     drawn.sums = {};
     add(group / 2);

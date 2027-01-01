@@ -2106,8 +2106,9 @@ static bool TriesMixedPass(const GraphicContext& graphics) {
 	return mixed;
 }
 
-// Whether the stage changes nothing between the draws and counts on no order, for MovesToRecipe. Any thread.
-static bool StageMoves(const ShaderStageRuntime& runtime) {
+// Whether the stage changes nothing between the draws and counts on no order, for WhyStays. Any thread.
+static DrawCount::Stay WhyStageStays(const ShaderStageRuntime& runtime) {
+	using Stay = DrawCount::Stay;
 	using Kind = ShaderRecompiler::IR::DescriptorBindingKind;
 	// Storage images end the pass for their barriers, GDS has one before each draw, and the pages that a shader
 	// reads by address are uploaded before the draw.
@@ -2124,8 +2125,9 @@ static bool StageMoves(const ShaderStageRuntime& runtime) {
 		return mask;
 	}();
 	const auto& program = runtime.module->info;
-	return (program.bindings.descriptor_mask & Inline) == 0 && !program.info.uses_dma &&
-	       runtime.resources->gpu_srt_words.empty() && !HasShaderBufferWrites(runtime);
+	if (program.info.uses_dma) return Stay::Address;
+	if (!runtime.resources->gpu_srt_words.empty()) return Stay::Words;
+	return (program.bindings.descriptor_mask & Inline) != 0 || HasShaderBufferWrites(runtime) ? Stay::Stores : Stay::No;
 }
 
 // Whether recipes are on. What these look at is only there on the usual way. GPU thread.
@@ -2144,24 +2146,30 @@ static bool TakesRecipes([[maybe_unused]] RenderContext& context) {
 	return true;
 }
 
-bool RenderExecutor::MovesToRecipe(const CommandBuffer& buffer, const DrawRenderState& state,
-                                   const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
-                                   uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
-                                   std::span<PreparedBindings* const> stages) const {
+DrawCount::Stay RenderExecutor::WhyStays(const CommandBuffer& buffer, const DrawRenderState& state,
+                                         const DrawEmitInfo& emit, const DrawIndexBufferSource& index_source,
+                                         uint32_t vertex_buffers, const PipelineCache::Pipeline& pipeline,
+                                         std::span<PreparedBindings* const> stages) const {
+	using Stay      = DrawCount::Stay;
 	const auto type = buffer.GetUserConfig().GetPrimType();
-	if (!m_pass.plain || m_context.QueryOpen() || emit.instance_count_address != 0 ||
-	    index_source.host_data != nullptr || vertex_buffers > DrawRecipe::MaxVertexBuffers ||
-	    pipeline.uses_image_heap || pipeline.Ready() == nullptr || state.VertexStages().size() != 1u ||
-	    state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
-	    type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy ||
-	    !TakesRecipes(m_context)) {
-		return false;
+	if (!TakesRecipes(m_context)) return Stay::Off;
+	if (!m_pass.plain) return Stay::Sampled;
+	if (state.VertexStages().size() != 1u || state.vertex_info[0].stage.module->info.stage == ShaderType::Mesh ||
+	    type == Prospero::PrimitiveType::kPatch || type == Prospero::PrimitiveType::kQuadListLegacy) {
+		return Stay::Patch;
 	}
+	if (pipeline.uses_image_heap) return Stay::Heap;
+	if (pipeline.Ready() == nullptr) return Stay::Pipeline;
 	uint32_t infos = 0;
 	for (const auto& write: pipeline.set_writes) infos += write.count;
-	return infos <= DrawRecipe::MaxInfos && std::ranges::all_of(stages, [](const PreparedBindings* prepared) {
-		       return StageMoves(*prepared->runtime);
-	       });
+	if (m_context.QueryOpen() || emit.instance_count_address != 0 || index_source.host_data != nullptr ||
+	    vertex_buffers > DrawRecipe::MaxVertexBuffers || infos > DrawRecipe::MaxInfos) {
+		return Stay::Shape;
+	}
+	for (const auto* prepared: stages) {
+		if (const auto stay = WhyStageStays(*prepared->runtime); stay != Stay::No) return stay;
+	}
+	return Stay::No;
 }
 
 // A buffer and an offset, or null.
@@ -2457,7 +2465,8 @@ void RenderExecutor::ExecutePreparedDraw(CommandBuffer& buffer, const DrawCallIn
 	}
 
 	if (m_parallel_draws != 0 &&
-	    MovesToRecipe(buffer, state, emit, index_source, vertex_buffers->count, pipeline, stages)) {
+	    (m_count.stay = WhyStays(buffer, state, emit, index_source, vertex_buffers->count, pipeline, stages)) ==
+	        DrawCount::Stay::No) {
 		// What the draw shares with others is settled here, and the recipe gets the rest. Unlike below, all that is
 		// bound and set follows the begin of the pass, as it will in a secondary buffer.
 		auto&      recipe = m_recipe;
@@ -2943,11 +2952,13 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 	auto&       look  = noted.look;
 	auto&       ahead = noted.ahead;
 	auto&       state = noted.state;
+	using Refusal     = DrawLook::Refusal;
+	const auto refuse = [&look](Refusal why) { look.refusal = why; };
 	// What a store that is still to come changes cannot be read yet. The check modes of others look at the usual way.
 	if (!look.stores_made || !IsPlainDraw(hw, ucfg, noted.shaders) || noted.tables.checked || g_worker_reads == 2 ||
 	    g_look_ahead == 2 || g_finish_buffers == 2 || g_front_copies == 2 ||
 	    m_context.GetBufferCache().HasInPlaceRanges() || !GetDrawTopology(ucfg, state.topology)) {
-		return;
+		return refuse(Refusal::Mode);
 	}
 	const auto* const   indexed = std::get_if<DrawIndexArgs>(&noted.args);
 	const auto* const   plain   = std::get_if<DrawAutoArgs>(&noted.args);
@@ -2958,28 +2969,35 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 		switch (static_cast<Prospero::IndexType>(indexed->index_type_and_size)) {
 			case Prospero::IndexType::kIndex16: source.guest_element_size = 2; break;
 			case Prospero::IndexType::kIndex32: source.guest_element_size = 4; break;
-			default: return; // Bytes are widened by the GPU thread.
+			default: return refuse(Refusal::Indices); // Bytes are widened by the GPU thread.
 		}
 		source.address     = reinterpret_cast<uint64_t>(indexed->index_addr);
 		source.size        = uint64_t {indexed->index_count} * source.guest_element_size;
 		const auto restart = KnownPrimitiveRestart(hw, ucfg, source.guest_element_size);
-		if (!restart || source.address == 0) return;
+		if (!restart || source.address == 0) return refuse(Refusal::Indices);
 		state.primitive_restart_enable = *restart;
 	}
 	const DrawCallInfo draw = indexed != nullptr ? DrawCallInfo {true, indexed->index_count, indexed->instance_count}
 	                                             : DrawCallInfo {false, plain->vertex_count, plain->instance_count};
 	const auto&        vertex = state.vertex_info[0];
-	if ((records.address == 0 ? draw.index_count == 0 || draw.instance_count == 0
-	                          : records.count == 0 || (draw.indexed && draw.index_count == 0) ||
-	                                (records.count_address == 0 && ReadsOnlyEmptyRecords(records))) ||
-	    (plain != nullptr &&
+	// Of records that the card wrote guest memory has old bytes, mostly none. Only the GPU thread knows which those are,
+	// but one that is empty after all draws nothing.
+	if (records.address == 0 ? draw.index_count == 0 || draw.instance_count == 0
+	                         : records.count == 0 || (draw.indexed && draw.index_count == 0) ||
+	                               (records.count_address == 0 &&
+	                                !m_context.GetBufferCache().IsRegionGpuModified(records.address,
+	                                                                                RecordBytes(records, draw.indexed)) &&
+	                                ReadsOnlyEmptyRecords(records))) {
+		return refuse(Refusal::Empty);
+	}
+	if ((plain != nullptr &&
 	     (plain->instance_count_address != 0 ||
 	      // Such a draw is left out.
 	      (Prospero::IsRectList(ucfg.GetPrimType()) && vertex.buffers_num == 0 &&
 	       vertex.stage.module->info.param_export_mask == 0 && state.ps_input_info.input_num != 0))) ||
 	    state.VertexStages().size() != 1u || vertex.stage.module->info.stage == ShaderType::Mesh ||
 	    static_cast<uint32_t>(vertex.buffers_num) > DrawRecipe::MaxVertexBuffers) {
-		return;
+		return refuse(Refusal::Shape);
 	}
 	const auto emit = indexed != nullptr
 	                      ? ResolveDrawEmit(ucfg, state, indexed->offset_source, indexed->base_vertex,
@@ -2987,7 +3005,7 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 	                      : ResolveDrawEmit(ucfg, state, plain->offset_source, static_cast<int32_t>(plain->first_vertex),
 	                                        plain->first_instance, records);
 	if (!emit) {
-		return;
+		return refuse(Refusal::Shape);
 	}
 
 	std::array<std::pair<const ShaderStageRuntime*, PreparedBindings*>, 2> both {
@@ -2996,7 +3014,7 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 	uint32_t   infos  = 0;
 	for (const auto& [runtime, found]: stages) {
 		const auto& program = runtime->module->info;
-		if (!StageMoves(*runtime) || program.info.uses_image_heap) return;
+		if (WhyStageStays(*runtime) != DrawCount::Stay::No || program.info.uses_image_heap) return refuse(Refusal::Stays);
 		for (auto mask = program.bindings.descriptor_mask; mask != 0; mask &= mask - 1) {
 			infos += program.bindings.descriptor_counts[static_cast<size_t>(std::countr_zero(mask))];
 		}
@@ -3006,7 +3024,7 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 	look.buffers_known &= state.vertex_ranges != nullptr;
 	ahead.open_tables = !noted.tables.vertex.read.open.empty() || (state.ps_active && !noted.tables.pixel.read.open.empty());
 	if (infos > DrawRecipe::MaxInfos || !look.buffers_known) {
-		return;
+		return refuse(Refusal::Full);
 	}
 
 	auto&      buffers   = m_context.GetBufferCache();
@@ -3044,10 +3062,9 @@ void RenderExecutor::MakeRecipe(NotedDraw& noted, DrawStream::Writer& writer) co
 		if (!ranges.Place(source.address, source.size, false, index.buffer, index.offset)) return;
 	}
 	BufferPlace args {}, counts {};
-	if (records.address != 0 &&
-	    (!ranges.Place(records.address, RecordBytes(records, draw.indexed), false, args.first, args.second) ||
-	     (args.second & 3u) != 0)) {
-		return;
+	if (records.address != 0) {
+		if (!ranges.Place(records.address, RecordBytes(records, draw.indexed), false, args.first, args.second)) return;
+		if ((args.second & 3u) != 0) return refuse(Refusal::Place);
 	}
 	if (records.count_address != 0 &&
 	    !ranges.Place(records.count_address, sizeof(uint32_t), false, counts.first, counts.second)) {

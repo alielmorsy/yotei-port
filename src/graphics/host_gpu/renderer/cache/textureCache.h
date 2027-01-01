@@ -138,6 +138,17 @@ public:
 	void               InvalidateMemory(uint64_t address, uint64_t size);
 	// Without the lock, after a store: false if no image lies on the pages of the range and no fill in it.
 	[[nodiscard]] bool MayConcern(uint64_t address, uint64_t size) const noexcept;
+	// GPU thread: false if no image at the address can hold newer texels than the buffer there, so that
+	// BufferCache::SynchronizeBufferFromImage would do nothing.
+	[[nodiscard]] bool MayHoldNewerTexels(uint64_t address) {
+		bool found = false;
+		if (m_image_pages.Any(address, 1)) {
+			ForEachImageWithAddress(address, [&](ImageId, const Image& image) {
+				found = found || (image.depth_id ? m_slot_images[image.depth_id].IsGpuModified() : image.IsGpuModified());
+			});
+		}
+		return found;
+	}
 	// Returns whether an image or fill was there.
 	bool               InvalidateMemoryFromGPU(uint64_t address, uint64_t size);
 	// Writes a copy into whole levels of one layer of a GPU-written image straight into it, and

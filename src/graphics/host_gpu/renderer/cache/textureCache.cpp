@@ -2778,10 +2778,14 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		auto& image = m_slot_images[result];
 		if (view_mip >= 0) {
 			desc.view_info.base_level = static_cast<uint32_t>(view_mip);
-			// Nothing had to change for it, so this level is found again until an image there comes or goes.
-			if (KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2 && m_resolve_cache.Epoch() == epoch) {
-				desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size() - block_aliases, result);
-			}
+		}
+		// Nothing had to change for it, so this level is found again until an image there comes or goes. So is a
+		// target with fewer layers than the image at its address, as the first maps of a shadow map array are (only
+		// with gpuBackend.parallelDraws). Whether a texture fits there can go by what was written.
+		const bool target = desc.type == BindingType::DepthTarget || desc.type == BindingType::RenderTarget;
+		if (KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2 && (view_mip >= 0 || (target && ImageStamps::s_on)) &&
+		    m_resolve_cache.Epoch() == epoch) {
+			desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size() - block_aliases, result);
 		}
 		if (view_layer >= 0) {
 			desc.view_info.base_layer = static_cast<uint32_t>(view_layer);

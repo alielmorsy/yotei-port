@@ -65,7 +65,7 @@ struct AheadRecipe {
 		enum class Work : uint8_t {
 			Touch,  // Its buffer was not used in this frame yet.
 			Upload, // Pages of it wait for one.
-			Texels, // An image could hold newer ones.
+			Texels, // The same, and an image could hold newer texels.
 		};
 		uint64_t       address = 0, size = 0;
 		vk::Buffer     buffer; // Where the recipe has it.
@@ -79,6 +79,7 @@ struct AheadRecipe {
 	};
 	struct Read {
 		uint64_t address = 0, size = 0;
+		bool     texels  = false; // The GPU thread asks whether an image holds newer ones.
 	};
 	static constexpr uint32_t MaxRanges = 24, MaxReads = 64;
 
@@ -88,6 +89,7 @@ struct AheadRecipe {
 	bool                                     uploads     = false; // Some range needs more than Touch.
 	bool                                     clear_keys  = false; // Images that hold for the draw's window and this tick.
 	bool                                     open_tables = false; // Some of its table words have no stamp.
+	bool                                     texels      = false; // Of some read.
 	uint64_t                                 tick        = 0;
 	DrawStream::Hold                         hold;
 	std::array<Image, DrawRecipe::MaxInfos>  images;

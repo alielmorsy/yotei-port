@@ -162,6 +162,14 @@ void BufferCache::ChangeRegister(BufferId id, [[maybe_unused]] bool replaced) {
 	m_scheduler.WaitForCompute(PerfDiag::AsyncWait::Table);
 	auto& buffer = m_slot_buffers[id];
 	m_page_table_changes.fetch_add(1, std::memory_order_relaxed);
+	if (ImageStamps::s_on) [[unlikely]] {
+		m_last_table_change = {buffer.CpuAddress(), buffer.Size()};
+		if (insert && id.index < m_buffer_places.size()) { // Before the table names it.
+			auto& place = m_buffer_places[id.index];
+			std::atomic_ref(place.handle).store(static_cast<VkBuffer>(buffer.Handle()), std::memory_order_relaxed);
+			std::atomic_ref(place.begin).store(buffer.CpuAddress(), std::memory_order_relaxed);
+		}
+	}
 	PageTable::PageRange pages {};
 	EXIT_IF(!(GuestRange {buffer.CpuAddress(), buffer.Size()}.Valid()) ||
 	        !PageTable::TryGetPageRange(buffer.CpuAddress(), buffer.Size(), pages));
@@ -1360,6 +1368,9 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
       m_device_buffer(std::make_unique<StreamBuffer>(graphics, scheduler, MemoryUsage::DeviceLocal,
                                                      16 * MiB)),
       m_texture_cache(texture_cache) {
+	if (ImageStamps::s_on) [[unlikely]] {
+		m_buffer_places.resize(MaxBufferPlaces);
+	}
 	std::memset(m_gds_buffer.Mapped().data(), 0, static_cast<size_t>(m_gds_buffer.Size()));
 	m_gds_buffer.Flush(0, m_gds_buffer.Size());
 	SetVulkanObjectNameF(m_graphics.device, m_bda_pagetable_buffer.Handle(),
@@ -1968,7 +1979,19 @@ bool BufferCache::PeekPlace(uint64_t vaddr, uint64_t size, vk::Buffer& buffer, u
 	const bool stable = (version & 1u) == 0 &&
 	                    std::atomic_ref(lookup.version).load(std::memory_order_relaxed) == version;
 	if (!stable || !same || size - 1 >= end - vaddr || handle == nullptr) {
-		return false;
+		// The slot holds another page, or no read began on this one yet.
+		if (m_buffer_places.empty()) [[likely]] {
+			return false;
+		}
+		id = PeekBuffer(vaddr, size);
+		if (id.index >= m_buffer_places.size()) {
+			return false;
+		}
+		auto& place = m_buffer_places[id.index];
+		buffer      = vk::Buffer(std::atomic_ref(place.handle).load(std::memory_order_relaxed));
+		offset      = vaddr - std::atomic_ref(place.begin).load(std::memory_order_relaxed);
+		used        = false;
+		return true;
 	}
 	buffer = vk::Buffer(handle);
 	offset = vaddr - begin;

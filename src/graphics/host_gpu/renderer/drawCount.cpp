@@ -14,6 +14,8 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -23,7 +25,7 @@ static constexpr std::array<const char*, DrawCount::Doubts> DoubtNames {
     "nothing to do",        "not noted",         "not prepared",         "not looked at in time",
     "store to come",        "memory or shader map", "buffer not known",  "buffer came or went",
     "new write of the card", "image not known",  "no stream block",      "recipe not made",
-    "words of the card",
+    "words of the card",    "newer texels in an image",
     "image changed",        "image not settled", "color metadata",       "other targets",
     "pass ended",           "target changed",    "page open again",      "range to upload",      "range moved",
     "pipeline not ready",   "table words"};
@@ -31,7 +33,12 @@ static constexpr std::array<const char*, DrawCount::Wrongs> WrongNames {
     "a new buffer", "another image bound", "an image changed", "a submission", "another pass", "another recipe",
     "other targets", "a table word of the card", "a store that later uploads do not know of"};
 static constexpr std::array<const char*, DrawLook::Ranges> RangeNames {
-    "clean", "first use in the frame", "small copy", "upload", "texels", "no lookup"};
+    "clean", "first use in the frame", "small copy", "upload", "no buffer"};
+static constexpr std::array<const char*, DrawLook::Refusals> RefusalNames {
+    "other", "mode", "indices", "nothing to draw", "shape", "shaders", "too much for a recipe", "place of a range"};
+static constexpr std::array<const char*, DrawCount::Stays> StayNames {
+    "", "ended before", "samples its target", "patch or mesh", "shape", "all images", "pipeline not ready", "reads by address",
+    "words of the card", "writes", "measuring option"};
 static constexpr std::array<const char*, DrawLook::Unknowns> UnknownNames {
     "other", "no lookup kept", "others came or went there", "clear keys of another window", "view for each level",
     "no view yet", "sampler"};
@@ -68,7 +75,16 @@ void DrawCount::Print(std::FILE* out, double frames, const ThreadTimes& times) {
 	list("RANGES of the draws looked at, per frame", RangeNames, sums.ranges);
 	list("IMAGES_UNKNOWN, draws by the first cause", UnknownNames, sums.unknown);
 	list("IMAGES_UNSETTLED, draws by the first cause", UnsettledNames, sums.unsettled);
+	list("NO_RECIPE, draws by the cause", RefusalNames, sums.refusals);
 	std::fprintf(out, "\n    CARD_WORDS in the tables of %.1f draws per frame", static_cast<double>(sums.card_words) / frames);
+	std::fprintf(out, "\n    TARGETS looked up again for nothing by %.1f draws per frame",
+	             static_cast<double>(sums.targets_again) / frames);
+	std::fprintf(out, "\n    STAY, draws per frame by the cause (ns each):");
+	for (size_t i = 1; i < Stays; ++i) {
+		const auto& time = sums.stay_times[i];
+		std::fprintf(out, " %s %.1f (%.0f) |", StayNames[i], static_cast<double>(sums.stays[i]) / frames,
+		             static_cast<double>(time.ns) / static_cast<double>(std::max<uint64_t>(time.draws, 1)));
+	}
 	const auto each = [&](Way way) {
 		const auto& time = sums.times[static_cast<size_t>(way)];
 		return static_cast<double>(time.ns) / static_cast<double>(std::max<uint64_t>(time.draws, 1));
@@ -122,6 +138,7 @@ DrawCount::Doubt RenderExecutor::ShortTest(const CommandBuffer& buffer, const No
 			m_count.sums.unknown[static_cast<size_t>(look.unknown)]++;
 			return Doubt::ImageUnknown;
 		}
+		m_count.refusal = look.refusal;
 		return look.room ? Doubt::NoRecipe : Doubt::NoRoom;
 	}
 	// The draw thread could not tell whether the card wrote these, nor compare them with what it read.
@@ -132,6 +149,13 @@ DrawCount::Doubt RenderExecutor::ShortTest(const CommandBuffer& buffer, const No
 			m_count.sums.card_words += now == Words::GpuWritten ? 1u : 0u;
 			return now == Words::GpuWritten ? Doubt::CardWords : Doubt::Tables;
 		}
+	}
+	// Only this thread can tell, and only once all before the draw is recorded.
+	if (ahead.texels &&
+	    std::ranges::any_of(std::span {ahead.reads}.first(ahead.read_count), [&](const AheadRecipe::Read& read) {
+		    return read.texels && m_context.GetTextureCache().MayHoldNewerTexels(read.address);
+	    })) {
+		return Doubt::Texels;
 	}
 	// Whether an image is settled is asked now and not by the draw thread: the draws before this one settle most of
 	// those that were not when it looked.
@@ -218,6 +242,7 @@ void RenderExecutor::BeginCount(const CommandBuffer& buffer, const NotedDraw* no
 	count.pass       = buffer.OpenPass();
 	count.tick       = m_context.GetCommandScheduler().CurrentTick();
 	count.targets    = m_target_changes;
+	count.rendering  = m_pass.rendering;
 	// Now, as the usual way may close the pages.
 	if (std::ranges::any_of(std::span {noted->ahead.reads}.first(noted->ahead.read_count),
 	                        [&](const AheadRecipe::Read& read) { return buffers.MissesStore(read.address, read.size); })) {
@@ -281,13 +306,44 @@ void ListSources(std::span<PreparedBindings* const> stages, Func&& func) {
 
 } // namespace
 
-const char* RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<PreparedBindings* const> stages,
+std::string RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<PreparedBindings* const> stages,
                                            bool& stored) const {
 	const auto&                 usual   = m_recipe;
 	const auto&                 ahead   = noted.ahead.recipe;
 	const auto&                 stream  = *m_context.GetDrawRuns()->Stream();
 	auto&                       buffers = m_context.GetBufferCache();
 	static std::vector<uint8_t> bytes; // GPU thread.
+	// For the log.
+	const auto place = [&](vk::Buffer buffer, uint64_t offset) {
+		const auto* const name = buffer == stream.Handle() ? "a draw thread's copy "
+		                         : buffer == buffers.GetUtilityBuffer(MemoryUsage::Stream).Handle() ? "the stream ring "
+		                                                                                            : "buffer ";
+		return fmt::format("{}0x{:x}+0x{:x}", name, std::bit_cast<uint64_t>(buffer), offset);
+	};
+	const auto moved = [&](std::string_view kind, uint64_t address, uint64_t size, vk::Buffer buffer, uint64_t offset,
+	                       vk::Buffer other, uint64_t other_offset) {
+		using Work         = AheadRecipe::Range::Work;
+		const auto& ranges = noted.ahead.ranges;
+		const auto  end    = ranges.begin() + noted.ahead.range_count;
+		const auto  found  = std::find_if(ranges.begin(), end, [&](const auto& range) { return range.address == address; });
+		return fmt::format("{} 0x{:x}+0x{:x}, {}: {}, ahead {}", kind, address, size,
+		                   found == end                 ? "clean or copied"
+		                   : found->work == Work::Touch ? "first use in the frame"
+		                                                : "to upload",
+		                   place(buffer, offset), place(other, other_offset));
+	};
+	const auto values = [](std::string_view kind, uint64_t usual_value, uint64_t other) {
+		return fmt::format("{}: 0x{:x}, ahead 0x{:x}", kind, usual_value, other);
+	};
+	// The first of the words that differ.
+	const auto words_differ = [](std::string_view kind, std::span<const uint32_t> usual_words, const uint32_t* other) {
+		for (size_t i = 0; i < usual_words.size(); ++i) {
+			if (usual_words[i] != other[i]) {
+				return fmt::format("{}, word {} of {}: 0x{:x}, ahead 0x{:x}", kind, i, usual_words.size(), usual_words[i], other[i]);
+			}
+		}
+		return std::string {};
+	};
 	// Whether both begin at the same bytes. What the game stored after the look is no fault of either.
 	const auto same_place = [&](vk::Buffer buffer, uint64_t offset, vk::Buffer other, uint64_t other_offset,
 	                            uint64_t address, uint64_t size) {
@@ -302,67 +358,119 @@ const char* RenderExecutor::CompareRecipes(const NotedDraw& noted, std::span<Pre
 		stored |= modified;
 		return modified;
 	};
-	if (usual.info_count != ahead.info_count) return "number of descriptors";
-	uint32_t    next       = 0;
-	const char* difference = nullptr;
+	if (usual.info_count != ahead.info_count) return values("number of descriptors", usual.info_count, ahead.info_count);
+	uint32_t    next = 0;
+	std::string difference;
 	ListSources(stages, [&](const InfoSource& source) {
 		const auto& info  = usual.Infos()[next];
 		const auto& other = ahead.Infos()[next++];
-		if (difference != nullptr) return;
+		if (!difference.empty()) return;
 		if (source.kind == InfoSource::Kind::Image) {
-			if (info.image != other.image) difference = "image or sampler";
+			if (info.image != other.image) {
+				difference = fmt::format("descriptor {}: sampler 0x{:x} view 0x{:x} layout {}, ahead 0x{:x} 0x{:x} {}", next - 1u,
+				                         std::bit_cast<uint64_t>(info.image.sampler), std::bit_cast<uint64_t>(info.image.imageView),
+				                         static_cast<uint32_t>(info.image.imageLayout),
+				                         std::bit_cast<uint64_t>(other.image.sampler), std::bit_cast<uint64_t>(other.image.imageView),
+				                         static_cast<uint32_t>(other.image.imageLayout));
+			}
 		} else if (source.kind == InfoSource::Kind::Words) {
 			// As for the push constants below.
-			if (!stored && (info.buffer.range != other.buffer.range || other.buffer.buffer != stream.Handle() ||
-			                std::memcmp(stream.CopyAt(other.buffer.offset), source.words.data(), source.words.size_bytes()) != 0)) {
-				difference = "words for a stage";
+			if (stored) return;
+			if (info.buffer.range != other.buffer.range || other.buffer.buffer != stream.Handle()) {
+				difference = values("size of the words for a stage", info.buffer.range, other.buffer.range);
+			} else {
+				difference = words_differ("words for a stage", source.words,
+				                          reinterpret_cast<const uint32_t*>(stream.CopyAt(other.buffer.offset)));
 			}
 		} else if (source.size == 0 || source.address == 0) {
-			if (info.buffer != other.buffer) difference = "empty buffer";
-		} else if (other.buffer.range < source.size ||
-		           !same_place(info.buffer.buffer, info.buffer.offset + info.buffer.range - source.size, other.buffer.buffer,
-		                       other.buffer.offset + other.buffer.range - source.size, source.address, source.size)) {
-			difference = "buffer";
+			if (info.buffer != other.buffer) difference = values("empty buffer", info.buffer.range, other.buffer.range);
+		} else {
+			const auto begin = info.buffer.offset + info.buffer.range - source.size;
+			const auto there = other.buffer.offset + other.buffer.range - source.size;
+			if (other.buffer.range < source.size) {
+				difference = values("size of a buffer", source.size, other.buffer.range);
+			} else if (!same_place(info.buffer.buffer, begin, other.buffer.buffer, there, source.address, source.size)) {
+				difference = moved("range", source.address, source.size, info.buffer.buffer, begin, other.buffer.buffer, there);
+			}
 		}
 	});
-	if (difference != nullptr) return difference;
-	if (usual.vertex_count != ahead.vertex_count) return "number of vertex buffers";
+	if (!difference.empty()) return difference;
+	if (usual.vertex_count != ahead.vertex_count) {
+		return values("number of vertex buffers", usual.vertex_count, ahead.vertex_count);
+	}
 	for (uint32_t i = 0; i < usual.vertex_count; ++i) {
-		const auto size = usual.vertex_sizes[i];
-		if (size != ahead.vertex_sizes[i] ||
-		    !same_place(usual.vertex_buffers[i], usual.vertex_offsets[i], ahead.vertex_buffers[i], ahead.vertex_offsets[i],
-		                noted.state.vertex_info[0].buffers[i].addr, size)) {
-			return "vertex buffer";
+		const auto size    = usual.vertex_sizes[i];
+		const auto address = noted.state.vertex_info[0].buffers[i].addr;
+		if (size != ahead.vertex_sizes[i]) return values("size of a vertex buffer", size, ahead.vertex_sizes[i]);
+		if (!same_place(usual.vertex_buffers[i], usual.vertex_offsets[i], ahead.vertex_buffers[i], ahead.vertex_offsets[i],
+		                address, size)) {
+			return moved("vertex buffer", address, size, usual.vertex_buffers[i], usual.vertex_offsets[i],
+			             ahead.vertex_buffers[i], ahead.vertex_offsets[i]);
 		}
 	}
 	const auto* indexed = std::get_if<DrawIndexArgs>(&noted.args);
 	const auto& records = indexed != nullptr ? indexed->indirect : std::get<DrawAutoArgs>(noted.args).indirect;
-	if (usual.index_type != ahead.index_type ||
-	    (indexed != nullptr &&
-	     !same_place(usual.index_buffer, usual.index_offset, ahead.index_buffer, ahead.index_offset,
-	                 reinterpret_cast<uint64_t>(indexed->index_addr),
-	                 uint64_t {indexed->index_count} * (usual.index_type == vk::IndexType::eUint32 ? 4u : 2u)))) {
-		return "index buffer";
+	if (usual.index_type != ahead.index_type) {
+		return values("index type", static_cast<uint32_t>(usual.index_type), static_cast<uint32_t>(ahead.index_type));
 	}
-	if (usual.call != ahead.call || usual.count != ahead.count || usual.instances != ahead.instances ||
-	    (records.address == 0 &&
-	     (usual.first_vertex != ahead.first_vertex || usual.first_instance != ahead.first_instance)) ||
-	    (records.address != 0 && usual.stride != ahead.stride)) {
-		return "draw call";
+	if (indexed != nullptr) {
+		const auto address = reinterpret_cast<uint64_t>(indexed->index_addr);
+		const auto size    = uint64_t {indexed->index_count} * (usual.index_type == vk::IndexType::eUint32 ? 4u : 2u);
+		if (!same_place(usual.index_buffer, usual.index_offset, ahead.index_buffer, ahead.index_offset, address, size)) {
+			return moved("index buffer", address, size, usual.index_buffer, usual.index_offset, ahead.index_buffer,
+			             ahead.index_offset);
+		}
 	}
-	if ((records.address != 0 && !same_place(usual.args_buffer, usual.args_offset, ahead.args_buffer, ahead.args_offset,
-	                                         records.address, sizeof(vk::DrawIndirectCommand))) ||
-	    (records.count_address != 0 &&
-	     !same_place(usual.count_buffer, usual.count_offset, ahead.count_buffer, ahead.count_offset, records.count_address,
-	                 sizeof(uint32_t)))) {
-		return "records";
+	if (usual.call != ahead.call) {
+		return values("kind of draw", static_cast<uint32_t>(usual.call), static_cast<uint32_t>(ahead.call));
+	}
+	if (usual.count != ahead.count) return values("count", usual.count, ahead.count);
+	if (usual.instances != ahead.instances) return values("instances", usual.instances, ahead.instances);
+	if (records.address == 0) {
+		if (usual.first_vertex != ahead.first_vertex) {
+			return values("first vertex", static_cast<uint32_t>(usual.first_vertex), static_cast<uint32_t>(ahead.first_vertex));
+		}
+		if (usual.first_instance != ahead.first_instance) {
+			return values("first instance", usual.first_instance, ahead.first_instance);
+		}
+	} else {
+		if (usual.stride != ahead.stride) return values("stride", usual.stride, ahead.stride);
+		if (!same_place(usual.args_buffer, usual.args_offset, ahead.args_buffer, ahead.args_offset, records.address,
+		                sizeof(vk::DrawIndirectCommand))) {
+			return moved("records", records.address, sizeof(vk::DrawIndirectCommand), usual.args_buffer, usual.args_offset,
+			             ahead.args_buffer, ahead.args_offset);
+		}
+	}
+	if (records.count_address != 0 && !same_place(usual.count_buffer, usual.count_offset, ahead.count_buffer, ahead.count_offset,
+	                                              records.count_address, sizeof(uint32_t))) {
+		return moved("count of records", records.count_address, sizeof(uint32_t), usual.count_buffer, usual.count_offset,
+		             ahead.count_buffer, ahead.count_offset);
 	}
 	// They hold how far a buffer's descriptor begins before it, which is another number in another buffer.
-	if (!stored && (usual.has_push_data != ahead.has_push_data ||
-	                (usual.has_push_data && usual.push_data.dwords != ahead.push_data.dwords))) {
-		return "push constants";
+	if (stored) return {};
+	if (usual.has_push_data != ahead.has_push_data) {
+		return values("has push constants", usual.has_push_data ? 1u : 0u, ahead.has_push_data ? 1u : 0u);
 	}
-	return nullptr;
+	return usual.has_push_data ? words_differ("push constants", usual.push_data.dwords, ahead.push_data.dwords.data())
+	                           : std::string {};
+}
+
+// For the log: the first attachment that differs.
+static std::string DescribeDifference(const RenderState& before, const RenderState& now) {
+	for (size_t i = 0; i <= before.color_attachments.size(); ++i) {
+		const bool  depth = i == before.color_attachments.size();
+		const auto& was   = depth ? before.depth_stencil_attachment : before.color_attachments[i];
+		const auto& is    = depth ? now.depth_stencil_attachment : now.color_attachments[i];
+		if (was != is) {
+			return fmt::format("{}: view 0x{:x} layout {} clears {}, before 0x{:x} {} {}",
+			                   depth ? std::string {"depth"} : "color " + std::to_string(i), std::bit_cast<uint64_t>(is.image_view),
+			                   static_cast<uint32_t>(is.image_layout), is.depth_clear || is.stencil_clear,
+			                   std::bit_cast<uint64_t>(was.image_view), static_cast<uint32_t>(was.image_layout),
+			                   was.depth_clear || was.stencil_clear);
+		}
+	}
+	return fmt::format("size {}x{}x{}, before {}x{}x{}", now.width, now.height, now.num_layers, before.width, before.height,
+	                   before.num_layers);
 }
 
 void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderState& state,
@@ -373,11 +481,17 @@ void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderSta
 	if (count.doubt != DrawCount::Doubt::None && count.doubt != DrawCount::Doubt::DirtyRange) {
 		return;
 	}
-	size_t     next        = 0;
-	const bool other_image = std::ranges::any_of(stages, [&](const PreparedBindings* prepared) {
+	size_t      next        = 0;
+	std::string what;
+	const bool  other_image = std::ranges::any_of(stages, [&](const PreparedBindings* prepared) {
 		return std::ranges::any_of(prepared->images, [&](const TextureBinding& image) {
-			return next == count.images.size() ||
-			       count.images[next++] != std::pair {image.image_id, image.image_view};
+			const auto found = next < count.images.size() ? count.images[next] : std::pair {ImageId {}, vk::ImageView {}};
+			next++;
+			if (found == std::pair {image.image_id, image.image_view}) [[likely]] return false;
+			what = fmt::format("number {}: image {} view 0x{:x}, ahead {} 0x{:x}", next - 1u, image.image_id.index,
+			                   std::bit_cast<uint64_t>(image.image_view), found.first.index,
+			                   std::bit_cast<uint64_t>(found.second));
+			return true;
 		});
 	});
 	// Else it uploads a range, which the short way would do too and then look again.
@@ -387,13 +501,18 @@ void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderSta
 	const auto          own     = ImageStamps::Own() - count.own_images;
 	const auto          all     = ImageStamps::Count() - count.all_images;
 	const bool          stored  = exact && work.uploads.load(std::memory_order_relaxed) != count.uploads;
-	const char*         what    = "";
 	bool                changed = false; // Bytes, by the game.
 	std::optional<Wrong> wrong;
-	if (m_target_changes != count.targets) {
+	// The same attachments found again are no fault. The rest of the targets comes from the registers, which are the same.
+	const bool again = m_target_changes != count.targets, same = m_pass.rendering == count.rendering;
+	count.sums.targets_again += again && same ? 1u : 0u;
+	if (again && !same) {
 		wrong = Wrong::Targets;
+		what  = DescribeDifference(count.rendering, m_pass.rendering);
 	} else if (buffers.PageTableChanges() != count.table) {
-		wrong = Wrong::Buffer;
+		const auto range = buffers.LastTableChange();
+		wrong            = Wrong::Buffer;
+		what             = fmt::format("0x{:x}+0x{:x}", range.address, range.size);
 	} else if (other_image) {
 		wrong = Wrong::OtherImage;
 	} else if (own != 0 && all <= own) {
@@ -405,9 +524,9 @@ void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderSta
 		changed = true;
 	} else if (exact && buffer.OpenPass() != count.pass) {
 		wrong = Wrong::Pass;
-	} else if (const auto* difference = CompareRecipes(*count.noted, stages, changed); difference != nullptr) {
+	} else if (auto difference = CompareRecipes(*count.noted, stages, changed); !difference.empty()) {
 		wrong = Wrong::Recipe;
-		what  = difference;
+		what  = std::move(difference);
 	}
 	if (changed) {
 		count.sums.stored++;
@@ -416,16 +535,17 @@ void RenderExecutor::CheckCount(const CommandBuffer& buffer, const DrawRenderSta
 	if (wrong) [[unlikely]] TellWrong(*wrong, what, state);
 }
 
-void RenderExecutor::TellWrong(DrawCount::Wrong wrong, const char* what, const DrawRenderState& state) {
-	m_count.wrong[static_cast<size_t>(wrong)]++;
-	static uint32_t told = 0; // GPU thread.
-	if (told++ < 16u) {
+void RenderExecutor::TellWrong(DrawCount::Wrong wrong, const std::string& what, const DrawRenderState& state) {
+	const auto kind = static_cast<size_t>(wrong);
+	m_count.wrong[kind]++;
+	static std::array<uint32_t, DrawCount::Wrongs> told {}; // GPU thread. So many of each kind.
+	if (told[kind]++ < 16u) {
 		const auto image = wrong == DrawCount::Wrong::Image
 		                       ? " " + m_context.GetTextureCache().Describe(ImageId {ImageStamps::LastOwn()})
 		                       : std::string {};
 		Log::WriteToConsoleAndLog(fmt::format(
-		    "SHORT_TEST wrong: {}{}{}{}, vertex shader {:016x}, pixel shader {:016x}\n",
-		    WrongNames[static_cast<size_t>(wrong)], *what != '\0' ? ", its " : "", what, image,
+		    "SHORT_TEST wrong: {}{}{}{}, vertex shader {:016x}, pixel shader {:016x}\n", WrongNames[kind],
+		    what.empty() ? "" : ", ", what, image,
 		    state.vertex_info[0].stage.module->info.shader_hash,
 		    state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0u));
 	}
