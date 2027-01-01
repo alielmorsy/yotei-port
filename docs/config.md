@@ -34,7 +34,7 @@ These are the launcher's settings, not the built-in defaults.
     "frameGeneration": { "enabled": true, "method": "fsr", "multiplier": 2, "maxPercent": 100, "overlayPercent": 50 },
     "streamline": { "folder": "" }
   },
-  "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": true, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
+  "graphics": { "rayTracing": true, "skipTextureLevels": 1, "textureMemoryMb": 0, "readbackLinearImages": true, "asyncCompute": false, "tessellation": true, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
   "advanced": {
     "asyncEarlyLabels": true, "upscaleGuard": 1, "fastImageClears": true, "narrowImageStages": true, "skipEmptySubmits": true, "loadInPlace": true, "emitterLoads": 3,
     "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32
@@ -79,6 +79,7 @@ These are the launcher's settings, not the built-in defaults.
 | `upscaling.frameGeneration.maxPercent` | Only for `fsr`: at most this many generated frames for 100 real ones. |
 | `upscaling.streamline.folder` | Folder with these files of NVIDIA Streamline 2.14.16: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `nvngx_dlssg.dll`, and for DLSS beside it `sl.dlss.dll`. They are in `bin\x64` of `streamline-sdk-v2.14.16.zip` at https://github.com/NVIDIA-RTX/Streamline/releases; the launcher downloads them. Not set: `streamline`, then the folder of `config.json`, then `streamline` next to the program. |
 | `upscaling.frameGeneration.overlayPercent` | The game draws dark rims and tints over the finished scene. If such an even layer hides at most this much of the scene, it moves along in generated frames; otherwise it is held still like the UI, and the scene under it shows double. `0`: always held still. Default `50`. |
+| `graphics.textureMemoryMb` | At most this many MB of the card's memory for textures; the rest of them lie in system memory. `0`: automatic. Then a card above 8 GB keeps 7.5 GB for everything else, and more while other programs use the card. Also `KYTY_TEXTURE_VRAM_MB`. |
 | `graphics.lastParticleCount` | Only Ghost of Yotei 1.512 and 2.002. The game reads how many particles are alive in each effect and waits for the graphics card to know. `true` gives it the last finished count plus what was added since, so it does not wait; some effects still make it wait. Particles then stop or start again a few frames late. Off by default; also `KYTY_LAST_PARTICLE_COUNT=1`, and `2` waits as usual and compares the counts in the performance log. |
 | `graphics.asyncCompute` | Runs the cloth work of Ghost of Yotei on a separate queue of the card, beside the picture. Off by default; also `KYTY_ASYNC_COMPUTE=1`. The V2 GPU backend does not read it: there it is `gpuBackend.asyncCompute`, on by default. |
 | `advanced` | Fine tuning of the emulator. The values above are the built-in ones and right for most; change them to look for a fault or to compare speed. |
