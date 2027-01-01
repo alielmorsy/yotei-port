@@ -1348,7 +1348,7 @@ bool ImageHeap::IsSettled() {
 		}
 		uint32_t last = 0; // Tables have many entries of one texture in a row.
 		for (uint64_t probe = 0; probe < view->count; ++probe) {
-			const auto index = view->slots[(view->first + probe * view->step) / 4u];
+			const auto index = view->slots[(view->first + probe * view->step) / 4u] & ElementMask;
 			if (index == std::exchange(last, index) || index == 0u || !m_elements[index].image) continue;
 			const auto* image = textures.m_slot_images.try_get(m_elements[index].image);
 			if (image == nullptr || image->serial != m_elements[index].serial || !image->IsSettled()) {
