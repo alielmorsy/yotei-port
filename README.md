@@ -1,4 +1,4 @@
-# Ghost of Yōtei PC Port
+# Ghost of Yōtei on PC (KytyPS5 fork)
 
 > [!IMPORTANT]
 > This is still very early in development, and contributing is very welcome. From 0.6.0 on, only version 02.002.000 of the game is supported. Thanks for your patience!
@@ -6,8 +6,10 @@
 Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
 > [!IMPORTANT]
-> Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 02.002.000).
-> As this getting more popular, please do not ask me where to find dumps, send me file X or file y. Use your own official dump and at your own risk 
+> Unofficial fan project, not affiliated with Sony Interactive Entertainment, Sucker Punch Productions or PlayStation. This is an emulator, not the game: you need your own legally obtained copy (PPSA26344, version 02.002.000). See the [legal notice](#legal-notice).
+>
+> As this is getting more popular: please do not ask me where to find dumps or to send you files. Use your own dump, at your own risk.
+
 ## Status
 
 Work in progress, but playable. Tested on one PC: RTX 3070 Ti 8 GB, Ryzen 7 5700X3D, 32 GB RAM, Quality mode, rendered at 1792x1008, output 2560x1440, with ray tracing and DLSS.
@@ -118,6 +120,16 @@ Thank you to everyone who made this port better:
 <a href="https://github.com/SAM33D" title="SAM33D"><img src="https://github.com/SAM33D.png?size=128" width="64" height="64" alt="SAM33D"></a>
 <a href="https://github.com/burdukowsky" title="burdukowsky"><img src="https://github.com/burdukowsky.png?size=128" width="64" height="64" alt="burdukowsky"></a>
 <a href="https://github.com/Jackich2" title="Jackich2"><img src="https://github.com/Jackich2.png?size=128" width="64" height="64" alt="Jackich2"></a>
+
+## Legal notice
+
+- This is an unofficial fan project. It is not affiliated with, endorsed by or sponsored by Sony Interactive Entertainment, Sucker Punch Productions or PlayStation.
+- Names and trademarks belong to their owners. They are used only to say what the software works with.
+- This is an emulator, not the game. A copy of the game is not included, and the project does not link to one or help to find one.
+- You need your own legally obtained copy, and you have to follow the law of your country.
+- No support for piracy. Issues that ask for game files, keys or download links are closed.
+- Open source under [GPL-2.0](LICENSE), based on KytyPS5 and Kyty (see [Credits and license](#credits-and-license)).
+- Provided as is, without warranty.
 
 ## Credits and license
 
