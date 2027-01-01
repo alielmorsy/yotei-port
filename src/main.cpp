@@ -113,7 +113,7 @@ static void PrintUsage() {
 	::printf("  --gpu-sample-game-thread             With the performance log, sample the game frame thread's\n"
 	         "                                       RIP at 1 kHz when it runs long. Default: off.\n");
 	::printf("  --fullscreen                         Run in borderless desktop fullscreen (default).\n");
-	::printf("  --hdr                                Enable HDR10 output when supported (default).\n");
+	::printf("  --hdr                                Enable HDR10 output when supported (off by default).\n");
 	::printf(
 	    "  --hide-cursor                        Hide the cursor after 2 s idle. Default: off.\n");
 	::printf(

@@ -86,7 +86,7 @@ struct ConfigOptions {
 	PresentMode            present_mode                = PresentMode::Mailbox;
 	int32_t                gpu_index                   = -1;
 	bool                   fullscreen_enabled          = true;
-	bool                   hdr_enabled                 = true;
+	bool                   hdr_enabled                 = false;
 	bool                   hide_cursor_enabled         = false;
 	bool                   auto_ultrawide_enabled      = true;
 	bool                   stretch_enabled             = false;

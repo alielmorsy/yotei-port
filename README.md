@@ -149,10 +149,10 @@ hold-to-quit confirmation, Windows app icon, startup defaults, and automatic
 ultrawide selection. The ultrawide patch builds on resolution and rendering
 values from [Erlou’s KytyPS5-Yotei](https://github.com/Erlou93/KytyPS5-Yotei).
 
-The standalone runtime defaults to borderless fullscreen, requests HDR when
-available, and skips startup logos and the in-game notice. Use
-`--no-fullscreen`, `--no-hdr`, `--splash`, or `--no-skip-notice-screen`
-to change those defaults.
+The standalone runtime defaults to borderless fullscreen and skips startup logos
+and the in-game notice. Use `--hdr` to request HDR on supported displays. Use
+`--no-fullscreen`, `--splash`, or `--no-skip-notice-screen` to change the
+other defaults.
 
 On Windows, the runtime selects the bundled 3440×1440 patch for PPSA26344
 version 02.002.000 on a matching primary display, with fullscreen enabled,
