@@ -208,8 +208,14 @@ public:
 		}
 		EXIT("BufferCache: invalid utility-buffer usage\n");
 	}
-	// The device-local utility buffer, first replaced by a larger one if it is below size.
-	[[nodiscard]] StreamBuffer& GetDeviceBuffer(uint64_t size);
+	// A place for the LDS of one dispatch. again: it may still be in use, so the dispatch must run alone.
+	struct LdsPlace {
+		StreamBuffer* buffer = nullptr;
+		uint64_t      offset = 0;
+		bool          again  = false;
+	};
+	// async: for the compute queue, which has places of its own.
+	[[nodiscard]] LdsPlace TakeLdsPlace(uint64_t size, bool async);
 	[[nodiscard]] const Buffer* GetGdsBuffer() const noexcept { return &m_gds_buffer; }
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
@@ -627,6 +633,8 @@ private:
 	StreamBuffer                                      m_stream_buffer;
 	StreamBuffer                                      m_download_buffer;
 	std::unique_ptr<StreamBuffer>                     m_device_buffer;
+	std::unique_ptr<StreamBuffer>                     m_async_lds; // Made when first used.
+	std::array<uint64_t, 2>                           m_lds_used {}; // Of these two, see TakeLdsPlace.
 	// After the staging buffer it writes to. Null with KYTY_UPLOAD_JOBS=0.
 	std::unique_ptr<UploadJobs>                       m_upload_jobs;
 	std::unique_ptr<UploadQueue>                      m_upload_queue; // After the jobs. Null with uploadQueue 0.

@@ -24890,6 +24890,24 @@ public:
                   "64-KiB LDS lost upper bytes, workgroup isolation, or cross-wave writes");
         }
       }
+      // Recorded in a row, so that they may overlap: each has to keep its LDS to itself.
+      constexpr u32 lds_rounds = 16;
+      static_assert(lds_output + lds_rounds * lds_words * sizeof(u32) <= lds_args);
+      cache.FillBuffer(lds_output, lds_rounds * lds_words * sizeof(u32), sentinel, false);
+      for (u32 round = 0; round < lds_rounds; round++) {
+        set_buffer(0, lds_output + round * lds_words * sizeof(u32), lds_words * sizeof(u32));
+        processor.DispatchDirect(2, 2, 2, 0x41u);
+      }
+      cache.ReadMemory(lds_output, lds_rounds * lds_words * sizeof(u32));
+      std::vector<u32> lds_results(lds_rounds * lds_words);
+      Require(name, "readback of storage LDS dispatches in a row",
+              LibKernel::Memory::TryReadBacking(lds_output, lds_results.data(), lds_results.size() * sizeof(u32)),
+              "LDS result buffer could not be read back");
+      for (u32 word = 0; word < lds_results.size(); word++) {
+        Require(name, "storage LDS of dispatches in a row",
+                lds_results[word] == ((word % lds_words) ^ 64u) + 1u,
+                "a dispatch saw the LDS of another one");
+      }
       host_lds_limit = saved_lds_limit;
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
