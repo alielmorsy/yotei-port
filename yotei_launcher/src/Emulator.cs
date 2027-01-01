@@ -96,7 +96,13 @@ namespace Yotei
             broken = false;
             try
             {
-                if (File.Exists(ConfigFile)) return ReadConfig(out broken) ? Config.Read(config) : null;
+                if (File.Exists(ConfigFile))
+                {
+                    if (!ReadConfig(out broken)) return null;
+                    if (Config.Get(config, "launcher.defaults") == null && !File.Exists(ConfigFile + ".before")) File.Copy(ConfigFile, ConfigFile + ".before");
+                    Config.Renew(config);
+                    return Config.Read(config);
+                }
                 if (File.Exists(OldSettings) && Config.Parse(File.ReadAllText(OldSettings)) is { } old)
                 {
                     var taken = Settings.Parse(old);

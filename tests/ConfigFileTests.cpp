@@ -122,11 +122,11 @@ TEST_F(ConfigFile, FullExample) {
   },
   "gpuBackend": {
     "deviceBlockMb": 32, "strictBudgetGc": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50, "sampleGameThread": true,
-    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "promptImageReadback": false, "queriesOnCard": false, "imageFills": true, "generalLayouts": true, "trueCardTimes": true, "signalSections": true, "skipUnreadPasses": false,
+    "asyncCompute": false, "pushDescriptorMode": "verify", "lazyLinearReadback": false, "promptImageReadback": false, "queriesOnCard": false, "imageFills": false, "generalLayouts": true, "trueCardTimes": true, "signalSections": true, "skipUnreadPasses": false,
     "gpuProfileGroups": true, "gpuDebugLabels": true, "cpuSampleStride": 0,
     "memoryPriority": false, "texturePriority": 25, "forceDescriptorPool": true, "imageHeapSlots": 2048,
-    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "storeSites": 1, "storeSiteLimit": 50, "readSites": 1, "bufferReservePercent": 10, "bufferGrowth": 1, "keptTexturesMb": 700, "moveBlocks": 1, "oldTargetFrames": 20, "uploadQueue": 1, "earlyResults": 1,
-    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "processorListsFirst": 0, "drawPipe": true, "submitBetweenPasses": true, "faultWindowKb": 64
+    "vmemLateCloses": false, "vmemProtectMaxGapPages": 16, "vmemLoadInPlace": false, "vmemStoreInPlace": false, "vmemFastWrites": false, "vmemOpenUnlocked": false, "vmemOpenAfterWrites": 64, "storeRuns": 2, "storeSites": 1, "storeSiteLimit": 50, "readSites": 1, "bufferReservePercent": 10, "bufferGrowth": 1, "keptTexturesMb": 700, "moveBlocks": 2, "oldTargetFrames": 20, "uploadQueue": 1, "earlyResults": 1,
+    "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "processorListsFirst": 0, "drawPipe": true, "submitBetweenPasses": false, "faultWindowKb": 32
   },
   "shaders": {
     "cache": true, "list": true, "otherLists": { "seconds": 90, "minKb": 4, "background": false }, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
@@ -172,7 +172,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(gpu.lazy_linear_readback);
 	EXPECT_FALSE(gpu.prompt_image_readback);
 	EXPECT_FALSE(gpu.queries_on_card);
-	EXPECT_TRUE(gpu.image_fills);
+	EXPECT_FALSE(gpu.image_fills);
 	EXPECT_TRUE(gpu.general_layouts);
 	EXPECT_TRUE(gpu.true_card_times);
 	EXPECT_TRUE(gpu.signal_sections && !gpu.skip_unread_passes);
@@ -197,7 +197,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(gpu.buffer_reserve_percent, 10u);
 	EXPECT_EQ(gpu.buffer_growth, 1u);
 	EXPECT_EQ(gpu.kept_textures_mb, 700u);
-	EXPECT_EQ(gpu.move_blocks, 1u);
+	EXPECT_EQ(gpu.move_blocks, 2u);
 	EXPECT_EQ(gpu.old_target_frames, 20u);
 	EXPECT_EQ(gpu.upload_queue, 1u);
 	EXPECT_EQ(gpu.early_results, 1u);
@@ -208,8 +208,8 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(gpu.runs_past_waits, 2u);
 	EXPECT_EQ(gpu.processor_lists_first, 0u);
 	EXPECT_TRUE(gpu.draw_pipe);
-	EXPECT_TRUE(gpu.submit_between_passes);
-	EXPECT_EQ(gpu.fault_window_kb, 64u);
+	EXPECT_FALSE(gpu.submit_between_passes);
+	EXPECT_EQ(gpu.fault_window_kb, 32u);
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
@@ -313,7 +313,7 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	            !g_run->config.gpu_backend.sample_game_thread);
 	EXPECT_TRUE(g_run->config.gpu_backend.enable_memory_priority &&
 	            !g_run->config.gpu_backend.force_descriptor_pool);
-	EXPECT_FALSE(g_run->config.gpu_backend.image_fills);
+	EXPECT_TRUE(g_run->config.gpu_backend.image_fills);
 	EXPECT_FALSE(g_run->config.gpu_backend.general_layouts);
 	EXPECT_FALSE(g_run->config.gpu_backend.true_card_times);
 	EXPECT_TRUE(!g_run->config.gpu_backend.signal_sections && g_run->config.gpu_backend.skip_unread_passes);
@@ -336,14 +336,14 @@ TEST_F(ConfigFile, GpuBackendDefaultsAndLimits) {
 	EXPECT_TRUE(gpu.vmem_open_unlocked && gpu.vmem_late_closes && gpu.vmem_load_in_place && gpu.vmem_store_in_place &&
 	            !gpu.vmem_fast_writes);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_protect_max_gap_pages, 64u);
-	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_open_after_writes, 16u);
+	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.vmem_open_after_writes, 2u);
 	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.store_runs, 0u);
 	EXPECT_EQ(gpu.store_sites, 3u);
 	EXPECT_EQ(gpu.store_site_limit, 1u);
 	EXPECT_TRUE(gpu.read_sites == 1u && Kyty::GpuV2::GpuV2Config {}.read_sites == 0u);
 	EXPECT_EQ(gpu.buffer_reserve_percent, 100u);
 	EXPECT_EQ(gpu.buffer_growth, 1u);
-	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.buffer_growth, 0u);
+	EXPECT_EQ(Kyty::GpuV2::GpuV2Config {}.buffer_growth, 1u);
 	EXPECT_EQ(gpu.kept_textures_mb, 4096u);
 	EXPECT_EQ(gpu.move_blocks, 2u);
 	EXPECT_EQ(gpu.old_target_frames, 80u);

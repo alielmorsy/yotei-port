@@ -120,17 +120,17 @@ public static class Logic
         s.Detail = strong ? "full" : "reduced";
         s.TextureSkip = vram >= 12 ? 0 : strong ? 1 : 2;
         s.FrameGen = info.FsrDir != "";
-        s.FrameGenMax = 20;
+        s.FrameGenMax = 100;
         s.FrameGenMethod = "fsr"; // The one that was tested.
         s.Reflex = "off"; // Not measured yet.
         s.Fps = 60;
-        s.ShaderThreads = Math.Max(1, info.Threads / 2);
+        s.ShaderThreads = Math.Max(1, info.Threads - 1);
         if (s.MaxFps > 0) DropEven(s); // from another PC's card
         if (!IsAmd(info)) return;
         s.Upscaler = "fsr4";
         // What was played on an RX 7900 XT: at least 30 frames, evenly spaced, and a good picture before more frames. Slower cards draw less for a 4K picture.
         if (s.Output == "3840x2160") s.Scale = Regex.IsMatch(gpu, @"RX\s?(79\d\d|90[78]\d)", RegexOptions.IgnoreCase) ? "twothirds" : "performance";
-        (s.FrameGen, s.AsyncCompute, s.OcclusionQueries, s.GpuImageFills) = (false, true, false, true);
+        (s.FrameGen, s.AsyncCompute, s.OcclusionQueries, s.GpuImageFills, s.Tessellation) = (false, true, false, true, false);
         KeepEven(s, info.Hz);
     }
 

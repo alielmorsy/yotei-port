@@ -31,10 +31,10 @@ These are the launcher's settings, not the built-in defaults.
   "upscaling": {
     "dlss": { "enabled": true, "folder": "", "preset": "" },
     "fsr": { "enabled": false, "model": "", "folder": "" },
-    "frameGeneration": { "enabled": true, "method": "fsr", "multiplier": 2, "maxPercent": 20, "overlayPercent": 50 },
+    "frameGeneration": { "enabled": true, "method": "fsr", "multiplier": 2, "maxPercent": 100, "overlayPercent": 50 },
     "streamline": { "folder": "" }
   },
-  "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
+  "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": true, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
   "advanced": {
     "asyncEarlyLabels": true, "upscaleGuard": 1, "fastImageClears": true, "narrowImageStages": true, "skipEmptySubmits": true, "loadInPlace": true, "emitterLoads": 3,
     "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32

@@ -41,16 +41,16 @@ static class LogicTests
         foreach (var (path, value) in new[]
         {
             ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""), ("display.reflex", "\"off\""),
-            ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "20"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", "8"),
+            ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "100"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", Math.Max(1, Environment.ProcessorCount - 1).ToString()),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
             ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
-            ("graphics.asyncCompute", "false"), ("graphics.tessellation", "false"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
+            ("graphics.asyncCompute", "false"), ("graphics.tessellation", "true"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
             ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"), ("advanced.chunks", "0"),
             ("gpuBackend.deviceBlockMb", "16"), ("gpuBackend.strictBudgetGc", "true"),
             ("gpuBackend.keepRenderTargets", "true"), ("gpuBackend.vramBudgetMb", "0"), ("gpuBackend.memoryPriority", "true"),
             ("gpuBackend.pipeCapacityMb", "16"), ("gpuBackend.pipeSpinUs", "100"), ("gpuBackend.asyncCompute", "true"),
             ("gpuBackend.pushDescriptorMode", "\"off\""), ("gpuBackend.forceDescriptorPool", "false"), ("gpuBackend.imageHeapSlots", "1024"),
-            ("gpuBackend.lazyLinearReadback", "true"), ("gpuBackend.imageFills", "false"), ("gpuBackend.trueCardTimes", "false"),
+            ("gpuBackend.lazyLinearReadback", "true"), ("gpuBackend.imageFills", "true"), ("gpuBackend.trueCardTimes", "false"),
             ("gpuBackend.vmemLateCloses", "true"), ("gpuBackend.vmemProtectMaxGapPages", "64"), ("gpuBackend.vmemLoadInPlace", "true"),
             ("gpuBackend.vmemStoreInPlace", "true"), ("gpuBackend.vmemFastWrites", "true"), ("gpuBackend.gpuProfileGroups", "false"),
             ("gpuBackend.gpuDebugLabels", "false"), ("gpuBackend.cpuSampleStride", "64"),
@@ -64,11 +64,11 @@ static class LogicTests
             RayTracing = false, Detail = "low", TextureSkip = 3, Fullscreen = false, Hdr = true, Stretch = true, PresentMode = "Fifo", Reflex = "boost", FlipsWhenReady = true, MaxFps = 40, FsrModel = "int8", Gpu = 1, MouseLook = "never", MouseSpeed = 1.3, LightMode = "mine", LightColor = "#112233", Vibration = 40, Speaker = 10,
             Backup = false, Minimize = false, Language = 4, Audio = "Headphones", Audio3d = true, SkipIntro = false, Overlay = false, Logs = true, TrophyNotice = false, TrophySeconds = 9, Above = true, Compile = "never", ShaderThreads = 15, AmdCpu = true,
             Extra = "--flush-draws 5 --mic \"My mic\"", CheckUpdates = false, Suggested = true, Patches = ["a.json"], WaitWords = 1000, DrawWords = 2000, SumWords = 3000, LeaveOutDraws = false, SkipNonPausing = false,
-            AsyncCompute = true, Tessellation = true, LastParticleCount = true, OcclusionQueries = false, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
+            AsyncCompute = true, Tessellation = false, LastParticleCount = true, OcclusionQueries = false, AsyncEarlyLabels = false, FastImageClears = false, NarrowImageStages = false, SkipEmptySubmits = false, LoadInPlace = false, RayTracingEarly = false, UniformDescriptors = false, VectorLoads = false, BackgroundShaders = false,
             UpscaleGuard = 2, EmitterLoads = 1, DrawSpin = 250, ProtectGapPages = 0, UploadGapPages = 48, Chunks = 1,
             GpuDeviceBlockMb = 8, GpuStrictBudgetGc = false, GpuKeepRenderTargets = false, GpuVramBudgetMb = 6144, GpuMemoryPriority = false,
             GpuPipeCapacityMb = 64, GpuPipeSpinUs = 0, GpuAsyncCompute = false, GpuPushDescriptorMode = "verify", GpuForceDescriptorPool = true, GpuImageHeapSlots = 2048,
-            GpuLazyLinearReadback = false, GpuImageFills = true, GpuTrueCardTimes = true, GpuVmemLateCloses = false, GpuVmemProtectMaxGapPages = 0, GpuVmemLoadInPlace = false,
+            GpuLazyLinearReadback = false, GpuImageFills = false, GpuTrueCardTimes = true, GpuVmemLateCloses = false, GpuVmemProtectMaxGapPages = 0, GpuVmemLoadInPlace = false,
             GpuVmemStoreInPlace = false, GpuVmemFastWrites = false, GpuProfileGroups = true, GpuDebugLabels = true, GpuCpuSampleStride = 0,
         };
         full.Keys = new(full.Keys) { ["Cross"] = "=", ["L1"] = "" };
@@ -104,7 +104,7 @@ static class LogicTests
             }
             """)!;
         var read = Config.Read(hand);
-        Yes(read is { GameDir: "D:/g", Output: "3840x2160", Gpu: -1, Hdr: true, Upscaler: "dlss", FrameGenMax: 20, ShaderThreads: 64, Compile: "auto", WaitWords: 5000, SumWords: 270000, MouseLook: "always", Logs: true, Suggested: true, Extra: "--mic \"a b\"" }, "by hand: " + read.ToJson());
+        Yes(read is { GameDir: "D:/g", Output: "3840x2160", Gpu: -1, Hdr: true, Upscaler: "dlss", FrameGenMax: 100, ShaderThreads: 64, Compile: "auto", WaitWords: 5000, SumWords: 270000, MouseLook: "always", Logs: true, Suggested: true, Extra: "--mic \"a b\"" }, "by hand: " + read.ToJson());
         Yes(read.Keys["Square"] == "J" && read.Keys["L1"] == "Q" && read.Keys["Cross"] == "" && read.PadKeys["Cross"] == "South", "keys by hand");
         read.Hdr = false;
         var kept = Written(read, hand);
@@ -117,6 +117,19 @@ static class LogicTests
         read.Fullscreen = false;
         Same(At(Written(read, hand), "display.hideCursor"), "false", "pointer in a window");
         Same(Config.Read([]).ToJson(), With(x => x.Suggested = true).ToJson(), "an empty file");
+
+        // Once, a file from before gets today's standard values, and keeps what is not about speed.
+        var before = Written(full);
+        before["launcher"]!.AsObject().Remove("defaults");
+        before["gpuBackend"]!["moveBlocks"] = 0;
+        before["environment"] = new JsonObject { ["KYTY_X"] = "1" };
+        Yes(Config.Renew(before) && Config.Get(before, "gpuBackend") == null && Config.Get(before, "environment") == null, "old values are forgotten");
+        var renewed = Config.Read(before);
+        Yes(!renewed.Suggested && renewed.Extra == "", "they are suggested again");
+        foreach (var key in Settings.Advanced.Concat(Settings.GpuBackend)) Yes(JsonNode.DeepEquals(renewed.ToNode()[key], standard[key]), "renewed: " + key);
+        foreach (var key in new[] { "gameDir", "updateDir", "dlssDir", "fsrDir", "keys", "padKeys", "language", "uiLanguage", "audio", "vibration", "patches", "hdr", "fullscreen" })
+            Yes(JsonNode.DeepEquals(renewed.ToNode()[key], full.ToNode()[key]), "kept: " + key);
+        Yes(!Config.Renew(before) && !Config.Renew(Written(new Settings())), "only once");
     }
 
     // The folder itself: old settings, edits from outside, versions, the game, DLSS and FSR.
@@ -239,7 +252,7 @@ static class LogicTests
         // Reads such a file, and tells what is shown, then what is written: DLSS, FSR and its model.
         static string Goes(string upscaling, Info info, Action<Settings>? change = null)
         {
-            File.WriteAllText(Emulator.ConfigFile, $$"""{"upscaling":{{upscaling}},"launcher":{"suggested":true} }""");
+            File.WriteAllText(Emulator.ConfigFile, $$"""{"upscaling":{{upscaling}},"launcher":{"suggested":true,"defaults":1} }""");
             var e = new Emulator();
             var s = e.LoadSettings(out _)!;
             change?.Invoke(s);
@@ -292,7 +305,7 @@ static class LogicTests
     {
         static string Goes(string display, string gpu)
         {
-            File.WriteAllText(Emulator.ConfigFile, $$"""{"display":{{display}},"launcher":{"suggested":true} }""");
+            File.WriteAllText(Emulator.ConfigFile, $$"""{"display":{{display}},"launcher":{"suggested":true,"defaults":1} }""");
             var e = new Emulator();
             var s = e.LoadSettings(out _)!;
             return $"{e.Fill(s, new() { Pc = new(gpu, "", 12, 32) }, false)["display"]!["reflex"]}";
@@ -315,7 +328,7 @@ static class LogicTests
         static Info Pc(string gpu, string? lacks = null) => new() { Pc = new(gpu, "", 12, 32), FsrDir = "fsr", FsrUpscales = true, DlssDir = "dlss", StreamlineDir = "sl", StreamlineLacks = lacks };
         static string Goes(string method, Info info)
         {
-            File.WriteAllText(Emulator.ConfigFile, $$"""{"upscaling":{"frameGeneration":{{method}} },"launcher":{"suggested":true} }""");
+            File.WriteAllText(Emulator.ConfigFile, $$"""{"upscaling":{"frameGeneration":{{method}} },"launcher":{"suggested":true,"defaults":1} }""");
             var e = new Emulator();
             var s = e.LoadSettings(out _)!;
             return $"{Logic.RunningGenerator(s, info)}: {e.Fill(s, info, false)["upscaling"]!["frameGeneration"]!["method"]}";
@@ -422,7 +435,7 @@ static class LogicTests
         // Command line: folders with spaces stay one argument, off means absent.
         static bool Has(List<string> a, params string[] x) => a.IndexOf(x[0]) is >= 0 and var i && x.Select((v, n) => a[i + n] == v).All(v => v);
         var args = Logic.BuildLaunch(s, facts).Args;
-        Yes(Has(args, "--game", "F:\\game\\X") && Has(args, "--dlss-folder", "C:\\d l") && Has(args, "--frame-generation-max", "20") && args.Contains("--native-rt"), "args 1");
+        Yes(Has(args, "--game", "F:\\game\\X") && Has(args, "--dlss-folder", "C:\\d l") && Has(args, "--frame-generation-max", "100") && args.Contains("--native-rt"), "args 1");
         Yes(args.Contains("Square=Mouse:Left") && !args.Any(a => a.StartsWith("Pad:")) && !args.Contains("MouseLook=On") && !args.Contains("--controller-color"), "args 2");
         args = Logic.BuildLaunch(With(x => { x.FrameGen = false; x.Upscaler = "game"; x.RayTracing = false; x.LightMode = "mine"; }), facts with { PadConnected = false }).Args;
         Yes(!args.Contains("--frame-generation") && !args.Contains("--fsr3-to-dlss") && !args.Contains("--native-rt"), "args 3");
@@ -435,7 +448,7 @@ static class LogicTests
         Same(string.Join("|", Logic.SplitArgs("""--keymap Cross="Left Shift" """)), "--keymap|Cross=Left Shift");
 
         // "Suggest for this PC" gives the owner's PC exactly the owner's settings, and never more than a small card can take.
-        static Settings Best(string gpu, int vram, int w, int h) { var x = new Settings(); Logic.Suggest(x, new Info { Pc = new(gpu, "", vram, 32), Screen = new(w, h), Threads = 16, FsrDir = "x" }); return x; }
+        static Settings Best(string gpu, int vram, int w, int h) { var x = new Settings(); Logic.Suggest(x, new Info { Pc = new(gpu, "", vram, 32), Screen = new(w, h), Threads = Environment.ProcessorCount, FsrDir = "x" }); return x; }
         Same(Best("NVIDIA GeForce RTX 3070 Ti", 8, 2560, 1440).ToJson(), new Settings().ToJson(), "owner");
         var small = Best("NVIDIA GeForce GTX 1060 6GB", 6, 2560, 1440);
         Yes(small.Output == "1920x1080" && small.Upscaler == "game" && !small.RayTracing && small.TextureSkip == 2, "small card");
@@ -445,7 +458,7 @@ static class LogicTests
         // AMD: what was played on an RX 7900 XT.
         static Settings Amd(string gpu, int vram, int w, int h, int hz) { var x = new Settings(); Logic.Suggest(x, new Info { Pc = new(gpu, "", vram, 32), Screen = new(w, h), Hz = hz, Threads = 16, FsrDir = "x", FsrUpscales = true }); return x; }
         var played = Amd("AMD Radeon RX 7900 XT", 20, 3840, 2160, 240);
-        Yes(played is { Output: "3840x2160", Scale: "twothirds", Detail: "full", Upscaler: "fsr4", FsrModel: "int8-lite", FrameGen: false, RayTracing: true, TextureSkip: 0, AsyncCompute: true, OcclusionQueries: false, GpuImageFills: true, FlipsWhenReady: true, MaxFps: 34, Fps: 60, ShaderThreads: 8 } && Logic.IsTested(played), "the tested setup");
+        Yes(played is { Output: "3840x2160", Scale: "twothirds", Detail: "full", Upscaler: "fsr4", FsrModel: "int8-lite", FrameGen: false, RayTracing: true, TextureSkip: 0, AsyncCompute: true, OcclusionQueries: false, GpuImageFills: true, FlipsWhenReady: true, MaxFps: 34, Fps: 60, ShaderThreads: 15 } && Logic.IsTested(played), "the tested setup");
         Yes(Amd("AMD Radeon RX 6800", 16, 3840, 2160, 60) is { Output: "3840x2160", Scale: "performance", MaxFps: 30, FrameGen: false }, "a slower AMD card");
         Yes(Amd("AMD Radeon RX 7900 XT", 20, 2560, 1440, 144) is { Output: "2560x1440", Scale: "quality", MaxFps: 30 }, "a 1440p screen");
         // Other cards: every value as it was before there was a setup for AMD.

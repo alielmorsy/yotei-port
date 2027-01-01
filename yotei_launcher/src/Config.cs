@@ -81,6 +81,26 @@ public static class Config
     static bool? Flag(JsonNode? node) => node?.GetValueKind() switch { JsonValueKind.True => true, JsonValueKind.False => false, _ => null };
     static string? Word(JsonNode? node) => node?.GetValueKind() == JsonValueKind.String ? node.GetValue<string>() : null;
 
+    // Raise it when a release brings better standard values that everybody should get once.
+    public const int Defaults = 1;
+
+    /// Forgets, once per Defaults, every choice that decides speed and picture, also those by hand, so that Logic.Suggest fits them to
+    /// this PC again. Folders, language, controls, sound, window and game patches stay. False when that was done before.
+    public static bool Renew(JsonObject config)
+    {
+        if (Get(config, "launcher.defaults") is JsonValue done && double.TryParse(done.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var number) && number >= Defaults) return false;
+        foreach (var section in new[] { "graphics", "shaders", "advanced", "gpuBackend", "arguments", "environment" }) config.Remove(section);
+        void Forget(string at, params string[] keys) { if (Get(config, at) is JsonObject found) foreach (var key in keys) found.Remove(key); }
+        Forget("display", "width", "height", "presentMode", "flipsWhenReady", "maxFps", "reflex");
+        Forget("upscaling.dlss", "enabled", "preset");
+        Forget("upscaling.fsr", "enabled", "model");
+        Forget("upscaling", "frameGeneration");
+        if (config["launcher"] is not JsonObject launcher) config["launcher"] = launcher = new JsonObject();
+        foreach (var key in new[] { "scale", "detail", "fps" }) launcher.Remove(key);
+        (launcher["suggested"], launcher["defaults"]) = (false, Defaults);
+        return true;
+    }
+
     public static Settings Read(JsonObject from)
     {
         var flat = new JsonObject();
@@ -126,6 +146,7 @@ public static class Config
         void Missing(string path, JsonNode value) { if (Get(to, path) == null) Put(path, value); }
 
         Missing("version", 1);
+        Missing("launcher.defaults", Defaults);
         Put("game.folder", gameDir != "" ? gameDir : s.GameDir != "" ? s.GameDir : "game");
         Put("game.patch", "game_patch.json");
         var output = Logic.OutputOf(s);

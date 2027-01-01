@@ -77,8 +77,7 @@ static void PrintUsage() {
 	::printf("  --no-gpu-lazy-linear-readback        Read back linear images at once.\n");
 	::printf("  --no-gpu-prompt-image-readback       Give the CPU the card's images only after the frame.\n");
 	::printf("  --no-gpu-queries-on-card             Write the results of occlusion queries on the CPU.\n");
-	::printf("  --gpu-image-fills                    Clear motion vectors as the console does, not from\n"
-	         "                                       memory. Experimental.\n");
+	::printf("  --no-gpu-image-fills                 Clear motion vectors from memory, not as the console does.\n");
 	::printf("  --gpu-true-card-times                Tell the game how long the card really works. It may then\n"
 	         "                                       lower its resolution or effects, as on the console.\n");
 	::printf("  --no-gpu-vmem-late-closes            Close guest pages at once, each with its own call.\n");
@@ -91,21 +90,22 @@ static void PrintUsage() {
 	::printf("  --gpu-store-sites <0-3>              Stores of the game that fault often: off, record them,\n"
 	         "                                       patch and check, patch. Default: 3.\n");
 	::printf("  --gpu-store-site-limit <1-4096>      How many of them are patched. Default: 400.\n");
-	::printf("  --gpu-move-blocks <0-2>              Empty mostly unused blocks of a full card. 2: compare contents.\n");
+	::printf("  --gpu-move-blocks <0-2>              Empty mostly unused blocks of a full card. 2: compare contents.\n"
+	         "                                       Default: 1.\n");
 	::printf("  --gpu-old-target-frames <0-80>       Unused targets leave a full card after so many frames. 0: usual.\n");
 	::printf("  --gpu-kept-textures-mb <0-4096>      Idle textures that stay while their memory has room.\n"
 	         "                                       Default: 1024.\n");
 	::printf("  --gpu-buffer-growth <0-1>            Growing buffers of 256 KB to 8 MB get room on top, too.\n"
-	         "                                       Default: 0.\n");
+	         "                                       Default: 1.\n");
 	::printf("  --gpu-buffer-reserve-percent <0-100> Room that a growing buffer of 8 MB or more gets on top.\n"
 	         "                                       Default: 25.\n");
 	::printf("  --gpu-draw-batch <1-8>               Draws a preparing thread takes at once. Default: 2.\n");
 	::printf("  --gpu-draw-worth-waking <1-16>       Draws in a row that wake those threads. Default: 4.\n");
 	::printf("  --gpu-draw-priority <0-2>            Their priority: normal, above, highest. Default: 1.\n");
 	::printf("  --gpu-draw-pipe                      Record draws on a thread of their own. Experimental.\n");
-	::printf("  --gpu-submit-between-passes          Submit recorded work at a change of render pass when\n"
-	         "                                       the card is about to run dry. Default: off.\n");
-	::printf("  --gpu-fault-window-kb <0-256>        Read back around a page fault. Default: 0, off.\n");
+	::printf("  --no-gpu-submit-between-passes       Do not submit recorded work at a change of render pass when\n"
+	         "                                       the card is about to run dry.\n");
+	::printf("  --gpu-fault-window-kb <0-256>        Read back around a page fault. 0: off. Default: 64.\n");
 	::printf("  --no-gpu-profile-groups              Do not time the passes on the card.\n");
 	::printf("  --gpu-debug-labels                   Name the passes for debugging tools.\n");
 	::printf("  --gpu-cpu-sample-stride <num>        Time 1 in <num> draws and dispatches on the\n"

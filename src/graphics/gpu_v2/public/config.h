@@ -42,14 +42,14 @@ struct GpuV2Config {
 	uint32_t finish_buffers    = 0;     // They also find buffers that are only read: 0 off, 1 on, 2 checked.
 	// Runs of noted draws or dispatches go on past a WAIT_REG_MEM that holds already: 0 off, 1 on, 2 checked, which
 	// also does by itself what was prepared behind one and compares.
-	uint32_t runs_past_waits   = 0;
+	uint32_t runs_past_waits   = 1;
 	bool     draw_pipe         = false; // Draws are recorded by a thread of their own. Experimental.
 	// Submits recorded work at a change between two consecutive render passes once enough work has
 	// gathered and the card is about to run dry, never inside an open pass. Off by default.
-	bool     submit_between_passes = false;
+	bool     submit_between_passes = true;
 
 	// Memory coherence and readbacks.
-	uint32_t fault_window_kb      = 0; // Read back around a page fault, 4..256 KiB; 0 is only the page.
+	uint32_t fault_window_kb      = 64; // Read back around a page fault, 4..256 KiB; 0 is only the page.
 	bool     lazy_linear_readback = true;
 	// Images that the CPU reads are copied back before a compute queue's label tells of them, and its reads wait
 	// for that. Otherwise at the end of the frame, and the CPU sees old ones.
@@ -61,7 +61,7 @@ struct GpuV2Config {
 	// write: 0 none, 1 those that write images it reads, 2 also those that write buffers it has waited for. Others
 	// may wait for 2 ms. 3 also submits the work on such a buffer ahead of the label that tells of it.
 	uint32_t processor_lists_first = 3;
-	bool     image_fills          = false; // Clears motion vectors to NaN by their DCC, as the console does.
+	bool     image_fills          = true; // Clears motion vectors to NaN by their DCC, as the console does.
 	// Storage images that shaders also sample keep one layout, so fewer barriers part the dispatches.
 	bool     general_layouts      = false;
 	// An upload of bytes stored since a later section of a submission began goes ahead of it if the guest got no
@@ -89,7 +89,7 @@ struct GpuV2Config {
 	bool     vmem_fast_writes           = true; // Copies and fills of the guest's libraries cause no faults.
 	// So many of them to one closed page open it, 2..65536. Opening and closing it again are two system calls,
 	// and a write to a closed page takes a lock.
-	uint32_t vmem_open_after_writes     = 16;
+	uint32_t vmem_open_after_writes     = 2;
 	// A store that faults is made together with those behind it to the same page: 0 off, 1 on, 2 checked.
 	uint32_t store_runs                 = 0;
 	// Stores of the game that fault often: 0 off, 1 records which, 2 patches and checks them, 3 patches those that
@@ -104,13 +104,13 @@ struct GpuV2Config {
 	// 1: smaller ones that have to grow get their own size on top, from 256 KB on and at most 2 MB, and joining
 	// buffers without card-written bytes no longer counts as a write of the card. Those of 8 MB or more then
 	// have only bufferReservePercent. 0: as before.
-	uint32_t buffer_growth              = 0;
+	uint32_t buffer_growth              = 1;
 	// Idle textures stay up to so many MB while their blocks of system memory have room, also on a full card: there
 	// they give it nothing back. 0 keeps 512 MB, and half on a full card. 0..4096.
 	uint32_t kept_textures_mb           = 1024;
 	// On a full card buffers and images leave blocks that are mostly holes, a little per frame, so that these can go
 	// back: 0 off, 1 on, 2 also compares the contents.
-	uint32_t move_blocks                = 0;
+	uint32_t move_blocks                = 1;
 	// Unused images that the card wrote leave a full card after so many frames, 0..80. 0: after 20 to 80, as the
 	// usage goes. They are written back to the game's memory first, and that can overwrite what the game stores
 	// there meanwhile (see GuestGpu::Evict). The fewer frames, the more often such a write back comes.
