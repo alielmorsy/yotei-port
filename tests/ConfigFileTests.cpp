@@ -398,6 +398,25 @@ TEST_F(ConfigFile, ChecksFrameGenerationWithoutAGame) {
 	EXPECT_EQ(g_run->config.streamline_folder, std::filesystem::current_path() / "sl");
 }
 
+TEST_F(ConfigFile, DisplayAndIntroDefaultsCanBeOverridden) {
+	ASSERT_EQ(Launch(), 0);
+	ASSERT_TRUE(g_run.has_value());
+	EXPECT_TRUE(g_run->config.fullscreen_enabled);
+	EXPECT_FALSE(g_run->config.hdr_enabled);
+	EXPECT_TRUE(g_run->config.skip_notice_screen);
+	EXPECT_FALSE(g_run->config.splash_enabled);
+
+	ASSERT_EQ(LaunchWith(R"({
+		"display": { "fullscreen": false, "hdr": true },
+		"game": { "skipIntro": false }
+	})"), 0);
+	ASSERT_TRUE(g_run.has_value());
+	EXPECT_FALSE(g_run->config.fullscreen_enabled);
+	EXPECT_TRUE(g_run->config.hdr_enabled);
+	EXPECT_FALSE(g_run->config.skip_notice_screen);
+	EXPECT_TRUE(g_run->config.splash_enabled);
+}
+
 TEST_F(ConfigFile, StartsWithoutArguments) {
 	EXPECT_EQ(Launch(), 0);
 	ASSERT_TRUE(g_run.has_value());

@@ -85,11 +85,12 @@ struct ConfigOptions {
 	uint32_t               keyboard_player                = 0;
 	PresentMode            present_mode                = PresentMode::Mailbox;
 	int32_t                gpu_index                   = -1;
-	bool                   fullscreen_enabled          = false;
+	bool                   fullscreen_enabled          = true;
 	bool                   hdr_enabled                 = false;
 	bool                   hide_cursor_enabled         = false;
+	bool                   auto_ultrawide_enabled      = true;
 	bool                   stretch_enabled             = false;
-	bool                   splash_enabled              = true;
+	bool                   splash_enabled              = false;
 	bool                   vr_enabled                  = false;
 	bool                   pro_enabled                 = false;
 	PssrUpscaler           pssr_upscaler               = PssrUpscaler::Linear;
@@ -149,7 +150,7 @@ struct ConfigOptions {
 	uint32_t               trophy_duration_seconds     = 6;
 	bool                   perf_overlay_enabled            = false;
 	bool                   playgo_hack_enabled         = false;
-	bool                   skip_notice_screen          = false;
+	bool                   skip_notice_screen          = true;
 	std::string            launch_activity;
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	bool red_zone_protection_enabled = false;

@@ -1,3 +1,4 @@
+// Long-press quit confirmation and overlay updates contributed by rix1337.
 #include "graphics/presentation/systemOverlay.h"
 
 #include "common/assert.h"
@@ -11,6 +12,7 @@
 #include "graphics/host_gpu/deviceLostDebug.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/presentation/ddsImage.h"
+#include "graphics/presentation/overlayTheme.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/splashAnimation.h"
 #include "graphics/presentation/window/hostInput.h"
@@ -251,6 +253,9 @@ std::deque<TrophyNotification> g_trophy_notifications;
 std::atomic<bool>              g_trophy_notification_active {false};
 std::array<std::filesystem::path, 2> g_splash_paths;
 std::atomic<bool>                    g_splash_active {false};
+std::atomic<QuitMenuState>           g_quit_menu {};
+std::atomic<uint64_t>                g_quit_hold_since {0}; // SDL ticks, zero when not held.
+std::atomic<bool>                    g_quit_fading {false};
 std::atomic<Clock::duration::rep>    g_splash_hidden_at {0};
 bool                                 g_splash_logo_first = false;
 
@@ -334,9 +339,16 @@ std::string Translate(const char* key, std::initializer_list<std::string_view> v
 	return Common::Localization::Format(Config::GetConsoleLanguage(), key, values);
 }
 
-// ImGui's built-in font covers Latin only. Merge installed fonts for the selected console language.
-void AddSystemFontFallbacks(ImGuiIO& io) {
-	io.Fonts->AddFontDefault();
+// The bundled fonts cover Latin only. Merge installed fonts for the selected console language.
+void AddOverlayFont(ImGuiIO& io, const char* file) {
+	const char*  base_path = SDL_GetBasePath();
+	ImFontConfig bundled;
+	bundled.Flags = ImFontFlags_NoLoadError;
+	if (base_path == nullptr || io.Fonts->AddFontFromFileTTF((std::string(base_path) + file).c_str(),
+	                                                         0.0f, &bundled) == nullptr) {
+		LOGF("Overlay font not found: %s\n", file);
+		io.Fonts->AddFontDefaultVector();
+	}
 	const auto add = [&](std::initializer_list<const char*> paths) {
 		for (const char* path: paths) {
 			std::error_code error;
@@ -875,21 +887,39 @@ void ShutdownSystemOverlayInput() {
 	g_input_window = nullptr;
 }
 
+void SetQuitMenu(QuitMenuState state) noexcept {
+	g_quit_menu.store(state, std::memory_order_release);
+}
+
+void SetQuitHold(uint64_t since) noexcept {
+	g_quit_hold_since.store(since, std::memory_order_release);
+}
+
+// How long the button has been held, once that is longer than a normal press.
+static std::optional<uint64_t> QuitHoldMs() noexcept {
+	constexpr uint64_t PRESS_MS = 300;
+	const auto         since    = g_quit_hold_since.load(std::memory_order_acquire);
+	const auto         now      = SDL_GetTicks();
+	return since != 0 && now >= since + PRESS_MS ? std::optional(now - since) : std::nullopt;
+}
+
 SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const auto core               = CoreIme::GetVisualState();
 	const auto dialog             = DialogIme::GetVisualState();
 	const auto system             = SystemDialog::GetVisualState();
 	const bool trophy_active      = g_trophy_notification_active.load(std::memory_order_acquire);
+	const bool quit               = g_quit_menu.load(std::memory_order_acquire).open ||
+	                  g_quit_fading.load(std::memory_order_acquire) || QuitHoldMs().has_value();
 	const bool splash             = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor             = GetHostInputTouchPadVisualState();
 	const auto warmup             = GetShaderWarmUpSnapshot();
 	const auto compile_hud        = GetShaderCompileHudSnapshot();
 	const bool compile_hud_active =
 	    !warmup.active && IsShaderCompileHudVisible(compile_hud, SteadyNowMs());
-	return {core.active || dialog.active || system.active || trophy_active || splash ||
+	return {core.active || dialog.active || system.active || trophy_active || splash || quit ||
 	            cursor.enabled || warmup.active || compile_hud_active,
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
-	            (splash ? 2u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
+	            (splash ? 2u : 0u) + (quit ? 16u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
 	            (warmup.active ? 4u + warmup.done_pipelines + warmup.loaded_modules : 0u) +
 	            (compile_hud_active
 	                 ? 8u + static_cast<uint64_t>(compile_hud.active_compiles) +
@@ -1099,12 +1129,9 @@ struct SystemOverlay::Impl {
 		io.ConfigNavCursorVisibleAlways = true;
 		io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
 		io.BackendPlatformName = "Kyty system overlay input";
-		AddSystemFontFallbacks(io);
-		ImGui::StyleColorsDark();
-		auto& style          = ImGui::GetStyle();
-		style.WindowRounding = 10.0f;
-		style.FrameRounding  = 6.0f;
-		style.ItemSpacing    = {8.0f, 8.0f};
+		AddOverlayFont(io, OverlayTheme::TEXT_FONT);
+		AddOverlayFont(io, OverlayTheme::HEADING_FONT);
+		OverlayTheme::ApplyStyle(ImGui::GetStyle());
 		hand_cursor_image    = LoadTouchCursorImage("hand.png");
 		drawing_cursor_image = LoadTouchCursorImage("drawing.png");
 	}
@@ -1622,7 +1649,9 @@ struct SystemOverlay::Impl {
 		                                   ImGuiWindowFlags_AlwaysAutoResize;
 		const bool                 signin = snapshot.kind == SystemDialog::Kind::Signin;
 		ImGui::Begin("##SystemDialog", nullptr, flags);
-		ImGui::TextUnformatted(signin ? "Sign in to PlayStation Network" : "Error");
+		ImGui::PushFont(OverlayTheme::HeadingFont(), 26.0f * scale);
+		ImGui::TextUnformatted(signin ? "SIGN IN TO PLAYSTATION NETWORK" : "ERROR");
+		ImGui::PopFont();
 		ImGui::Separator();
 		const auto  error_code = static_cast<uint32_t>(snapshot.error_code);
 		const char* message    = "An error has occurred.";
@@ -2179,7 +2208,7 @@ struct SystemOverlay::Impl {
 		const float block_height =
 		    static_cast<float>(title_lines.size()) * line_height + 28.0f * screen_scale;
 		const float  height   = std::max(base_height, block_height + 2.0f * text_padding);
-		const float  rounding = 14.0f * screen_scale;
+		const float  rounding = 2.0f * screen_scale;
 		const float  fade_in  = std::clamp(age / 0.22f, 0.0f, 1.0f);
 		const float  fade_out = std::clamp((TOAST_LIFETIME - age) / 0.4f, 0.0f, 1.0f);
 		const float  alpha    = std::min(fade_in, fade_out);
@@ -2194,8 +2223,8 @@ struct SystemOverlay::Impl {
 		draw->AddRectFilled({top_left.x + 3.0f, top_left.y + 5.0f},
 		                    {bottom_right.x + 3.0f, bottom_right.y + 5.0f}, fade(0, 0, 0, 90),
 		                    rounding);
-		draw->AddRectFilled(top_left, bottom_right, fade(24, 26, 32, 235), rounding);
-		draw->AddRect(top_left, bottom_right, fade(255, 255, 255, 28), rounding,
+		draw->AddRectFilled(top_left, bottom_right, OverlayTheme::Fade(OverlayTheme::INK, 0.94f * alpha), rounding);
+		draw->AddRect(top_left, bottom_right, OverlayTheme::Fade(OverlayTheme::LINE, alpha), rounding,
 		              ImDrawFlags_RoundCornersAll, 1.0f);
 
 		const float text_left = top_left.x + text_offset;
@@ -2203,8 +2232,8 @@ struct SystemOverlay::Impl {
 			const ImVec2 icon_min {top_left.x + pad, top_left.y + (height - icon_size) * 0.5f};
 			const ImVec2 icon_max {icon_min.x + icon_size, icon_min.y + icon_size};
 			draw->AddImageRounded(trophy_notification_image->GetTexRef(), icon_min, icon_max,
-			                      {0, 0}, {1, 1}, fade(255, 255, 255, 255), 8.0f * screen_scale);
-			draw->AddRect(icon_min, icon_max, fade(255, 255, 255, 40), 8.0f * screen_scale,
+			                      {0, 0}, {1, 1}, fade(255, 255, 255, 255), rounding);
+			draw->AddRect(icon_min, icon_max, OverlayTheme::Fade(OverlayTheme::LINE, alpha), rounding,
 			              ImDrawFlags_RoundCornersAll, 1.0f);
 		}
 
@@ -2229,7 +2258,8 @@ struct SystemOverlay::Impl {
 		draw->PushClipRect(top_left, {bottom_right.x - text_padding, bottom_right.y}, true);
 		float line_y = title_y;
 		for (const auto line : title_lines) {
-			draw->AddText(nullptr, title_size, {title_x, line_y}, fade(255, 255, 255, 255),
+			draw->AddText(nullptr, title_size, {title_x, line_y},
+			              OverlayTheme::Fade(OverlayTheme::PAPER, alpha),
 			              line.data(), line.data() + line.size());
 			line_y += line_height;
 		}
@@ -2243,7 +2273,8 @@ struct SystemOverlay::Impl {
 		const float fitted_size = std::max(
 		    1.0f, subtitle_size * std::min(1.0f, available_width / std::max(1.0f, subtitle_width)));
 		draw->AddText(nullptr, fitted_size, {text_left, line_y + 8.0f * screen_scale},
-		              fade(176, 180, 192, 255), trophy_notification_subtitle.c_str());
+		              OverlayTheme::Fade(OverlayTheme::GOLD, alpha),
+		              trophy_notification_subtitle.c_str());
 		draw->PopClipRect();
 	}
 
@@ -2270,10 +2301,10 @@ struct SystemOverlay::Impl {
 		const ImVec2 display(static_cast<float>(frame_extent.width),
 		                     static_cast<float>(frame_extent.height));
 		const float  scale = std::clamp(std::min(display.x / 1280.0f, display.y / 720.0f),
-		                                0.65f, 1.4f);
-		const int    backdrop_alpha = g_splash_active.load(std::memory_order_acquire) ? 160 : 225;
+		                                0.65f, 1.8f);
+		const float  backdrop = g_splash_active.load(std::memory_order_acquire) ? 0.62f : 0.90f;
 		ImGui::GetBackgroundDrawList()->AddRectFilled({0.0f, 0.0f}, display,
-		                                              IM_COL32(10, 12, 18, backdrop_alpha));
+		                                              OverlayTheme::Fade(OverlayTheme::INK, backdrop));
 
 		const float card_width = std::clamp(560.0f * scale, 280.0f,
 		                                    std::max(280.0f, display.x - 48.0f));
@@ -2281,13 +2312,8 @@ struct SystemOverlay::Impl {
 		                        {0.5f, 0.5f});
 		ImGui::SetNextWindowSize({card_width, 0.0f}, ImGuiCond_Always);
 		ImGui::SetNextWindowBgAlpha(0.90f);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f * scale);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {26.0f * scale, 22.0f * scale});
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {30.0f * scale, 26.0f * scale});
 		ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {10.0f * scale, 10.0f * scale});
-		ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f * scale);
-		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 36));
-		ImGui::PushStyleColor(ImGuiCol_PlotHistogram, IM_COL32(78, 162, 255, 255));
-		ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(34, 38, 48, 255));
 		ImGui::PushFont(nullptr, 18.0f * scale);
 
 		constexpr ImGuiWindowFlags flags =
@@ -2295,9 +2321,11 @@ struct SystemOverlay::Impl {
 		    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
 		    ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_AlwaysAutoResize;
 		if (ImGui::Begin("##kyty_shader_warmup", nullptr, flags)) {
-			ImGui::PushFont(nullptr, 24.0f * scale);
-			ImGui::TextUnformatted(Translate("shader_cache.title"));
-			ImGui::PopFont();
+			const auto  title      = OverlayTheme::Capitals(Translate("shader_cache.title"));
+			const float title_size = 27.0f * scale;
+			OverlayTheme::DrawHeading(ImGui::GetWindowDrawList(), title_size,
+			                          ImGui::GetCursorScreenPos(), OverlayTheme::PAPER, title);
+			ImGui::Dummy(OverlayTheme::HeadingSize(title_size, title));
 			if (!game_label.empty()) {
 				ImGui::TextDisabled("%s", game_label.c_str());
 			}
@@ -2363,8 +2391,21 @@ struct SystemOverlay::Impl {
 					bar_text   = "...";
 					break;
 			}
-			ImGui::TextUnformatted(phase_text.c_str());
-			ImGui::ProgressBar(fraction, {-1.0f, 20.0f * scale}, bar_text.c_str());
+			// Beside the bar's label when both fit, else above it.
+			const float right = ImGui::GetWindowWidth() - 30.0f * scale;
+			const float bar_width = ImGui::CalcTextSize(bar_text.c_str()).x;
+			ImGui::TextWrapped("%s", phase_text.c_str());
+			if (ImGui::GetItemRectSize().x + bar_width + 50.0f * scale + 30.0f * scale <
+			    ImGui::GetWindowWidth()) {
+				ImGui::SameLine();
+			}
+			ImGui::SetCursorPosX(right - bar_width);
+			ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(OverlayTheme::GOLD), "%s",
+			                   bar_text.c_str());
+			const float progress_width = ImGui::GetContentRegionAvail().x;
+			OverlayTheme::DrawProgress(ImGui::GetWindowDrawList(), ImGui::GetCursorScreenPos(),
+			                           progress_width, 9.0f * scale, fraction);
+			ImGui::Dummy({progress_width, 9.0f * scale});
 
 			const double elapsed_s = static_cast<double>(state.elapsed_ms) / 1000.0;
 			std::string  elapsed_text;
@@ -2380,14 +2421,13 @@ struct SystemOverlay::Impl {
 			    Translate("shader_cache.threads", {fmt::to_string(state.threads)});
 			ImGui::TextDisabled("%s", threads_text.c_str());
 			const float elapsed_width = ImGui::CalcTextSize(elapsed_text.c_str()).x;
-			ImGui::SameLine(std::max(0.0f, ImGui::GetWindowWidth() - elapsed_width - 26.0f * scale));
+			ImGui::SameLine(std::max(0.0f, ImGui::GetWindowWidth() - elapsed_width - 30.0f * scale));
 			ImGui::TextDisabled("%s", elapsed_text.c_str());
 		}
 		ImGui::End();
 
 		ImGui::PopFont();
-		ImGui::PopStyleColor(3);
-		ImGui::PopStyleVar(4);
+		ImGui::PopStyleVar(2);
 	}
 
 	void DrawShaderCompileHud(const ShaderCompileHudSnapshot& hud, vk::Extent2D frame_extent,
@@ -2413,10 +2453,8 @@ struct SystemOverlay::Impl {
 		                        ImGuiCond_Always, {0.0f, 1.0f});
 		ImGui::SetNextWindowBgAlpha(0.78f * alpha);
 		ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
-		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 8.0f * scale);
 		ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, {12.0f * scale, 7.0f * scale});
-		ImGui::PushStyleColor(ImGuiCol_Border, IM_COL32(255, 255, 255, 32));
-		ImGui::PushFont(nullptr, 15.0f * scale);
+		ImGui::PushFont(nullptr, 17.0f * scale);
 		constexpr ImGuiWindowFlags flags =
 		    ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoNav |
 		    ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
@@ -2444,14 +2482,46 @@ struct SystemOverlay::Impl {
 				const auto paused =
 				    Translate("shader_compile.paused",
 					          {fmt::format("{:.0f}", static_cast<double>(paused_ns) / 1e9)});
-				ImGui::TextColored({1.0f, 0.85f, 0.45f, 1.0f}, "%s", paused.c_str());
+				ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(OverlayTheme::GOLD), "%s",
+				                   paused.c_str());
 			}
-			ImGui::TextColored({0.55f, 0.80f, 1.0f, 1.0f}, "%s", text.c_str());
+			ImGui::TextUnformatted(text.c_str());
 		}
 		ImGui::End();
 		ImGui::PopFont();
-		ImGui::PopStyleColor(1);
-		ImGui::PopStyleVar(3);
+		ImGui::PopStyleVar(2);
+	}
+
+	void DrawQuit(vk::Extent2D frame_extent, const QuitMenuState& menu,
+	              std::optional<uint64_t> hold_ms) {
+		const ImVec2 display(static_cast<float>(frame_extent.width),
+		                     static_cast<float>(frame_extent.height));
+		// The first frame after a while without an overlay must not skip the fade.
+		const float  step = std::min(ImGui::GetIO().DeltaTime, 1.0f / 30.0f) / 0.16f;
+		const auto   fade = [step](float& alpha, bool visible) {
+            alpha = std::clamp(alpha + (visible ? step : -step), 0.0f, 1.0f);
+		};
+		if (menu.open) {
+			quit_drawn = menu;
+		}
+		if (hold_ms) {
+			quit_hold_fraction = static_cast<float>(*hold_ms) / static_cast<float>(QUIT_HOLD_MS);
+		}
+		fade(quit_alpha, menu.open);
+		fade(quit_hold_alpha, hold_ms.has_value());
+		if (quit_hold_alpha > 0.0f) {
+			OverlayTheme::DrawQuitHold(display, Translate("quit.hold"), quit_hold_fraction,
+			                           quit_hold_alpha);
+		}
+		if (quit_alpha > 0.0f) {
+			OverlayTheme::DrawQuitMenu(display,
+			                           {Translate("quit.title"), Translate("quit.note"),
+			                            Translate("quit.keep"), Translate("quit.quit"),
+			                            Translate("quit.select"), Translate("quit.back")},
+			                           quit_drawn.quit_selected, quit_drawn.buttons, quit_alpha);
+		}
+		g_quit_fading.store(quit_alpha > 0.0f || quit_hold_alpha > 0.0f,
+		                    std::memory_order_release);
 	}
 
 	bool PrepareFrame(vk::Extent2D frame_extent, vk::Format format, uint32_t image_count) {
@@ -2463,7 +2533,9 @@ struct SystemOverlay::Impl {
 		const auto warmup           = GetShaderWarmUpSnapshot();
 		const auto compile_hud      = GetShaderCompileHudSnapshot();
 		const bool show_compile_hud = !warmup.active && IsShaderCompileHudVisible(compile_hud, now_ms);
-		if (!has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
+		const auto quit_menu = g_quit_menu.load(std::memory_order_acquire);
+		const auto quit_hold = QuitHoldMs();
+		if (!quit_menu.open && !quit_hold && quit_alpha <= 0.0f && quit_hold_alpha <= 0.0f && !has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
 		    !warmup.active && !show_compile_hud) {
@@ -2516,6 +2588,7 @@ struct SystemOverlay::Impl {
 		DrawPadPanel(touchpad.pad, frame_extent);
 		DrawPadTilt(touchpad.pad, frame_extent);
 		DrawTouchPadCursor(touchpad);
+		DrawQuit(frame_extent, quit_menu, quit_hold);
 		ImGui::Render();
 		extent = frame_extent;
 		return true;
@@ -2564,6 +2637,10 @@ struct SystemOverlay::Impl {
 	bool                                  shift              = false;
 	bool                                  symbol_mode        = false;
 	bool                                  focus_pending      = true;
+	QuitMenuState                         quit_drawn {};
+	float                                 quit_alpha         = 0.0f;
+	float                                 quit_hold_alpha    = 0.0f;
+	float                                 quit_hold_fraction = 0.0f;
 	float                                 ui_scale           = 1.0f;
 	float                                 button_height      = 42.0f;
 	ImVec2                                panel_offset {};

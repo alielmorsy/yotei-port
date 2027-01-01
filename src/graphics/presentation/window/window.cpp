@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/renderer/upscaler/streamlineFrames.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/overlayTheme.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
 #include "graphics/presentation/systemOverlay.h"
@@ -31,6 +32,7 @@
 #include "loader/systemContent.h"
 
 #include <SDL3/SDL.h>
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
@@ -490,9 +492,127 @@ void WindowContext::ProcessDisplayEvent(const SDL_DisplayEvent& display) {
 	}
 }
 
+static void SetQuitHoldSince(WindowLoopState& game, uint64_t since) {
+	game.quit_hold_since = since;
+	SetQuitHold(since);
+}
+
+static void CloseQuitMenu(WindowLoopState& game) {
+	game.quit_menu = {};
+	SetQuitMenu(game.quit_menu);
+}
+
+// The buttons to show for the device that an event came from, or for the keyboard for zero.
+static OverlayTheme::PromptButtons QuitMenuButtons(SDL_JoystickID controller) {
+	if (controller == 0) {
+		return OverlayTheme::PromptButtons::Keyboard;
+	}
+	return SDL_GetGamepadButtonLabel(SDL_GetGamepadFromID(controller), SDL_GAMEPAD_BUTTON_SOUTH) ==
+	               SDL_GAMEPAD_BUTTON_LABEL_CROSS
+	           ? OverlayTheme::PromptButtons::PlayStation
+	           : OverlayTheme::PromptButtons::Xbox;
+}
+
+static void OpenQuitMenu(WindowLoopState& game) {
+	game.quit_menu = {.open = true, .buttons = QuitMenuButtons(game.quit_hold_controller)};
+	SetQuitMenu(game.quit_menu);
+}
+
+// For a press while the menu is open.
+static void ProcessQuitMenuPress(WindowLoopState& game, const SDL_Event& event) {
+	const bool key     = event.type == SDL_EVENT_KEY_DOWN;
+	bool       move    = false;
+	bool       confirm = false;
+	bool       cancel  = false;
+	if (key) {
+		switch (event.key.key) {
+			case SDLK_UP:
+			case SDLK_DOWN:
+			case SDLK_LEFT:
+			case SDLK_RIGHT:
+			case SDLK_W:
+			case SDLK_S: move = true; break;
+			case SDLK_RETURN:
+			case SDLK_KP_ENTER:
+			case SDLK_SPACE: confirm = true; break;
+			case SDLK_ESCAPE: cancel = true; break;
+			default: break;
+		}
+	} else {
+		switch (event.gbutton.button) {
+			case SDL_GAMEPAD_BUTTON_DPAD_UP:
+			case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
+			case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
+			case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: move = true; break;
+			case SDL_GAMEPAD_BUTTON_SOUTH: confirm = true; break;
+			case SDL_GAMEPAD_BUTTON_EAST:
+			case SDL_GAMEPAD_BUTTON_START: cancel = true; break;
+			default: break;
+		}
+	}
+	const bool quit = confirm && game.quit_menu.quit_selected;
+	if (confirm || cancel) {
+		CloseQuitMenu(game);
+	} else {
+		game.quit_menu.quit_selected ^= move;
+		game.quit_menu.buttons = QuitMenuButtons(key ? 0 : event.gbutton.which);
+		SetQuitMenu(game.quit_menu);
+	}
+	if (quit) {
+		GameEventQuit(game);
+	}
+}
+
+static bool ProcessQuitInput(WindowLoopState& game, const SDL_Event& event) {
+	if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+		SetQuitHoldSince(game, 0);
+		if (game.quit_menu.open) {
+			CloseQuitMenu(game);
+		}
+		return false;
+	}
+	if (event.type == SDL_EVENT_GAMEPAD_REMOVED && game.quit_hold_controller == event.gdevice.which) {
+		SetQuitHoldSince(game, 0);
+	}
+
+	const bool key = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
+	const bool pad = event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+	                 event.type == SDL_EVENT_GAMEPAD_BUTTON_UP;
+	if (!key && !pad) {
+		return false;
+	}
+
+	const bool pressed = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+	const bool repeated = key && event.key.repeat;
+	const bool hold_button = key ? event.key.key == SDLK_ESCAPE
+	                             : event.gbutton.button == SDL_GAMEPAD_BUTTON_START;
+	if (game.quit_menu.open) {
+		if (pressed && !repeated) {
+			ProcessQuitMenuPress(game, event);
+		}
+		return pressed;
+	}
+
+	if (hold_button && !repeated) {
+		const SDL_JoystickID source = key ? 0 : event.gbutton.which;
+		if (pressed && game.quit_hold_since == 0) {
+			game.quit_hold_controller = source;
+			SetQuitHoldSince(game, SDL_GetTicks());
+		} else if (!pressed && game.quit_hold_controller == source) {
+			SetQuitHoldSince(game, 0);
+		}
+	}
+	return false;
+}
+
 void WindowContext::ProcessEvent(double time_s) {
 	auto& game  = loop;
 	auto* event = &game.event;
+	const bool was_confirming = game.quit_menu.open;
+	if ((was_confirming || event->type == SDL_EVENT_WINDOW_FOCUS_LOST) &&
+	    ProcessQuitInput(game, *event)) {
+		return;
+	}
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		switch (event->key.key) {
@@ -526,7 +646,11 @@ void WindowContext::ProcessEvent(double time_s) {
 		}
 	}
 	if (ProcessSystemOverlayInput(*event)) {
+		SetQuitHoldSince(game, 0);
 		return;
+	}
+	if (!game.quit_menu.open && SDL_GetKeyboardFocus() == window) {
+		ProcessQuitInput(game, *event);
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
 		ProcessWindowEvent(event->window);
@@ -788,11 +912,24 @@ void WindowContext::Run() {
 			title_frames    = frames;
 			title_generated = generated;
 		}
-		const auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		if (loop.quit_hold_since != 0 && now >= loop.quit_hold_since + QUIT_HOLD_MS) {
+			SetQuitHoldSince(loop, 0);
+			if (SDL_GetKeyboardFocus() == window) {
+				OpenQuitMenu(loop);
+			}
+		}
+		auto wait_ms = static_cast<int>(title_interval_ms - (now - title_time));
+		if (loop.quit_hold_since != 0) {
+			wait_ms = std::min(wait_ms,
+			                   static_cast<int>(loop.quit_hold_since + QUIT_HOLD_MS - now));
+		}
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
 		ProcessEvent(timer.GetTimeS());
+	}
+	if (loop.quit_menu.open) {
+		CloseQuitMenu(loop);
 	}
 }
 

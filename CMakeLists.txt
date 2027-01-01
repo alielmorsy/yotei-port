@@ -1344,6 +1344,22 @@ add_custom_target(kyty_noto_sans_fonts
 add_dependencies(kyty_emulator kyty_noto_sans_fonts)
 install(FILES ${KYTY_NOTO_SANS_FONTS} DESTINATION assets/fonts)
 
+# The emulator's own menus.
+set(KYTY_OVERLAY_FONTS
+	"${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/AlegreyaSans-Medium.ttf"
+	"${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Marcellus-Regular.ttf")
+add_custom_target(kyty_overlay_fonts
+	COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:kyty_emulator>/assets/fonts"
+	COMMAND ${CMAKE_COMMAND} -E copy_if_different ${KYTY_OVERLAY_FONTS}
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/fonts"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_overlay_fonts)
+install(FILES ${KYTY_OVERLAY_FONTS} DESTINATION assets/fonts)
+install(FILES
+	"${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/AlegreyaSans-LICENSE.txt"
+	"${CMAKE_CURRENT_SOURCE_DIR}/assets/fonts/Marcellus-LICENSE.txt"
+	DESTINATION licenses/overlay-fonts)
+
 target_link_libraries(kyty_emulator kyty_emulator_core)
 if (WIN32)
 	target_link_libraries(kyty_emulator opengl32)
@@ -1406,6 +1422,8 @@ if(APPLE)
 endif()
 
 install(TARGETS kyty_emulator DESTINATION .)
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/game_patches/yotei-auto-3440x1440-v2.002.json"
+	DESTINATION game_patches)
 add_subdirectory(yotei_launcher)
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")

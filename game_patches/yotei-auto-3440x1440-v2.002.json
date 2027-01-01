@@ -1,0 +1,65 @@
+{
+  "name": "Ghost of Yotei",
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "credits": "Automatic selection and patch export by rix1337 using find_patch.py. Resolution lock and detail values from github.com/Erlou93/KytyPS5-Yotei (GPL-2.0, author Erlou)",
+  "mods": [
+    {
+      "name": "Size table: at most 3440x1440",
+      "memory": [
+        {
+          "offset": "1AF8190",
+          "off": "000F000070080000800E000028080000000E0000E0070000800D000098070000000D000050070000800C000008070000000C0000C0060000800B000078060000000B000030060000800A0000E8050000000A0000A00500008009000058050000000900001005000080080000C804000000080000800400008007000038040000",
+          "on": "700D0000A0050000700D0000A0050000700D0000A0050000700D0000A0050000180C000010050000180C000010050000C00A000080040000C00A000080040000C00A00008004000068090000F003000068090000F003000068090000F003000010080000600300001008000060030000B8060000D0020000B8060000D0020000"
+        }
+      ]
+    },
+    {
+      "name": "Output 3440x1440",
+      "memory": [
+        {
+          "offset": "DDE5E5",
+          "off": "48B9000F000070080000",
+          "on": "48B9700D0000A0050000"
+        },
+        {
+          "offset": "DDE9C0",
+          "off": "C705D6395E0470080000",
+          "on": "C705D6395E04A0050000"
+        },
+        {
+          "offset": "DDE9CA",
+          "off": "C7059C4B2B04000F0000",
+          "on": "C7059C4B2B04700D0000"
+        },
+        {
+          "offset": "DE020B",
+          "off": "BA000F0000",
+          "on": "BA700D0000"
+        },
+        {
+          "offset": "DE021F",
+          "off": "81F670080000",
+          "on": "81F6A0050000"
+        },
+        {
+          "offset": "DE0271",
+          "off": "48BA000F000070080000",
+          "on": "48BA700D0000A0050000"
+        }
+      ]
+    },
+    {
+      "name": "More memory for ray tracing",
+      "memory": [
+        {
+          "offset": "1105B26",
+          "off": "488DB0005C1002",
+          "on": "488DB0005C100A"
+        }
+      ]
+    }
+  ],
+  "sourceEbootSha256": "7a1407ce1e1b3b7f33e066a5d192c53d71c86bb1b6130fd2f7000bdbe6acb840"
+}
