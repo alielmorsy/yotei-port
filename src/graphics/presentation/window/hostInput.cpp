@@ -6,6 +6,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "libs/controller.h"
+#include "loader/mouseCamera.h"
 
 #include <algorithm>
 #include <array>
@@ -137,9 +138,10 @@ struct Binding {
 	SDL_Keycode key          = SDLK_UNKNOWN;
 	uint8_t     mouse_button = 0;
 	std::size_t control      = INVALID_CONTROL;
+	bool second = false; // From "<Control>.2", a further input for the same control.
 };
 
-constexpr int              MOUSE_POLL_INTERVAL_MS = 33;
+constexpr int              MOUSE_POLL_INTERVAL_MS = 8;
 constexpr uint64_t         CURSOR_IDLE_HIDE_MS    = 2000;
 constexpr std::string_view MOUSE_SENSITIVITY      = "MouseSensitivity=";
 constexpr std::string_view TOUCH_PARTICLE_SKIN    = "TouchParticleSkin=";
@@ -147,7 +149,11 @@ constexpr std::string_view TOUCH_PARTICLE_SKIN    = "TouchParticleSkin=";
 struct MouseJoystickState {
 	bool     enabled   = false;
 	bool     output    = false;
+	bool     suspended = false; // Released while F6 draws with the pointer.
 	uint64_t next_poll = 0;
+	// Motion the stick has not turned the camera by yet, in pixels.
+	float pending_x = 0.0f;
+	float pending_y = 0.0f;
 };
 
 MouseJoystickState g_mouse;
@@ -285,7 +291,7 @@ uint8_t MouseButtonFromName(std::string_view name) {
 }
 
 bool Conflicts(const Binding& first, const Binding& second) {
-	return first.control == second.control ||
+	return (first.control == second.control && first.second == second.second) ||
 	       (first.key != SDLK_UNKNOWN && first.key == second.key) ||
 	       (first.mouse_button != 0 && first.mouse_button == second.mouse_button);
 }
@@ -311,6 +317,10 @@ public:
 				m_pad_layer = entry == "PadLayer=On";
 				continue;
 			}
+			if (entry == "MouseAimFire=On") {
+				m_mouse_aim_fire = true;
+				continue;
+			}
 			if (entry.starts_with(MOUSE_SENSITIVITY)) {
 				const float sensitivity =
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
@@ -329,7 +339,12 @@ public:
 
 			Binding binding;
 			if (split != std::string_view::npos) {
-				binding.control       = ControlFromName(entry.substr(0, split));
+				auto name             = entry.substr(0, split);
+				if (name.ends_with(".2")) {
+					binding.second = true;
+					name.remove_suffix(2);
+				}
+				binding.control       = ControlFromName(name);
 				const auto host_input = entry.substr(split + 1);
 				binding.mouse_button  = MouseButtonFromName(host_input);
 				if (binding.mouse_button == 0) {
@@ -357,6 +372,8 @@ public:
 	[[nodiscard]] float MouseSensitivity() const { return m_mouse_sensitivity; }
 	// Not set: gamepads without a touchpad have the layer.
 	[[nodiscard]] std::optional<bool> PadLayer() const { return m_pad_layer; }
+	// The left button is R2 while L2 is held, as aiming and firing are on PC.
+	[[nodiscard]] bool MouseAimFire() const { return m_mouse_aim_fire; }
 
 	[[nodiscard]] std::size_t PadControl(std::size_t source) const {
 		return source < m_pad_controls.size() ? m_pad_controls[source] : INVALID_CONTROL;
@@ -429,7 +446,7 @@ private:
 		m_bindings[m_size++] = binding;
 	}
 
-	std::array<Binding, CONTROL_INFO.size()> m_bindings {};
+	std::array<Binding, CONTROL_INFO.size() * 2> m_bindings {};
 	std::array<std::size_t, PAD_SOURCES.size()> m_pad_controls = [] {
 		std::array<std::size_t, PAD_SOURCES.size()> a {};
 		a.fill(INVALID_CONTROL);
@@ -439,6 +456,7 @@ private:
 	bool                                     m_custom_pad = false;
 	bool                                     m_mouse_look = false;
 	std::optional<bool>                      m_pad_layer;
+	bool                                     m_mouse_aim_fire = false;
 	std::size_t                              m_size              = 0;
 	float                                    m_mouse_sensitivity = 1.0f;
 };
@@ -552,9 +570,20 @@ void CycleSettingOnPress(Controller::Setting setting, bool down) {
 	}
 }
 
+// What each mouse button pressed, and whether L2 is held.
+std::array<std::size_t, 8> g_mouse_controls = [] {
+	std::array<std::size_t, 8> a {};
+	a.fill(INVALID_CONTROL);
+	return a;
+}();
+bool g_aim_held = false;
+
 void SetControl(std::size_t control, bool down) {
 	if (control == INVALID_CONTROL) {
 		return;
+	}
+	if (CONTROL_INFO[control].button == Controller::PAD_BUTTON_L2) {
+		g_aim_held = down;
 	}
 
 	const auto& info = CONTROL_INFO[control];
@@ -631,15 +660,40 @@ void DefaultKeyboardInput(int key_code, bool down) {
 	}
 }
 
-void MouseToJoystick(float delta_x, float delta_y) {
-	const double distance = std::hypot(delta_x, delta_y);
-	const double scale =
-	    std::clamp(distance * GetInputMap().MouseSensitivity() + 16.0, 64.0, 128.0) / distance;
-	const auto map_axis = [scale](float delta) {
-		return std::clamp(128 + static_cast<int>(std::lround(delta * scale)), 0, 255);
-	};
-	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, map_axis(delta_x),
-	                          map_axis(delta_y));
+// A turn of the game's own camera per count of the mouse, at sensitivity 1: 360 degrees in about 5,700.
+constexpr float MOUSE_RADIANS = 0.0011f;
+constexpr float MOUSE_AIMING  = 0.6f; // Of that while L2 aims.
+
+// Turns the pending motion into a stick position that uses it up in about MOUSE_SMOOTH_MS. What a full
+// stick cannot turn is kept for the next polls, up to MOUSE_CARRY_MS of it, so that a quick flick turns
+// the camera further than a slow stick would in the same time, and does not run on for long.
+constexpr float MOUSE_SMOOTH_MS     = 24.0f;
+constexpr float MOUSE_CARRY_MS      = 320.0f; // The camera takes about 0.3 s to its full speed.
+constexpr float MOUSE_DEAD_ZONE     = 26.0f; // The game ignores less than this.
+constexpr float MOUSE_PIXELS_PER_MS = 1.2f;  // That a full stick stands for at sensitivity 1.
+
+std::array<int, 2> MouseStick(float& pending_x, float& pending_y, float elapsed_ms, float sensitivity) {
+	const float full    = MOUSE_PIXELS_PER_MS / sensitivity;
+	const float limit   = full * MOUSE_CARRY_MS;
+	float       pending = std::hypot(pending_x, pending_y);
+	if (pending > limit) {
+		pending_x *= limit / pending;
+		pending_y *= limit / pending;
+		pending = limit;
+	}
+	if (pending * sensitivity < 0.25f) {
+		pending_x = pending_y = 0.0f;
+		return {128, 128};
+	}
+	const float speed = std::min(pending / MOUSE_SMOOTH_MS, full);
+	const float stick = MOUSE_DEAD_ZONE + (127.0f - MOUSE_DEAD_ZONE) * speed / full;
+	const float x     = pending_x / pending;
+	const float y     = pending_y / pending;
+	const float used  = std::min(speed * elapsed_ms, pending);
+	pending_x -= x * used;
+	pending_y -= y * used;
+	return {std::clamp(128 + static_cast<int>(std::lround(x * stick)), 0, 255),
+	        std::clamp(128 + static_cast<int>(std::lround(y * stick)), 0, 255)};
 }
 
 void CenterMouseStick() {
@@ -647,7 +701,8 @@ void CenterMouseStick() {
 		return;
 	}
 	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, 128, 128);
-	g_mouse.output = false;
+	g_mouse.output    = false;
+	g_mouse.pending_x = g_mouse.pending_y = 0.0f;
 }
 
 bool SetRelativeMouseMode(bool enabled) {
@@ -667,10 +722,23 @@ int PollMouse(uint64_t now_ms) {
 	float delta_x = 0;
 	float delta_y = 0;
 	SDL_GetRelativeMouseState(&delta_x, &delta_y);
-	if (delta_x == 0 && delta_y == 0) {
+	if (Loader::MouseCamera::Alive(now_ms)) {
+		CenterMouseStick();
+		if (delta_x != 0.0f || delta_y != 0.0f) {
+			const float turn =
+			    MOUSE_RADIANS * GetInputMap().MouseSensitivity() * (g_aim_held ? MOUSE_AIMING : 1.0f);
+			Loader::MouseCamera::Turn(delta_y * turn, -delta_x * turn);
+		}
+		return MOUSE_POLL_INTERVAL_MS;
+	}
+	g_mouse.pending_x += delta_x;
+	g_mouse.pending_y += delta_y;
+	const auto stick = MouseStick(g_mouse.pending_x, g_mouse.pending_y, MOUSE_POLL_INTERVAL_MS,
+	                              GetInputMap().MouseSensitivity());
+	if (stick[0] == 128 && stick[1] == 128) {
 		CenterMouseStick();
 	} else {
-		MouseToJoystick(delta_x, delta_y);
+		Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, stick[0], stick[1]);
 		g_mouse.output = true;
 	}
 	return MOUSE_POLL_INTERVAL_MS;
@@ -1154,8 +1222,24 @@ void HostInputKey(int key_code, bool down) {
 
 void HostInputMouseButton(uint8_t mouse_button, bool down) {
 	const auto& map = GetInputMap();
-	if (map.Custom() && mouse_button != 0) {
-		SetControl(map.FindMouseButton(mouse_button), down);
+	if (!map.Custom() || mouse_button >= g_mouse_controls.size() || mouse_button == 0) {
+		return;
+	}
+	// A release goes to what the press went to, whatever is held by now.
+	auto& held = g_mouse_controls[mouse_button];
+	if (down) {
+		held = map.FindMouseButton(mouse_button);
+		if (mouse_button == SDL_BUTTON_LEFT) {
+			if (TouchPadModeActive()) {
+				held = INVALID_CONTROL; // It draws.
+			} else if (map.MouseAimFire() && g_aim_held) {
+				held = ControlFromName("R2");
+			}
+		}
+	}
+	SetControl(held, down);
+	if (!down) {
+		held = INVALID_CONTROL;
 	}
 }
 
@@ -1217,6 +1301,13 @@ void HostInputSetTouchPadMode(bool enabled) {
 		}
 	} else if (!Config::HideCursorEnabled() && !SDL_ShowCursor()) {
 		LOGF("Failed to restore mouse cursor after touchpad mode: %s\n", SDL_GetError());
+	}
+	// Drawing needs the pointer's place, looking its motion.
+	if (enabled && g_mouse.enabled) {
+		HostInputToggleMouseToJoystick();
+		g_mouse.suspended = true;
+	} else if (!enabled && g_mouse.suspended) {
+		HostInputToggleMouseToJoystick();
 	}
 	LOGF("Mouse touchpad mode: %s\n", enabled ? "enabled" : "disabled");
 }
