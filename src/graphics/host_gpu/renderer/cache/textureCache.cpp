@@ -942,13 +942,13 @@ void TextureCache::TrackImage(ImageId id) {
 		return;
 	}
 	const auto image_begin = image.info.data.address;
-	const auto image_end   = image.info.data.End();
+	const auto image_end   = image.LoadedEnd();
 	if (image_begin == image.track_addr && image_end == image.track_addr_end) {
 		return;
 	}
 	m_track_epoch.fetch_add(1, std::memory_order_release);
 	if (!image.IsTracked()) {
-		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size);
+		m_page_manager.UpdatePageWatchers<true>(image_begin, image_end - image_begin);
 	} else {
 		if (image_begin < image.track_addr) {
 			m_page_manager.UpdatePageWatchers<true>(image_begin, image.track_addr - image_begin);
@@ -1003,7 +1003,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 
 void TextureCache::UntrackImageTail(ImageId id) {
 	auto&      image = m_slot_images[id];
-	const auto end   = image.info.data.End();
+	const auto end   = image.LoadedEnd();
 	if (!image.IsTracked() || image.track_addr_end < end) {
 		return;
 	}
@@ -1027,7 +1027,7 @@ void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
 		return;
 	}
 	const auto begin = image.info.data.address;
-	const auto end   = image.info.data.End();
+	const auto end   = image.LoadedEnd();
 	if (image.head_hash != 0) {
 		const auto head_end = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 		if (HashBackingMemory(begin, head_end - begin) != image.head_hash) {
@@ -2074,11 +2074,14 @@ void TextureCache::UploadImage(Image& image, Buffer& source, uint64_t source_off
 		     image.backing.samples != 1)) {
 			EXIT("TextureCache: invalid color-attachment upload\n");
 		}
+		// The source ends with the levels that have memory, and Image::Upload leaves out the copies of the others.
+		const auto first  = image.backing.first_level;
+		const auto loaded = info.SizeFromLevel(first);
 		const auto linear = m_tiler.Detile(source.Handle(), source_offset, info,
-		                                   source.Usage() == MemoryUsage::Upload);
+		                                   source.Usage() == MemoryUsage::Upload, first);
 		const auto copies = info.BufferCopies(linear.offset);
 		destination.Upload(copies, linear.buffer, linear.offset, linear.size);
-		CountImageLoad(source, info.data.size, linear.size);
+		CountImageLoad(source, loaded, first == 0 ? linear.size : loaded);
 		return;
 	}
 
@@ -2194,11 +2197,9 @@ void TextureCache::InitializeImage(ImageId id) {
 			PublishBlockAliases(image);
 		}
 		if (image.IsCpuDirty() || !UploadStaleLayers(image)) {
-			// The levels it has no memory for may be out of RAM, and Image::Upload drops them.
-			const auto left_out = image.LeftOut();
+			// The levels it has no memory for may be out of RAM, or unmapped.
 			const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(
-			    image.info.data.address, image.info.data.size,
-			    left_out.Empty() ? 0 : image.info.data.End() - left_out.address);
+			    image.info.data.address, image.LoadedEnd() - image.info.data.address);
 			if (source == nullptr) {
 				EXIT("TextureCache: failed to obtain image upload source\n");
 			}
@@ -2945,7 +2946,7 @@ TextureCache::Unsettled TextureCache::WhyUnsettled(const Image& image, ImageStam
 	if (!image.registered || image.depth_id || image.backing.image == nullptr) return Unsettled::Gone;
 	if (image.IsCpuDirty()) return Unsettled::GuestStore;
 	if (image.IsBufferModified()) return Unsettled::CardWrite;
-	if (image.track_addr != image.info.data.address || image.track_addr_end != image.info.data.End()) {
+	if (image.track_addr != image.info.data.address || image.track_addr_end != image.LoadedEnd()) {
 		return Unsettled::Watch;
 	}
 	if (!image.backing.subresource_states.empty()) return Unsettled::Parts;
@@ -2993,7 +2994,7 @@ bool TextureCache::AccessTextures(std::span<const TextureBinding> textures) {
 		if (texture.image_view == nullptr || texture.desc.type != BindingType::Texture ||
 		    !image.registered || image.depth_id || image.binding.needs_rebind ||
 		    image.track_addr != image.info.data.address ||
-		    image.track_addr_end != image.info.data.End() || image.IsCpuDirty() ||
+		    image.track_addr_end != image.LoadedEnd() || image.IsCpuDirty() ||
 		    image.IsBufferModified() || image.info.HasSeparateStencil() ||
 		    image.info.metadata.kind == ImageMetadataKind::Htile) {
 			return false;
@@ -3892,7 +3893,7 @@ bool TextureCache::HasCleanTrackedImage(uint64_t address, uint64_t size) {
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	bool             found      = false;
 	ForEachImageInRegion(page_begin, page_end - page_begin, [&](ImageId, Image& owner) {
-		if (owner.Overlaps(address, size) && owner.IsTracked()) {
+		if (owner.Overlaps(address, size) && address < owner.LoadedEnd() && owner.IsTracked()) {
 			found = true;
 		}
 	});
@@ -3919,14 +3920,17 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	ForEachImageInRegion(page_begin, page_end - page_begin,
 	                     [&](ImageId id, Image&) { image_ids.push_back(id); });
 	for (const auto id: image_ids) {
-		auto& owner = m_slot_images[id];
-		if (owner.Overlaps(address, size)) {
+		auto&      owner     = m_slot_images[id];
+		const auto image_end = owner.LoadedEnd();
+		if (page_begin >= image_end) {
+			continue;
+		}
+		if (owner.Overlaps(address, size) && address < image_end) {
 			owner.MarkCpuDirty();
 			UntrackImage(id);
 			continue;
 		}
 		const auto image_begin = owner.info.data.address;
-		const auto image_end   = owner.info.data.End();
 		if (page_end < image_end) {
 			UntrackImageHead(id);
 		} else if (image_begin < page_begin) {
@@ -4245,7 +4249,12 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));
 	Common::SmallVector<ImageId, 16> deleted_images;
-	ForEachImageInRegion(address, size, [&](ImageId id, Image&) { deleted_images.push_back(id); });
+	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
+		// A game that streams takes back the finest levels first, which the image may not have.
+		if (address < image.LoadedEnd()) {
+			deleted_images.push_back(id);
+		}
+	});
 	for (const auto id: deleted_images) {
 		auto owner = m_slot_images.try_get(id);
 		if (owner == nullptr) {
@@ -4264,7 +4273,8 @@ void TextureCache::MapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	Common::SmallVector<ImageId, 8> images;
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
-		if (image.Overlaps(address, size) && !image.IsGpuModified() && !image.depth_id) {
+		if (image.Overlaps(address, size) && address < image.LoadedEnd() && !image.IsGpuModified() &&
+		    !image.depth_id) {
 			images.push_back(id);
 		}
 	});

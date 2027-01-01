@@ -86,9 +86,9 @@ TileManager::~TileManager() {
 TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
                                          uint64_t linear_capacity, const ImageInfo& info,
                                          uint32_t levels, uint64_t source_offset,
-                                         uint64_t target_offset) {
+                                         uint64_t target_offset, uint32_t first_level) {
 	levels = levels != 0 ? levels : info.resources.levels;
-	EXIT_IF(levels == 0 || levels > MaxMipLevels || levels > info.resources.levels ||
+	EXIT_IF(first_level >= levels || levels > MaxMipLevels || levels > info.resources.levels ||
 	        tiled_capacity == 0 || linear_capacity == 0);
 	EXIT_NOT_IMPLEMENTED(tiled_capacity > UINT32_MAX || linear_capacity > UINT32_MAX);
 
@@ -122,7 +122,7 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 	const auto   linear = info.LinearLayout();
 	TilingParams params;
 	params.color_transform = static_cast<uint32_t>(transform);
-	for (uint32_t level = 0; level < levels; ++level) {
+	for (uint32_t level = first_level; level < levels; ++level) {
 		const auto& mip    = info.mip_layout[level];
 		const auto& staged = linear.mips[level];
 		const auto  extent = info.MipExtent(level);
@@ -184,22 +184,22 @@ TileManager::Tiling TileManager::Prepare(bool tile, uint64_t tiled_capacity,
 		    !checked_add(target_base, tile ? mip.offset : staged.offset, dst) || src > UINT32_MAX ||
 		    dst > UINT32_MAX || !checked_multiply(width, height, texels) ||
 		    !checked_multiply(texels, depth, texels) || texels > UINT32_MAX - params.num_texels);
-		params.mips[level] = {static_cast<uint32_t>(src),
-		                      static_cast<uint32_t>(dst),
-		                      width,
-		                      height,
-		                      static_cast<uint32_t>(pitch_bytes),
-		                      static_cast<uint32_t>(slice_bytes),
-		                      static_cast<uint32_t>(tiled_slice),
-		                      static_cast<uint32_t>(columns),
-		                      tail ? mip.tail_x : 0u,
-		                      tail ? mip.tail_y : 0u,
-		                      static_cast<uint32_t>(texels)};
+		params.mips[level - first_level] = {static_cast<uint32_t>(src),
+		                                    static_cast<uint32_t>(dst),
+		                                    width,
+		                                    height,
+		                                    static_cast<uint32_t>(pitch_bytes),
+		                                    static_cast<uint32_t>(slice_bytes),
+		                                    static_cast<uint32_t>(tiled_slice),
+		                                    static_cast<uint32_t>(columns),
+		                                    tail ? mip.tail_x : 0u,
+		                                    tail ? mip.tail_y : 0u,
+		                                    static_cast<uint32_t>(texels)};
 		params.num_texels += static_cast<uint32_t>(texels);
 	}
 
 	const auto params_size =
-	    static_cast<uint16_t>(offsetof(TilingParams, mips) + levels * sizeof(Mip));
+	    static_cast<uint16_t>(offsetof(TilingParams, mips) + (levels - first_level) * sizeof(Mip));
 	const auto offset = m_stream_buffer.Copy(
 	    &params, params_size,
 	    std::max<uint64_t>(limits.minUniformBufferOffsetAlignment, alignof(TilingParams)));
@@ -341,7 +341,8 @@ static bool CopiesToCardFirst(uint64_t size) {
 }
 
 TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
-                                        const ImageInfo& info, bool upload_memory) {
+                                        const ImageInfo& info, bool upload_memory,
+                                        uint32_t first_level) {
 	if (!info.IsTiled()) {
 		const Result source {tiled, tiled_offset, info.data.size};
 		return info.GetColorTransform() == ColorTransform::None
@@ -349,11 +350,12 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		           : TransformColor(source, info.GetColorTransform(), true);
 	}
 	const auto linear_capacity = info.LinearSize();
-	const bool copies          = upload_memory && CopiesToCardFirst(info.data.size);
-	const auto tiling          = Prepare(false, info.data.size, linear_capacity, info, 0,
-	                                     copies ? 0 : tiled_offset, 0);
+	const auto tiled_size      = info.SizeFromLevel(first_level);
+	const bool copies          = upload_memory && CopiesToCardFirst(tiled_size);
+	const auto tiling          = Prepare(false, tiled_size, linear_capacity, info, 0,
+	                                     copies ? 0 : tiled_offset, 0, first_level);
 	if (copies) {
-		const auto staged = GetScratchBuffer(info.data.size);
+		const auto staged = GetScratchBuffer(tiled_size);
 		m_scheduler.EndRendering();
 		const auto command = m_scheduler.Current().Handle();
 		// Earlier uses of the scratch end first. Record's barrier makes the copy visible.
@@ -362,14 +364,14 @@ TileManager::Result TileManager::Detile(vk::Buffer tiled, uint64_t tiled_offset,
 		command.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
 		                        vk::PipelineStageFlagBits::eTransfer, {}, 1, &barrier, 0, nullptr, 0,
 		                        nullptr);
-		const vk::BufferCopy copy {tiled_offset, 0, info.data.size};
+		const vk::BufferCopy copy {tiled_offset, 0, tiled_size};
 		GpuTimer::Note(GpuTimer::ImageUpload);
 		command.copyBuffer(tiled, staged.buffer, 1, &copy);
 		tiled        = staged.buffer;
 		tiled_offset = 0;
 	}
 	auto scratch = GetScratchBuffer(linear_capacity, tiled);
-	Record(tiled, tiled_offset, info.data.size, scratch.buffer, 0, scratch.size, tiling);
+	Record(tiled, tiled_offset, tiled_size, scratch.buffer, 0, scratch.size, tiling);
 	return {scratch.buffer, 0, linear_capacity};
 }
 

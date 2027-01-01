@@ -1342,7 +1342,7 @@ bool RenderExecutor::TargetsHold(ImageId& plane) const {
 	// Written by nothing since it was last refreshed.
 	const auto clean = [](const Image& image) {
 		return image.registered && image.track_addr == image.info.data.address &&
-		       image.track_addr_end == image.info.data.End() && !image.IsCpuDirty() &&
+		       image.track_addr_end == image.LoadedEnd() && !image.IsCpuDirty() &&
 		       !image.IsBufferModified();
 	};
 	// Bound as a target by the last draw, and not sampled by this one.

@@ -151,6 +151,11 @@ struct ImageInfo {
 		return Prospero::BlockCompressedBytesPerBlock(guest_format) != 0;
 	}
 	[[nodiscard]] bool IsTiled() const noexcept { return tile_mode != Prospero::TileMode::kLinear; }
+	// The guest bytes of this level and the coarser ones, of a tiled texture with one layer: its chain runs
+	// backwards, so the finer ones come after them.
+	[[nodiscard]] uint64_t SizeFromLevel(uint32_t level) const noexcept {
+		return level == 0 ? data.size : mip_layout[level].offset + mip_layout[level].size;
+	}
 	[[nodiscard]] constexpr bool IsVolume() const noexcept {
 		return type == Prospero::ImageType::kColor3D;
 	}
