@@ -7,7 +7,7 @@ Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
 > [!IMPORTANT]
 > Unofficial fan project, not affiliated with Sony Interactive Entertainment or Sucker Punch Productions. This repository contains no game files. You need your own legally obtained copy of the game (PPSA26344, version 02.002.000).
-
+> As this getting more popular, please do not ask me where to find dumps, send me file X or file y. Use your own official dump and at your own risk 
 ## Status
 
 Work in progress, but playable. Tested on one PC: RTX 3070 Ti 8 GB, Ryzen 7 5700X3D, 32 GB RAM, Quality mode, rendered at 1792x1008, output 2560x1440, with ray tracing and DLSS.
