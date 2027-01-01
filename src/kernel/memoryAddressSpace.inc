@@ -23,6 +23,11 @@ static bool CoalescePlaceholders(uint64_t vaddr, uint64_t size) {
 	return VirtualFree(reinterpret_cast<void*>(vaddr), size,
 	                   MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) != 0;
 }
+
+static bool SplitPlaceholder(uint64_t vaddr, uint64_t size) {
+	return VirtualFree(reinterpret_cast<void*>(vaddr), size,
+	                   MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
+}
 #endif
 
 class GuestBackingStore {
@@ -37,21 +42,23 @@ public:
 
 	explicit GuestBackingStore(uint64_t size): m_size(size) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		// Opt-in via KYTY_LAZY_COMMIT=1 (default OFF): reserve the ~12.4 GiB section with
+		// Opt-in via KYTY_LAZY_COMMIT=1 (default OFF): reserve the ~12.4 GiB of sections with
 		// SEC_RESERVE instead of committing the entire budget up front, then commit backing
 		// pages on first map/zero/write. Mapped pages stay resident (Windows does not support
 		// MEM_DECOMMIT on MEM_MAPPED section views, and live GPU-DMA'd slabs must stay resident).
 		const auto* lazy_env = std::getenv("KYTY_LAZY_COMMIT");
 		m_lazy_commit        = lazy_env != nullptr && std::strcmp(lazy_env, "1") == 0;
 		const DWORD sec_flag = m_lazy_commit ? SEC_RESERVE : SEC_COMMIT;
-		m_handle             = CreateFileMappingA(
-		    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | sec_flag,
-		    static_cast<DWORD>(m_size >> 32u), static_cast<DWORD>(m_size & 0xffffffffu), nullptr);
-		if (m_handle == nullptr) {
-			EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
-			     ". Windows commits\n"
-			     "this up front, so the paging file is usually what needs to be larger.\n",
-			     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
+		for (uint64_t offset = 0; offset < m_size; offset = SectionEnd(offset)) {
+			m_sections.push_back(CreateFileMappingA(
+			    INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | sec_flag, 0,
+			    static_cast<DWORD>(SectionEnd(offset) - offset), nullptr));
+			if (m_sections.back() == nullptr) {
+				EXIT("could not reserve %" PRIu64 " MB for guest direct memory: 0x%08" PRIx32
+				     ". Windows commits\n"
+				     "this up front, so the paging file is usually what needs to be larger.\n",
+				     m_size / (1024U * 1024U), static_cast<uint32_t>(GetLastError()));
+			}
 		}
 		// Place the internal writable alias strictly above all guest regions, so it
 		// can never collide with HOST_USER_MIN (0x1000000000) or any guest mapping.
@@ -62,9 +69,17 @@ public:
 		ext_param.Type    = MemExtendedParameterAddressRequirements;
 		ext_param.Pointer = &addr_req;
 		m_backing_base    = static_cast<uint8_t*>(
-		    MapViewOfFile3(m_handle, GetCurrentProcess(), nullptr, 0, m_size, 0, PAGE_READWRITE,
-		                   &ext_param, 1));
-		if (m_backing_base == nullptr) {
+		    VirtualAlloc2(GetCurrentProcess(), nullptr, m_size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+		                  PAGE_NOACCESS, &ext_param, 1));
+		bool aliased = m_backing_base != nullptr;
+		for (uint64_t offset = 0; aliased && offset < m_size; offset = SectionEnd(offset)) {
+			const auto size = SectionEnd(offset) - offset;
+			auto*      view = m_backing_base + offset;
+			aliased = (offset + size == m_size || SplitPlaceholder(reinterpret_cast<uint64_t>(view), size)) &&
+			          MapViewOfFile3(m_sections[offset / SectionSize], GetCurrentProcess(), view, 0, size,
+			                         MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, nullptr, 0) == view;
+		}
+		if (!aliased) {
 			EXIT("direct-memory backing: writable alias failed: 0x%08" PRIx32 "\n",
 			     static_cast<uint32_t>(GetLastError()));
 		}
@@ -104,14 +119,16 @@ public:
 #endif
 	}
 
-	// Guest views outlive the alias and the handle; the address-space owner releases them.
+	// Guest views outlive the alias and the handles; the address-space owner releases them.
 	~GuestBackingStore() {
 		for (auto& bucket: m_pages) {
 			delete[] bucket.load(std::memory_order_relaxed);
 		}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-		UnmapViewOfFile(m_backing_base);
-		CloseHandle(m_handle);
+		for (size_t i = 0; i < m_sections.size(); ++i) {
+			UnmapViewOfFile(m_backing_base + i * SectionSize);
+			CloseHandle(m_sections[i]);
+		}
 #elif KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		munmap(m_backing_base, m_size);
 		close(m_fd);
@@ -136,6 +153,15 @@ public:
 	}
 
 	[[nodiscard]] uint64_t GetBackingSize() const { return m_size; }
+
+	// Where the section with this offset ends. A view lies within one; elsewhere the backing is one file.
+	[[nodiscard]] uint64_t SectionEnd([[maybe_unused]] uint64_t backing_offset) const {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+		return std::min(m_size, (backing_offset / SectionSize + 1u) * SectionSize);
+#else
+		return m_size;
+#endif
+	}
 
 	void ZeroRange(uint64_t backing_offset, uint64_t size) {
 		EXIT_IF(!EnsureBackingCommitted(backing_offset, size));
@@ -271,13 +297,18 @@ public:
 		return ptr;
 	}
 
-	// Mapping and unmapping hold the state lock exclusively.
+	// Mapping and unmapping hold the state lock exclusively. The range lies within one section and, on
+	// Windows, is one placeholder, which a failure leaves as it was.
 	bool MapFixed(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	              VirtualMemory::Mode mode, FailureReason* failure_reason = nullptr) {
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 		if (const auto callback = g_test_before_backing_map) {
 			g_test_before_backing_map = nullptr;
 			callback(vaddr, size);
+		}
+		if (g_test_failing_backing_map != 0 && --g_test_failing_backing_map == 0) {
+			SetFailure(failure_reason, FailureReason::PlaceholderMapFailed);
+			return false;
 		}
 #endif
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -430,11 +461,6 @@ private:
 		return VirtualProtect(ptr, size, protect, &old_protect) != 0;
 	}
 
-	static bool SplitPlaceholder(uint64_t vaddr, uint64_t size) {
-		return VirtualFree(reinterpret_cast<void*>(vaddr), size,
-		                   MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) != 0;
-	}
-
 	struct View {
 		uint64_t base    = 0;
 		uint64_t size    = 0;
@@ -509,8 +535,9 @@ private:
 		const DWORD map_protect =
 		    mode == VirtualMemory::Mode::NoAccess ? PAGE_READWRITE : GetProtect(mode);
 		void* ptr =
-		    MapViewOfFile3(m_handle, GetCurrentProcess(), reinterpret_cast<void*>(vaddr),
-		                   backing_offset, size, MEM_REPLACE_PLACEHOLDER, map_protect, nullptr, 0);
+		    MapViewOfFile3(m_sections[backing_offset / SectionSize], GetCurrentProcess(),
+		                   reinterpret_cast<void*>(vaddr), backing_offset % SectionSize, size,
+		                   MEM_REPLACE_PLACEHOLDER, map_protect, nullptr, 0);
 		if (ptr == nullptr || reinterpret_cast<uint64_t>(ptr) != vaddr) {
 			if (ptr != nullptr) {
 				UnmapViewOfFile2(GetCurrentProcess(), ptr, MEM_PRESERVE_PLACEHOLDER);
@@ -552,8 +579,13 @@ private:
 		}
 		backing_offset = first * CommitChunk;
 		size           = std::min((last + 1) * CommitChunk, m_size) - backing_offset;
-		void* ptr = VirtualAlloc(m_backing_base + backing_offset, size, MEM_COMMIT, PAGE_READWRITE);
-		if (ptr == nullptr) {
+		const auto end       = backing_offset + size;
+		bool       committed = true;
+		for (auto at = backing_offset; committed && at < end; at = SectionEnd(at)) {
+			committed = VirtualAlloc(m_backing_base + at, std::min(SectionEnd(at), end) - at, MEM_COMMIT,
+			                         PAGE_READWRITE) != nullptr;
+		}
+		if (!committed) {
 			LOGF_COLOR(Log::Color::Red,
 			           "\t direct-memory backing: lazy MEM_COMMIT failed at offset 0x%016" PRIx64
 			           ", size 0x%016" PRIx64 ": 0x%08" PRIx32 "\n",
@@ -570,8 +602,11 @@ private:
 		return true;
 	}
 
-	HANDLE m_handle      = nullptr;
-	bool   m_lazy_commit = false;
+	// Many sections, not one. While large free pages are short, Windows moves shared pages to other places in
+	// RAM and walks every view of a page's section for each; mapping or unmapping a view waits for that walk.
+	static constexpr uint64_t SectionSize = uint64_t {32} << 20u;
+	std::vector<HANDLE>       m_sections;
+	bool                      m_lazy_commit = false;
 	static constexpr uint64_t            CommitChunk = 64 * 1024;
 	std::unique_ptr<std::atomic<bool>[]> m_committed; // Per chunk, with lazy commit only.
 	std::map<uint64_t, View>             m_host_views; // By base. Changed as mappings are.
@@ -821,32 +856,51 @@ public:
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	                VirtualMemory::Mode               mode,
 	                GuestBackingStore::FailureReason* failure_reason = nullptr) {
+		const auto fail = [&](GuestBackingStore::FailureReason reason) {
+			if (failure_reason != nullptr) {
+				*failure_reason = reason;
+			}
+			return false;
+		};
+		if (size == 0 || backing_offset > GetBackingSize() || size > GetBackingSize() - backing_offset) {
+			return fail(GuestBackingStore::FailureReason::PlaceholderMapFailed);
+		}
 		const MappingChange change(vaddr, size, m_backing->IsViewed(backing_offset, size));
 #if KYTY_PLATFORM == KYTY_PLATFORM_LINUX
 		const bool replacing = ContainsMappedUnlocked(vaddr, size, MappingType::Backing);
 #else
 		constexpr bool replacing = false;
 #endif
-		if (!replacing && !ConsumeUnlocked(vaddr, size)) {
-			if (failure_reason != nullptr) {
-				*failure_reason = GuestBackingStore::FailureReason::AddressRangeUnavailable;
-			}
-			return false;
+		if (!replacing && !ContainsFree(vaddr, size)) {
+			return fail(GuestBackingStore::FailureReason::AddressRangeUnavailable);
 		}
 		const auto host_mode = VirtualMemory::IsExecute(mode)
 		                           ? VirtualMemory::Mode::ExecuteReadWrite
 		                           : VirtualMemory::Mode::ReadWrite;
-		if (m_backing->MapFixed(vaddr, size, backing_offset, host_mode, failure_reason)) {
-			ForgetPageStamps(vaddr, size);
-			if (!replacing) {
-				AddMappedUnlocked(vaddr, size, MappingType::Backing);
+		// Each part takes its own piece of the free range, so that the list of free ranges is right at every
+		// step and a part that fails can be given back as it was.
+		for (uint64_t done = 0, part = 0; done < size; done += part) {
+			const auto offset = backing_offset + done;
+			part              = std::min(size - done, m_backing->SectionEnd(offset) - offset);
+			const bool taken  = replacing || ConsumeUnlocked(vaddr + done, part);
+			if (taken && m_backing->MapFixed(vaddr + done, part, offset, host_mode, failure_reason)) {
+				if (!replacing) {
+					AddMappedUnlocked(vaddr + done, part, MappingType::Backing);
+				}
+				continue;
 			}
-			return true;
+			if (!taken) {
+				fail(GuestBackingStore::FailureReason::AddressRangeUnavailable);
+			} else if (!replacing) {
+				AddFreeUnlocked(vaddr + done, part);
+			}
+			if (done != 0) {
+				UnmapBackingUnlocked(vaddr, done);
+			}
+			return false;
 		}
-		if (!replacing) {
-			AddFreeUnlocked(vaddr, size);
-		}
-		return false;
+		ForgetPageStamps(vaddr, size);
+		return true;
 	}
 
 	bool UnmapBacking(uint64_t vaddr, uint64_t size) {
@@ -854,9 +908,7 @@ public:
 			return false;
 		}
 		const MappingChange change(vaddr, size, false);
-		m_backing->Unmap(vaddr, size);
-		RemoveMappedUnlocked(vaddr, size);
-		AddFreeUnlocked(vaddr, size);
+		UnmapBackingUnlocked(vaddr, size);
 		return true;
 	}
 
@@ -1071,6 +1123,12 @@ private:
 			}
 		}
 		std::memset(destination + (cursor - vaddr), 0, end - cursor);
+	}
+
+	void UnmapBackingUnlocked(uint64_t vaddr, uint64_t size) {
+		m_backing->Unmap(vaddr, size);
+		RemoveMappedUnlocked(vaddr, size);
+		AddFreeUnlocked(vaddr, size);
 	}
 
 	void AddMappedUnlocked(uint64_t vaddr, uint64_t size, MappingType type) {

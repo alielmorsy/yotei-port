@@ -166,6 +166,7 @@ static bool VirtualRangesOverlap(uint64_t left_start, uint64_t left_size, uint64
 
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 static callback_func_t       g_test_before_backing_map   = nullptr;
+static uint32_t              g_test_failing_backing_map  = 0;
 static callback_func_t       g_test_backing_read         = nullptr;
 static uint64_t              g_test_backing_bytes_zeroed = 0;
 static std::atomic<uint64_t> g_test_free_range_visits {0};
@@ -3032,6 +3033,10 @@ void TestSetGpuRangeCallback(void (*callback)(bool, uint64_t, size_t)) {
 
 void TestBeforeNextBackingMap(callback_func_t callback) {
 	g_test_before_backing_map = callback;
+}
+
+void TestFailBackingMap(uint32_t nth) {
+	g_test_failing_backing_map = nth;
 }
 
 void TestSetBackingReadCallback(callback_func_t callback) {
