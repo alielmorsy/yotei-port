@@ -1245,6 +1245,27 @@ HostInputTouchPadVisualState GetHostInputTouchPadVisualState() {
 	return state;
 }
 
+void HostInputSetMenuOpen(bool open) {
+	static bool mouse_look = false; // Was on when the menu opened.
+	static bool was_open   = false;
+	if (open == was_open) {
+		return;
+	}
+	was_open = open;
+	if (open) {
+		HostInputReleaseGamepads();
+		Controller::ResetInputState();
+		mouse_look = g_mouse.enabled;
+		(void)SDL_ShowCursor();
+	}
+	if (mouse_look) {
+		HostInputToggleMouseToJoystick();
+	}
+	if (!open && Config::HideCursorEnabled()) {
+		(void)SDL_HideCursor();
+	}
+}
+
 void HostInputToggleMouseToJoystick() {
 	if (g_mouse.enabled) {
 		SetRelativeMouseMode(false);

@@ -120,6 +120,9 @@
         <ui:Row x:Name="Minimize" Title="{ui:Tr system.minimize}" Help="{ui:Tr system.minimize.help}">
           <CheckBox IsChecked="{Binding S.Minimize}"/>
         </ui:Row>
+        <ui:Row x:Name="CheatMenu" Title="{ui:Tr system.cheatMenu}" Help="{ui:Tr system.cheatMenu.help}">
+          <CheckBox AutomationProperties.Name="{ui:Tr system.cheatMenu}" IsChecked="{Binding S.CheatMenu}"/>
+        </ui:Row>
         <ui:Row x:Name="Above" Title="{ui:Tr system.above}" Help="{ui:Tr system.above.help}">
           <CheckBox IsChecked="{Binding S.Above}"/>
         </ui:Row>

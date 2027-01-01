@@ -24,7 +24,7 @@ public sealed class Settings : INotifyPropertyChanged
     string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", streamlineDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite", frameGenMethod = "fsr",
         detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "", uiLanguage = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
-        trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true,
+        trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true, cheatMenu,
         asyncCompute, tessellation = true, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
     int fps = 60, frameGenMultiplier = 2, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks, maxFps;
     double frameGenMax = 100, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = Math.Max(1, Environment.ProcessorCount - 1), waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
@@ -97,6 +97,7 @@ public sealed class Settings : INotifyPropertyChanged
     public string Compile { get => compile; set => Set(ref compile, value ?? compile); }
     public double ShaderThreads { get => shaderThreads; set => Set(ref shaderThreads, Math.Round(value)); }
     public bool AmdCpu { get => amdCpu; set => Set(ref amdCpu, value); }
+    public bool CheatMenu { get => cheatMenu; set => Set(ref cheatMenu, value); }
     public string Extra { get => extra; set => Set(ref extra, value ?? ""); }
 
     /// Look for new versions on the internet.

@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/upscaler/frameGenerator.h"
 #include "graphics/host_gpu/renderer/upscaler/streamlineFrames.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/presentation/cheatMenu.h"
 #include "graphics/presentation/overlayTheme.h"
 #include "graphics/presentation/performanceOverlay.h"
 #include "graphics/presentation/renderDoc.h"
@@ -611,6 +612,10 @@ void WindowContext::ProcessEvent(double time_s) {
 	const bool was_confirming = game.quit_menu.open;
 	if ((was_confirming || event->type == SDL_EVENT_WINDOW_FOCUS_LOST) &&
 	    ProcessQuitInput(game, *event)) {
+		return;
+	}
+	if (ProcessCheatMenuInput(*event)) {
+		SetQuitHoldSince(game, 0);
 		return;
 	}
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {

@@ -540,6 +540,8 @@
   "system.overlay.help": "游戏中按 F2 切换。",
   "system.minimize": "游戏时让启动器休眠",
   "system.minimize.help": "最小化启动器并释放几乎全部内存，直到游戏结束。",
+  "system.cheatMenu": "作弊菜单",
+  "system.cheatMenu.help": "游戏中按 Home 键或 PlayStation 键打开。适用于游戏版本 02.002.000。",
   "system.above": "提高游戏优先级",
   "system.above.help": "仅在其他程序占用处理器时有帮助。",
   "system.amdCpu": "AMD 处理器修复",

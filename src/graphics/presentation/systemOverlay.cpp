@@ -11,6 +11,7 @@
 #include "gpu_blit_shaders/gpu_imgui_hdr_spv.h"
 #include "graphics/host_gpu/deviceLostDebug.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/presentation/cheatMenu.h"
 #include "graphics/presentation/ddsImage.h"
 #include "graphics/presentation/overlayTheme.h"
 #include "graphics/presentation/performanceOverlay.h"
@@ -917,7 +918,7 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool compile_hud_active =
 	    !warmup.active && IsShaderCompileHudVisible(compile_hud, SteadyNowMs());
 	return {core.active || dialog.active || system.active || trophy_active || splash || quit ||
-	            cursor.enabled || warmup.active || compile_hud_active,
+	            cursor.enabled || warmup.active || compile_hud_active || CheatMenuVisible(),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
 	            (splash ? 2u : 0u) + (quit ? 16u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
 	            (warmup.active ? 4u + warmup.done_pipelines + warmup.loaded_modules : 0u) +
@@ -925,7 +926,7 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	                 ? 8u + static_cast<uint64_t>(compile_hud.active_compiles) +
 	                       compile_hud.compiled_count
 	                 : 0u) +
-	            PerformanceOverlayRevision()};
+	            PerformanceOverlayRevision() + CheatMenuRevision()};
 }
 
 bool ProcessSystemOverlayInput(const SDL_Event& event) {
@@ -2538,7 +2539,7 @@ struct SystemOverlay::Impl {
 		if (!quit_menu.open && !quit_hold && quit_alpha <= 0.0f && quit_hold_alpha <= 0.0f && !has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
 		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
-		    !warmup.active && !show_compile_hud) {
+		    !warmup.active && !show_compile_hud && !CheatMenuVisible()) {
 			return false;
 		}
 		const auto prepared_session = snapshot.session;
@@ -2588,6 +2589,7 @@ struct SystemOverlay::Impl {
 		DrawPadPanel(touchpad.pad, frame_extent);
 		DrawPadTilt(touchpad.pad, frame_extent);
 		DrawTouchPadCursor(touchpad);
+		DrawCheatMenu(frame_extent.width, frame_extent.height);
 		DrawQuit(frame_extent, quit_menu, quit_hold);
 		ImGui::Render();
 		extent = frame_extent;

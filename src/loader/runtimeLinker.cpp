@@ -25,6 +25,7 @@
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
+#include "loader/cheats.h"
 #include "loader/cpuOnlyLoads.h"
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
@@ -1656,6 +1657,9 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			EXIT("Failed to apply game cheat\n");
 		}
 	}
+	if (!m_programs.empty()) {
+		Cheats::Install(*m_programs.front());
+	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	if (std::string title_id, version;
 	    EmitterCount::Enabled() && !m_programs.empty() &&
@@ -1825,6 +1829,7 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		StoreSites::SetOpener([](uint64_t pc, uint64_t vaddr) noexcept {
 			return Libs::LibKernel::Memory::OpenForStore(pc, vaddr);
 		});
+		reserved.insert(reserved.end(), Cheats::Written().begin(), Cheats::Written().end());
 		StoreSites::Patch(reserved, GamePatch::Written());
 	}
 	CreateThreadTls();
