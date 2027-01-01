@@ -185,6 +185,26 @@ static std::jthread g_moved_memory_log;
 constexpr uint32_t NvidiaId = 0x10de;
 constexpr uint32_t AmdId    = 0x1002;
 
+// Bytes of textures that may lie in device memory. Other device memory needs about 7.5 GiB, so cards up to 8 GiB
+// reserve none for textures. NVIDIA drivers still keep host-placed textures in video memory while there is room.
+// What other programs take of a larger card comes off, or Windows makes room by moving out what the card writes. It
+// grants about 0.8 GiB less than the heap to a program that is alone, which is not counted as taken.
+static constexpr uint64_t TextureDeviceLimit(uint64_t heap, uint64_t budget) {
+	constexpr uint64_t others = 7680ull << 20u;
+	constexpr uint64_t kept   = 1024ull << 20u;
+	if (heap <= 8192ull << 20u) {
+		return 0;
+	}
+	const uint64_t taken = heap - std::min(heap, budget + kept);
+	return heap - others - std::min(heap - others, taken);
+}
+// Cards of 8, 10 and 24 GiB by themselves, and the one of 10 GiB beside other programs.
+static_assert(TextureDeviceLimit(8192ull << 20u, 7400ull << 20u) == 0);
+static_assert(TextureDeviceLimit(10240ull << 20u, 9400ull << 20u) == 2560ull << 20u);
+static_assert(TextureDeviceLimit(24576ull << 20u, 23552ull << 20u) == 16896ull << 20u);
+static_assert(TextureDeviceLimit(10240ull << 20u, 8192ull << 20u) == 1536ull << 20u);
+static_assert(TextureDeviceLimit(10240ull << 20u, 6000ull << 20u) == 0);
+
 bool GraphicContext::CreateAllocator() {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(instance == nullptr || physical_device == nullptr || device == nullptr ||
@@ -265,19 +285,18 @@ bool GraphicContext::CreateAllocator() {
 		}
 	}
 	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
-		// Other device memory needs about 7.5 GiB, so cards up to 8 GiB reserve none for textures.
-		// NVIDIA drivers still keep host-placed textures in video memory while there is room.
-		constexpr uint64_t others = 7680ull << 20u;
-		uint64_t           local  = 0;
+		uint64_t local = 0;
 		for (uint32_t heap = 0; heap < physical_device_memory_properties.memoryHeapCount; heap++) {
 			const auto& properties = physical_device_memory_properties.memoryHeaps[heap];
-			if (properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) {
-				local = std::max<uint64_t>(local, properties.size);
+			if ((properties.flags & vk::MemoryHeapFlagBits::eDeviceLocal) && properties.size > local) {
+				local          = properties.size;
+				m_texture_heap = heap;
 			}
 		}
-		m_texture_device_limit = local > 8192ull << 20u ? local - others : 0;
+		m_texture_device_limit = TextureDeviceLimit(local, local);
 		if (const auto* limit = std::getenv("KYTY_TEXTURE_VRAM_MB"); limit != nullptr) {
 			m_texture_device_limit = std::strtoull(limit, nullptr, 10) << 20u;
+			m_texture_heap         = UINT32_MAX;
 		}
 	}
 	return true;
@@ -462,6 +481,18 @@ bool GraphicContext::IsOverBudget(int64_t more) const {
 	return over;
 }
 
+bool GraphicContext::HasTextureRoom() const {
+	auto limit = m_texture_device_limit;
+	if (limit != 0 && m_texture_heap != UINT32_MAX && CanReportMemoryUsage()) {
+		// Other programs start and end beside the game. Textures that are there already stay where they are.
+		VmaBudget budgets[VK_MAX_MEMORY_HEAPS] {};
+		vmaGetHeapBudgets(allocator, budgets);
+		limit = TextureDeviceLimit(physical_device_memory_properties.memoryHeaps[m_texture_heap].size,
+		                           budgets[m_texture_heap].budget);
+	}
+	return m_texture_device_bytes < limit;
+}
+
 uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const {
 	if (allocator == nullptr) {
 		return 0;
@@ -576,9 +607,8 @@ bool GraphicContext::CreateImage(const vk::ImageCreateInfo& image_info, VulkanIm
 	VmaAllocationCreateInfo alloc_info {};
 	// Not WITHIN_BUDGET: that would silently put late images, mostly render targets, in system
 	// memory.
-	alloc_info.usage = texture && m_texture_device_bytes >= m_texture_device_limit
-	                       ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
-	                       : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+	alloc_info.usage = texture && !HasTextureRoom() ? VMA_MEMORY_USAGE_AUTO_PREFER_HOST
+	                                                : VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
 	const vk::DeviceImageMemoryRequirements query {.pCreateInfo = &image_info};
 	vk::MemoryDedicatedRequirements         own {};
 	vk::MemoryRequirements2                 requirements {.pNext = &own};
@@ -920,9 +950,7 @@ void GraphicContext::MeasureLevels(std::span<const LevelKind> kinds, Levels& lev
 	needed.size      = std::max<uint64_t>(needed.size, over_requirements.size);
 	needed.alignment = std::max<uint64_t>(needed.alignment, over_requirements.alignment);
 	VmaAllocationCreateInfo memory_info {};
-	memory_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
-	                                 ? 0
-	                                 : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	memory_info.preferredFlags = HasTextureRoom() ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0;
 	uint32_t   type = 0;
 	const bool found =
 	    vmaFindMemoryTypeIndex(allocator, needed.memoryTypeBits, &memory_info, &type) == VK_SUCCESS;
@@ -1357,9 +1385,7 @@ bool GraphicContext::CreateOverlaidImage(const vk::ImageCreateInfo& info, uint32
 	auto requirements = static_cast<VkMemoryRequirements>(device.getImageMemoryRequirements(native));
 	requirements.size -= begin;
 	VmaAllocationCreateInfo alloc_info {};
-	alloc_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
-	                                ? 0
-	                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	alloc_info.preferredFlags = HasTextureRoom() ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0;
 	uint32_t          type = 0;
 	VmaAllocationInfo allocated {};
 	const auto        allocate = [&] {
@@ -1459,9 +1485,7 @@ bool GraphicContext::CreateImageFromLevel(vk::ImageCreateInfo info, uint32_t fir
 
 	VmaAllocationCreateInfo alloc_info {};
 	alloc_info.flags          = DedicatedFlag(size);
-	alloc_info.preferredFlags = m_texture_device_bytes >= m_texture_device_limit
-	                                ? 0
-	                                : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+	alloc_info.preferredFlags = HasTextureRoom() ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : 0;
 	VmaAllocationInfo allocated {};
 	if (Allocate([&] {
 		    return vmaAllocateMemory(allocator, &requirements, &alloc_info, &image.allocation,
