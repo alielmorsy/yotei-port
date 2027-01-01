@@ -89,6 +89,16 @@ struct MeshWalk {
 	std::array<const IR::Inst*, 3> indices {};
 	std::array<const IR::Inst*, 3> vertices {};
 	uint32_t                       limit = 0; // Id of the number of triangles in the table.
+	// Of a walk that looks for the triangle around a point, see FindPointWalk. Without, all are null.
+	const IR::Inst*              step       = nullptr; // triangle + 1.
+	const IR::Inst*              goes_on    = nullptr; // EXEC of the next round.
+	const IR::Inst*              degenerate = nullptr;
+	const IR::Inst*              inside     = nullptr;
+	std::vector<const IR::Inst*> tests; // What these two are made from in the loop, in order.
+	// Ids by wave half: the lane's triangle, or ~0u, and the last triangle that is not degenerate.
+	std::array<uint32_t, 2> hit {};
+	std::array<uint32_t, 2> solid {};
+	uint32_t                next = 0; // Id of the round after this one.
 };
 
 // An address loads add constants to. Its page table entry is read once, where the address is known,
@@ -668,6 +678,10 @@ void DefineIndirectBufferLoads(ValueEmitContext& ctx);
 void FindMeshWalks(ValueEmitContext& ctx);
 // Loads the triangles of the walks that start after this block into shared memory.
 void EmitMeshWalkTables(ValueEmitContext& ctx, const IR::Block* block);
+// Any instruction but a phi, for one half.
+void EmitDirectInstruction(ValueEmitContext& ctx, const IR::Inst& inst);
+// The counter's step of a walk whose rounds were looked up ahead; false for all other instructions.
+bool EmitMeshWalkStep(ValueEmitContext& ctx, const IR::Inst& inst);
 void FindPageBases(ValueEmitContext& ctx);
 // Reads the page table entries of the bases known before (0) or after (1) this instruction.
 void EmitPageEntries(ValueEmitContext& ctx, const IR::Inst& inst, size_t after);

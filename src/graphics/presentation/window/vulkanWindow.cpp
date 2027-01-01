@@ -667,6 +667,8 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	ShaderRecompiler::Spirv::g_half_turns =
 	    Config::HalvesInTurnEnabled() ? ShaderRecompiler::Spirv::HalfTurnsLeast : 0u;
 	ShaderRecompiler::Spirv::g_half_turns_words = ShaderRecompiler::Spirv::HalfTurnsWords;
+	ShaderRecompiler::Spirv::g_shared_memory_bytes =
+	    graphics.physical_device_properties.limits.maxComputeSharedMemorySize;
 	LOGF("Vulkan maximal reconvergence support: %s\n",
 	     maximal_reconvergence.shaderMaximalReconvergence ? "true" : "false");
 	LOGF("Vulkan unused attachments support: %s\n",
