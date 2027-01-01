@@ -301,13 +301,25 @@ void BufferCache::BackBdaPageTable(uint64_t offset, uint64_t size) {
 	}
 }
 
-StreamBuffer& BufferCache::GetDeviceBuffer(uint64_t size) {
-	if (m_device_buffer->Size() < size) {
-		m_scheduler.DeferOperation([old = std::move(m_device_buffer)] {});
-		m_device_buffer = std::make_unique<StreamBuffer>(
-		    m_graphics, m_scheduler, MemoryUsage::DeviceLocal, std::bit_ceil(size));
+BufferCache::LdsPlace BufferCache::TakeLdsPlace(uint64_t size, bool async) {
+	constexpr uint64_t MinSize = 16ull << 20u;
+	const auto         wanted  = g_lds_slices != 0 || async ? std::max(size, MinSize) : size;
+	auto&              buffer  = async ? m_async_lds : m_device_buffer;
+	auto&              used    = m_lds_used[async ? 1 : 0];
+	if (buffer == nullptr || buffer->Size() < wanted) {
+		if (buffer != nullptr) {
+			m_scheduler.DeferOperation([old = std::move(buffer)] {});
+		}
+		buffer = std::make_unique<StreamBuffer>(m_graphics, m_scheduler, MemoryUsage::DeviceLocal,
+		                                        std::bit_ceil(wanted));
+		used   = 0;
 	}
-	return *m_device_buffer;
+	const bool again  = g_lds_slices == 0 || size > buffer->Size() - used;
+	const auto offset = again ? 0 : used;
+	const auto alignment = std::max<uint64_t>(
+	    m_graphics.physical_device_properties.limits.minStorageBufferOffsetAlignment, 256);
+	used = std::min(Common::AlignUp(offset + size, alignment), buffer->Size());
+	return {buffer.get(), offset, again};
 }
 
 void BufferCache::ForgetEarlyResults(uint64_t vaddr, uint64_t size) {

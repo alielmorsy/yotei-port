@@ -128,6 +128,7 @@ void CommandBuffer::EndComputeGroup(PerfDiag::ComputeBarrier cause) const {
 	}
 	m_compute_pending = false;
 	m_compute_writes  = false;
+	m_compute_lds     = false;
 	m_compute_group.Clear();
 	PerfDiag::GetStats().compute_barriers[static_cast<size_t>(cause)].fetch_add(
 	    1, std::memory_order_relaxed);

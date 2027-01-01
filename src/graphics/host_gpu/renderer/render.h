@@ -257,6 +257,9 @@ public:
 	void BeginCompute(const ComputeAccess* access, bool storage_writes, bool joins) const;
 	void EndCompute(const ComputeAccess* access, bool writes_memory, bool indirect) const;
 	[[nodiscard]] bool ComputePending() const noexcept { return m_compute_pending; }
+	// Whether a dispatch with its LDS in a buffer is among the pending ones.
+	[[nodiscard]] bool HoldsLds() const noexcept { return m_compute_lds; }
+	void               NoteLds() const noexcept { m_compute_lds = m_compute_pending; }
 	[[nodiscard]] bool IsSynced() const noexcept { return m_synced; }
 	// Whether a dispatch recorded since the last barrier writes any of the bytes by descriptor. Those that
 	// write by address do not stay pending.
@@ -304,6 +307,7 @@ private:
 	mutable ComputeGroup  m_compute_group;
 	mutable bool          m_compute_pending = false;
 	mutable bool          m_compute_writes  = false;
+	mutable bool          m_compute_lds     = false;
 	// Nothing but barriers and dispatches waiting for one follows a full barrier.
 	mutable bool          m_synced          = false;
 	// Whether anything was recorded since the scheduler began the buffer.

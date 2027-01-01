@@ -484,6 +484,14 @@ void CommandScheduler::CountWork(uint32_t following, bool pass_change) {
 		m_work_check = WorkPerCheck;
 	}
 	const bool in_pass        = m_command.OpenPass() != 0;
+	// These take long one after the other and hardly longer together, see g_lds_slices.
+	if (g_lds_slices == 1 && m_command.ComputePending() && m_command.HoldsLds()) {
+		m_work++;
+		if (WaitLog::g_enabled) [[unlikely]] {
+			WaitLog::NoteItem();
+		}
+		return;
+	}
 	const bool between_passes = in_pass && pass_change && g_submit_between_passes &&
 	                            m_pass_change_submits < s_max_pass_change_submits &&
 	                            (m_work >= WorkPerCheck ||
@@ -556,6 +564,12 @@ void CommandScheduler::EndTrialFrame() {
 
 void CommandScheduler::SubmitRecorded() {
 	constexpr uint32_t MinimumWork = 1;
+	// Dispatches with their LDS in a buffer take long one after the other and hardly longer together, see
+	// g_lds_slices. With a submission for each of them none overlaps another. What comes after them submits.
+	const auto holds_lds = [](const CommandBuffer& command) { return command.ComputePending() && command.HoldsLds(); };
+	if (g_lds_slices == 1 && (holds_lds(m_command) || (m_async_open && holds_lds(m_async_command)))) {
+		return;
+	}
 	// KYTY_FEWER_HOT_SUBMITS=1: not while more than one submission is ahead of it; CountWork submits it
 	// once the GPU gets there. In a heavy place of Ghost of Yotei that left 55 of 370 per frame, but the
 	// waits for the results got longer and the frames no shorter, so it is off.
