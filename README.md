@@ -5,6 +5,8 @@
 > 
 Ghost of Yōtei PC port, written on top of KytyPS5 with custom patches.
 
+**[Join the Discord](https://discord.gg/YFV6MTaXEX)** for setup help, bug reports and testing.
+
 > [!IMPORTANT]
 > Unofficial fan project, not affiliated with Sony Interactive Entertainment, Sucker Punch Productions or PlayStation. This is an emulator, not the game: you need your own legally obtained copy (PPSA26344, version 02.002.000). See the [legal notice](#legal-notice).
 >
