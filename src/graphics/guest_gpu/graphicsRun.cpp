@@ -716,7 +716,9 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		}
 		g_current_execution->m_wait = {reinterpret_cast<uint64_t>(addr), ref, mask, func, sizeof(value)};
 		SuspendPm4();
+		return;
 	}
+	m_renderer.GetBufferCache().NoteWait(reinterpret_cast<uint64_t>(addr), &value, sizeof(value));
 }
 
 template void CommandProcessor::WaitRegMem<uint32_t>(uint32_t, const uint32_t*, uint32_t, uint32_t,
@@ -804,6 +806,7 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 		*output = src[i];
 		output += !write_one_address;
 	}
+	m_renderer.GetBufferCache().NoteStored(dst, (write_one_address ? 1u : dw_num) * sizeof(uint32_t));
 }
 
 void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes) {
@@ -883,9 +886,15 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	}
 	buffer_cache.CopyBuffer(dst_address_or_offset, src_address_or_offset_or_immediate, num_bytes,
 	                        dst_gds, src_gds);
+	if (!src_gds && !buffer_cache.HasOnlyGpuDirtyBytes(src_address_or_offset_or_immediate, num_bytes)) {
+		buffer_cache.ReleaseAll(); // What the guest stored there can tell a shader of its other stores.
+	}
 }
 
 void GuestGpu::Enqueue(Submission submission) {
+	if (submission.type == SubmissionType::Commands) {
+		submission.release = m_renderer.GetBufferCache().NoteRelease(); // Before a helper closes what was stored.
+	}
 	if (auto* ahead = m_renderer.GetPipelineCache().GetReadAhead();
 	    ahead != nullptr && submission.type == SubmissionType::Commands) {
 		submission.read_ahead = ahead->Submit(submission.queue_id, submission.commands);
@@ -1240,6 +1249,7 @@ bool GuestGpu::Process(Submission& submission) {
 	// The guest stored before it submitted.
 	m_renderer.GetBufferCache().EndDrawWindow();
 	m_renderer.GetBufferCache().ApplyHostStores();
+	m_renderer.GetBufferCache().TakeReleases(submission.release);
 	bool complete = true;
 
 	switch (submission.type) {
@@ -1635,6 +1645,24 @@ void CommandProcessor::CountBehindWait(bool dispatch) {
 		(dispatch == m_behind_wait.dispatches ? ends.same_kind : ends.other_kind)++;
 	}
 	ends.items[dispatch ? 1u : 0u]++;
+}
+
+// Whether the packet tells the card nothing about what the guest stored since its list was handed over: it only orders
+// the card's own work, or stores (BufferCache::NoteStored). Waits and DmaData look at what they read themselves.
+static bool KeepsReleases(const uint32_t* packet, uint32_t opcode) {
+	switch (opcode) {
+		case Pm4::IT_WAIT_REG_MEM:
+		case Pm4::IT_WAIT_REG_MEM_64:
+		case Pm4::IT_PFP_SYNC_ME:
+		case Pm4::IT_ACQUIRE_MEM:
+		case Pm4::IT_EVENT_WRITE:
+		case Pm4::IT_WRITE_DATA:
+		case Pm4::IT_DMA_DATA: return true;
+		case Pm4::IT_RELEASE_MEM: return packet[2] >> 29u != 5u; // GDS is read into memory.
+		// Only with a condition does it look at memory.
+		case Pm4::IT_INDIRECT_BUFFER: return KYTY_PM4_LEN(packet[0]) == 4u;
+		default: return g_cp_op_keeps_draw_window[opcode];
+	}
 }
 
 // Whether the packet may store to guest memory or tell the guest anything.
@@ -2417,6 +2445,9 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			// The copies and fills of the command processor itself are done for the next packet.
 			m_renderer.GetPageManager().FinishCloses();
 		}
+		if (!KeepsReleases(packet, opcode)) [[unlikely]] {
+			m_renderer.GetBufferCache().ReleaseAll(); // Behind it, as it can have stored without a note.
+		}
 		m_context_changed |= opcode == Pm4::IT_SET_CONTEXT_REG ||
 		                     opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT;
 		if (use_pipe) {
@@ -2760,6 +2791,12 @@ void CommandProcessor::RepeatStores() {
 				// As the packet does in its place.
 				m_renderer.GetBufferCache().EndDrawWindow();
 				PerfDiag::NoteBdaCause(PerfDiag::WriteHistory::Wait);
+				// Read again: what PointHolds saw there, or something newer.
+				const uint32_t bytes = ((packet[0] >> 8u) & 0xffu) == Pm4::IT_WAIT_REG_MEM ? 4u : 8u;
+				const uint64_t label = (packet[2] & ~(bytes - 1u)) | uint64_t {packet[3] & 0x3ffffu} << 32u;
+				uint64_t       value = 0;
+				LibKernel::Memory::ReadGuestMemory(label, &value, bytes);
+				m_renderer.GetBufferCache().NoteWait(label, &value, bytes);
 			}
 			runs.StoreDone();
 			runs.StoreMade();
@@ -3504,10 +3541,13 @@ void CommandProcessor::CorrectStamps() {
 // Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 // downloads GPU-written bytes under the label before the store.
 void CommandProcessor::StoreLabel(uint64_t vaddr, const void* value, uint64_t size) {
-	auto& buffers = m_renderer.GetBufferCache();
+	auto&      buffers = m_renderer.GetBufferCache();
+	const auto release = buffers.LastRelease();
 	if (!GuestRange {vaddr, size}.Valid() || !buffers.IsRegionGpuModified(vaddr, size) ||
 	    buffers.HasGpuDirtyBytes(vaddr, size) || !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 		m_renderer.StoreOwn(vaddr, value, size);
+	} else {
+		buffers.NoteStored(vaddr, size, value, release);
 	}
 }
 
@@ -3642,6 +3682,7 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 			for (uint32_t db = 0; db < 16u; db++) {
 				results[db * 2u] = value;
 			}
+			m_renderer.GetBufferCache().NoteStored(event_address, 31u * sizeof(uint64_t));
 			m_synthetic_occlusion_counter = (m_synthetic_occlusion_counter + 1u) & counter_mask;
 			break;
 		}

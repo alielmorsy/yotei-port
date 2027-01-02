@@ -1867,6 +1867,8 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 	const auto& snapshot = *runtime.resources;
 	if (program.has_address_writes) [[unlikely]] {
 		m_context.GetTextureCache().ForgetImageFills();
+		// A page that is still to be uploaded would take what the shader stores there with it.
+		m_context.GetBufferCache().ReleaseAll();
 	}
 	if (program.stage == ShaderType::Compute) {
 		WriteHtileForReads(m_context.GetTextureCache(), runtime);
@@ -2467,10 +2469,12 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 		static thread_local uint64_t             s_last_bda_tick    = UINT64_MAX;
 		// As there, a new buffer brings pages that were not uploaded.
 		static thread_local uint64_t             s_last_bda_table   = UINT64_MAX;
+		static thread_local uint64_t             s_last_bda_release = UINT64_MAX;
 		static thread_local uint64_t             s_last_draw_tick   = UINT64_MAX; // For the check mode.
 		const bool kept = s_last_bda_context == &m_context && s_last_bda_window == window &&
 		                  s_last_bda_tick == tick &&
-		                  s_last_bda_table == m_context.GetBufferCache().PageTableChanges();
+		                  s_last_bda_table == m_context.GetBufferCache().PageTableChanges() &&
+		                  s_last_bda_release == m_context.GetBufferCache().TakenRelease();
 		const bool checks = kept && g_keep_bda_window == 2 && s_last_draw_tick != draw_tick;
 		if (checks) [[unlikely]] {
 			auto& stats = PerfDiag::GetStats();
@@ -2483,6 +2487,7 @@ void RenderExecutor::PrepareGraphicsBindings(std::span<PreparedBindings* const> 
 			m_context.PrepareBda();
 			s_last_draw_tick   = draw_tick;
 			s_last_bda_table   = m_context.GetBufferCache().PageTableChanges();
+			s_last_bda_release = m_context.GetBufferCache().TakenRelease();
 			s_last_bda_context = &m_context;
 			s_last_bda_window  = window;
 			s_last_bda_tick    = tick;

@@ -15,6 +15,7 @@
     }
     m_runtime_context.async_compute = async;
     const auto old_timing = std::exchange(GpuTimer::Setting(), timing);
+    const auto old_released = std::exchange(g_released_uploads, true);
     // The first list goes there at once, however short.
     const auto old_lists = std::exchange(ComputeRuns::s_lists_before, 0u);
     const auto old_least = std::exchange(ComputeRuns::s_least_dispatches, 1u);
@@ -1088,6 +1089,70 @@
       g_async_order_labels = 0;
     }
     {
+      // A page that the guest stored to is due for shaders that read by address once a list or a label can have told
+      // the card about it, and not before.
+      constexpr u32 page = 44;
+      volatile u32 own = 0, guest = 0;
+      finish();
+      gpu.SendCommandSync([&] { (void)cache.FindBuffer(slot(page), sizeof(u32)); });
+      // Whether one is due. Then it is uploaded in any case, so that the next store is noted again.
+      const auto due = [&] {
+        bool queued = false;
+        gpu.SendCommandSync([&] {
+          queued = cache.HasQueuedBdaSync();
+          cache.ReleaseAll();
+          context.PrepareBda();
+        });
+        return queued;
+      };
+      // The list is handed over before the guest stores, and begins after it.
+      const auto behind = [&](const List &list, auto &&stores) {
+        std::binary_semaphore go{0};
+        gpu.SendSignal([&] { go.acquire(); });
+        gpu.SubmitCompute(queue, list);
+        stores();
+        go.release();
+        gpu.WaitForIdle();
+      };
+      List orders, sets, waits, writes, reads;
+      flush(orders);
+      release(sets, &own, 1);
+      wait(sets, &own, 1);
+      wait(waits, &own, 1);
+      writes.insert(writes.end(), {KYTY_PM4(5, Pm4::IT_WRITE_DATA, 0), 0, static_cast<u32>(slot(page) + 4),
+                                   static_cast<u32>(slot(page) >> 32u), 1});
+      dispatch(reads, cloth_by_address, page, page + 1);
+      wait(reads, &guest, 1);
+      dispatch(reads, cloth_by_address, page, page + 2);
+      (void)due();
+      store(page, 1);
+      Require(name, "store without a list", !due(), "a store was due that nothing released");
+      store(page, 2);
+      gpu.SubmitCompute(queue, orders);
+      gpu.WaitForIdle();
+      Require(name, "store before a list", due(), "a list did not release the stores before it");
+      behind(orders, [&] { store(page, 3); });
+      Require(name, "store behind a list", !due(), "a list released a store behind it");
+      behind(sets, [&] { store(page, 4); });
+      Require(name, "store behind an own label", !due(), "a label of the command processor released a store");
+      own = 0;
+      behind(waits, [&] {
+        store(page, 5);
+        own = 1; // The value that the command processor stored there last.
+      });
+      Require(name, "store before a label", due(), "a label of the guest did not release the stores before it");
+      behind(writes, [&] { store(page, 6); });
+      Require(name, "store of the command processor", due(), "its store to an open page is not due");
+      gpu.SendCommandSync([&] { store(page, 7); });
+      Require(name, "store of the GPU thread", due(), "its store is not due");
+      behind(reads, [&] {
+        store(page, 8);
+        guest = 1;
+      });
+      check(page + 2, 18, "read by address behind a label");
+      finish();
+    }
+    {
       // Memory goes away, and the renderer with it, while dispatches still use it.
       store(1, 7);
       List list;
@@ -1137,6 +1202,7 @@
       timer.Print(stdout, 1.0, 1);
       GpuTimer::Setting() = old_timing;
     }
+    g_released_uploads = old_released;
     ComputeRuns::s_lists_before = old_lists;
     ComputeRuns::s_least_dispatches = old_least;
     g_async_early_labels = old_early_labels;

@@ -399,7 +399,8 @@ void CommandBuffer::PrepareComputeBda() const {
 	auto&      stats  = PerfDiag::GetStats();
 	const auto window = cache.DrawWindow();
 	const auto tick   = m_context.GetCommandScheduler().BdaTick();
-	if (m_bda_window == window && m_bda_tick == tick && m_bda_table == cache.PageTableChanges()) [[likely]] {
+	if (m_bda_window == window && m_bda_tick == tick && m_bda_table == cache.PageTableChanges() &&
+	    m_bda_release == cache.TakenRelease()) [[likely]] {
 		if (!m_bda_followed || g_keep_bda_window == 1) [[likely]] {
 			stats.compute_bda_reused.fetch_add(1, std::memory_order_relaxed);
 			stats.compute_bda_kept.fetch_add(m_bda_followed ? 1 : 0, std::memory_order_relaxed);
@@ -414,6 +415,7 @@ void CommandBuffer::PrepareComputeBda() const {
 	m_bda_window   = window;
 	m_bda_tick     = m_context.GetCommandScheduler().BdaTick();
 	m_bda_table    = cache.PageTableChanges();
+	m_bda_release  = cache.TakenRelease();
 	m_bda_followed = false;
 }
 

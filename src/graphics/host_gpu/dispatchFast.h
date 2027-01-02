@@ -448,6 +448,19 @@ inline int g_async_order_labels = [] {
 	return value == nullptr ? 2 : std::atoi(value);
 }();
 
+// A page that the guest stored to is uploaded for shaders that read by address once something could have told the card
+// about it, and stays open until then: the next list handed over begins, a wait ends with a value that the GPU thread did
+// not store itself, or a packet comes that is no mere order of the card's work (KeepsReleases). What the GPU thread
+// stores is due at once. On the console too, a command can count on no other stores. KYTY_RELEASED_UPLOADS=0 uploads all
+// of them at every wait, flush and label, and so closes and copies half written pages of lists that are still being
+// made. Not constant for the tests.
+// shortcut: a shader that finds out by itself that the guest stored something, or an indirect draw whose arguments the
+// guest stores without a label, can find the other stores one release late.
+inline bool g_released_uploads = [] {
+	const char* value = std::getenv("KYTY_RELEASED_UPLOADS");
+	return value == nullptr || value[0] != '0';
+}();
+
 // A list that ends or stops with nothing recorded since the last submission, for example right after an early
 // one, makes no empty submission. KYTY_SKIP_EMPTY_SUBMITS=0 makes it. Not constant for the tests.
 inline bool g_skip_empty_submits = [] {
