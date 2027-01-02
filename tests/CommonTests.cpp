@@ -11,6 +11,7 @@
 #include "common/mappedOutput.h"
 #include "common/particleCounts.h"
 #include "common/platform/sysDbg.h"
+#include "common/spareTime.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
@@ -481,6 +482,120 @@ TEST(CompileLimit, StartsAsManyAsMemoryAllows) {
 		game.Finish(Large);
 	}
 	EXPECT_FALSE(game.TryStart(Large));
+}
+
+TEST(SpareTime, BeginsWorkOnlyWhileTheGameKeepsToItsLimit) {
+	using namespace std::chrono_literals;
+	using Common::SpareTime;
+	constexpr SpareTime::Duration Limit = 16'667us;
+	SpareTime                     spare;
+	SpareTime::Clock::time_point  now {1h};
+	const auto play = [&](SpareTime::Duration time, SpareTime::Duration frame) {
+		for (const auto end = now + time; now < end;) spare.OnFlip(now += frame, Limit);
+	};
+	// Nothing was shown yet: only if the PC has cores to spare anyway.
+	EXPECT_FALSE(spare.TryTake(now, 0s, false));
+	EXPECT_TRUE(spare.TryTake(now, 0s, true));
+
+	// At the limit, with the unevenness that real frames have. It takes a while to be sure, longer for long work.
+	for (int i = 0; i < 90; i++) spare.OnFlip(now += i % 2 == 0 ? 16'200us : 17'100us, Limit);
+	EXPECT_TRUE(spare.TryTake(now, 100ms, false));
+	EXPECT_FALSE(spare.TryTake(now, 5s, false));
+	play(6s, Limit);
+	EXPECT_TRUE(spare.TryTake(now, 5s, false));
+
+	// One frame of 30 ms ends it, and the next piece waits for longer as this one may have been the cause.
+	spare.OnFlip(now += 30ms, Limit);
+	EXPECT_FALSE(spare.TryTake(now, 0s, false));
+	EXPECT_EQ(spare.Slowed(), 1u);
+	EXPECT_EQ(spare.NeededCalm(), 2 * SpareTime::LeastCalm);
+	play(1500ms, Limit);
+	EXPECT_FALSE(spare.TryTake(now, 0s, false));
+	play(1500ms, Limit);
+	EXPECT_TRUE(spare.TryTake(now, 0s, false));
+	play(10s, Limit);
+	EXPECT_TRUE(spare.TryTake(now, 0s, false));
+	EXPECT_EQ(spare.NeededCalm(), SpareTime::LeastCalm);
+
+	// A game that nearly reaches its limit has nothing to spare, and no flips at all say nothing.
+	play(10s, 18ms);
+	EXPECT_FALSE(spare.TryTake(now, 0s, false));
+	play(40s, Limit);
+	EXPECT_TRUE(spare.TryTake(now, 1h, false)); // However long it takes, it has its turn.
+	EXPECT_FALSE(spare.TryTake(now + 1s, 0s, false));
+
+	// Works even if the first flip happens near the clock's epoch.
+	SpareTime                    early;
+	SpareTime::Clock::time_point t {10ms};
+	early.OnFlip(t, Limit);
+	for (int i = 0; i < 90; i++) early.OnFlip(t += Limit, Limit);
+	EXPECT_TRUE(early.TryTake(t, 0s, false));
+}
+
+TEST(SpareTime, IdleSampleExpiresAfterAGapOrFailedRead) {
+	using namespace std::chrono_literals;
+	using Common::SpareTime;
+	SpareTime::IdleSample        sample;
+	SpareTime::Clock::time_point now {1h};
+	uint64_t                     idle  = 1000;
+	uint64_t                     all   = 2000;
+	bool                         ok    = true;
+	int                          reads = 0;
+	const auto read = [&](uint64_t& out_idle, uint64_t& out_all) {
+		reads++;
+		if (!ok) return false;
+		out_idle = idle;
+		out_all  = all;
+		return true;
+	};
+
+	// First read only establishes a baseline; within Interval no new read happens.
+	EXPECT_FALSE(sample.IsHalfIdle(now, read));
+	EXPECT_EQ(reads, 1);
+	EXPECT_FALSE(sample.IsHalfIdle(now + 500ms, read));
+	EXPECT_EQ(reads, 1);
+
+	// Fresh 1 s interval with >= 50% idle reports true and caches for Interval.
+	now += 1s;
+	idle += 60;
+	all += 100;
+	EXPECT_TRUE(sample.IsHalfIdle(now, read));
+	EXPECT_EQ(reads, 2);
+	EXPECT_TRUE(sample.IsHalfIdle(now + 500ms, read));
+	EXPECT_EQ(reads, 2);
+
+	// A long gap expires the old baseline even if the whole gap averaged > 50% idle
+	// (for example 50 s idle followed by 10 s busy).
+	now += 60s;
+	idle += 5000;
+	all += 6000;
+	EXPECT_FALSE(sample.IsHalfIdle(now, read));
+	EXPECT_FALSE(sample.IsHalfIdle(now + 500ms, read));
+
+	// The fresh interval that follows decides: busy stays false, then idle turns true.
+	now += 1s;
+	idle += 10;
+	all += 100;
+	EXPECT_FALSE(sample.IsHalfIdle(now, read));
+	now += 1s;
+	idle += 60;
+	all += 100;
+	EXPECT_TRUE(sample.IsHalfIdle(now, read));
+
+	// A failed read clears the previous true and requires a fresh interval after recovery.
+	now += 1s;
+	ok = false;
+	EXPECT_FALSE(sample.IsHalfIdle(now, read));
+	EXPECT_FALSE(sample.IsHalfIdle(now + 500ms, read));
+	now += 1s;
+	ok = true;
+	idle += 100;
+	all += 100;
+	EXPECT_FALSE(sample.IsHalfIdle(now, read)); // Rebaselines only.
+	now += 1s;
+	idle += 60;
+	all += 100;
+	EXPECT_TRUE(sample.IsHalfIdle(now, read));
 }
 
 TEST(CompileLimit, DoesNotDoubleCountConsumedCommit) {

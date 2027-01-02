@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "common/longFrames.h"
 #include "common/profiler.h"
+#include "common/spareTime.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -1245,6 +1246,9 @@ bool FlipQueue::Flip(bool at_vblank) {
 		auto& r = *it;
 		r.cfg->flip_vblank = r.cfg->vblank_status.count;
 		r.cfg->flip_time   = now;
+		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN) {
+			Common::g_spare_time.OnFlip(now, std::max(VblankPeriod() * (r.cfg->flip_rate + 1), ShortestFrame()));
+		}
 		if (ShortestFrame().count() != 0) {
 			r.cfg->beat.Note(now, ShortestFrame(), FlipStep());
 		}

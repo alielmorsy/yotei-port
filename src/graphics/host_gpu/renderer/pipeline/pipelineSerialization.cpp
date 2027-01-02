@@ -4,6 +4,7 @@
 #include "common/logging/log.h"
 #include "common/mappedOutput.h"
 #include "common/parallelFor.h"
+#include "common/spareTime.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "graphics/host_gpu/vulkanCommon.h"
@@ -546,7 +547,8 @@ void ForEachInBackground(size_t count, const std::stop_token& stop, const Job& j
 			(void)HasMemoryFor([&] { job(i); });
 		}
 	};
-	const auto threads = std::clamp<size_t>(std::thread::hardware_concurrency() / 5u, 1, 3);
+	const auto threads =
+	    Common::UsesSpareTime() ? size_t {1} : std::clamp<size_t>(std::thread::hardware_concurrency() / 5u, 1, 3);
 	std::vector<std::jthread> helpers;
 	for (auto i = std::min(count, threads); i > 1; i--) {
 		helpers.emplace_back(work);
@@ -1869,7 +1871,7 @@ void PipelineCache::StartOthers() {
 		return;
 	}
 	m_next_others_save = std::chrono::steady_clock::now() + OtherWork::SaveInterval;
-	work.background    = m_renewal == nullptr ? 2 : 1;
+	work.background    = Common::UsesSpareTime() || m_renewal != nullptr ? 1u : 2u;
 	for (auto i = work.background; i != 0; i--) {
 		work.threads.emplace_back([this, &work] { BuildOthers(work, true); });
 	}
@@ -1913,8 +1915,6 @@ void PipelineCache::BuildOthers(OtherWork& work, bool background) {
 		auto job = std::move(*place);
 		work.jobs.erase(place);
 		work.running++;
-		const auto id = job.id;
-		work.open.insert_or_assign(id, Clock::now());
 		const bool giant = background && OtherWork::IsGiant(job.words);
 		if (giant) work.giant = true;
 		if (background) work.most = std::max(work.most, work.running);
@@ -1922,7 +1922,6 @@ void PipelineCache::BuildOthers(OtherWork& work, bool background) {
 		(void)HasMemoryFor([&] { BuildOther(work, job, background); });
 		lock.lock();
 		work.running--;
-		work.open.erase(id);
 		if (giant) work.giant = false;
 		if (work.jobs.empty() && work.running == 0) work.lists.clear();
 		work.changed.notify_all();
@@ -1943,20 +1942,6 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 		job.words = std::max<uint64_t>(words, 1);
 		work.jobs.push_back(std::move(job));
 	};
-	Room room;
-	if (background) {
-		const bool giant = OtherWork::IsGiant(job.words);
-		room             = !giant                                 ? WaitForRoom(0, stop)
-		                   : g_shader_build.pretend_giant_words == 0 ? TryRoom(job.words)
-		                                                             : nullptr;
-		if (room == nullptr) {
-			if (!giant) return; // Stopped.
-			put_off(job.words);
-			const std::scoped_lock lock {work.mutex};
-			work.next_giant = Clock::now() + std::chrono::seconds {1};
-			return;
-		}
-	}
 	OtherWork::Result                  result {.key = job.key};
 	std::array<ShaderModule, 4>        own;
 	std::array<const ShaderModule*, 4> stages {};
@@ -2022,28 +2007,32 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 		LogSlowCompile(stages, start, *job.from);
 		return !failed;
 	};
-	for (size_t i = 0; i < stages.size(); i++) {
-		if (!load(i)) {
-			release(true);
-			return;
+	const auto load_all = [&]() -> std::optional<uint64_t> {
+		for (size_t i = 0; i < stages.size(); i++) {
+			if (!load(i)) return std::nullopt;
 		}
-	}
-	if (result.key && m_names_motion_target) result.key->NameMotionTarget();
+		if (result.key && m_names_motion_target) result.key->NameMotionTarget();
+		return words;
+	};
 
 	bool built = false;
 	if (background) {
-		if (!OtherWork::IsGiant(job.words)) {
-			room.reset();
-			if (OtherWork::IsGiant(words)) { // Only known now. It waits for its turn.
-				release(true);
-				put_off(words);
-				return;
+		const auto wait_room = [&](uint64_t needed, bool giant) -> Room {
+			if (!giant) return WaitForRoom(needed, stop);
+			auto room = g_shader_build.pretend_giant_words == 0 ? TryRoom(needed) : nullptr;
+			if (room == nullptr) {
+				put_off(needed);
+				const std::scoped_lock lock {work.mutex};
+				work.next_giant = Clock::now() + std::chrono::seconds {1};
 			}
-			room = WaitForRoom(words, stop);
-		}
-		built = room != nullptr && build();
-		room.reset();
+			return room;
+		};
+		built = work.RunBackground(job.id, job.words, wait_room, load_all, put_off, build);
 	} else {
+		if (!load_all()) {
+			release(true);
+			return;
+		}
 		// Nothing starts that would not end in time, as far as that can be told.
 		const auto expected = std::chrono::seconds {words / OtherWork::WordsPerSecond};
 		const bool too_long = words > OtherWork::WordsAtStart ||
@@ -2060,7 +2049,7 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 			(void)work.changed.wait_for(lock, std::chrono::milliseconds {100});
 		}
 		lock.unlock();
-		built = build();
+		built = work.RunTimedBuild(job.id, build);
 		lock.lock();
 		work.limit.Finish(words);
 		work.changed.notify_all();
@@ -2095,16 +2084,11 @@ void PipelineCache::BuildOther(OtherWork& work, OtherWork::Job& job, bool backgr
 }
 
 void PipelineCache::NoteTriedOthers() {
-	auto&                  work = *m_others;
-	const std::scoped_lock lock {work.mutex};
-	for (const auto& [id, since]: std::exchange(work.open, {})) {
-		if (std::chrono::steady_clock::now() - since < std::chrono::seconds {g_shader_build.other_try_seconds}) continue;
-		work.tries[id]++;
-		work.tries_changed = true;
-	}
-	if (!std::exchange(work.tries_changed, false)) return;
 	std::vector<uint64_t> words {TriedFormat};
-	for (const auto& [id, count]: work.tries) words.insert(words.end(), {id, count});
+	if (!m_others->NoteTried(std::chrono::steady_clock::now(),
+	                         std::chrono::seconds {g_shader_build.other_try_seconds}, &words)) {
+		return;
+	}
 	(void)WriteWords(WithSuffix(m_shader_store_path, ".others_tried"), words);
 }
 
@@ -2633,8 +2617,9 @@ void PipelineCache::Renew(Renewal& renewal, const std::stop_token& stop) {
 		LogDriverCacheFull();
 		return;
 	}
-	Log::WriteToConsoleAndLog(fmt::format("Shader cache: renewing {} shaders in the background\n",
-	                                      renewal.graphics.size() + renewal.compute.size()));
+	Log::WriteToConsoleAndLog(fmt::format("Shader cache: renewing {} shaders in the background{}\n",
+	                                      renewal.graphics.size() + renewal.compute.size(),
+	                                      Common::UsesSpareTime() ? ", while the game has time to spare" : ""));
 	// A graphics pipeline is of several shaders, so all of them are used together or none.
 	std::vector<std::optional<Renewal::Result>> results(renewal.graphics.size());
 	ForEachInBackground(results.size(), stop, [&](size_t i) {
@@ -2779,7 +2764,8 @@ PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader
 		listed.insert(listed_id);
 		const auto [id, missing] = made.try_emplace(*identity, 0);
 		if (missing) {
-			if (!WaitForRoom(0, stop)) break; // The check below ends it.
+			const auto room = WaitForRoom(0, stop);
+			if (!room) break; // The check below ends it.
 			if (auto rebuilt = rebuild(inputs)) id->second = add(std::move(*rebuilt));
 			if (!source) source = std::move(inputs);
 		}
@@ -2799,7 +2785,8 @@ PipelineCache::RenewShader(const Renewal& renewal, const Renewal::Shader& shader
 		for (uint32_t round = 0; round < 4u && !stop.stop_requested(); round++) {
 			const auto count = ids.size();
 			for (const auto& merge: MergeVariants(program, *source)) {
-				if (!WaitForRoom(0, stop)) break;
+				const auto room = WaitForRoom(0, stop);
+				if (!room) break;
 				if (auto rebuilt = rebuild(merge)) (void)add(std::move(*rebuilt));
 			}
 			if (ids.size() == count) break;
@@ -2889,6 +2876,11 @@ bool PipelineCache::RenewGraphicsPipelines(Renewal&                             
 		}
 		if (!changed) return;
 		missing++;
+		Room load_room;
+		if (Common::UsesSpareTime()) {
+			load_room = WaitForRoom(0, stop);
+			if (!load_room) return; // Its modules are work as well.
+		}
 		std::array<ShaderModule, 4>        loaded;
 		std::array<const ShaderModule*, 4> stages {};
 		uint64_t                           words    = 0;
@@ -2927,6 +2919,7 @@ bool PipelineCache::RenewGraphicsPipelines(Renewal&                             
 			}
 			if (stages[stage] != nullptr) words += stages[stage]->spirv_words;
 		}
+		load_room.reset();
 		if (!complete) {
 			missing--;
 		} else if (!failed) {
@@ -2975,6 +2968,10 @@ PipelineCache::Room PipelineCache::TryRoom(uint64_t words) {
 	if (IsCompilingLive() || Common::FreeMemoryBytes() < CompileLimit::KeepFreeInBackground +
 	                                                         CompileLimit::BytesInBackground() +
 	                                                         CompileLimit::BackgroundBytes(words)) {
+		return nullptr;
+	}
+	// One at a time, whoever asks.
+	if (Common::UsesSpareTime() && (CompileLimit::BytesInBackground() != 0 || !Common::TakeSpareTime(words))) {
 		return nullptr;
 	}
 	return std::make_unique<CompileLimit::InBackground>(words);

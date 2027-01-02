@@ -45,6 +45,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -858,7 +859,60 @@ private:
 		static constexpr uint64_t                                           MaxTries = 3;
 		std::unordered_map<uint64_t, uint64_t>                              tries;
 		bool                                                                tries_changed = false;
-		std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> open; // Jobs that run, and since when.
+		std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> open; // Builds in the driver, and since when.
+
+		template <typename Build>
+		bool RunTimedBuild(uint64_t id, const Build& build) {
+			{
+				const std::scoped_lock lock {mutex};
+				if (stop.stop_requested()) return false;
+				open.insert_or_assign(id, std::chrono::steady_clock::now());
+			}
+			struct Close {
+				OtherWork& work;
+				uint64_t   id;
+				~Close() {
+					const std::scoped_lock lock {work.mutex};
+					work.open.erase(id);
+				}
+			} close {*this, id};
+			return build();
+		}
+
+		// Waits before loading and again before building, so a stop during either wait never enters `open`.
+		template <typename WaitRoom, typename Load, typename PutOff, typename Build>
+		bool RunBackground(uint64_t id, uint64_t known_words, const WaitRoom& wait_room, const Load& load,
+		                   const PutOff& put_off, const Build& build) {
+			const bool giant = IsGiant(known_words);
+			auto       room  = wait_room(giant ? known_words : 0, giant);
+			if (!room) return false;
+			const auto words = load();
+			if (!words) return false;
+			if (!giant) {
+				room.reset();
+				if (IsGiant(*words)) {
+					put_off(*words);
+					return false;
+				}
+				room = wait_room(*words, false);
+			}
+			return room != nullptr && RunTimedBuild(id, build);
+		}
+
+		bool NoteTried(std::chrono::steady_clock::time_point now, std::chrono::seconds threshold,
+		               std::vector<uint64_t>* words = nullptr) {
+			const std::scoped_lock lock {mutex};
+			for (const auto& [id, since]: std::exchange(open, {})) {
+				if (now - since < threshold) continue;
+				tries[id]++;
+				tries_changed = true;
+			}
+			if (!std::exchange(tries_changed, false)) return false;
+			if (words != nullptr) {
+				for (const auto& [id, count]: tries) words->insert(words->end(), {id, count});
+			}
+			return true;
+		}
 
 		std::vector<std::jthread> threads; // Last, so that they end before the rest is destroyed.
 
