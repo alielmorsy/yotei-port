@@ -57,7 +57,7 @@ option(KYTY_ENABLE_CLANG_TIDY "Run clang-tidy checks during builds" OFF)
 set(KYTY_DEBUG_VALID_BUILD OFF CACHE STRING "ON: an emulator for users that always logs to a file, runs Vulkan validation and explains a lost device. PRETEND: the same, and after 60 s it says that the device is lost, to test its report without harm")
 set_property(CACHE KYTY_DEBUG_VALID_BUILD PROPERTY STRINGS OFF ON PRETEND)
 
-set(KYTY_GPU_BACKEND "LEGACY" CACHE STRING "GPU renderer backend: LEGACY or V2")
+set(KYTY_GPU_BACKEND "V2" CACHE STRING "GPU renderer backend: LEGACY or V2")
 set_property(CACHE KYTY_GPU_BACKEND PROPERTY STRINGS LEGACY V2)
 if(NOT KYTY_GPU_BACKEND STREQUAL "LEGACY" AND NOT KYTY_GPU_BACKEND STREQUAL "V2")
 	message(FATAL_ERROR "KYTY_GPU_BACKEND must be LEGACY or V2")
