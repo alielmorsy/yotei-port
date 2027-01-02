@@ -307,6 +307,26 @@ static class ClickTests
     public static void Run()
     {
         Languages();
+        {
+            var update = Directory.CreateDirectory(Path.Combine(Emulator.Root, "update"));
+            var w = Tests.Open(1280, 800, "fresh", "game");
+            var m = (Model)w.DataContext!;
+            m.S.UpdateDir = update.FullName;
+            void Scan() { m.Info = m.Emulator.Look(m.S); m.Refresh(); }
+            Scan();
+            Yes(m.CanPlay, "an update without param.json is allowed");
+            var folder = Directory.CreateDirectory(Path.Combine(update.FullName, "sce_sys"));
+            File.WriteAllText(Path.Combine(folder.FullName, "param.json"), """{"titleId":"PPSA00000"}""");
+            Scan();
+            Yes(m.Ready && !m.CanPlay, "an update for another game blocks Play");
+            update.Delete(true);
+            Scan();
+            Yes(!m.CanPlay, "a missing update blocks Play");
+            m.S.UpdateDir = "";
+            Scan();
+            Yes(m.CanPlay, "removing the update allows Play again");
+            w.Close();
+        }
         foreach (var flags in new[] { new string[] { }, ["pad"], ["fresh"], ["empty"], ["old"], ["running"] })
         {
             var w = Tests.Open(1280, 800, flags);

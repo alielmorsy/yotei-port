@@ -149,7 +149,7 @@ public sealed partial class Model : INotifyPropertyChanged
     /// The player comes back to the window, perhaps from the file manager.
     public async Task Return()
     {
-        if (Still && (TakeEdit() || !Ready)) await Look();
+        if (Still && (TakeEdit() || !Ready || UpdateMissing != null)) await Look();
     }
 
     /// Looks at the chosen folders again.
@@ -177,7 +177,7 @@ public sealed partial class Model : INotifyPropertyChanged
     // ---- what the pages ask ----
     public Exe? Exe => Info.Exes.FirstOrDefault(e => e.Name == S.EmulatorExe) ?? Info.Exes.FirstOrDefault();
     public bool Ready => Exe != null && Info.GameOk;
-    public bool CanPlay => Ready && Still;
+    public bool CanPlay => Ready && Still && UpdateMissing == null;
     /// No game runs and none is starting.
     public bool Still => !Busy && Game.Kind is GameKind.Idle or GameKind.Failed;
     public string PlayText => Game.Kind == GameKind.Running ? Tr("play.playing") : Tr("play.play");
@@ -242,6 +242,7 @@ public sealed partial class Model : INotifyPropertyChanged
             await Look(); // there may be a newer emulator by now
             if (closed) return;
             if (!Ready) throw new InvalidOperationException(Tr("fault.filesGone"));
+            if (UpdateMissing is { } fault) throw new InvalidOperationException(Tr("system.updateDir") + ": " + fault);
             if (Emulator.AnyRunning()) throw new InvalidOperationException(Tr("fault.running"));
             Write();
             if (S.Backup) await Task.Run(Emulator.Backup);

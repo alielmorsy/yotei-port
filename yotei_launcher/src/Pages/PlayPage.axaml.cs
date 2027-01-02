@@ -43,7 +43,8 @@ public partial class PlayPage : Page
         ExeFind.Classes.Set("ink", !hasExe); GameOpen.Classes.Set("ink", hasExe);
         StyleStep(ExeStep, ExeStepText, hasExe, "1");
         StyleStep(GameStep, GameStepText, info.GameOk, "2");
-        var wrong = info.GameOk && !Logic.Knows(info.PatchVersion) ? Tr("play.otherVersion", info.GameVersion, Logic.GameVersion, Logic.NewerVersion) : M.PatchWarning;
+        var wrong = M.UpdateMissing is { } fault ? Tr("system.updateDir") + ": " + fault
+            : info.GameOk && !Logic.Knows(info.PatchVersion) ? Tr("play.otherVersion", info.GameVersion, Logic.GameVersion, Logic.NewerVersion) : M.PatchWarning;
         Wrong.IsVisible = wrong != null;
         Wrong.Text = wrong;
 
