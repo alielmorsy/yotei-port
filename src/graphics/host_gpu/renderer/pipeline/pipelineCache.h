@@ -349,7 +349,7 @@ public:
 	// Loads cached shaders from the configured shader store, rebuilds those only the shader list
 	// has and compiles the pipelines of both.
 	void RunWarmUp(std::stop_token stop = {});
-	// Finishes the pipelines being built and the queued writes and stops the store thread, then
+	// Finishes the pipelines being built and the queued writes and stops their threads, then
 	// writes the driver cache if it changed.
 	void Save();
 
@@ -788,7 +788,7 @@ private:
 		std::stop_source                 stop;
 		std::atomic_bool                 finished {false}; // Also when it was stopped.
 
-		// Everything below, the writer and the store thread's jobs.
+		// Everything below, the writer and m_saver's jobs.
 		std::mutex                            mutex;
 		bool                                  stopped  = false; // Nothing more may be written.
 		uint32_t                              results  = 0; // Written.
@@ -1009,10 +1009,13 @@ private:
 	std::unordered_set<uint64_t>                  m_tess_drop_logged;
 	std::unordered_set<uint64_t>                  m_tess_code_logged;
 	uint32_t                                      m_tess_pipelines_created = 0;
-	// The emulator ends, so the driver cache is written without pauses. Outlives m_store's thread.
+	// The emulator ends, so the driver cache is written without pauses. Outlives m_saver's thread.
 	std::atomic_bool m_hurry = false;
-	// Records everything first created if a shader store is open, and writes the driver cache.
+	// Records everything first created if a shader store is open.
 	ShaderStoreWriter m_store;
+	// Writes the driver cache, which takes many seconds in pieces: on m_store's thread new shaders would wait
+	// for it, and a crash would lose them. Its jobs post to m_store, so it finishes first.
+	ShaderStoreWriter m_saver;
 	// Compute shaders whose waves run as two subgroups, to find the one behind a wrong picture.
 	std::set<uint64_t> m_split_waves;
 	// Null unless a shader list is open.
@@ -1213,7 +1216,7 @@ private:
 	// Waits for the workers, too.
 	void FinishBuilds();
 	void InitializeDriverCache();
-	// Marks the driver cache changed and, once per interval, has the store thread write it.
+	// Marks the driver cache changed and, once per interval, has m_saver write it.
 	// baked: at once, and if the file has the whole cache then, it gets the mark that says so.
 	void CheckpointDriverCache(bool baked = false);
 	// False if the file does not hold the whole cache now.

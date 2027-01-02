@@ -1284,6 +1284,17 @@ struct PipelineCacheTestAccess {
     cache.m_store.Post(std::move(job));
   }
 
+  // The same two for the thread that writes the driver cache.
+  static void HoldSaverUntilExit(PipelineCache &cache) {
+    cache.m_saver.Post([stop = cache.m_saver.m_thread.get_stop_token()] {
+      while (!stop.stop_requested()) std::this_thread::yield();
+    });
+  }
+
+  static void PostToSaver(PipelineCache &cache, Common::UniqueFunction<void> &&job) {
+    cache.m_saver.Post(std::move(job));
+  }
+
   // Gives the cache a driver cache saved to `path`, with what is there already.
   static void UseDriverCache(PipelineCache &cache, const std::filesystem::path &path) {
     std::vector<uint8_t> bytes;
@@ -1301,7 +1312,7 @@ struct PipelineCacheTestAccess {
     cache.m_driver_cache_path = path;
   }
 
-  // A due checkpoint has the store thread write the driver cache.
+  // A due checkpoint has the saver's thread write the driver cache.
   static void CheckpointDriverCache(PipelineCache &cache, bool due) {
     if (due) cache.m_next_driver_cache_save = {};
     cache.CheckpointDriverCache();
@@ -66056,7 +66067,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     Require(name, "drain at exit", layouts.contains(2),
             "a record still queued when the cache was destroyed was dropped");
   }
-  // A due driver cache is written on the store thread, which runs without a store too; Save()
+  // A due driver cache is written on a thread of its own, and the store does not wait for it; Save()
   // finishes a queued write and writes what changed after it before it returns.
   {
     const auto driver_cache = store.parent_path() / "TEST00000.bin";
@@ -66064,19 +66075,24 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     auto &cache = context.GetPipelineCache();
     PipelineCacheTestAccess::UseDriverCache(cache, driver_cache);
     std::atomic_bool held = true;
-    PipelineCacheTestAccess::Post(cache, [&held] {
+    PipelineCacheTestAccess::PostToSaver(cache, [&held] {
       while (held) std::this_thread::yield();
     });
     PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::atomic_bool stored = false;
+    PipelineCacheTestAccess::Post(cache, [&stored] { stored = true; });
+    while (!stored && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool waited = !stored;
     const bool deferred = !std::filesystem::exists(driver_cache);
     held = false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    Require(name, "store beside a save", !waited, "the store waited for the driver cache to be written");
     while (!std::filesystem::exists(driver_cache) && std::chrono::steady_clock::now() < deadline)
       std::this_thread::yield();
     Require(name, "driver cache thread", deferred && std::filesystem::exists(driver_cache),
             "a due driver cache was written on the creating thread or not at all");
     std::filesystem::remove(driver_cache);
-    PipelineCacheTestAccess::HoldStoreUntilExit(cache);
+    PipelineCacheTestAccess::HoldSaverUntilExit(cache);
     PipelineCacheTestAccess::CheckpointDriverCache(cache, /*due=*/true);
     cache.Save();
     Require(name, "queued driver cache", std::filesystem::exists(driver_cache),

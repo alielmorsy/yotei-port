@@ -938,6 +938,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	};
 	m_code = CodeWithSwitches();
 	if (!path.empty()) {
+		m_saver.Flush(); // Its jobs post to the store.
 		m_store.Flush(); // Its jobs may still add to them.
 		m_others_file = {};
 		if (const auto words = ReadWords(WithSuffix(path, ".others")); words.size() >= 2 && words[0] == OthersFormat) {
@@ -3011,7 +3012,7 @@ void PipelineCache::SaveRenewal(Renewal& renewal) {
 		renewal.writer.Append(std::move(ready.bytes));
 		return;
 	}
-	m_store.Post([this, &renewal, built = renewal.built, ready = std::move(ready.bytes)]() mutable {
+	m_saver.Post([this, &renewal, built = renewal.built, ready = std::move(ready.bytes)]() mutable {
 		if (WriteDriverCache()) {
 			const std::scoped_lock lock {renewal.mutex};
 			renewal.saved = built;

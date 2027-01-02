@@ -1709,13 +1709,15 @@ void PipelineCache::CheckpointDriverCache(bool baked) {
 		m_next_others_save       = now + OtherWork::SaveInterval;
 		CountPipelines();
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
-		m_store.Post([this, baked, others = std::exchange(m_others_unsaved, {})] {
+		m_saver.Post([this, baked, others = std::exchange(m_others_unsaved, {})]() mutable {
 			Common::LongFrames::Watch(Common::LongFrames::Who::Store);
 			const Common::LongFrames::Scope saving(Common::LongFrames::Part::Save);
 			// Ahead of the file, the mark would outlive a crash that the pipelines do not.
 			if (!WriteDriverCache()) return;
-			NoteOthersSaved(others);
-			if (baked) NoteBaked();
+			m_store.Post([this, baked, others = std::move(others)] {
+				NoteOthersSaved(others);
+				if (baked) NoteBaked();
+			});
 		});
 	}
 }
@@ -1774,6 +1776,7 @@ void PipelineCache::Save() {
 		const std::scoped_lock lock {m_renewal->mutex};
 		m_renewal->stopped = true;
 	}
+	m_saver.Finish(); // First, as its jobs post to the store.
 	m_store.Finish();
 	if (m_list != nullptr) {
 		m_list->Finish();
