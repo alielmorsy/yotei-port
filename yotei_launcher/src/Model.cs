@@ -177,7 +177,7 @@ public sealed partial class Model : INotifyPropertyChanged
     // ---- what the pages ask ----
     public Exe? Exe => Info.Exes.FirstOrDefault(e => e.Name == S.EmulatorExe) ?? Info.Exes.FirstOrDefault();
     public bool Ready => Exe != null && Info.GameOk;
-    public bool CanPlay => Ready && Still;
+    public bool CanPlay => Ready && Still && !Updates.Pending(Root);
     /// No game runs and none is starting.
     public bool Still => !Busy && Game.Kind is GameKind.Idle or GameKind.Failed;
     public string PlayText => Game.Kind == GameKind.Running ? Tr("play.playing") : Tr("play.play");

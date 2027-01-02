@@ -124,13 +124,14 @@ public static class Updates
     static string Work(string root) => Path.Combine(root, "_update");
     static string New(string root) => Path.Combine(root, "_update", "new");
     static string Ready(string root) => Path.Combine(root, "_update", "ready");
+    internal static bool Pending(string root) => File.Exists(Ready(root));
     static void MustRest() { if (GameRuns()) throw new InvalidOperationException(Tr("fault.closeGame")); }
 
     /// One change of root from start to end: nothing in root has changed when it fails or is cancelled.
     static async Task Change(string root, Func<Task> prepare, CancellationToken stop, Action? swapping = null)
     {
         MustRest();
-        if (File.Exists(Ready(root))) throw new InvalidOperationException(Tr("fault.updateCut"));
+        if (Pending(root)) throw new InvalidOperationException(Tr("fault.updateCut"));
         Clean(root);
         if (Directory.Exists(New(root))) throw new IOException(Tr("fault.updateFolderBusy"));
         try
@@ -141,14 +142,14 @@ public static class Updates
             swapping?.Invoke();
             await Task.Run(() => { if (Files(New(root)).Length > 0) { MustRest(); WriteThrough(Ready(root), []); Swap(root, false); } }, CancellationToken.None);
         }
-        finally { if (!File.Exists(Ready(root))) await Task.Run(() => Clean(root), CancellationToken.None); }
+        finally { if (!Pending(root)) await Task.Run(() => Clean(root), CancellationToken.None); }
     }
 
     /// Finishes at the start of the launcher what was cut off. True: something was finished.
     public static bool Finish(string root)
     {
         if (!Directory.Exists(Work(root))) return false;
-        var ready = File.Exists(Ready(root));
+        var ready = Pending(root);
         if (ready) { if (GameRuns()) return false; Swap(root, true); }
         Clean(root);
         return ready;
