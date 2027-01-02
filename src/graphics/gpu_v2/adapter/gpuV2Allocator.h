@@ -45,7 +45,7 @@ struct LooseBlock {
 void               DrainBlock(VmaAllocator allocator, VkDeviceMemory memory);
 [[nodiscard]] bool HasRoomInBlocks(VmaAllocator allocator, uint64_t size, uint64_t alignment);
 // Gives back at most one unused block of memory, see SlabAllocator::TrimOne.
-void TrimSlabs(VmaAllocator allocator, bool over_budget);
+void TrimSlabs(VmaAllocator allocator, bool over_budget, bool card_full);
 // Makes slabs of 64 MiB ahead, or as many bytes in slabs of gpuBackend.deviceBlockMb.
 void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count, bool little = false);
 // The game has ended a frame, see SlabAllocator::NoteFrame.

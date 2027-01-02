@@ -190,12 +190,13 @@ struct EmptySlabInfo {
 	bool                      host           = false;
 	bool                      warm_protected = false; // Warmed host slab, or warmed device slab within 60 s of warming.
 	std::chrono::milliseconds idle {};
+	bool                      warm_kept      = false; // Warmed host slab while the card is not full: stays even over budget.
 };
 
 // Picks which empty shared slab to return to the driver, or SIZE_MAX if none should go yet.
 // Normal play keeps up to 2 empty 64 MiB slabs and up to 4 empty smaller slabs (at most 64 MiB) on the card, and
-// 3 per other memory type. Over the budget at most one stays per memory type. Warmed host slabs stay until over
-// budget, however long the menu lasts; warmed device slabs keep their protection for 60 s from warming regardless
+// 3 per other memory type. Over the budget at most one stays per memory type. Warmed host slabs stay until the
+// card is full, however long the menu lasts; warmed device slabs keep their protection for 60 s from warming regardless
 // of frames or reuse, then obey normal empty limits, and yield over budget after 5 s idle.
 [[nodiscard]] size_t PickEmptySlabToTrim(std::span<const EmptySlabInfo> slabs, uint32_t device_type,
                                          VkDeviceSize small_slab_size, bool over_budget) noexcept;
@@ -270,10 +271,12 @@ public:
 	// Makes slabs ahead: of `slab_bytes` of a type of memory. False if the driver has no more.
 	bool                  Warmup(uint32_t type, uint32_t count, VkDeviceSize slab_bytes);
 	// Gives back at most one unused block or slab, not more often than every 250 ms, or 50 ms over the budget with
-	// strict_budget_gc while no frames come. Warmed host slabs stay until over budget; warmed device slabs keep their
+	// strict_budget_gc while no frames come. Warmed host slabs stay until `card_full`; warmed device slabs keep their
 	// protection for 60 s from warming whether frames come or not, then obey normal empty limits. None goes before it
 	// was empty for 5 s, or the next textures would make it anew.
-	void                  TrimOne(bool over_budget);
+	// `over_budget` can also mean that other programs leave too little of the card. Loading needs the warmed host slabs
+	// right then, so they go only once the process is over its own budget.
+	void                  TrimOne(bool over_budget, bool card_full = true);
 	// Frees memory of any kind. What is not allocated, or no longer, is ignored.
 	void FreeDevice(const SlabAllocation& alloc);
 

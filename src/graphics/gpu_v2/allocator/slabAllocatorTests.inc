@@ -333,6 +333,13 @@ TEST(GpuV2SlabTrim, WarmedHostTextureSlabsStayPastMenuAndTrimWhenFull) {
 	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 0u);
 	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 6u);
 
+	// Nor do they go when only other programs leave too little of the card: the loading game needs them then.
+	for (int i = 0; i < 3; ++i) {
+		slabs.TrimOne(true, false);
+		SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(1));
+	}
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 0u);
+
 	// Once the card is full, warmed host-texture slabs may go down to one empty slab.
 	for (int i = 0; i < 6; ++i) {
 		slabs.TrimOne(true);

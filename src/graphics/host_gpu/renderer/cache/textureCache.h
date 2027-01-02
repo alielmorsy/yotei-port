@@ -503,7 +503,7 @@ private:
 	[[nodiscard]] static constexpr uint64_t StepKeptCut(uint64_t cut, uint64_t max_cut, bool card_full,
 	                                                    int64_t card_room, bool host_blocks) noexcept {
 		constexpr uint64_t CutPerFrame = 8ull << 20u;
-		// Only cut on CardRoom() < 0 while kept textures sit on the card; host blocks give the card nothing back.
+		// With host blocks only a full card cuts: freed textures seldom empty a block, and the game makes them again.
 		const bool         cut_now     = card_full || (card_room < 0 && !host_blocks);
 		return cut_now ? std::min(cut + CutPerFrame, max_cut) : cut - std::min(cut, CutPerFrame);
 	}

@@ -71,7 +71,7 @@ size_t PickEmptySlabToTrim(std::span<const EmptySlabInfo> slabs, uint32_t device
 		    split_device && slab.type == device_type && slab.size == LargeSlab ? VK_MAX_MEMORY_TYPES : slab.type;
 		auto& bucket = buckets[slot];
 		bucket.count++;
-		const bool may_go = (over_budget || !slab.warm_protected) && slab.idle >= KeptIdle;
+		const bool may_go = !slab.warm_kept && (over_budget || !slab.warm_protected) && slab.idle >= KeptIdle;
 		if (may_go && (bucket.best_index == SIZE_MAX || slab.size > slabs[bucket.best_index].size ||
 		               (slab.size == slabs[bucket.best_index].size && slab.idle > slabs[bucket.best_index].idle))) {
 			bucket.best_index = i;
@@ -933,7 +933,7 @@ void SlabAllocator::RunBudgetGc(uint64_t current_usage_bytes) {
 	FreeMemory(unused.memory, unused.type, unused.size);
 }
 
-void SlabAllocator::TrimOne(bool over_budget) {
+void SlabAllocator::TrimOne(bool over_budget, bool card_full) {
 	if (m_vk == nullptr) {
 		return;
 	}
@@ -962,7 +962,8 @@ void SlabAllocator::TrimOne(bool over_budget) {
 				                 .size           = slab.size,
 				                 .host           = slab.host,
 				                 .warm_protected = slab.warm && (slab.host || now < slab.warm_until),
-				                 .idle = std::chrono::duration_cast<std::chrono::milliseconds>(now - slab.idle_since)});
+				                 .idle = std::chrono::duration_cast<std::chrono::milliseconds>(now - slab.idle_since),
+				                 .warm_kept      = slab.warm && slab.host && !card_full});
 				indices.push_back(i);
 			}
 			if (const size_t pick =

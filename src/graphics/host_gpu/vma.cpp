@@ -804,7 +804,8 @@ void GraphicContext::TrimBlocks() {
 	}
 	m_last_trim = now;
 	UpdateCardLimit();
-	Kyty::GpuV2::TrimSlabs(allocator, IsCardFull() || CardRoom() < 0);
+	const bool full = IsCardFull();
+	Kyty::GpuV2::TrimSlabs(allocator, full || CardRoom() < 0, full);
 #else
 	static const bool strict = EnabledByEnvironment("KYTY_VRAM_STRICT_GC");
 	const bool        full   = IsCardFull();

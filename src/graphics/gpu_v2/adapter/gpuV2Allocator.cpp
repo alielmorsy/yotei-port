@@ -180,7 +180,9 @@ bool HasRoomInBlocks(VmaAllocator allocator, uint64_t size, uint64_t alignment) 
 	return Get(allocator).slabs.HasRoom(size, alignment);
 }
 
-void TrimSlabs(VmaAllocator allocator, bool over_budget) { Get(allocator).slabs.TrimOne(over_budget); }
+void TrimSlabs(VmaAllocator allocator, bool over_budget, bool card_full) {
+	Get(allocator).slabs.TrimOne(over_budget, card_full);
+}
 
 void WarmupSlabs(VmaAllocator allocator, uint32_t memory_type, uint32_t count, bool little) {
 	auto&      slabs = Get(allocator).slabs;
