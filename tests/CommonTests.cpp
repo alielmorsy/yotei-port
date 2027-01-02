@@ -41,6 +41,9 @@
 #ifdef __linux__
 #include <sched.h>
 #endif
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#include <windows.h> // IWYU pragma: keep
+#endif
 
 namespace {
 
@@ -325,6 +328,32 @@ TEST(Thread, MayLeaveItsReservedCoreOnlyForCoresAsEfficient) {
 	    {{10, 0, 1}, {11, 0, 1}, {12, 2, 1}, {13, 2, 1}, {14, 4, 0}, {15, 5, 0}}};
 	EXPECT_EQ(ProcessorsLikeCore(hybrid, 2), (Ids {10, 11, 12, 13}));
 }
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+TEST(Thread, MainThreadGetsACoreThatTheOthersLeave) {
+	Common::InitializeThreads();
+	_putenv_s("KYTY_MAIN_CORE", "1");
+	int processor = -1;
+	std::thread([&] { processor = Common::Thread::ReserveCoreForCurrentThread(); }).join();
+	_putenv_s("KYTY_MAIN_CORE", "");
+	std::array<ULONG, 64>  own {};
+	std::array<ULONG, 256> others {};
+	ULONG                  own_count    = 0;
+	ULONG                  others_count = 0;
+	ASSERT_NE(GetThreadSelectedCpuSets(GetCurrentThread(), own.data(), 64, &own_count), 0);
+	ASSERT_NE(GetProcessDefaultCpuSets(GetCurrentProcess(), others.data(), 256, &others_count), 0);
+	SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0);
+	SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0);
+	if (processor < 0) {
+		GTEST_SKIP() << "no core is reserved on this PC";
+	}
+	EXPECT_GT(own_count, 0u);
+	EXPECT_GT(others_count, 0u);
+	for (ULONG i = 0; i < own_count; i++) {
+		EXPECT_EQ(std::ranges::count(std::span(others).first(others_count), own[i]), 0) << own[i];
+	}
+}
+#endif
 
 #ifdef __linux__
 unsigned ReadCpuValue(int cpu, const char* file) {

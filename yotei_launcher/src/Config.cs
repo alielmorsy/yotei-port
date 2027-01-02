@@ -20,7 +20,7 @@ public static class Config
         ("asyncCompute", "graphics.asyncCompute"), ("tessellation", "graphics.tessellation"), ("lastParticleCount", "graphics.lastParticleCount"), ("occlusionQueries", "graphics.occlusionQueries"), ("backgroundShaders", "shaders.background"),
         ("asyncEarlyLabels", "advanced.asyncEarlyLabels"), ("upscaleGuard", "advanced.upscaleGuard"), ("fastImageClears", "advanced.fastImageClears"), ("narrowImageStages", "advanced.narrowImageStages"),
         ("skipEmptySubmits", "advanced.skipEmptySubmits"), ("loadInPlace", "advanced.loadInPlace"), ("emitterLoads", "advanced.emitterLoads"), ("rayTracingEarly", "advanced.rayTracingEarly"),
-        ("uniformDescriptors", "advanced.uniformDescriptors"), ("vectorLoads", "advanced.vectorLoads"), ("drawSpin", "advanced.drawSpin"), ("protectGapPages", "advanced.protectGapPages"), ("uploadGapPages", "advanced.uploadGapPages"),
+        ("uniformDescriptors", "advanced.uniformDescriptors"), ("vectorLoads", "advanced.vectorLoads"), ("mainThreadCore", "advanced.mainThreadCore"), ("drawSpin", "advanced.drawSpin"), ("protectGapPages", "advanced.protectGapPages"), ("uploadGapPages", "advanced.uploadGapPages"),
         ("chunks", "advanced.chunks"),
         ("shaderThreads", "shaders.threads"), ("compile", "shaders.pauseOnCompile.mode"),
         ("waitWords", "shaders.pauseOnCompile.auto.waitWords"), ("drawWords", "shaders.pauseOnCompile.auto.drawWords"), ("sumWords", "shaders.pauseOnCompile.auto.sumWords"),

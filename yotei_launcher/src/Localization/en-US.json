@@ -648,6 +648,8 @@
   "system.uniformDescriptors.help": "A change prepares effects anew.\nadvanced.uniformDescriptors",
   "system.vectorLoads": "Shorter memory access in effects",
   "system.vectorLoads.help": "A change prepares effects anew.\nadvanced.vectorLoads",
+  "system.mainThreadCore": "A processor core just for the game's main thread",
+  "system.mainThreadCore.help": "Can be a little faster. Needs 8 cores or more.\nadvanced.mainThreadCore",
   "system.drawSpin": "Helper threads stay awake for",
   "system.drawSpin.help": "Longer reacts faster and uses more processor.\nadvanced.drawSpin, in microseconds",
   "system.protectGapPages": "Join memory protection across",

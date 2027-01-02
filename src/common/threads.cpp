@@ -125,6 +125,20 @@ static CONDITION_VARIABLE* ToCv(void** storage) {
 	return reinterpret_cast<CONDITION_VARIABLE*>(storage);
 }
 
+// Of the thread that runs the game's main thread later.
+static DWORD g_main_thread_id = 0;
+
+static bool GiveMainThreadCore(const std::vector<ULONG>& core, PROCESSOR_NUMBER first) {
+	const HANDLE thread = OpenThread(THREAD_SET_LIMITED_INFORMATION | THREAD_SET_INFORMATION, FALSE, g_main_thread_id);
+	if (thread == nullptr) {
+		return false;
+	}
+	const bool given = SetThreadSelectedCpuSets(thread, core.data(), static_cast<ULONG>(core.size())) != 0;
+	SetThreadIdealProcessorEx(thread, &first, nullptr);
+	CloseHandle(thread);
+	return given;
+}
+
 static int ReserveCore(bool* may_leave) {
 	// Leave explicit affinity/CPU-set policies and multi-group systems alone.
 	DWORD_PTR      process_mask = 0;
@@ -168,7 +182,19 @@ static int ReserveCore(bool* may_leave) {
 		return std::tuple(set->EfficiencyClass, set->SchedulingClass, set->CoreIndex);
 	});
 
+	// KYTY_MAIN_CORE=1: the next core of that kind is for the game's main thread alone.
+	const CpuSet* second = nullptr;
+	if (const char* own = std::getenv("KYTY_MAIN_CORE"); own != nullptr && std::strcmp(own, "1") == 0) {
+		for (const auto* set: sets) {
+			if (set->CoreIndex != best->CoreIndex && set->EfficiencyClass == best->EfficiencyClass &&
+			    (second == nullptr || set->CoreIndex > second->CoreIndex)) {
+				second = set;
+			}
+		}
+	}
+
 	std::vector<ULONG> reserved;
+	std::vector<ULONG> main_core;
 	std::vector<ULONG> others;
 	int                first = best->LogicalProcessorIndex;
 
@@ -178,9 +204,19 @@ static int ReserveCore(bool* may_leave) {
 		if (set->CoreIndex == best->CoreIndex) {
 			reserved.push_back(set->Id);
 			first = std::min<int>(first, set->LogicalProcessorIndex);
+		} else if (second != nullptr && set->CoreIndex == second->CoreIndex) {
+			main_core.push_back(set->Id);
 		} else {
 			others.push_back(set->Id);
 		}
+	}
+	if (second != nullptr) {
+		const bool given = GiveMainThreadCore(main_core, {second->Group, second->LogicalProcessorIndex, 0});
+		if (!given) {
+			others.insert(others.end(), main_core.begin(), main_core.end());
+		}
+		Log::WriteToConsoleAndLog(fmt::format("CPU: the game's main thread {} the core of logical processor {}.\n",
+		                                      given ? "has" : "did not get", second->LogicalProcessorIndex));
 	}
 	if (SetProcessDefaultCpuSets(GetCurrentProcess(), others.data(),
 	                             static_cast<ULONG>(others.size())) == 0) {
@@ -226,7 +262,9 @@ static std::thread::id g_main_thread;
 
 void InitializeThreads() {
 	g_main_thread = std::this_thread::get_id();
-#ifdef __linux__
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	g_main_thread_id = GetCurrentThreadId();
+#elif defined(__linux__)
 	GetCoreReservation();
 #endif
 }

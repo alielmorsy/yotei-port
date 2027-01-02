@@ -55,6 +55,7 @@ std::vector<unsigned long> ProcessorsLikeCore(std::span<const CoreProcessor> pro
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
 // may_leave is set when the thread only prefers that core (Windows).
+// With KYTY_MAIN_CORE=1 the main thread gets the next core for itself (Windows).
 int ReserveCoreForCurrentThread(bool* may_leave = nullptr);
 #ifdef __linux__
 // Gives the calling thread the affinity the process started with, which exec keeps.

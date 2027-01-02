@@ -648,6 +648,8 @@
   "system.uniformDescriptors.help": "更改后会重新编译着色器。\nadvanced.uniformDescriptors",
   "system.vectorLoads": "精简着色器的内存访问",
   "system.vectorLoads.help": "更改后会重新编译着色器。\nadvanced.vectorLoads",
+  "system.mainThreadCore": "为游戏主线程保留一个处理器核心",
+  "system.mainThreadCore.help": "可能会稍快一些。需要 8 个或更多核心。\nadvanced.mainThreadCore",
   "system.drawSpin": "辅助线程保持唤醒的时间",
   "system.drawSpin.help": "越长反应越快，但占用更多处理器。\nadvanced.drawSpin，单位为微秒",
   "system.protectGapPages": "合并内存保护的间隔",
