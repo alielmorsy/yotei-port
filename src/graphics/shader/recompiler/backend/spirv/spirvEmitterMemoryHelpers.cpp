@@ -1,5 +1,6 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <unordered_set>
@@ -621,6 +622,28 @@ static uint32_t EmitUFloatToF32Bits(EmitterState& state, uint32_t raw, uint32_t 
 	return EmitBitcastF32ToU32(state, result);
 }
 
+// value / (2^bits - 1). In the stages that place vertices it is rounded once, as the card itself converts the vertex
+// attributes that it reads. NVIDIA's drivers make a multiplication of a division, which is off by the last bit for 1536
+// of the 65536 values of 16 bit SNorm: Ghost of Yotei reads the same positions as attributes in its depth pass and in
+// the shader for the G-buffer, and where that tests for equal depth, triangles were left out in single frames. The
+// first product is exact, and with these constants the sum gives the nearest float for all values of up to 16 bits.
+static uint32_t EmitDivideByMax(EmitterState& state, uint32_t value, uint32_t bits) {
+	const auto max_value = static_cast<float>((1u << bits) - 1u);
+	const auto result    = state.builder.AllocateId();
+	const auto stage     = state.program.stage;
+	if (stage == ShaderType::Pixel || stage == ShaderType::Compute) {
+		state.builder.AddFunction(spv::OpFDiv, TypeF32(state), result, value,
+		                          ConstantF32Value(state, max_value));
+		return result;
+	}
+	const auto scaled = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpFMul, TypeF32(state), scaled, value,
+	                          ConstantF32Value(state, std::ldexp(1.0f, -static_cast<int>(bits))));
+	state.builder.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state), GLSLstd450Fma, scaled,
+	                          ConstantF32Value(state, 1.0f / max_value), scaled);
+	return result;
+}
+
 uint32_t NormalizeFormatComponent(EmitterState& state, const Format::BufferFormatInfo& info,
                                   uint32_t component, uint32_t raw) {
 	const auto bits = info.component_bits[component];
@@ -639,23 +662,16 @@ uint32_t NormalizeFormatComponent(EmitterState& state, const Format::BufferForma
 			return EmitBitcastF32ToU32(state, value);
 		}
 		case Format::ComponentType::Unorm: {
-			const auto value      = state.builder.AllocateId();
-			const auto normalized = state.builder.AllocateId();
-			const auto max_value  = static_cast<float>((1u << bits) - 1u);
+			const auto value = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpConvertUToF, TypeF32(state), value, raw);
-			state.builder.AddFunction(spv::OpFDiv, TypeF32(state), normalized, value,
-			                          ConstantF32Value(state, max_value));
-			return EmitBitcastF32ToU32(state, normalized);
+			return EmitBitcastF32ToU32(state, EmitDivideByMax(state, value, bits));
 		}
 		case Format::ComponentType::Snorm: {
 			const auto signed_raw = EmitTBufferBitcastU32ToI32(state, raw);
 			const auto value      = state.builder.AllocateId();
-			const auto normalized = state.builder.AllocateId();
-			const auto clamped    = state.builder.AllocateId();
-			const auto max_value  = static_cast<float>((1u << (bits - 1u)) - 1u);
 			state.builder.AddFunction(spv::OpConvertSToF, TypeF32(state), value, signed_raw);
-			state.builder.AddFunction(spv::OpFDiv, TypeF32(state), normalized, value,
-			                          ConstantF32Value(state, max_value));
+			const auto normalized = EmitDivideByMax(state, value, bits - 1u);
+			const auto clamped    = state.builder.AllocateId();
 			state.builder.AddFunction(spv::OpExtInst, TypeF32(state), clamped, GlslStd450(state),
 			                          GLSLstd450FMax, normalized, ConstantF32Value(state, -1.0f));
 			return EmitBitcastF32ToU32(state, clamped);
