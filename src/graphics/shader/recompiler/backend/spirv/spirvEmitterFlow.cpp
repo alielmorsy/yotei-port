@@ -874,9 +874,6 @@ bool AllSubgroupLanesExist(const EmitterState& state) {
 	if (state.lane_count == 2u) {
 		return true;
 	}
-	if (state.profile.require_full_subgroups && state.program.stage == ShaderType::Compute) {
-		return true;
-	}
 	if (state.program.stage != ShaderType::Compute || state.input_info.compute == nullptr ||
 	    state.program.wave_size == 0u) {
 		return false;

@@ -50999,7 +50999,7 @@ void CheckPieceLoops(VulkanHarness &vulkan) {
     Require("PieceLoop", "extension", ShaderRecompiler::Spirv::NeedsMaximalReconvergence(spirv) == on,
             "a module that needs maximal reconvergence was not told from one that does not");
   }
-  // What is refused or not listed stays the same word for word.
+  // What is refused stays the same word for word.
   const auto same = [&](const TestCase &test, const char *what) {
     g_threads_reconverge = false;
     const auto before = CompileCase(test, vulkan.SubgroupSize()).spirv;
@@ -51012,9 +51012,13 @@ void CheckPieceLoops(VulkanHarness &vulkan) {
   same(PieceLoopCase(PieceLoop::Atomic, 7u, 64u, 64u, 0u, false), "atomic in the loop");
   same(PieceLoopCase(PieceLoop::LaneOperation, 7u, 64u, 64u, 0u, false), "lane operation in the loop");
   same(PieceLoopCase(PieceLoop::CountBeside, 7u, 64u, 64u, 0u, false), "loop beside the work");
-  auto unlisted = PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, false);
-  unlisted.shader_hash = 1u;
-  same(unlisted, "shader that is not listed");
+  // Any shader counts, the shape of the loop decides.
+  auto other = PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, true);
+  other.shader_hash = 1u;
+  g_threads_reconverge = true;
+  Require("PieceLoop", "shader of any hash",
+          ShaderRecompiler::Spirv::NeedsMaximalReconvergence(CompileCase(other, vulkan.SubgroupSize()).spirv),
+          "a loop of the right shape was not split");
   g_threads_reconverge = false;
 }
 
@@ -55473,8 +55477,9 @@ void CheckIrOptPasses(VulkanHarness &vulkan) {
             "writable storage buffer must not be decorated NonWritable");
   }
 
-  // Pass 2: FusesMad keeps every MAD strict by default; KYTY_FUSE_MAD=all relaxes compute MAD.
+  // Pass 2: FusesMad keeps every MAD strict without KYTY_SURGICAL_FMA; KYTY_FUSE_MAD=all relaxes compute MAD.
   {
+    ScopedEnv strict("KYTY_SURGICAL_FMA", "0");
     ScopedEnv off("KYTY_FUSE_MAD", nullptr);
     const auto mad_test = VectorMadF32RoundsProduct();
     const auto default_text = disasm(mad_test, 32u);
@@ -64863,16 +64868,17 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
     CompileOptions options{.stage = ShaderType::TessellationEvaluation, .wave_size = gs_wave};
     options.input_info.vertex = &info[2];
     const auto translated = TranslateProgram(evaluation, options);
-    u32 full_wave_gates = 0;
+    u32 gates = 0, full_wave_gates = 0; // One if equal compares were merged.
     for (const auto *block : translated.program.blocks) {
       for (const auto &inst : *block) {
         if (inst.GetOpcode() == IR::ValueOpcode::UGreaterThan32) {
           const auto count = inst.Arg(0).Resolve();
+          ++gates;
           full_wave_gates += count.IsImmediate() && count.U32() == gs_wave;
         }
       }
     }
-    Require(name, "TES vertex gates", full_wave_gates == 2,
+    Require(name, "TES vertex gates", gates != 0 && full_wave_gates == gates,
             "GS_TG_INFO or the merged wave info did not count one full TES wave");
   }
   std::printf("[gpu]     %-32s ok\n", name);

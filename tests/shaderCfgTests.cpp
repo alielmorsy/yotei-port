@@ -14715,6 +14715,28 @@ void TestShaderOptCore() {
     }
   }
 
+  // Vertices keep it in any case: two passes that draw a mesh need the same positions.
+  for (const bool relaxed : {false, true}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    program.stage = ShaderType::Vertex;
+    const auto vertex_info = std::make_unique<ShaderVertexInputInfo>();
+    const auto mad = Value(&block->AppendNewInst(
+        ValueOpcode::FPMad32, {Value::F32(1.5f), Value::F32(2.5f), Value::F32(3.5f)}));
+    block->AppendNewInst(
+        ValueOpcode::ReferenceU32,
+        {Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {mad}))});
+    CollectShaderInfo(program, {.vertex = vertex_info.get()});
+    Spirv::Profile profile{};
+    profile.relaxed_float = relaxed;
+    const auto spv =
+        Spirv::EmitProgram(program, {.vertex = vertex_info.get()}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    Check(CountText(DisassembleSpirvBinary(spv), "NoContraction") == 2u,
+          "vertex shaders should keep NoContraction on MAD");
+  }
+
   // (d) KYTY_SURGICAL_FMA=1 preserves NoContraction on floor-feeding MAD only
   {
     const auto set_env = [](const char *name, const char *value) {

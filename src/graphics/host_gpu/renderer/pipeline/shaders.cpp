@@ -542,9 +542,9 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 		effective_subgroup                      = wave_size;
 	}
 	if (graphics.compute_full_subgroups_enabled && effective_subgroup != 0u) {
-		const uint64_t wg_threads = uint64_t {module.compute_local_size[0]} *
-		                            module.compute_local_size[1] * module.compute_local_size[2];
-		if (wg_threads != 0u && (wg_threads % effective_subgroup) == 0u) {
+		// Vulkan wants X alone to be a multiple, not the whole group.
+		const auto local_x = module.compute_local_size[0];
+		if (local_x != 0u && (local_x % effective_subgroup) == 0u) {
 			comp_shader_stage_info.flags |= vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups;
 		}
 	}
