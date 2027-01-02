@@ -101,6 +101,26 @@ std::vector<uint32_t> NameObservers(const IR::Program& program, const std::vecto
 	return result;
 }
 
+// Behind a Coherent variable NVIDIA's compiler takes every other one for Coherent as well, even a second view of
+// the same binding, and loads from it past L1. So the Coherent ones are declared last.
+std::vector<uint32_t> DeclareCoherentLast(const std::vector<uint32_t>& module) {
+	std::unordered_set<uint32_t> coherent;
+	std::vector<uint32_t>        result(module.begin(), module.begin() + 5), last;
+	result.reserve(module.size());
+	size_t at = 5;
+	for (; at < module.size() && (module[at] & spv::OpCodeMask) != spv::OpFunction;
+	     at += module[at] >> spv::WordCountShift) {
+		const auto* words = &module[at];
+		const auto  op    = words[0] & spv::OpCodeMask;
+		if (op == spv::OpDecorate && words[2] == spv::DecorationCoherent) coherent.insert(words[1]);
+		auto& out = op == spv::OpVariable && coherent.contains(words[2]) ? last : result;
+		out.insert(out.end(), words, words + (words[0] >> spv::WordCountShift));
+	}
+	result.insert(result.end(), last.begin(), last.end());
+	result.insert(result.end(), module.begin() + static_cast<ptrdiff_t>(at), module.end());
+	return result;
+}
+
 // What keeps the halves of each wave from running as subgroups of their own with the same result: no lane may
 // depend on one of the other half. LanesIgnoreGrouping judges the branches, as code behind a branch on EXEC
 // can restore EXEC or set scalar values for all lanes, and then a half without a live lane would miss it.
@@ -348,7 +368,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		return NameObservers(program, state.builder.Build(), workgroup, everyone,
 		                     state.bda_pagetable_variable);
 	}
-	return state.builder.Build();
+	return state.plain_loads ? DeclareCoherentLast(state.builder.Build()) : state.builder.Build();
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv

@@ -388,6 +388,28 @@ bool LoadPolls(EmitterState& state) {
 	                                      : state.helper_polls;
 }
 
+bool EndsPlainLoads(const IR::Program& program, const IR::Inst& inst) {
+	// Ghost of Yotei's "proxy set fill" has a loop that each lane passes once. The lane loads its own element
+	// with GLC, stores the same one at the end and gets nothing back from its atomics, so it learns nothing
+	// about the stores of others.
+	if (program.shader_hash == 0x60b1d2ef924ff126ull) return false;
+	const auto op      = inst.GetOpcode();
+	const auto buffer  = IR::BufferAccessOf(op);
+	const auto address = IR::AddressOpcodeInfoOf(op).access;
+	const auto shared  = IR::SharedAccessOf(op);
+	if (op == IR::ValueOpcode::DataCacheInvalidate || op == IR::ValueOpcode::Barrier ||
+	    buffer == IR::BufferAccess::Write || buffer == IR::BufferAccess::Atomic ||
+	    shared == IR::SharedAccess::Atomic || shared == IR::SharedAccess::Append ||
+	    shared == IR::SharedAccess::Consume ||
+	    IR::ImageOpcodeInfoOf(op).access == IR::ImageAccess::Atomic) {
+		return true;
+	}
+	if (buffer == IR::BufferAccess::None && address == IR::AddressAccess::None) return false;
+	const auto& memory = program.memory_info[inst.Flags<IR::MemoryFlags>().index];
+	return memory.coherent ||
+	       (address == IR::AddressAccess::Write && memory.kind != IR::ResourceKind::Scratch);
+}
+
 static spv::MemoryAccessMask CoherentMemoryAccess(EmitterState& state, const IR::MemoryInfo& mem,
                                                   bool load) {
 	if (!mem.coherent || SeesWorkgroupStoresOnly(state, mem)) return spv::MemoryAccessMaskNone;
@@ -424,7 +446,7 @@ MemoryResourceAccess PrepareStorageBufferResourceAccess(EmitterState& state,
 	const auto& buffers = state.program.info.buffers;
 	const bool  written = dynamic_index ? std::ranges::any_of(buffers, &IR::BufferResource::written)
 	                                    : buffers.at(mem.resource).written;
-	const bool  plain   = load && !mem.coherent && !written && buffer.plain_variable != 0;
+	const bool  plain   = load && !mem.coherent && !written && !state.synchronized && buffer.plain_variable != 0;
 	access.object_pointer = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpAccessChain, buffer.pointer_type, access.object_pointer,
 	                          plain ? buffer.plain_variable : buffer.variable, array_index);

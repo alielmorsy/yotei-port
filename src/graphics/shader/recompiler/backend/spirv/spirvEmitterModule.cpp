@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 
 namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter {
 
@@ -224,49 +225,29 @@ void DefineImageArray(EmitterState& state, ImageDefinition& definition, const IR
 	definition.pointer_type = TypePointer(state, spv::StorageClassUniformConstant, definition.type);
 }
 
-// Two buffers can share memory, and dispatches overlap: once an invocation can learn that another
-// has stored, its later plain loads need Coherent. Whether there is no such load.
-bool LoadsPrecedeSynchronization(const IR::Program& program) {
-	const auto coherent_load = [&](const IR::Inst& inst) {
-		const auto op = inst.GetOpcode();
-		return (IR::BufferAccessOf(op) == IR::BufferAccess::Read ||
-		        IR::AddressOpcodeInfoOf(op).access == IR::AddressAccess::Read) &&
-		       program.memory_info[inst.Flags<IR::MemoryFlags>().index].coherent;
-	};
+// Finds the blocks that an instruction of EndsPlainLoads can precede. Whether a plain load comes before all of
+// them.
+bool FindPlainLoads(EmitterState& state) {
+	const auto& program = state.program;
+	const auto  ends    = [&](const IR::Inst& inst) { return EndsPlainLoads(program, inst); };
 	std::vector<const IR::Block*> work;
-	std::vector<const IR::Block*> after; // Blocks a synchronizing instruction can precede.
-	const auto                    scan = [&](const IR::Block& block, bool synchronized) {
-		for (const auto& inst: block) {
-			const auto op     = inst.GetOpcode();
-			const auto access = IR::BufferAccessOf(op);
-			if (op == IR::ValueOpcode::DataCacheInvalidate || op == IR::ValueOpcode::Barrier ||
-			    access == IR::BufferAccess::Atomic || coherent_load(inst)) {
-				synchronized = true;
-			} else if (synchronized && access == IR::BufferAccess::Read) {
-				return false;
-			}
-		}
-		if (synchronized) {
-			work.push_back(&block);
-		}
-		return true;
-	};
-	if (!std::ranges::all_of(program.blocks, [&](const auto* block) { return scan(*block, false); })) {
-		return false;
-	}
+	std::ranges::copy_if(program.blocks, std::back_inserter(work),
+	                     [&](const auto* block) { return std::ranges::any_of(*block, ends); });
 	while (!work.empty()) {
 		const auto* block = work.back();
 		work.pop_back();
 		for (const auto* next: block->ImmSuccessors()) {
-			if (std::ranges::find(after, next) == after.end()) {
-				after.push_back(next);
-				if (!scan(*next, true)) {
-					return false;
-				}
-			}
+			if (state.synchronized_blocks.insert(next).second) work.push_back(next);
 		}
 	}
-	return true;
+	for (const auto* block: program.blocks) {
+		if (state.synchronized_blocks.contains(block)) continue;
+		for (const auto& inst: *block) {
+			if (ends(inst)) break;
+			if (IR::BufferAccessOf(inst.GetOpcode()) == IR::BufferAccess::Read) return true;
+		}
+	}
+	return false;
 }
 
 bool HasBufferOrGlobalWrites(const IR::Program& program) {
@@ -415,7 +396,7 @@ void DefineDescriptors(EmitterState& state) {
 				// A guest load without GLC may hit L0, so it may hit the host's L1 as well: a second
 				// view of the binding leaves Coherent out, which would send each load to L2 or to
 				// system memory.
-				const bool plain_loads = info.coherent_buffers && LoadsPrecedeSynchronization(state.program);
+				const bool plain_loads = state.plain_loads && info.coherent_buffers && FindPlainLoads(state);
 				const bool aliased = info.buffer_u8 || info.buffer_u16 ||
 				                     info.buffer_int64_atomics || plain_loads;
 				const bool non_writable_enabled = EnvEnabledByDefault("KYTY_RO_NONWRITABLE");
