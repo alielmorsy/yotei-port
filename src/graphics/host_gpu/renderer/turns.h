@@ -16,9 +16,9 @@ class Turns {
 public:
 	// Whether the switch of this name may take turns. Not if one before it in the list is set to.
 	[[nodiscard]] static bool Allowed(std::string_view name) {
-		static constexpr std::array<std::pair<const char*, int>, 6> Switches {{
+		static constexpr std::array<std::pair<const char*, int>, 7> Switches {{
 		    {"KYTY_TURNS", 1}, {"KYTY_OLD_RESULTS_TURNS", 1}, {"KYTY_UPLOAD_TURNS", 1}, {"KYTY_DISPATCH_ORDER", 3},
-		    {"KYTY_WHOLE_LISTS", 3}, {"KYTY_EARLY_LOOK", 3}}};
+		    {"KYTY_WHOLE_LISTS", 3}, {"KYTY_EARLY_LOOK", 3}, {"KYTY_SHADER_REPLACE_TURNS", 1}}};
 		for (const auto& [other, turns]: Switches) {
 			if (name == other) break;
 			if (const char* value = std::getenv(other); value != nullptr && std::atoi(value) == turns) {

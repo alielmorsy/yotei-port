@@ -23,6 +23,7 @@
 #include "graphics/host_gpu/renderer/drawStats.h"
 #include "graphics/host_gpu/renderer/earlyResults.h"
 #include "graphics/host_gpu/renderer/oldResults.h"
+#include "graphics/host_gpu/renderer/shaderReplace.h"
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/perfLog.h"
@@ -63,6 +64,7 @@ RenderContext::RenderContext(GraphicContext& graphics, const std::filesystem::pa
 	if (!OldResults::s_wanted.empty()) [[unlikely]] {
 		m_old_results = std::make_unique<OldResults>(*this);
 	}
+	m_shader_replace = ShaderReplace::Make(graphics);
 	if (LibKernel::Memory::g_memory_map_seconds != 0 || LibKernel::Memory::g_trims_textures) {
 		m_memory_map = std::make_unique<MemoryMap>(graphics, m_texture_cache, m_page_manager);
 	}
@@ -115,6 +117,7 @@ RenderContext::~RenderContext() {
 	m_command_scheduler.SetEarlyResults(nullptr);
 	m_early_results.reset();
 	m_old_results.reset();
+	m_shader_replace.reset();
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
 	m_v2_adapter.reset(); // The card is idle now.
 #endif
@@ -1025,13 +1028,15 @@ void RenderContext::EndFrame() {
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.NextFrame();
 	m_graphics.NoteFrame();
-	if (m_old_results != nullptr || g_upload_turns || DispatchOrder::s_mode == 3 || g_early_look == 3) [[unlikely]] {
+	if (m_old_results != nullptr || g_upload_turns || DispatchOrder::s_mode == 3 || g_early_look == 3 ||
+	    m_shader_replace != nullptr) [[unlikely]] {
 		const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
 		                         std::chrono::steady_clock::now().time_since_epoch()).count();
 		if (m_old_results != nullptr) m_old_results->NextFrame(seconds);
 		m_buffer_cache.NextFrame(seconds);
 		if (DispatchOrder::s_mode == 3) DispatchOrder::NextFrame(seconds);
 		if (g_early_look == 3) EarlyLook::NextFrame(seconds);
+		if (m_shader_replace != nullptr) m_shader_replace->NextFrame(seconds);
 	}
 }
 
