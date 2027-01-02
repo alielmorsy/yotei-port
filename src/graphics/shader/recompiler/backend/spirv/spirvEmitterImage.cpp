@@ -992,36 +992,47 @@ void EmitImage(ValueEmitContext& ctx, const IR::Inst& inst) {
 	}
 	if (op == IR::ValueOpcode::ImageRead) {
 		const auto condition = ctx.Arg(inst, 2);
-		ctx.Define(
-		    inst,
-		    EmitValueOrDefaultIfCondition(
-		        state, condition, TypeU32Vector(state, 4), ConstantU32CompositeZero(state, 4),
-		        [&]() {
-			        return EmitImageResult(
-			            ctx, inst,
-			            [&](uint32_t resource, uint32_t array_index, uint32_t result_type,
-			                bool non_uniform) {
-				        const auto& candidate = state.program.info.images[resource];
-				        const auto dimension = candidate.dimension;
-				        const auto& dimension_info = ImageDimensionInfoFor(dimension);
-				        const auto descriptor =
-				            LoadImageDescriptor(state, resource, 0u, array_index, non_uniform);
-				        const auto fetched = state.builder.AllocateId();
-				        const auto coord = CoordU32(ctx, mem, *address, dimension);
-				        if (dimension_info.multisampled != 0u) {
-					        state.builder.AddFunction(
-					            spv::OpImageFetch, result_type, fetched,
-					            descriptor, coord, spv::ImageOperandsSampleMask,
-					            AddressU32(ctx, mem, *address, dimension_info.coordinate_components));
-				        } else {
-					        state.builder.AddFunction(
-					            spv::OpImageFetch, result_type, fetched,
-					            descriptor, coord, spv::ImageOperandsLodMask,
-					            LodU32(ctx, mem, *address, mem.image_dimension));
-				        }
-				        return fetched;
-			            });
-		        }));
+		const auto do_fetch  = [&]() {
+			return EmitImageResult(
+			    ctx, inst,
+			    [&](uint32_t resource, uint32_t array_index, uint32_t result_type,
+			        bool non_uniform) {
+				    const auto& candidate      = state.program.info.images[resource];
+				    const auto  dimension      = candidate.dimension;
+				    const auto& dimension_info = ImageDimensionInfoFor(dimension);
+				    const auto  descriptor =
+				        LoadImageDescriptor(state, resource, 0u, array_index, non_uniform);
+				    const auto fetched = state.builder.AllocateId();
+				    const auto coord   = CoordU32(ctx, mem, *address, dimension);
+				    if (dimension_info.multisampled != 0u) {
+					    state.builder.AddFunction(
+					        spv::OpImageFetch, result_type, fetched, descriptor, coord,
+					        spv::ImageOperandsSampleMask,
+					        AddressU32(ctx, mem, *address, dimension_info.coordinate_components));
+				    } else {
+					    state.builder.AddFunction(spv::OpImageFetch, result_type, fetched,
+					                              descriptor, coord, spv::ImageOperandsLodMask,
+					                              LodU32(ctx, mem, *address, mem.image_dimension));
+				    }
+				    return fetched;
+			    });
+		};
+		if (state.profile.robust_image_access && image.indirect_root != mem.resource) {
+			const auto fetched = do_fetch();
+			if (condition == ConstantBool(state, true)) {
+				ctx.Define(inst, fetched);
+			} else {
+				const auto cond4 = state.builder.AllocateId();
+				state.builder.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4),
+				                          cond4, condition, condition, condition, condition);
+				ctx.Define(inst, Select(state, TypeU32Vector(state, 4), cond4, fetched,
+				                        ConstantU32CompositeZero(state, 4)));
+			}
+		} else {
+			ctx.Define(inst, EmitValueOrDefaultIfCondition(state, condition, TypeU32Vector(state, 4),
+			                                               ConstantU32CompositeZero(state, 4),
+			                                               do_fetch));
+		}
 		return;
 	}
 	if (op == IR::ValueOpcode::ImageWrite) {

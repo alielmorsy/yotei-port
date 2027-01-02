@@ -36,9 +36,10 @@ public:
 	Translator(IR::Program& program, IR::Block* block, uint32_t vector_limit,
 	           const LaneSpills& lane_spills, uint8_t float_mode,
 	           const ShaderPixelInputInfo* pixel = nullptr, bool native_f16 = false,
-	           bool lane_lds = false)
+	           bool lane_lds = false, bool native_i16 = false, bool relaxed_float = false)
 	    : program(program), ir(block), current_vector_limit(vector_limit), lane_spills(lane_spills),
-	      float_mode(float_mode), pixel(pixel), native_f16(native_f16), lane_lds(lane_lds) {}
+	      float_mode(float_mode), pixel(pixel), native_f16(native_f16), lane_lds(lane_lds),
+	      native_i16(native_i16), relaxed_float(relaxed_float) {}
 
 	void TranslateInstruction(const Decoder::Instruction& inst);
 	void TranslateEmbeddedFetch(const Decoder::Instruction& inst, uint32_t attribute,
@@ -295,6 +296,8 @@ private:
 	const ShaderPixelInputInfo* pixel;
 	bool              native_f16;
 	bool              lane_lds;
+	bool              native_i16;
+	bool              relaxed_float;
 };
 
 } // namespace Libs::Graphics::ShaderRecompiler::Frontend

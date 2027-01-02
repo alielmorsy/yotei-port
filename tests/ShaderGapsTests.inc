@@ -291,12 +291,17 @@ bool ReportShaderGaps(const char *path) {
 // valid. Also writes the SPIR-V of the hashes that follow. Reads the list only, runs nothing on the card.
 // `half_turns` is the setting of that name. `whole` gives an upper bound: threads of 64 lanes, without halves.
 bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, const std::set<uint64_t> &hashes,
-                      uint32_t half_turns, bool whole) {
+                      uint32_t half_turns, bool whole, bool amd) {
   static constexpr ShaderProfile Base{.maintenance8 = true, .native_float_min_max = true,
                                       .device_clock_period_ps = 1000000u, .robust_buffer_access = true,
                                       .flushes_f32_denorms = true, .native_f16 = true, .ray_query = true,
-                                      .vulkan_memory_model = true};
-  const auto profile = Base;
+                                      .vulkan_memory_model = true, .native_i16 = true};
+  auto profile = Base;
+  if (amd) { // What vulkanWindow.cpp finds on RDNA cards, as far as it changes the SPIR-V.
+    profile.denorm_flush_f32 = profile.robust_image_access = profile.float_controls2 = true;
+    profile.demote_to_helper = profile.workgroup_explicit_layout = profile.require_full_subgroups = true;
+  }
+  std::set<uint64_t> written;
   ShaderRecompiler::Spirv::g_half_turns = half_turns;
   // As in the game.
   if (half_turns == ShaderRecompiler::Spirv::HalfTurnsLeast)
@@ -306,6 +311,7 @@ bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, con
   if (!ForEachListed(path, [&](auto &&inputs, const std::vector<u32> &) {
         if (!hashes.empty() && !hashes.contains(inputs.hash)) return;
         if (whole && inputs.stage == ShaderType::Compute) inputs.compute.host_subgroup_size = 64u;
+        if (amd && inputs.stage == ShaderType::Mesh) inputs.vertex.mesh.host_subgroup_size = 64u;
         modules.push_back(std::move(inputs));
       })) return false;
   std::filesystem::create_directories(folder);
@@ -331,8 +337,9 @@ bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, con
         lines[i] = name + " calls code of the game";
         return;
       }
-      const auto spirv = ShaderRecompiler::CompileProgram(ShaderRecompiler::TranslateProgram(source.decoded, *options),
-                                                          *options, inputs.specialization, inputs.push_data).spirv;
+      auto spirv = ShaderRecompiler::CompileProgram(ShaderRecompiler::TranslateProgram(source.decoded, *options),
+                                                    *options, inputs.specialization, inputs.push_data).spirv;
+      OptimizeShaderSpirv(spirv, true); // As the driver gets it.
       size_t instructions = 0, blocks = 0;
       for (size_t at = 5; at < spirv.size(); at += spirv[at] >> spv::WordCountShift) {
         instructions++;
@@ -349,8 +356,13 @@ bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, con
       const bool valid = tools.Validate(spirv.data(), spirv.size(), rules);
       if (!valid) invalid++;
       lines[i] = fmt::format("{} {} {} {} {}", name, spirv.size(), instructions, blocks, valid ? "ok" : message);
-      if (!hashes.empty()) {
-        std::ofstream(folder / fmt::format("{:016x}_{:016x}.spv", inputs.hash, inputs.id), std::ios::binary)
+      const bool first = [&] {
+        const std::scoped_lock lock(progress_mutex);
+        return written.insert(inputs.hash).second;
+      }();
+      if (!hashes.empty() || (amd && first)) {
+        const auto stage = amd ? std::string(ShaderRecompiler::StageName(inputs.stage)) + "_" : std::string();
+        std::ofstream(folder / fmt::format("{}{:016x}_{:016x}.spv", stage, inputs.hash, inputs.id), std::ios::binary)
             .write(reinterpret_cast<const char *>(spirv.data()), static_cast<std::streamsize>(spirv.size() * sizeof(u32)));
       }
     });

@@ -41,6 +41,9 @@ uint32_t              EmitCompositeExtractU64(EmitterState& state, uint32_t arg0
 uint32_t              EmitCompositeExtractU32x2(EmitterState& state, uint32_t arg0, IR::Value arg1);
 inline constexpr auto EmitCompositeExtractU32x3 = EmitCompositeExtractU32x2;
 inline constexpr auto EmitCompositeExtractU32x4 = EmitCompositeExtractU32x2;
+uint32_t              EmitCompositeExtractF32x2(EmitterState& state, uint32_t arg0, IR::Value arg1);
+inline constexpr auto EmitUnpackHalf2x16 =
+    EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2, uint32_t>;
 inline constexpr auto EmitPackHalf2x16 = EmitGlsl<GLSLstd450PackHalf2x16, IR::Type::U32, uint32_t>;
 inline constexpr auto EmitPackSnorm2x16 =
     EmitGlsl<GLSLstd450PackSnorm2x16, IR::Type::U32, uint32_t>;
@@ -186,6 +189,18 @@ uint32_t EmitHalfPkMul(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitHalfPkFma(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
 uint32_t EmitHalfPkMin(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitHalfPkMax(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkAdd(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkSub(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkMul(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkSMin(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkSMax(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkUMin(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkUMax(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkShl(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkLShr(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitInt16PkAShr(EmitterState& state, uint32_t arg0, uint32_t arg1);
+uint32_t EmitFPFrexpMant32(EmitterState& state, uint32_t arg0);
+uint32_t EmitFPFrexpExp32(EmitterState& state, uint32_t arg0);
 uint32_t EmitFPMin64(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitFPMax64(EmitterState& state, uint32_t arg0, uint32_t arg1);
 uint32_t EmitFPMinTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint32_t arg2);
@@ -276,9 +291,15 @@ uint32_t              EmitLoadDeviceAddressU32(ValueEmitContext& ctx, const IR::
 inline constexpr auto EmitLoadAddressU8         = EmitLoadMemory;
 inline constexpr auto EmitLoadAddressU16        = EmitLoadMemory;
 inline constexpr auto EmitLoadAddressU32        = EmitLoadMemory;
+inline constexpr auto EmitLoadAddressU32x2      = EmitLoadMemory;
+inline constexpr auto EmitLoadAddressU32x3      = EmitLoadMemory;
+inline constexpr auto EmitLoadAddressU32x4      = EmitLoadMemory;
 inline constexpr auto EmitStoreAddressU8        = EmitStoreMemory;
 inline constexpr auto EmitStoreAddressU16       = EmitStoreMemory;
 inline constexpr auto EmitStoreAddressU32       = EmitStoreMemory;
+inline constexpr auto EmitStoreAddressU32x2     = EmitStoreMemory;
+inline constexpr auto EmitStoreAddressU32x3     = EmitStoreMemory;
+inline constexpr auto EmitStoreAddressU32x4     = EmitStoreMemory;
 inline constexpr auto EmitLoadBufferU8          = EmitLoadMemory;
 inline constexpr auto EmitLoadBufferU16         = EmitLoadMemory;
 inline constexpr auto EmitLoadBufferU32         = EmitLoadMemory;

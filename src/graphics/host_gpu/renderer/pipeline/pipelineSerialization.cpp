@@ -245,7 +245,7 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle and the word count come from the SPIR-V; stored programs have no function code.
 	auto& [id, handle, info, specialization, specialization_hash, function_code, spirv_words,
-	       rect_parameters, mesh_task, listed] = stage;
+	       compute_local_size, rect_parameters, mesh_task, listed] = stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -408,6 +408,18 @@ bool ReadModule(Reader& reader, Key& key, std::vector<uint8_t>& plan, Module& mo
 	}
 	module.spirv_words         = spirv.size();
 	module.specialization_hash = ShaderRecompiler::IR::HashSpecialization(module.specialization);
+	if (key.stage == ShaderType::Compute && spirv.size() >= 5u && spirv[0] == 0x07230203u) {
+		for (size_t i = 5u; i < spirv.size();) {
+			const uint32_t wc = spirv[i] >> 16u;
+			const uint32_t op = spirv[i] & 0xFFFFu;
+			if (wc == 0u || i + wc > spirv.size()) break;
+			if (op == 16u && wc >= 6u && spirv[i + 2u] == 17u) {
+				module.compute_local_size = {spirv[i + 3u], spirv[i + 4u], spirv[i + 5u]};
+				break;
+			}
+			i += wc;
+		}
+	}
 	return true;
 }
 

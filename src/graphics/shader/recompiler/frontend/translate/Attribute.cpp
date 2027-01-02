@@ -117,7 +117,11 @@ void Translator::EXP(const Decoder::Instruction& inst) {
 	std::array<IR::Value, 4> components {IR::Value(0u), IR::Value(0u), IR::Value(0u),
 	                                     IR::Value(0u)};
 	for (uint32_t source = 0; source < std::min(inst.src_count, 4u); source++) {
-		components[source] = ReadRawU32(PlainOperand(SourceAt(inst, source)));
+		const bool live = inst.exp.compr ? (source < 2u && ((inst.exp.en >> (source * 2u)) & 0x3u) != 0u)
+		                                 : ((inst.exp.en >> source) & 1u) != 0u;
+		if (live || inst.exp.target == 0x09u) {
+			components[source] = ReadRawU32(PlainOperand(SourceAt(inst, source)));
+		}
 	}
 	const auto data = ir.Emit(IR::ValueOpcode::CompositeConstructU32x4,
 	                          {components[0], components[1], components[2], components[3]});

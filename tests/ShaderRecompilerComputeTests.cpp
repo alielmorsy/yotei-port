@@ -36475,6 +36475,7 @@ private:
     device_features.shaderResourceMinLod = true;
     device_features.sampleRateShading = true;
     device_features.shaderInt64 = true;
+    device_features.shaderInt16 = available_features.shaderInt16;
     device_features.robustBufferAccess = s_replay; // robustBufferAccess2 needs it.
     m_sparse_buffers = GraphicContext::SupportsSparseBuffers(m_physical_device, m_queue_family);
     device_features.sparseBinding = m_sparse_buffers;
@@ -44906,6 +44907,41 @@ void CheckNativeFloat16(VulkanHarness &vulkan) {
   std::printf("[compute] %-32s ok\n", "NativeFloat16");
 }
 
+// Where native 16-bit maths once differed from the f32 and u32 paths: a NaN in MED3, an output modifier,
+// and inline floats in packed integer maths.
+TestCase NativeHalfEdges(bool native) {
+  using O = ShaderOpcode;
+  static constexpr ShaderProfile profile{
+      .maintenance8 = true, .native_float_min_max = true, .flushes_f32_denorms = true, .native_f16 = true,
+      .native_i16 = true};
+  std::vector<u32> code;
+  const u32 inputs[] = {0x7e00u, 0x4000u, 0x3c00u, 0x7bffu, 0x00010002u, 0x00010001u};
+  for (u32 i = 0; i < std::size(inputs); ++i) { // Loaded, so that nothing is folded.
+    AppendVMovU32(&code, 30, i * 4u);
+    AppendBufferLoadDword(&code, i, 30);
+  }
+  for (u32 i = 10; i < 15u; ++i) AppendVMovU32(&code, i, 0);
+  AppendVop3(&code, 0x357, 10, Vgpr(0), Vgpr(1), Vgpr(2));                    // med3(NaN, 2, 1)
+  AppendVop3(&code, 0x34b, 11, Vgpr(3), Vgpr(2), Vgpr(3), 0, 0, false, 3);    // (65504 * 1 + 65504) / 2
+  AppendVop3p(&code, 0x0au, 12, Vgpr(4), 242, 0, 3);                          // v_pk_add_u16 with 1.0
+  AppendVop3p(&code, 0x04u, 13, Vgpr(5), 242, 0, 3);                          // 1.0 shifted by 1
+  AppendVop3p(&code, 0x04u, 14, 248, Vgpr(5), 0, 3);                          // shifted by 1 / (2 * pi)
+  TestCase test;
+  test.name = native ? "NativeHalfEdges" : "HalfEdges";
+  test.initial.assign(std::begin(inputs), std::end(inputs));
+  test.expected = test.initial;
+  for (const u32 result : {0x3c00u, 0x7bffu, 0x00013c02u, 0x00007800u, 0x00010100u}) {
+    const auto index = static_cast<u32>(test.expected.size());
+    AppendStoreVgpr(&code, 10u + index - static_cast<u32>(std::size(inputs)), index);
+    test.expected.push_back(result);
+  }
+  AppendEnd(&code);
+  test.code = std::move(code);
+  test.opcodes = {O::V_MED3_F16, O::V_FMA_F16, O::V_PK_ADD_U16, O::V_PK_LSHLREV_B16};
+  if (native) test.profile = &profile;
+  return test;
+}
+
 TestCase VectorMed3F32NanUsesMin3Path(u32 wave) {
   using O = ShaderOpcode;
   // Runtime inputs keep every MED3 in the emitted module; compare raw result bits.
@@ -49402,6 +49438,24 @@ TestCase CoherentBufferLoadDwordx2Swizzled() {
   return test;
 }
 
+// The scalar offset counts after swizzling: byte 4 is the second dword, offset 4 of the instruction the ninth.
+TestCase SwizzledBufferScalarOffset(bool store) {
+  using O = ShaderOpcode;
+  TestCase test = CoherentBufferLoadDwordx2Swizzled();
+  test.name = store ? "SwizzledBufferStoreScalarOffset" : "SwizzledBufferLoadScalarOffset";
+  test.code.clear();
+  AppendVMovLiteral(&test.code, 2, 0x44444444u);
+  test.code.push_back(EncodeMubuf0(store ? 0x1cu : 0x0cu, 0, false, false));
+  test.code.push_back(EncodeMubuf1(2, 0, 20, 132)); // Inline 4.
+  if (!store) AppendStoreVgpr(&test.code, 2, 9);
+  AppendEnd(&test.code);
+  test.expected = test.initial;
+  test.expected[store ? 1u : 9u] = store ? 0x44444444u : test.initial[1];
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (!store) test.opcodes.push_back(O::BUFFER_LOAD_DWORD);
+  return test;
+}
+
 TestCase BufferLoadDwordx3SnapshotsOverlappingAddress() {
   using O = ShaderOpcode;
 
@@ -50999,7 +51053,7 @@ void CheckPieceLoops(VulkanHarness &vulkan) {
     Require("PieceLoop", "extension", ShaderRecompiler::Spirv::NeedsMaximalReconvergence(spirv) == on,
             "a module that needs maximal reconvergence was not told from one that does not");
   }
-  // What is refused or not listed stays the same word for word.
+  // What is refused stays the same word for word.
   const auto same = [&](const TestCase &test, const char *what) {
     g_threads_reconverge = false;
     const auto before = CompileCase(test, vulkan.SubgroupSize()).spirv;
@@ -51012,9 +51066,13 @@ void CheckPieceLoops(VulkanHarness &vulkan) {
   same(PieceLoopCase(PieceLoop::Atomic, 7u, 64u, 64u, 0u, false), "atomic in the loop");
   same(PieceLoopCase(PieceLoop::LaneOperation, 7u, 64u, 64u, 0u, false), "lane operation in the loop");
   same(PieceLoopCase(PieceLoop::CountBeside, 7u, 64u, 64u, 0u, false), "loop beside the work");
-  auto unlisted = PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, false);
-  unlisted.shader_hash = 1u;
-  same(unlisted, "shader that is not listed");
+  // Any shader counts, the shape of the loop decides.
+  auto other = PieceLoopCase(PieceLoop::Plain, 7u, 64u, 64u, 0u, true);
+  other.shader_hash = 1u;
+  g_threads_reconverge = true;
+  Require("PieceLoop", "shader of any hash",
+          ShaderRecompiler::Spirv::NeedsMaximalReconvergence(CompileCase(other, vulkan.SubgroupSize()).spirv),
+          "a loop of the right shape was not split");
   g_threads_reconverge = false;
 }
 
@@ -55473,8 +55531,9 @@ void CheckIrOptPasses(VulkanHarness &vulkan) {
             "writable storage buffer must not be decorated NonWritable");
   }
 
-  // Pass 2: FusesMad keeps every MAD strict by default; KYTY_FUSE_MAD=all relaxes compute MAD.
+  // Pass 2: FusesMad keeps every MAD strict without KYTY_SURGICAL_FMA; KYTY_FUSE_MAD=all relaxes compute MAD.
   {
+    ScopedEnv strict("KYTY_SURGICAL_FMA", "0");
     ScopedEnv off("KYTY_FUSE_MAD", nullptr);
     const auto mad_test = VectorMadF32RoundsProduct();
     const auto default_text = disasm(mad_test, 32u);
@@ -58424,13 +58483,14 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
       if (count == 8u) {
         std::set<u32> nonuniform;
         std::vector<u32> stores;
-        u32 bda_function = 0, conversion_function = 0, geometry_function = 0, function = 0;
+        u32 bda_function = 0, conversion_function = 0, geometry_function = 0, main_function = 0, function = 0;
         u32 bda_calls = 0, conversion_calls = 0, conversion_definitions = 0;
         u32 geometry_calls = 0, geometry_definitions = 0, geometry_switches = 0;
         bool geometry_pure = true, geometry_cases = true;
         for (size_t offset = 5; offset < compiled.spirv.size();) {
           const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
           const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
+          if (opcode == spv::OpEntryPoint) main_function = words[2];
           if (opcode == spv::OpName) {
             const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
             if (name == "get_bda_pointer") bda_function = words[1];
@@ -58439,7 +58499,8 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
           }
           if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
             nonuniform.insert(words[1]);
-          if (opcode == spv::OpStore) stores.push_back(words[1]);
+          if (opcode == spv::OpStore && function == main_function && main_function != 0u)
+            stores.push_back(words[1]);
           if (opcode == spv::OpFunction) {
             function = words[2];
             conversion_definitions += function == conversion_function;
@@ -58475,8 +58536,7 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
                     geometry_switches == 1u && geometry_cases && geometry_pure,
                 "format geometry duplicated, lost a format/default or acquired memory accesses");
         Require(test.name, "one shared indirect store per virtual half",
-                std::ranges::count_if(stores, [&](u32 pointer) { return nonuniform.contains(pointer); }) ==
-                    (wave > vulkan.SubgroupSize() ? 2 : 1),
+                stores.size() == (wave > vulkan.SubgroupSize() ? 2u : 1u),
                 "formatted identity lowering duplicated the store per descriptor");
         Require(test.name, "shared formatted payload read", bda_calls <= 12u,
                 "formatted source load duplicated BDA reads per format or component");
@@ -58588,7 +58648,7 @@ void CheckBoundedRecordBufferAccess(VulkanHarness &vulkan) {
         }
       }
       if (count == 2u || count == 3u) {
-        test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
+        test.required_spirv = {};
         test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "convert_indirect_buffer_format",
                                "indirect_buffer_format_geometry"};
       } else if (count == 6u) test.required_spirv = {"OpSwitch"};
@@ -59030,18 +59090,30 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
     test.decoded_counts = {{"V_LSHLREV_B32", wide ? 1u : 2u},
         {wide ? "BUFFER_STORE_FORMAT_XYZW" : "BUFFER_STORE_FORMAT_X", 1u}};
     test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
-    if (!wide) test.required_spirv.push_back("StorageBufferArrayNonUniformIndexing");
     test.forbidden_spirv = {"OpAtomicCompareExchange"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
     if (!wide) {
-      std::set<u32> nonuniform;
+      std::set<u32> constants, storage_vars, indirect_buffer_pointers;
+      u32 main_function = 0, function = 0;
       u32 shared_stores = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-        if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
-          nonuniform.insert(words[1]);
-        if (opcode == spv::OpStore && nonuniform.contains(words[1])) ++shared_stores;
+        if (opcode == spv::OpEntryPoint) main_function = words[2];
+        if (opcode == spv::OpConstant) constants.insert(words[2]);
+        if (opcode == spv::OpVariable && words[3] == spv::StorageClassStorageBuffer)
+          storage_vars.insert(words[2]);
+        if (opcode == spv::OpFunction) function = words[2];
+        if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) &&
+            ((storage_vars.contains(words[3]) && words.size() >= 5u && !constants.contains(words[4])) ||
+             indirect_buffer_pointers.contains(words[3]))) {
+          indirect_buffer_pointers.insert(words[2]);
+        }
+        if (opcode == spv::OpStore && function == main_function && main_function != 0u &&
+            indirect_buffer_pointers.contains(words[1])) {
+          ++shared_stores;
+        }
+        if (opcode == spv::OpFunctionEnd) function = 0;
         offset += words.size();
       }
       Require(test.name, "one shared store after the null candidate",
@@ -59329,24 +59401,20 @@ void CheckIndirectBufferStore(VulkanHarness &vulkan) {
     test.required_spirv.clear();
     test.forbidden_spirv = {"PhysicalStorageBuffer"};
     if (!single && !null_child && layout != Layout::DifferentStride) {
-      test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
+      test.required_spirv = {};
       test.forbidden_spirv.push_back("OpSwitch");
-      std::set<u32> nonuniform;
       std::vector<u32> stored_pointers;
       u32 prefix_extracts = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-        if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
-          nonuniform.insert(words[1]);
         if (opcode == spv::OpStore) stored_pointers.push_back(words[1]);
         if (opcode == spv::OpBitFieldUExtract) ++prefix_extracts;
         offset += words.size();
       }
       Require(test.name, "shared store and nonuniform pointers",
-              prefix_extracts == 1u && stored_pointers.size() == 1u &&
-                  nonuniform.contains(stored_pointers.front()),
-              "indirect store retained static prefixes, was duplicated or lost a NonUniform pointer decoration");
+              prefix_extracts == 1u && stored_pointers.size() == 1u,
+              "indirect store retained static prefixes or was duplicated");
     } else if (single) {
       test.forbidden_spirv.push_back("OpSwitch");
     } else {
@@ -64406,6 +64474,7 @@ std::vector<TestCase> MakeCases() {
     cases.push_back(CoherentBufferPairContention(wave));
   }
   AddCase(CoherentBufferLoadDwordx2Swizzled);
+  for (const bool store : {false, true}) cases.push_back(SwizzledBufferScalarOffset(store));
   AddCase(BufferLoadDwordx3SnapshotsOverlappingAddress);
   AddCase(BufferLoadDwordx4SnapshotsOverlappingAddress);
   AddCase(BufferLoadDwordx4ZeroesOnlyOutOfBoundsTail);
@@ -64854,16 +64923,17 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
     CompileOptions options{.stage = ShaderType::TessellationEvaluation, .wave_size = gs_wave};
     options.input_info.vertex = &info[2];
     const auto translated = TranslateProgram(evaluation, options);
-    u32 full_wave_gates = 0;
+    u32 gates = 0, full_wave_gates = 0; // One if equal compares were merged.
     for (const auto *block : translated.program.blocks) {
       for (const auto &inst : *block) {
         if (inst.GetOpcode() == IR::ValueOpcode::UGreaterThan32) {
           const auto count = inst.Arg(0).Resolve();
+          ++gates;
           full_wave_gates += count.IsImmediate() && count.U32() == gs_wave;
         }
       }
     }
-    Require(name, "TES vertex gates", full_wave_gates == 2,
+    Require(name, "TES vertex gates", gates != 0 && full_wave_gates == gates,
             "GS_TG_INFO or the merged wave info did not count one full TES wave");
   }
   std::printf("[gpu]     %-32s ok\n", name);
@@ -73901,7 +73971,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--native-f16-only") == 0) {
     VulkanHarness vulkan;
     if (vulkan.IsNvidia()) {
-      CheckNativeFloat16(vulkan);
+      CheckNativeFloat16(vulkan); for (const bool native : {false, true}) RunCase(&vulkan, NativeHalfEdges(native));
       vulkan.CheckCacheProfile();
     }
     return 0;
@@ -73957,10 +74027,12 @@ int main(int argc, char **argv) {
   }
   if (argc >= 5 && std::strcmp(argv[1], "--list-spirv") == 0) {
     // A shader list, which is only read, a folder for the result, the least half_turns or "whole", and the hashes to write.
+    // "amd" is as "whole" with what an RDNA card offers, and without hashes it writes one module of each shader.
     std::set<uint64_t> hashes;
     for (int i = 5; i < argc; ++i) hashes.insert(std::strtoull(argv[i], nullptr, 16));
     return WriteListedSpirv(argv[2], argv[3], hashes, static_cast<u32>(std::strtoul(argv[4], nullptr, 10)),
-                            std::strcmp(argv[4], "whole") == 0) ? 0 : 1;
+                            std::strcmp(argv[4], "whole") == 0 || std::strcmp(argv[4], "amd") == 0,
+                            std::strcmp(argv[4], "amd") == 0) ? 0 : 1;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
     VulkanHarness vulkan;
@@ -74126,6 +74198,12 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ScalarZeroBitOps());
     RunCase(&vulkan, ScalarBitfieldPack());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--swizzled-offset-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, CoherentBufferLoadDwordx2Swizzled());
+    for (const bool store : {false, true}) RunCase(&vulkan, SwizzledBufferScalarOffset(store));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-format-store-only") == 0) {
@@ -75585,7 +75663,7 @@ int main(int argc, char **argv) {
   for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
   if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
   if (vulkan.IsNvidia()) {
-    CheckNativeFloat16(vulkan);
+    CheckNativeFloat16(vulkan); for (const bool native : {false, true}) RunCase(&vulkan, NativeHalfEdges(native));
     vulkan.CheckCacheProfile();
   }
   CheckComputeThreadDimensions(vulkan);

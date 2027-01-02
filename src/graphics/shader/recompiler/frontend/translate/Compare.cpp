@@ -53,7 +53,7 @@ void Translator::EmitFloatCompare(const Decoder::Instruction& inst, IR::ValueOpc
                                   bool half) {
 	const auto type = IR::ArgTypeOf(opcode, 0);
 	const auto read = [&](const Decoder::Operand& operand) -> IR::Value {
-		if (half) return ReadF16LaneAsF32(operand, false, ShaderFlushF16Inputs(float_mode));
+		if (half) return ReadF16LaneAsF32(operand, false, !relaxed_float && ShaderFlushF16Inputs(float_mode));
 		return ReadOperand(operand, type);
 	};
 	const bool flush_f32 = !half && type == IR::Type::F32 && program.stage == ShaderType::Compute &&

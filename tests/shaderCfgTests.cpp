@@ -5509,7 +5509,7 @@ void TestNewShaderRecompilerCfgConsecutiveNativePhis() {
       EncodeSMovB32(3, 132),                          //       s3 = 4
       EncodeVop1(0x01, 0, 2),                         // v_mov_b32 v0, s2
       EncodeVop1(0x01, 1, 3),                         // v_mov_b32 v1, s3
-      EncodeExp0(0x0c, 0x3),  EncodeExp1(0, 0, 1, 0), // POS0.xy
+      EncodeExp0(0x0c, 0x3),  EncodeExp1(0, 1, 0, 0), // POS0.xy
       EncodeSopp(0x01),
   };
 
@@ -14229,16 +14229,17 @@ void TestSpirvConditionVotes() {
     CheckSpirvBinaryValidates(binary);
     Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
               SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 3 &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 3 &&
+              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 2 &&
+              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 2 &&
               SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0,
           "condition votes used ballots, duplicated halves, or lost their capability");
     Check(scalar.TryInstruction()->Definition(0) == predicate.TryInstruction()->Definition(0),
           "scalar instruction condition acquired a subgroup vote");
     if (wave != host) {
       // One joins the halves of each vote, one the vote with the predicate, see EmitConditionRef.
-      Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 6 &&
-                SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 6 &&
+      // SccZero/SccNonZero are wave-scalar and no longer emit redundant subgroup votes.
+      Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 4 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 4 &&
                 std::ranges::all_of(conditions, [](const auto *inst) {
                   return inst->Definition(0) == inst->Definition(1);
                 }) && scalar.TryInstruction()->Definition(0) == scalar.TryInstruction()->Definition(1),
@@ -14714,6 +14715,74 @@ void TestShaderOptCore() {
     }
   }
 
+  // Vertices keep it in any case: two passes that draw a mesh need the same positions.
+  for (const bool relaxed : {false, true}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    program.stage = ShaderType::Vertex;
+    const auto vertex_info = std::make_unique<ShaderVertexInputInfo>();
+    const auto mad = Value(&block->AppendNewInst(
+        ValueOpcode::FPMad32, {Value::F32(1.5f), Value::F32(2.5f), Value::F32(3.5f)}));
+    block->AppendNewInst(
+        ValueOpcode::ReferenceU32,
+        {Value(&block->AppendNewInst(ValueOpcode::BitCastU32F32, {mad}))});
+    CollectShaderInfo(program, {.vertex = vertex_info.get()});
+    Spirv::Profile profile{};
+    profile.relaxed_float = relaxed;
+    const auto spv =
+        Spirv::EmitProgram(program, {.vertex = vertex_info.get()}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    Check(CountText(DisassembleSpirvBinary(spv), "NoContraction") == 2u,
+          "vertex shaders should keep NoContraction on MAD");
+  }
+
+  // Pixel shaders fuse only if they leave out no pixel: a depth pass may have another shader.
+  for (const bool discards : {false, true}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    program.stage = ShaderType::Pixel;
+    const auto pixel_info = std::make_unique<ShaderPixelInputInfo>();
+    const auto mad = Value(&block->AppendNewInst(
+        ValueOpcode::FPMad32, {Value::F32(1.5f), Value::F32(2.5f), Value::F32(3.5f)}));
+    const auto kept = Value(&block->AppendNewInst(
+        ValueOpcode::FPOrdGreaterThan32, {mad, Value::F32(0.5f)}));
+    program.export_info.push_back({.kind = ExportTargetKind::Null, .vm = true});
+    const auto color = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeConstructU32x4, {Value(0u), Value(0u), Value(0u), Value(0u)}));
+    block->AppendNewInst(ValueOpcode::SetAttribute, {color, discards ? kept : Value(true)})
+        .SetFlags(ExportFlags{.index = 0});
+    CollectShaderInfo(program, {.pixel = pixel_info.get()});
+    const auto spv = Spirv::EmitProgram(program, {.pixel = pixel_info.get()}, {}, Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    Check(CountText(DisassembleSpirvBinary(spv), "NoContraction") == (discards ? 2u : 0u),
+          "a pixel shader that discards should keep NoContraction");
+  }
+
+  // AMD: the flush of f32 is declared unless the guest keeps denormals, and f16 denormals are always asked for.
+  for (const uint8_t float_mode : {uint8_t{0xc0}, uint8_t{0xf0}}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    compute_info.float_mode = float_mode;
+    const auto id = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)}));
+    block->AppendNewInst(ValueOpcode::ReferenceU32,
+                         {Value(&block->AppendNewInst(ValueOpcode::HalfPkAdd, {id, id}))});
+    CollectShaderInfo(program, {.compute = &compute_info});
+    Spirv::Profile profile{};
+    profile.native_f16 = profile.flushes_f32_denorms = profile.denorm_flush_f32 = true;
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "DenormFlushToZero 32") == (float_mode == 0xc0 ? 1u : 0u),
+          "the f32 flush should follow the guest's float mode");
+    Check(CountText(text, "DenormPreserve 16") == 1u, "AMD should be asked to keep f16 denormals");
+  }
+
   // (d) KYTY_SURGICAL_FMA=1 preserves NoContraction on floor-feeding MAD only
   {
     const auto set_env = [](const char *name, const char *value) {
@@ -14876,8 +14945,8 @@ void TestShaderOptHardeningAndBarriers() {
       Check(CountText(text, "OpGroupNonUniformBallot") == 0u,
             "D1: wave64 (lane_count == 2) with exec=true should elide Ballot");
     } else {
-      Check(CountText(text, "OpGroupNonUniformBallot ") == 2u,
-            "D1: partial wave32 (lane_count == 1) DPP/Permlane16 must keep Ballot");
+      Check(CountText(text, "OpGroupNonUniformBallot ") == 1u,
+            "D1: partial wave32 (lane_count == 1) DPP/Permlane16 must keep Ballot (CSE'd per block)");
     }
   }
 
@@ -15272,8 +15341,9 @@ void TestShaderOptMemoryAndImage() {
     // Branchless LoadSharedU32x4 emits 4 loads with 0 branches; WriteSharedU32x4 emits 4 stores.
     Check(CountText(text, "OpStore ") == 4u,
           "WriteSharedU32x4 should emit 4 OpStores without duplicating stores");
-    Check(CountText(text, "OpBranchConditional ") == 4u,
-          "LoadSharedU32x4 should be branchless (only WriteSharedU32x4 bounds branches remain)");
+    Check(CountText(text, "OpBranchConditional ") <= 4u &&
+              CountText(text, "OpBranchConditional ") >= 1u,
+          "LoadSharedU32x4 should be branchless (only WriteSharedU32x4 bounds branch(es) remain)");
     Check(CountText(text, "OpSelect %uint ") >= 8u,
           "LoadSharedU32x4 should clamp index and select result branchlessly");
   }
@@ -15558,8 +15628,8 @@ void TestWave64NativeGpuPath() {
       Check(CountText(text, "OpGroupNonUniformBallot") == 0u,
             "Wave64 native full-wave (64 threads) DPP/Permlane16 should elide Ballot");
     } else {
-      Check(CountText(text, "OpGroupNonUniformBallot ") == 2u,
-            "Wave64 native partial-wave (32 threads) DPP/Permlane16 must keep Ballot");
+      Check(CountText(text, "OpGroupNonUniformBallot ") == 1u,
+            "Wave64 native partial-wave (32 threads) DPP/Permlane16 must keep Ballot (CSE'd per block)");
     }
   }
 

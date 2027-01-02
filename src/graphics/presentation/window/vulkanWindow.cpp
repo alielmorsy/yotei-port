@@ -470,13 +470,17 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                   vk::PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT,
 	                   vk::PhysicalDeviceDepthBiasControlFeaturesEXT,
 	                   vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR,
-	                   vk::PhysicalDeviceMaintenance7FeaturesKHR>
+	                   vk::PhysicalDeviceMaintenance7FeaturesKHR,
+	                   vk::PhysicalDeviceMaintenance5FeaturesKHR,
+	                   vk::PhysicalDeviceShaderFloatControls2FeaturesKHR,
+	                   vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>
 	    supported;
 	auto& [supported2, supported12, supported13, robustness2, workgroup_layout, mesh,
 	       feedback_layout, feedback_dynamic, provoking_vertex, maintenance8, shader_clock,
 	       image_atomic_int64, conditional_rendering, barycentric, compute_derivatives,
 	       acceleration_structure, ray_query, cooperative_matrix, float8, memory_priority,
-	       unused_attachments, depth_bias_control, maximal_reconvergence, maintenance7] = supported;
+	       unused_attachments, depth_bias_control, maximal_reconvergence, maintenance7,
+	       maintenance5, float_controls2, pipeline_exec_props] = supported;
 	graphics.memory_budget_ext_enabled = add(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 	add(VK_EXT_DEPTH_RANGE_UNRESTRICTED_EXTENSION_NAME);
 	if (const char* in_place = std::getenv("KYTY_IN_PLACE");
@@ -509,6 +513,19 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!add(VK_KHR_MAINTENANCE_7_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceMaintenance7FeaturesKHR>();
+	}
+	if (!add(VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceMaintenance5FeaturesKHR>();
+	}
+	if (!add(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDeviceShaderFloatControls2FeaturesKHR>();
+	}
+	const bool want_pipeline_stats = [] {
+		const char* env = std::getenv("KYTY_PIPELINE_STATS");
+		return env != nullptr && env[0] != '\0' && env[0] != '0';
+	}();
+	if (!want_pipeline_stats || !add(VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME)) {
+		supported.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
 	}
 	if (!add(VK_KHR_SHADER_CLOCK_EXTENSION_NAME)) {
 		supported.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
@@ -620,13 +637,16 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	                                      graphics.physical_device_properties.driverVersion));
 
 	const auto subgroup_stages = subgroup_control.requiredSubgroupSizeStages;
-	graphics.subgroup_size     = properties11.subgroupSize;
-	graphics.min_subgroup_size = subgroup_control.minSubgroupSize;
-	graphics.max_subgroup_size = subgroup_control.maxSubgroupSize;
+	graphics.subgroup_size                = properties11.subgroupSize;
+	graphics.min_subgroup_size            = subgroup_control.minSubgroupSize;
+	graphics.max_subgroup_size            = subgroup_control.maxSubgroupSize;
+	graphics.subgroup_size_control_stages =
+	    supported13.subgroupSizeControl == VK_TRUE ? subgroup_stages : vk::ShaderStageFlags {};
 	graphics.compute_subgroup_size_control_enabled =
 	    supported13.subgroupSizeControl == VK_TRUE &&
 	    (subgroup_stages & vk::ShaderStageFlagBits::eCompute) &&
 	    subgroup_control.minSubgroupSize <= 64 && subgroup_control.maxSubgroupSize >= 64;
+	graphics.compute_full_subgroups_enabled = supported13.computeFullSubgroups == VK_TRUE;
 
 	LOGF("Vulkan subgroup: default=%u min=%u max=%u stages=0x%08x size_control=%s wave64=%s\n",
 	     graphics.subgroup_size, graphics.min_subgroup_size, graphics.max_subgroup_size,
@@ -640,14 +660,22 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    depth_bias_control.depthBiasControl &&
 	    depth_bias_control.leastRepresentableValueForceUnormRepresentation &&
 	    depth_bias_control.depthBiasExact;
-	graphics.maintenance8_enabled             = maintenance8.maintenance8;
-	graphics.maintenance7_enabled             = maintenance7.maintenance7;
+	graphics.maintenance4_enabled                  = supported13.maintenance4 == VK_TRUE;
+	graphics.maintenance5_enabled                  = maintenance5.maintenance5 == VK_TRUE;
+	graphics.maintenance8_enabled                  = maintenance8.maintenance8;
+	graphics.maintenance7_enabled                  = maintenance7.maintenance7;
+	graphics.float_controls2_enabled               = float_controls2.shaderFloatControls2 == VK_TRUE;
+	graphics.demote_to_helper_enabled              = supported13.shaderDemoteToHelperInvocation == VK_TRUE;
+	graphics.workgroup_explicit_layout_enabled     = workgroup_layout.workgroupMemoryExplicitLayout == VK_TRUE;
+	graphics.pipeline_executable_properties_enabled =
+	    want_pipeline_stats && pipeline_exec_props.pipelineExecutableInfo == VK_TRUE;
 	graphics.inherited_queries_enabled        = supported2.features.inheritedQueries;
 	graphics.ray_query_enabled                = ray_query_enabled;
 	// A coarser alignment rounds the range up past the guest's last byte.
 	graphics.robust_buffer_access_enabled =
 	    robustness2.robustBufferAccess2 &&
 	    robustness2_props.robustStorageBufferAccessSizeAlignment == 1u;
+	graphics.robust_image_access2_enabled = robustness2.robustImageAccess2 == VK_TRUE;
 	graphics.r8_srgb_views   = graphics.SamplesFiltered(vk::Format::eR8Srgb);
 	graphics.r8g8_srgb_views = graphics.SamplesFiltered(vk::Format::eR8G8Srgb);
 	constexpr auto blended_target = vk::FormatFeatureFlagBits::eColorAttachment |
@@ -747,23 +775,42 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 
-	// NVIDIA only: --native-f16-only tests that f16 denormals survive there without DenormPreserve 16.
+	// Native FP16 on NVIDIA (preserves f16 denorms without DenormPreserve 16) and on AMD, where the
+	// shaders ask for DenormPreserve 16 beside the flush of f32. Off on AMD until a player has tested it.
+	const auto vendor_id = graphics.physical_device_properties.vendorID;
+	const char* amd_floats = std::getenv("KYTY_AMD_NATIVE_FLOATS");
+	graphics.denorm_flush_f32_enabled =
+	    vendor_id == 0x1002u && amd_floats != nullptr && std::strcmp(amd_floats, "1") == 0 && float_controls.shaderDenormFlushToZeroFloat32 == VK_TRUE &&
+	    float_controls.denormBehaviorIndependence == vk::ShaderFloatControlsIndependence::eAll;
+	const bool fp16_denorms_ok =
+	    vendor_id == 0x10deu ||
+	    (graphics.denorm_flush_f32_enabled && float_controls.shaderDenormPreserveFloat16 == VK_TRUE);
 	graphics.native_f16_enabled =
-	    graphics.physical_device_properties.vendorID == 0x10deu && supported12.shaderFloat16 &&
+	    (vendor_id == 0x10deu || vendor_id == 0x1002u) && supported12.shaderFloat16 &&
 	    float_controls.shaderRoundingModeRTEFloat16 &&
 	    float_controls.shaderSignedZeroInfNanPreserveFloat16 &&
 	    float_controls.roundingModeIndependence == vk::ShaderFloatControlsIndependence::eAll &&
-	    ShaderRecompiler::Spirv::AllowsNativeF16();
+	    fp16_denorms_ok && ShaderRecompiler::Spirv::AllowsNativeF16();
 	features12.shaderFloat16 = graphics.native_f16_enabled;
+	graphics.shader_int16_enabled = supported2.features.shaderInt16 == VK_TRUE;
+	device_features.shaderInt16   = graphics.shader_int16_enabled;
 	graphics.vulkan_memory_model_enabled =
 	    supported12.vulkanMemoryModel && supported12.vulkanMemoryModelDeviceScope;
 	features12.vulkanMemoryModel            = graphics.vulkan_memory_model_enabled;
 	features12.vulkanMemoryModelDeviceScope = graphics.vulkan_memory_model_enabled;
-	LOGF("Vulkan native f16: %s\n", graphics.native_f16_enabled ? "true" : "false");
+	LOGF("Vulkan native f16: %s (f32_ftz=%s i16=%s)\n",
+	     graphics.native_f16_enabled ? "true" : "false",
+	     graphics.denorm_flush_f32_enabled ? "true" : "false",
+	     graphics.shader_int16_enabled ? "true" : "false");
 
-	auto features13                = WindowContext::RequiredVulkan13Features();
-	features13.robustImageAccess   = supported13.robustImageAccess;
-	features13.subgroupSizeControl = graphics.compute_subgroup_size_control_enabled;
+	auto features13                      = WindowContext::RequiredVulkan13Features();
+	features13.robustImageAccess         = supported13.robustImageAccess;
+	features13.subgroupSizeControl       = supported13.subgroupSizeControl;
+	features13.computeFullSubgroups      = graphics.compute_full_subgroups_enabled;
+	features13.maintenance4              = graphics.maintenance4_enabled;
+	features13.shaderDemoteToHelperInvocation = graphics.demote_to_helper_enabled;
+	graphics.shader_integer_dot_product_enabled = supported13.shaderIntegerDotProduct == VK_TRUE;
+	features13.shaderIntegerDotProduct   = graphics.shader_integer_dot_product_enabled;
 	features13.pipelineCreationCacheControl = supported13.pipelineCreationCacheControl;
 	graphics.pipeline_cache_control_enabled = supported13.pipelineCreationCacheControl == VK_TRUE;
 	if (fsr || FrameGeneration::Enabled()) {
@@ -862,6 +909,7 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	    vk::PhysicalDeviceAccelerationStructureFeaturesKHR {.accelerationStructure = VK_TRUE},
 	    vk::PhysicalDeviceRayQueryFeaturesKHR {.rayQuery = VK_TRUE}, cooperative_matrix, float8,
 	    memory_priority, unused_attachments, depth_bias_control, maximal_reconvergence, maintenance7,
+	    maintenance5, float_controls2, pipeline_exec_props,
 	    // The renderer only uses the Vulkan 1.3 core dynamic states, but RADV (Mesa 26.3) creates
 	    // its PS epilog cache only when this EXT feature is enabled and crashes in vkCmdDraw when
 	    // a depth- or stencil-writing fragment shader needs an epilog.
@@ -894,6 +942,13 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	}
 	if (!graphics.maintenance8_enabled) create.unlink<vk::PhysicalDeviceMaintenance8FeaturesKHR>();
 	if (!graphics.maintenance7_enabled) create.unlink<vk::PhysicalDeviceMaintenance7FeaturesKHR>();
+	if (!graphics.maintenance5_enabled) create.unlink<vk::PhysicalDeviceMaintenance5FeaturesKHR>();
+	if (!graphics.float_controls2_enabled) {
+		create.unlink<vk::PhysicalDeviceShaderFloatControls2FeaturesKHR>();
+	}
+	if (!graphics.pipeline_executable_properties_enabled) {
+		create.unlink<vk::PhysicalDevicePipelineExecutablePropertiesFeaturesKHR>();
+	}
 	if (graphics.device_clock_period_ps == 0u) {
 		create.unlink<vk::PhysicalDeviceShaderClockFeaturesKHR>();
 	}

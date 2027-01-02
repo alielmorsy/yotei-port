@@ -16,7 +16,7 @@ uint32_t EmitExt(EmitterState& state, uint32_t type, uint32_t opcode,
 }
 
 uint32_t EmitMinMaxF64(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
-	if (state.profile.relaxed_float) {
+	if (state.profile.relaxed_float || state.profile.native_float_min_max) {
 		return EmitExt(state, TypeF64(state), max_value ? GLSLstd450NMax : GLSLstd450NMin,
 		               {lhs, rhs});
 	}
@@ -62,6 +62,11 @@ uint32_t EmitFMinMax3(EmitterState& state, uint32_t a, uint32_t b, uint32_t c, b
 }
 
 uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
+	if (state.profile.relaxed_float) {
+		return signed_value ? Unary(state, spv::OpBitcast, TypeU32(state),
+		                            Unary(state, spv::OpConvertFToS, TypeI32(state), src))
+		                    : Unary(state, spv::OpConvertFToU, TypeU32(state), src);
+	}
 	// Clamping first keeps the truncating conversion defined; NaN and values past the largest
 	// float below the integer limit are selected afterwards.
 	const auto clamped =
@@ -81,14 +86,19 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 	              ConstantU32(state, 0), high);
 }
 
-// Two packed f16 lanes as f16vec2. Never declare DenormPreserve 16: on NVIDIA that turns the f32
-// denormal flush off for the whole module, and f16 denormals are kept without it.
+// Two packed f16 lanes as f16vec2. Never declare DenormPreserve 16 on NVIDIA: that turns the f32
+// denormal flush off for the whole module, and f16 denormals are kept without it. AMD has a mode for
+// each, and what it does with f16 denormals is its own choice unless it is asked.
 uint32_t HalvesOf(EmitterState& state, uint32_t bits) {
 	if (state.f16_pair_type == 0) {
 		state.builder.RequireExtension("SPV_KHR_float_controls");
 		state.builder.RequireCapability(spv::CapabilityFloat16);
 		state.builder.RequireCapability(spv::CapabilityRoundingModeRTE);
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRoundingModeRTE, 16u);
+		if (state.profile.denorm_flush_f32) {
+			state.builder.RequireCapability(spv::CapabilityDenormPreserve);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormPreserve, 16u);
+		}
 		if (!state.profile.relaxed_float) {
 			state.builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
@@ -138,6 +148,100 @@ uint32_t EmitHalfPkMin(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 uint32_t EmitHalfPkMax(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 	const auto a = HalvesOf(state, arg0), b = HalvesOf(state, arg1);
 	return EmitHalfPkExt(state, GLSLstd450NMax, {a, b});
+}
+
+namespace {
+
+uint32_t TypeInt16Pair(EmitterState& state, bool signed_val) {
+	auto& cached = signed_val ? state.i16_pair_type : state.u16_pair_type;
+	if (cached == 0) {
+		state.builder.RequireCapability(spv::CapabilityInt16);
+		cached = state.builder.Type(spv::OpTypeVector,
+		                            state.builder.Type(spv::OpTypeInt, 16u, signed_val ? 1u : 0u),
+		                            2u);
+	}
+	return cached;
+}
+
+uint32_t EmitInt16PkOp(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs,
+                       bool signed_val, bool mask_shift = false) {
+	const auto type = TypeInt16Pair(state, signed_val);
+	const auto a    = Unary(state, spv::OpBitcast, type, lhs);
+	auto       b    = Unary(state, spv::OpBitcast, type, rhs);
+	if (mask_shift) {
+		const auto mask = Unary(state, spv::OpBitcast, type, ConstantU32(state, 0x000f000fu));
+		b               = Binary(state, spv::OpBitwiseAnd, type, b, mask);
+	}
+	return Unary(state, spv::OpBitcast, TypeU32(state), Binary(state, opcode, type, a, b));
+}
+
+uint32_t EmitInt16PkExt(EmitterState& state, uint32_t opcode, uint32_t lhs, uint32_t rhs,
+                        bool signed_val) {
+	const auto type = TypeInt16Pair(state, signed_val);
+	const auto a    = Unary(state, spv::OpBitcast, type, lhs);
+	const auto b    = Unary(state, spv::OpBitcast, type, rhs);
+	return Unary(state, spv::OpBitcast, TypeU32(state), EmitExt(state, type, opcode, {a, b}));
+}
+
+uint32_t EmitFrexpStruct(EmitterState& state, uint32_t arg0) {
+	const auto struct_type = state.builder.Type(spv::OpTypeStruct, TypeF32(state), TypeI32(state));
+	return EmitExt(state, struct_type, GLSLstd450FrexpStruct, {arg0});
+}
+
+} // namespace
+
+uint32_t EmitInt16PkAdd(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkOp(state, spv::OpIAdd, arg0, arg1, false);
+}
+
+uint32_t EmitInt16PkSub(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkOp(state, spv::OpISub, arg0, arg1, false);
+}
+
+uint32_t EmitInt16PkMul(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkOp(state, spv::OpIMul, arg0, arg1, false);
+}
+
+uint32_t EmitInt16PkSMin(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkExt(state, GLSLstd450SMin, arg0, arg1, true);
+}
+
+uint32_t EmitInt16PkSMax(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkExt(state, GLSLstd450SMax, arg0, arg1, true);
+}
+
+uint32_t EmitInt16PkUMin(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkExt(state, GLSLstd450UMin, arg0, arg1, false);
+}
+
+uint32_t EmitInt16PkUMax(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkExt(state, GLSLstd450UMax, arg0, arg1, false);
+}
+
+uint32_t EmitInt16PkShl(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkOp(state, spv::OpShiftLeftLogical, arg0, arg1, false, true);
+}
+
+uint32_t EmitInt16PkLShr(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkOp(state, spv::OpShiftRightLogical, arg0, arg1, false, true);
+}
+
+uint32_t EmitInt16PkAShr(EmitterState& state, uint32_t arg0, uint32_t arg1) {
+	return EmitInt16PkOp(state, spv::OpShiftRightArithmetic, arg0, arg1, true, true);
+}
+
+uint32_t EmitFPFrexpMant32(EmitterState& state, uint32_t arg0) {
+	const auto pair = EmitFrexpStruct(state, arg0);
+	const auto mant = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeExtract, TypeF32(state), mant, pair, 0u);
+	return mant;
+}
+
+uint32_t EmitFPFrexpExp32(EmitterState& state, uint32_t arg0) {
+	const auto pair = EmitFrexpStruct(state, arg0);
+	const auto exp  = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpCompositeExtract, TypeI32(state), exp, pair, 1u);
+	return Unary(state, spv::OpBitcast, TypeU32(state), exp);
 }
 
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits) {
@@ -195,10 +299,16 @@ uint32_t EmitFPMad32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	    !state.fuse_mad && (!state.surgical_fma || state.no_contraction_insts.contains(&inst));
 	if (preserve) {
 		state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationNoContraction);
+	} else if (state.profile.float_controls2 && !state.profile.relaxed_float) {
+		state.builder.AddAnnotation(spv::OpDecorate, product, spv::DecorationFPFastMathMode,
+		                            spv::FPFastMathModeAllowContractMask);
 	}
 	const auto sum = EmitFPAdd32(state, product, c);
 	if (preserve) {
 		state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationNoContraction);
+	} else if (state.profile.float_controls2 && !state.profile.relaxed_float) {
+		state.builder.AddAnnotation(spv::OpDecorate, sum, spv::DecorationFPFastMathMode,
+		                            spv::FPFastMathModeAllowContractMask);
 	}
 	return sum;
 }
@@ -228,7 +338,10 @@ uint32_t EmitConvertU32F32(EmitterState& state, uint32_t arg0) {
 
 uint32_t EmitConvertF32F64(EmitterState& state, uint32_t arg0) {
 	const auto converted = Unary(state, spv::OpFConvert, TypeF32(state), arg0);
-	const auto source    = EmitNative<spv::OpCompositeExtract, IR::Type::U32>(
+	if (state.profile.relaxed_float) {
+		return converted;
+	}
+	const auto source = EmitNative<spv::OpCompositeExtract, IR::Type::U32>(
 	    state, Unary(state, spv::OpBitcast, TypeU32Vector(state, 2), arg0), 1u);
 	const auto exponent = EmitAndConstant(state, source, 0x7ff00000u);
 	const auto overflow =
@@ -263,6 +376,10 @@ uint32_t EmitCompositeExtractU64(EmitterState& state, uint32_t arg0, IR::Value a
 
 uint32_t EmitCompositeExtractU32x2(EmitterState& state, uint32_t arg0, IR::Value arg1) {
 	return EmitNative<spv::OpCompositeExtract, IR::Type::U32>(state, arg0, arg1.U32());
+}
+
+uint32_t EmitCompositeExtractF32x2(EmitterState& state, uint32_t arg0, IR::Value arg1) {
+	return EmitNative<spv::OpCompositeExtract, IR::Type::F32>(state, arg0, arg1.U32());
 }
 
 uint32_t EmitPackFloat2x16Rtz(EmitterState& state, uint32_t arg0, uint32_t arg1) {

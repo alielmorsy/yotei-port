@@ -50,6 +50,9 @@ endforeach()
 string(SHA256 code "${hashes}")
 string(SUBSTRING "${code}" 0 16 code)
 
+# Read outside the recompiler.
+list(APPEND switches "\"KYTY_SPIRV_OPT\"")
+
 # These two are in the store's name or header.
 list(REMOVE_ITEM switches "\"KYTY_WAVE32_CS\"" "\"KYTY_NATIVE_F16\"")
 list(REMOVE_DUPLICATES switches)

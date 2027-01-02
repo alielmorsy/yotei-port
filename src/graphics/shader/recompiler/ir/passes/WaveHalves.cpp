@@ -36,7 +36,10 @@ bool IsPure(ValueOpcode op) {
 	return (op >= ValueOpcode::BitCastU16F16 && op <= ValueOpcode::FPFract64 &&
 	        op != ValueOpcode::DppMoveU32 && op != ValueOpcode::DppUpdateU32 &&
 	        op != ValueOpcode::WqmU64) ||
-	       op == ValueOpcode::SelectU32 || op == ValueOpcode::Identity;
+	       op == ValueOpcode::SelectU32 || op == ValueOpcode::Identity ||
+	       op == ValueOpcode::UnpackHalf2x16 || op == ValueOpcode::CompositeExtractF32x2 ||
+	       op == ValueOpcode::FPFrexpMant32 || op == ValueOpcode::FPFrexpExp32 ||
+	       (op >= ValueOpcode::Int16PkAdd && op <= ValueOpcode::Int16PkAShr);
 }
 
 bool IsSelect(ValueOpcode op) {
@@ -1210,6 +1213,335 @@ bool LoadFollowsStore(const Program& program) {
 		}
 	}
 	return false;
+}
+
+std::unordered_set<const Inst*> FindUniformInstructions(const Program& program) {
+	std::unordered_set<const Inst*> uniform;
+	if (program.blocks.empty()) return uniform;
+	const Graph graph(program.blocks, &program);
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (!graph.Varies(Value(const_cast<Inst*>(&inst)))) {
+				uniform.insert(&inst);
+			}
+		}
+	}
+	return uniform;
+}
+
+uint32_t HoistUniformLoopInvariants(Program& program) {
+	if (program.dispatcher_fallback || program.blocks.size() < 2u) return 0u;
+	const auto uniform = FindUniformInstructions(program);
+	std::unordered_map<const Block*, size_t> block_index;
+	block_index.reserve(program.blocks.size());
+	for (size_t i = 0; i < program.blocks.size(); ++i) block_index.emplace(program.blocks[i], i);
+
+	const auto is_hoistable = [&](const Inst& inst) {
+		if (!uniform.contains(&inst)) return false;
+		const auto op = inst.GetOpcode();
+		if (op == ValueOpcode::Phi || op == ValueOpcode::Identity || op == ValueOpcode::Void ||
+		    op == ValueOpcode::Reference || op == ValueOpcode::ReferenceU32 ||
+		    op == ValueOpcode::ConditionRef) {
+			return false;
+		}
+		return IsPure(op) || IsInput(inst);
+	};
+
+	uint32_t hoisted = 0;
+	for (size_t h_idx = 0; h_idx < program.blocks.size(); ++h_idx) {
+		auto* header = program.blocks[h_idx];
+		if (!header->terminator.loop_header || header->terminator.continue_block == nullptr) {
+			continue;
+		}
+		const auto preds = header->ImmPredecessors();
+		if (preds.size() != 2u) continue;
+		auto* latch = header->terminator.continue_block;
+		auto* preheader = preds[0] == latch ? preds[1] : (preds[1] == latch ? preds[0] : nullptr);
+		if (preheader == nullptr) continue;
+		const auto l_it = block_index.find(latch);
+		const auto p_it = block_index.find(preheader);
+		if (l_it == block_index.end() || p_it == block_index.end() || l_it->second < h_idx ||
+		    (p_it->second >= h_idx && p_it->second <= l_it->second)) {
+			continue;
+		}
+		std::unordered_set<const Block*> in_loop;
+		for (size_t i = h_idx; i <= l_it->second; ++i) in_loop.insert(program.blocks[i]);
+
+		// Insert before any trailing branch Reference/ReferenceU32 in preheader.
+		auto insert_pos = preheader->end();
+		while (insert_pos != preheader->begin()) {
+			auto prev = std::prev(insert_pos);
+			const auto op = prev->GetOpcode();
+			if (op == ValueOpcode::Reference || op == ValueOpcode::ReferenceU32) {
+				insert_pos = prev;
+			} else {
+				break;
+			}
+		}
+
+		// Cap per-loop hoists to keep SGPR/uniform-register live ranges bounded.
+		constexpr uint32_t MaxHoistsPerLoop = 32u;
+		uint32_t           loop_hoisted     = 0;
+		bool               changed          = true;
+		while (changed && loop_hoisted < MaxHoistsPerLoop) {
+			changed = false;
+			for (size_t i = h_idx; i <= l_it->second && loop_hoisted < MaxHoistsPerLoop; ++i) {
+				auto* block = program.blocks[i];
+				for (auto it = block->begin(); it != block->end() && loop_hoisted < MaxHoistsPerLoop;) {
+					auto next = std::next(it);
+					if (is_hoistable(*it)) {
+						bool invariant = true;
+						for (size_t arg = 0; arg < it->NumArgs(); ++arg) {
+							const auto* def = it->Arg(arg).Resolve().TryInstruction();
+							if (def != nullptr && in_loop.contains(def->Parent())) {
+								invariant = false;
+								break;
+							}
+						}
+						if (invariant) {
+							it->SetParent(preheader);
+							preheader->Instructions().splice(insert_pos, block->Instructions(), it);
+							++loop_hoisted;
+							++hoisted;
+							changed = true;
+						}
+					}
+					it = next;
+				}
+			}
+		}
+	}
+	return hoisted;
+}
+
+uint32_t VectorizeMemoryOps(Program& program) {
+	uint32_t merged = 0;
+
+	// 1. Fold constant offsets into MemoryInfo::offset for shared memory. Not the scalar offset of buffers:
+	// it is added after swizzling, the offset of the instruction before it.
+	for (auto* block: program.blocks) {
+		for (auto& inst: *block) {
+			const auto op = inst.GetOpcode();
+			if (SharedAccessOf(op) != SharedAccess::None && op != ValueOpcode::BvhStack &&
+			    op != ValueOpcode::DataAppend && op != ValueOpcode::DataConsume) {
+				auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
+				if (const auto* add = inst.Arg(0).Resolve().TryInstruction();
+				    add != nullptr && add->GetOpcode() == ValueOpcode::IAdd32) {
+					for (uint32_t arm = 0; arm < 2u; ++arm) {
+						const auto imm = add->Arg(arm).Resolve();
+						if (!imm.IsImmediate() || imm.GetType() != Type::U32) continue;
+						const uint64_t sum = uint64_t {memory.offset} + imm.U32();
+						if (sum <= 0xffffu) {
+							memory.offset = static_cast<uint32_t>(sum);
+							inst.SetArg(0, add->Arg(arm ^ 1u).Resolve());
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	const auto same_mem_except_offset = [](const MemoryInfo& a, const MemoryInfo& b, uint32_t delta) {
+		if (b.offset != a.offset + delta) return false;
+		auto copy            = a;
+		copy.offset          = b.offset;
+		copy.component_index = b.component_index;
+		return copy == b;
+	};
+	const auto vec_extract_op = [](uint32_t width) {
+		return width == 2u ? ValueOpcode::CompositeExtractU32x2
+		     : width == 3u ? ValueOpcode::CompositeExtractU32x3
+		                   : ValueOpcode::CompositeExtractU32x4;
+	};
+	const auto vec_construct_op = [](uint32_t width) {
+		return width == 2u ? ValueOpcode::CompositeConstructU32x2
+		     : width == 3u ? ValueOpcode::CompositeConstructU32x3
+		                   : ValueOpcode::CompositeConstructU32x4;
+	};
+
+	// 2. Merge adjacent consecutive scalar LoadAddressU32 / StoreAddressU32 /
+	//    LoadBufferU32 / StoreBufferU32 / LoadSharedU32 / WriteSharedU32 into U32x2/x3/x4.
+	for (auto* block: program.blocks) {
+		for (auto it = block->begin(); it != block->end();) {
+			const auto op = it->GetOpcode();
+			const bool is_addr_load  = op == ValueOpcode::LoadAddressU32;
+			const bool is_addr_store = op == ValueOpcode::StoreAddressU32;
+			const bool is_buf_load   = op == ValueOpcode::LoadBufferU32;
+			const bool is_buf_store  = op == ValueOpcode::StoreBufferU32;
+			const bool is_lds_load   = op == ValueOpcode::LoadSharedU32;
+			const bool is_lds_store  = op == ValueOpcode::WriteSharedU32;
+			if (!is_addr_load && !is_addr_store && !is_buf_load && !is_buf_store &&
+			    !is_lds_load && !is_lds_store) {
+				++it;
+				continue;
+			}
+			const auto& base_mem = program.memory_info[it->Flags<MemoryFlags>().index];
+			if ((is_addr_load || is_addr_store) && base_mem.kind == ResourceKind::ScalarAddress) {
+				++it;
+				continue;
+			}
+			if ((is_buf_load || is_buf_store) &&
+			    (base_mem.formatted || base_mem.typed || base_mem.data_bits != 32u)) {
+				++it;
+				continue;
+			}
+			if ((is_lds_load || is_lds_store) && base_mem.data_bits != 32u) {
+				++it;
+				continue;
+			}
+
+			std::array<Block::iterator, 4> group {it};
+			uint32_t count = 1u;
+			auto     scan  = std::next(it);
+			while (count < 4u && scan != block->end() && scan->GetOpcode() == op) {
+				const auto& next_mem = program.memory_info[scan->Flags<MemoryFlags>().index];
+				bool match = same_mem_except_offset(base_mem, next_mem, count * 4u);
+				if (match) {
+					if (is_addr_load) {
+						match = scan->Arg(0).Resolve() == it->Arg(0).Resolve() &&
+						        scan->Arg(1).Resolve() == it->Arg(1).Resolve() &&
+						        scan->Arg(2).Resolve() == it->Arg(2).Resolve() &&
+						        scan->Arg(3).Resolve() == it->Arg(3).Resolve();
+					} else if (is_addr_store) {
+						match = scan->Arg(0).Resolve() == it->Arg(0).Resolve() &&
+						        scan->Arg(1).Resolve() == it->Arg(1).Resolve() &&
+						        scan->Arg(2).Resolve() == it->Arg(2).Resolve() &&
+						        scan->Arg(4).Resolve() == it->Arg(4).Resolve();
+					} else if (is_buf_load) {
+						match = scan->Arg(0).Resolve() == it->Arg(0).Resolve() &&
+						        scan->Arg(1).Resolve() == it->Arg(1).Resolve() &&
+						        scan->Arg(2).Resolve() == it->Arg(2).Resolve() &&
+						        scan->Arg(3).Resolve() == it->Arg(3).Resolve() &&
+						        scan->Arg(4).Resolve() == it->Arg(4).Resolve();
+					} else if (is_buf_store) {
+						match = scan->Arg(0).Resolve() == it->Arg(0).Resolve() &&
+						        scan->Arg(1).Resolve() == it->Arg(1).Resolve() &&
+						        scan->Arg(2).Resolve() == it->Arg(2).Resolve() &&
+						        scan->Arg(3).Resolve() == it->Arg(3).Resolve() &&
+						        scan->Arg(5).Resolve() == it->Arg(5).Resolve();
+					} else if (is_lds_load) {
+						match = scan->Arg(0).Resolve() == it->Arg(0).Resolve() &&
+						        scan->Arg(1).Resolve() == it->Arg(1).Resolve();
+					} else if (is_lds_store) {
+						match = scan->Arg(0).Resolve() == it->Arg(0).Resolve() &&
+						        scan->Arg(2).Resolve() == it->Arg(2).Resolve();
+					}
+				}
+				if (!match) break;
+				group[count++] = scan;
+				++scan;
+			}
+			if (count < 2u) {
+				++it;
+				continue;
+			}
+
+			auto new_mem             = base_mem;
+			new_mem.data_dwords      = count;
+			new_mem.component_count  = std::max(base_mem.component_count, count);
+			new_mem.component_index  = 0u;
+			const auto new_mem_index = static_cast<uint32_t>(program.memory_info.size());
+			program.memory_info.push_back(new_mem);
+			MemoryFlags new_flags {new_mem_index, it->Flags<MemoryFlags>().pc};
+
+			if (is_addr_load || is_buf_load || is_lds_load) {
+				const auto vec_op =
+				    is_addr_load ? (count == 2u ? ValueOpcode::LoadAddressU32x2
+				                  : count == 3u ? ValueOpcode::LoadAddressU32x3
+				                                : ValueOpcode::LoadAddressU32x4)
+				  : is_buf_load  ? (count == 2u ? ValueOpcode::LoadBufferU32x2
+				                  : count == 3u ? ValueOpcode::LoadBufferU32x3
+				                                : ValueOpcode::LoadBufferU32x4)
+				                 : (count == 2u ? ValueOpcode::LoadSharedU32x2
+				                  : count == 3u ? ValueOpcode::LoadSharedU32x3
+				                                : ValueOpcode::LoadSharedU32x4);
+				Block::iterator vec_inst;
+				if (is_addr_load) {
+					vec_inst = block->PrependNewInst(
+					    it, vec_op, {it->Arg(0), it->Arg(1), it->Arg(2), it->Arg(3)});
+				} else if (is_buf_load) {
+					vec_inst = block->PrependNewInst(
+					    it, vec_op,
+					    {it->Arg(0), it->Arg(1), it->Arg(2), it->Arg(3), it->Arg(4)});
+				} else {
+					vec_inst = block->PrependNewInst(it, vec_op, {it->Arg(0), it->Arg(1)});
+				}
+				vec_inst->SetFlags(new_flags);
+				const auto ext_op = vec_extract_op(count);
+				for (uint32_t i = 0; i < count; ++i) {
+					auto ext = block->PrependNewInst(it, ext_op, {Value(&*vec_inst), Value(i)});
+					group[i]->ReplaceUsesWith(Value(&*ext));
+				}
+			} else {
+				const auto vec_op =
+				    is_addr_store ? (count == 2u ? ValueOpcode::StoreAddressU32x2
+				                   : count == 3u ? ValueOpcode::StoreAddressU32x3
+				                                 : ValueOpcode::StoreAddressU32x4)
+				  : is_buf_store  ? (count == 2u ? ValueOpcode::StoreBufferU32x2
+				                   : count == 3u ? ValueOpcode::StoreBufferU32x3
+				                                 : ValueOpcode::StoreBufferU32x4)
+				                  : (count == 2u ? ValueOpcode::WriteSharedU32x2
+				                   : count == 3u ? ValueOpcode::WriteSharedU32x3
+				                                 : ValueOpcode::WriteSharedU32x4);
+				const uint32_t val_arg = is_addr_store ? 3u : (is_buf_store ? 4u : 1u);
+				Block::iterator vec_store;
+				if (is_lds_store) {
+					if (count == 2u) {
+						vec_store = block->PrependNewInst(
+						    it, vec_op,
+						    {it->Arg(0), group[0]->Arg(val_arg), group[1]->Arg(val_arg),
+						     it->Arg(2)});
+					} else if (count == 3u) {
+						vec_store = block->PrependNewInst(
+						    it, vec_op,
+						    {it->Arg(0), group[0]->Arg(val_arg), group[1]->Arg(val_arg),
+						     group[2]->Arg(val_arg), it->Arg(2)});
+					} else {
+						vec_store = block->PrependNewInst(
+						    it, vec_op,
+						    {it->Arg(0), group[0]->Arg(val_arg), group[1]->Arg(val_arg),
+						     group[2]->Arg(val_arg), group[3]->Arg(val_arg), it->Arg(2)});
+					}
+				} else {
+					Block::iterator packed;
+					if (count == 2u) {
+						packed = block->PrependNewInst(
+						    it, vec_construct_op(2u),
+						    {group[0]->Arg(val_arg), group[1]->Arg(val_arg)});
+					} else if (count == 3u) {
+						packed = block->PrependNewInst(
+						    it, vec_construct_op(3u),
+						    {group[0]->Arg(val_arg), group[1]->Arg(val_arg),
+						     group[2]->Arg(val_arg)});
+					} else {
+						packed = block->PrependNewInst(
+						    it, vec_construct_op(4u),
+						    {group[0]->Arg(val_arg), group[1]->Arg(val_arg),
+						     group[2]->Arg(val_arg), group[3]->Arg(val_arg)});
+					}
+					if (is_addr_store) {
+						vec_store = block->PrependNewInst(
+						    it, vec_op,
+						    {it->Arg(0), it->Arg(1), it->Arg(2), Value(&*packed), it->Arg(4)});
+					} else {
+						vec_store = block->PrependNewInst(
+						    it, vec_op,
+						    {it->Arg(0), it->Arg(1), it->Arg(2), it->Arg(3), Value(&*packed),
+						     it->Arg(5)});
+					}
+				}
+				vec_store->SetFlags(new_flags);
+				for (uint32_t i = 0; i < count; ++i) {
+					group[i]->Invalidate();
+					block->Instructions().erase(group[i]);
+				}
+			}
+			++merged;
+			it = scan;
+		}
+	}
+	return merged;
 }
 
 bool LaneMovesStayInHalves(const Program& program) {

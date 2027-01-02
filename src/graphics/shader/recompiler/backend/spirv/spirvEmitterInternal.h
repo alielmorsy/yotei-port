@@ -153,6 +153,9 @@ struct EmitterState {
 	bool       surgical_fma    = false;
 	bool       share_uniform_half = true;
 	std::unordered_set<const IR::Inst*>    no_contraction_insts;
+	std::unordered_set<const IR::Inst*>    uniform_insts;
+	uint32_t                               ballot_cache_label = 0;
+	std::unordered_map<uint64_t, uint32_t> ballot_cache;
 	uint32_t                               ray_query_cache_label = 0;
 	std::unordered_map<uint64_t, uint32_t> ray_query_cache;
 	uint32_t                               heap_entry_cache_label = 0;
@@ -213,6 +216,7 @@ struct EmitterState {
 	uint32_t                                         lds_base_dwords         = 0;
 	uint32_t                                         lds_variable            = 0;
 	uint32_t                                         lds_u64_variable        = 0;
+	uint32_t                                         lds_u32x4_variable      = 0;
 	std::vector<MeshWalk>                            mesh_walks;
 	uint32_t                                         mesh_walk_table         = 0;
 	uint32_t                                         mesh_walk_capacity      = 0; // Triangles.
@@ -231,6 +235,8 @@ struct EmitterState {
 	uint32_t                   sampler_pointer_type                  = 0;
 	uint32_t                   main_func                             = 0;
 	uint32_t                   f16_pair_type                         = 0;
+	uint32_t                   i16_pair_type                         = 0;
+	uint32_t                   u16_pair_type                         = 0;
 	uint32_t                   mesh_guest_func                       = 0;
 	uint32_t                   mesh_allocation                       = 0;
 	std::array<uint32_t, 2>    mesh_primitive_data                   {};
@@ -281,6 +287,7 @@ uint32_t TypePointer(EmitterState& state, spv::StorageClass storage_class, uint3
 uint32_t TypeFunction(EmitterState& state);
 uint32_t TypeStorageBufferElementPointer(EmitterState& state, uint32_t bits = 32);
 uint32_t TypePhysicalU32Pointer(EmitterState& state);
+uint32_t TypePhysicalU32VectorPointer(EmitterState& state, uint32_t components);
 uint32_t TypePhysicalU32BufferPointer(EmitterState& state);
 uint32_t TypePushConstantElementPointer(EmitterState& state);
 uint32_t TypeU32ArrayPointer(EmitterState& state, spv::StorageClass storage_class, uint32_t dwords);
@@ -503,6 +510,8 @@ uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t ballot, uint32_t
 
 uint32_t EmitSubgroupLaneActiveBool(EmitterState& state, uint32_t lane);
 
+bool AllSubgroupLanesExist(const EmitterState& state);
+
 inline constexpr auto EmitAddU32 = EmitNative<spv::OpIAdd, IR::Type::U32, uint32_t, uint32_t>;
 
 uint32_t EmitBinaryU32(EmitterState& state, spv::Op opcode, uint32_t lhs, uint32_t rhs);
@@ -660,6 +669,8 @@ uint32_t EmitClassMaskF16(EmitterState& state, uint32_t bits, uint32_t mask);
 
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value);
 
+// Whether f32 maths of this shader flushes denormals without being told to for each value.
+bool CardFlushesF32Denorms(const EmitterState& state);
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);
 
 uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signed_zero);

@@ -15,10 +15,9 @@ void ForwardActiveValues(Program& program);
 // ForwardActiveValues then finds more to forward.
 uint32_t DropOverwrittenHalves(Program& program);
 
-// Of 02.002.000: the evaluation shader of the water. Only a gate, the result is the same for any shader;
-// without it more of them would get other SPIR-V.
-constexpr bool DropsOverwrittenHalves(uint64_t shader_hash) {
-	return shader_hash == 0xe7dd8b460772c0ddull;
+// Valid for any shader: drops dead base operands on fully overwritten BitFieldInsert chains.
+constexpr bool DropsOverwrittenHalves(uint64_t /*shader_hash*/) {
+	return true;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::IR

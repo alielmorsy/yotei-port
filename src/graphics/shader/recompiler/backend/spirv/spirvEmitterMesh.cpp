@@ -40,6 +40,27 @@ uint32_t MeshPrimitiveType(EmitterState& state) {
 	return size == 1u ? TypeU32(state) : TypeU32Vector(state, size);
 }
 
+uint32_t MeshPrivateVar(EmitterState& state, uint32_t type) {
+	if (state.lane_count == 1u) {
+		return state.builder.DefineGlobalVariable(
+		    TypePointer(state, spv::StorageClassPrivate, type), spv::StorageClassPrivate);
+	}
+	return MeshArray(state, spv::StorageClassPrivate, type, state.lane_count);
+}
+
+uint32_t MeshPrivatePtr(EmitterState& state, uint32_t variable, uint32_t type, uint32_t half) {
+	if (state.lane_count == 1u) {
+		return variable;
+	}
+	return MeshElement(state, variable, spv::StorageClassPrivate, type, ConstantU32(state, half));
+}
+
+uint32_t MeshPrivateLoad(EmitterState& state, uint32_t variable, uint32_t type, uint32_t half) {
+	const auto value = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, type, value, MeshPrivatePtr(state, variable, type, half));
+	return value;
+}
+
 } // namespace
 
 void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
@@ -80,12 +101,11 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 		// Only Layer is read by another invocation, through the primitive's provoking vertex.
 		const bool shared = output.kind == IR::StageOutputKind::Layer;
 		output.mesh_data_variable =
-		    MeshArray(state, shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, type,
-		              shared ? mesh.max_vertices : state.lane_count);
+		    shared ? MeshArray(state, spv::StorageClassWorkgroup, type, mesh.max_vertices)
+		           : MeshPrivateVar(state, type);
 	}
-	state.mesh_allocation = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
-	state.mesh_primitive_data[0] =
-	    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
+	state.mesh_allocation        = MeshArray(state, spv::StorageClassWorkgroup, TypeU32(state), 2);
+	state.mesh_primitive_data[0] = MeshPrivateVar(state, TypeU32(state));
 	state.mesh_primitives = MeshArray(state, spv::StorageClassOutput, MeshPrimitiveType(state),
 	                                  mesh.max_primitives);
 	const auto per_primitive = [&](uint32_t type, spv::BuiltIn builtin) {
@@ -97,9 +117,8 @@ void DefineMeshOutputs(EmitterState& state, uint32_t clip_distance_count,
 	};
 	state.mesh_cull = per_primitive(TypeBool(state), spv::BuiltInCullPrimitiveEXT);
 	if (mesh.output_primitive_id) {
-		state.mesh_primitive_data[1] =
-		    MeshArray(state, spv::StorageClassPrivate, TypeU32(state), state.lane_count);
-		state.mesh_primitive_id = per_primitive(TypeI32(state), spv::BuiltInPrimitiveId);
+		state.mesh_primitive_data[1] = MeshPrivateVar(state, TypeU32(state));
+		state.mesh_primitive_id      = per_primitive(TypeI32(state), spv::BuiltInPrimitiveId);
 	}
 	state.interface_variables.push_back(state.mesh_primitives);
 	constexpr spv::BuiltIn indices[] = {spv::BuiltInPrimitivePointIndicesEXT,
@@ -118,15 +137,17 @@ uint32_t MeshOutputPointer(EmitterState& state, IR::StageOutputKind kind, uint32
 		     index);
 	}
 	const bool shared = kind == IR::StageOutputKind::Layer;
-	return MeshElement(
-	    state, output->mesh_data_variable,
-	    shared ? spv::StorageClassWorkgroup : spv::StorageClassPrivate, MeshOutputType(state, kind),
-	    shared ? EmitLocalInvocationIndex(state) : ConstantU32(state, state.lane_half));
+	if (!shared) {
+		return MeshPrivatePtr(state, output->mesh_data_variable, MeshOutputType(state, kind),
+		                      state.lane_half);
+	}
+	return MeshElement(state, output->mesh_data_variable, spv::StorageClassWorkgroup,
+	                   MeshOutputType(state, kind), EmitLocalInvocationIndex(state));
 }
 
 uint32_t MeshPrimitivePointer(EmitterState& state, uint32_t component) {
-	return MeshElement(state, state.mesh_primitive_data[component], spv::StorageClassPrivate, TypeU32(state),
-	                   ConstantU32(state, state.lane_half));
+	return MeshPrivatePtr(state, state.mesh_primitive_data[component], TypeU32(state),
+	                      state.lane_half);
 }
 
 void EmitMeshAllocate(ValueEmitContext& ctx, const IR::Inst& inst) {
@@ -174,9 +195,7 @@ void EmitMeshEntryPoint(EmitterState& state) {
 					continue;
 				}
 				const auto type  = MeshOutputType(state, output.kind);
-				const auto value =
-				    MeshLoad(state, output.mesh_data_variable, spv::StorageClassPrivate, type,
-				             ConstantU32(state, half));
+				const auto value = MeshPrivateLoad(state, output.mesh_data_variable, type, half);
 				uint32_t pointer;
 				if (output.kind == IR::StageOutputKind::ClipDistance ||
 				    output.kind == IR::StageOutputKind::CullDistance) {
@@ -194,8 +213,8 @@ void EmitMeshEntryPoint(EmitterState& state) {
 		state.builder.AddFunction(spv::OpULessThan, TypeBool(state), is_primitive, index,
 		                          primitives);
 		EmitIfCondition(state, is_primitive, [&] {
-			const auto packed = MeshLoad(state, state.mesh_primitive_data[0], spv::StorageClassPrivate,
-			                             TypeU32(state), ConstantU32(state, half));
+			const auto packed = MeshPrivateLoad(state, state.mesh_primitive_data[0], TypeU32(state),
+			                                    half);
 			const auto size = state.input_info.vertex->mesh.output_primitive_size;
 			const auto type = MeshPrimitiveType(state);
 			uint32_t   vertex[3] {};
@@ -216,8 +235,8 @@ void EmitMeshEntryPoint(EmitterState& state) {
 			    MeshElement(state, state.mesh_primitives, spv::StorageClassOutput, type, index),
 			    primitive);
 			if (state.mesh_primitive_id) {
-				const auto payload = MeshLoad(state, state.mesh_primitive_data[1], spv::StorageClassPrivate,
-				                              TypeU32(state), ConstantU32(state, half));
+				const auto payload =
+				    MeshPrivateLoad(state, state.mesh_primitive_data[1], TypeU32(state), half);
 				const auto id = state.builder.AllocateId();
 				state.builder.AddFunction(spv::OpBitcast, TypeI32(state), id, payload);
 				state.builder.AddFunction(spv::OpStore,

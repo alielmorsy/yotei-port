@@ -133,7 +133,7 @@ void DefineBvhStack(EmitterState& s) {
 	const auto high_phi = s.builder.AddDeferredPhi(b, skip_high, 2);
 	const auto more = Binary(s, spv::OpLogicalAnd, b, valid,
 	    Binary(s, spv::OpULessThan, b, index, ConstantU32(s, 8)));
-	s.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlDontUnrollMask);
+	s.builder.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlUnrollMask);
 	s.builder.AddFunction(spv::OpBranchConditional, more, body, merge);
 	EmitLabel(s, body);
 	const auto high = Binary(s, spv::OpUGreaterThanEqual, b, index, ConstantU32(s, 4));

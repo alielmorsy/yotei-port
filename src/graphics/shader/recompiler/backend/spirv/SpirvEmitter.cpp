@@ -28,9 +28,11 @@ namespace {
 // workgroups, and a wait for stores only releases them, so such shaders keep Coherent buffers.
 bool SeesOnlyOwnWorkgroup(const IR::Program& program, const Profile& profile,
                           ShaderStageInputInfo input_info) {
+	const bool has_writable_images = std::ranges::any_of(
+	    program.info.images, [](const auto& img) { return img.written || img.atomic; });
 	if (!profile.vulkan_memory_model || program.stage != ShaderType::Compute ||
 	    input_info.compute->lds_storage || program.info.uses_gds ||
-	    program.has_address_writes || !program.info.images.empty()) {
+	    program.has_address_writes || has_writable_images) {
 		return false;
 	}
 	bool found = false;
@@ -189,6 +191,19 @@ bool ComputeFusesMad(const Emitter::EmitterState& state) {
 	return false;
 }
 
+// Passes that draw the same surface with other shaders have to leave out the same pixels.
+bool LeavesOutPixels(const IR::Program& program) {
+	if (program.stage != ShaderType::Pixel) return false;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::SetAttribute &&
+			    program.export_info.at(inst.Flags<IR::ExportFlags>().index).vm &&
+			    inst.Arg(1).Resolve() != IR::Value(true)) return true;
+		}
+	}
+	return false;
+}
+
 void CollectNoContractionInsts(Emitter::EmitterState& state) {
 	using Op = IR::ValueOpcode;
 	std::vector<const IR::Inst*> worklist;
@@ -323,12 +338,18 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 		state.wave_barriers = IR::FindWaveBarriers(program);
 	}
 	state.share_uniform_half = EnvEnabledByDefault("KYTY_SHARE_UNIFORM_HALF");
+	state.uniform_insts      = IR::FindUniformInstructions(program);
 	DefineModule(state);
-	state.fuse_mad = ComputeFusesMad(state);
+	// Not for vertices: passes that draw the same mesh with other shaders need the same positions. Compute
+	// shaders can place vertices too, or cull, so they need KYTY_SURGICAL_FMA=1.
+	const bool places_vertices = program.stage != ShaderType::Pixel && program.stage != ShaderType::Compute;
+	state.fuse_mad     = !places_vertices && ComputeFusesMad(state);
 	const auto* surgical_env = std::getenv("KYTY_SURGICAL_FMA");
-	state.surgical_fma = !state.fuse_mad && !program.info.bvh && !program.info.bvh8 &&
-	                     !program.info.ray_query && surgical_env != nullptr &&
-	                     std::strcmp(surgical_env, "1") == 0;
+	const bool  fuses        = program.stage == ShaderType::Compute
+	                               ? surgical_env != nullptr && std::strcmp(surgical_env, "1") == 0
+	                               : EnvEnabledByDefault("KYTY_SURGICAL_FMA");
+	state.surgical_fma = !state.fuse_mad && !places_vertices && !LeavesOutPixels(program) && !program.info.bvh && !program.info.bvh8 &&
+	                     !program.info.ray_query && fuses;
 	if (state.surgical_fma) {
 		CollectNoContractionInsts(state);
 	}

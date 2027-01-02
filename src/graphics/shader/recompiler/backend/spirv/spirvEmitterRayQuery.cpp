@@ -93,14 +93,18 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 		for (uint32_t i = 0; i < ray.size(); ++i) {
 			ray[i] = Unary(s, spv::OpBitcast, f, ctx.Arg(inst, i));
 		}
-		auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], zero);
-		for (uint32_t i = 0; i < 6; ++i) {
-			const auto finite = Binary(s, spv::OpFOrdLessThan, b, EmitFAbsValue(s, ray[i]),
-			                           ConstantF32(s, 0x7f800000u));
-			traced            = Binary(s, spv::OpLogicalAnd, b, traced, finite);
-		}
-		for (auto& value: ray) {
-			value = Select(s, f, traced, value, zero);
+		uint32_t cull_mask = ctx.Arg(inst, 7);
+		if (!s.profile.trust_finite_rays) {
+			auto traced = Binary(s, spv::OpFOrdGreaterThanEqual, b, ray[6], zero);
+			for (uint32_t i = 0; i < 6; ++i) {
+				const auto finite = Binary(s, spv::OpFOrdLessThan, b, EmitFAbsValue(s, ray[i]),
+				                           ConstantF32(s, 0x7f800000u));
+				traced            = Binary(s, spv::OpLogicalAnd, b, traced, finite);
+			}
+			for (auto& value: ray) {
+				value = Select(s, f, traced, value, zero);
+			}
+			cull_mask = Select(s, TypeU32(s), traced, cull_mask, ConstantU32(s, 0));
 		}
 		const auto vector = [&](uint32_t first) {
 			const auto result = s.builder.AllocateId();
@@ -112,9 +116,7 @@ void EmitRayQueryInitialize(ValueEmitContext& ctx, const IR::Inst& inst) {
 		                             s.builder.Type(spv::OpTypeAccelerationStructureKHR),
 		                             LoadContextCached(s, ContextAddress(s), 0u, 16u, TypeU64(s), 8));
 		s.builder.AddFunction(spv::OpRayQueryInitializeKHR, RayQuery(s), structure,
-		                      ConstantU32(s, 0),
-		                      Select(s, TypeU32(s), traced, ctx.Arg(inst, 7), ConstantU32(s, 0)),
-		                      vector(0), zero, vector(3), ray[6]);
+		                      ConstantU32(s, 0), cull_mask, vector(0), zero, vector(3), ray[6]);
 	});
 	InvalidateRayQueryCache(s);
 }

@@ -148,34 +148,43 @@ uint32_t EmitBvhTriangle(EmitterState& s, const std::array<Vec3, 3>& positions,
 
 namespace {
 
-std::array<uint32_t, 6> Box(EmitterState& s, uint32_t first, uint32_t second,
-                           uint32_t half, uint32_t child) {
-	const auto f = TypeF32(s);
+// Hoists the loop-invariant `half` branch once for all 4 children instead of 4 divergent diamonds.
+std::array<std::array<uint32_t, 6>, 4> LoadAllBoxes(EmitterState& s, uint32_t first,
+                                                    uint32_t second, uint32_t half) {
+	const auto f          = TypeF32(s);
 	const auto half_label = s.builder.AllocateId(), full_label = s.builder.AllocateId();
 	const auto merge = s.builder.AllocateId();
 	s.builder.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
 	s.builder.AddFunction(spv::OpBranchConditional, half, half_label, full_label);
 	EmitLabel(s, half_label);
-	std::array<uint32_t, 6> packed, full, result;
-	for (uint32_t pair = 0; pair < 3; ++pair) {
-		const auto word = BvhNodeWord(s, first, ConstantU32(s, 4 + child * 3 + pair));
-		const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, word);
-		packed[pair * 2] = Extract(s, f, unpacked, 0);
-		packed[pair * 2 + 1] = Extract(s, f, unpacked, 1);
+	std::array<std::array<uint32_t, 6>, 4> packed {}, full {}, result {};
+	for (uint32_t child = 0; child < 4; ++child) {
+		for (uint32_t pair = 0; pair < 3; ++pair) {
+			const auto word     = BvhNodeWord(s, first, ConstantU32(s, 4 + child * 3 + pair));
+			const auto unpacked = EmitGlsl<GLSLstd450UnpackHalf2x16, IR::Type::F32x2>(s, word);
+			packed[child][pair * 2]     = Extract(s, f, unpacked, 0);
+			packed[child][pair * 2 + 1] = Extract(s, f, unpacked, 1);
+		}
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(s, full_label);
-	for (uint32_t component = 0; component < 6; ++component) {
-		const auto word = 4 + child * 6 + component;
-		full[component] = Unary(s, spv::OpBitcast, f,
-		    BvhNodeWord(s, word < 16 ? first : second, ConstantU32(s, word % 16)));
+	for (uint32_t child = 0; child < 4; ++child) {
+		for (uint32_t component = 0; component < 6; ++component) {
+			const auto word = 4 + child * 6 + component;
+			full[child][component] = Unary(
+			    s, spv::OpBitcast, f,
+			    BvhNodeWord(s, word < 16 ? first : second, ConstantU32(s, word % 16)));
+		}
 	}
 	s.builder.AddFunction(spv::OpBranch, merge);
 	EmitLabel(s, merge);
-	for (uint32_t component = 0; component < 6; ++component) {
-		result[component] = s.builder.AllocateId();
-		s.builder.AddFunction(spv::OpPhi, f, result[component], packed[component], half_label,
-		                      full[component], full_label);
+	for (uint32_t child = 0; child < 4; ++child) {
+		for (uint32_t component = 0; component < 6; ++component) {
+			result[child][component] = s.builder.AllocateId();
+			s.builder.AddFunction(spv::OpPhi, f, result[child][component],
+			                      packed[child][component], half_label, full[child][component],
+			                      full_label);
+		}
 	}
 	return result;
 }
@@ -188,8 +197,9 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 	Vec3 forward;
 	for (uint32_t axis = 0; axis < 3; ++axis)
 		forward[axis] = Binary(s, spv::OpFOrdGreaterThanEqual, b, inverse[axis], zero);
+	const auto boxes = LoadAllBoxes(s, first, second, half);
 	for (uint32_t child = 0; child < 4; ++child) {
-		const auto box = Box(s, first, second, half, child);
+		const auto& box = boxes[child];
 		Vec3 near, far;
 		for (uint32_t axis = 0; axis < 3; ++axis) {
 			const auto lo = Binary(s, spv::OpFMul, f,
@@ -199,10 +209,10 @@ uint32_t Boxes(EmitterState& s, uint32_t first, uint32_t second, uint32_t half,
 			near[axis] = Select(s, f, forward[axis], lo, hi);
 			far[axis] = Select(s, f, forward[axis], hi, lo);
 		}
-		const auto entry = EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s,
-		    EmitGlsl<GLSLstd450FMax, IR::Type::F32>(s, near[0], near[1]), near[2]);
-		const auto exit = EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s,
-		    EmitGlsl<GLSLstd450FMin, IR::Type::F32>(s, far[0], far[1]), far[2]);
+		const auto entry = EmitGlsl<GLSLstd450NMax, IR::Type::F32>(s,
+		    EmitGlsl<GLSLstd450NMax, IR::Type::F32>(s, near[0], near[1]), near[2]);
+		const auto exit = EmitGlsl<GLSLstd450NMin, IR::Type::F32>(s,
+		    EmitGlsl<GLSLstd450NMin, IR::Type::F32>(s, far[0], far[1]), far[2]);
 		// Valid hits have nonnegative exit distance. Saturate ULP growth at +infinity.
 		const auto bits = Unary(s, spv::OpBitcast, u, Select(s, f,
 		    Binary(s, spv::OpFOrdEqual, b, exit, zero), zero, exit));
@@ -296,11 +306,13 @@ void DefineBvhIntersect(EmitterState& s) {
 	require(Binary(s, spv::OpULessThanEqual, b, last_index,
 	               PackU64(s, words[2], and_bits(words[3], 0x3ff))));
 	require(Binary(s, spv::OpULessThan, b, last_address, ConstantU64(s, uint64_t {1} << 48)));
-	require(Unary(s, spv::OpLogicalNot, b, Unary(s, spv::OpIsNan, b, extent)));
-	for (uint32_t i = 0; i < 3; ++i) {
-		for (const auto value: {origin[i], direction[i], inverse[i]})
-			require(Unary(s, spv::OpLogicalNot, b, Unary(s, spv::OpIsNan, b, value)));
-		require(Unary(s, spv::OpLogicalNot, b, Unary(s, spv::OpIsInf, b, origin[i])));
+	if (!s.profile.trust_finite_rays) {
+		require(Unary(s, spv::OpLogicalNot, b, Unary(s, spv::OpIsNan, b, extent)));
+		for (uint32_t i = 0; i < 3; ++i) {
+			for (const auto value: {origin[i], direction[i], inverse[i]})
+				require(Unary(s, spv::OpLogicalNot, b, Unary(s, spv::OpIsNan, b, value)));
+			require(Unary(s, spv::OpLogicalNot, b, Unary(s, spv::OpIsInf, b, origin[i])));
+		}
 	}
 	const std::array triangle_invalid {ConstantU32(s, 0x7f800000), ConstantU32(s, 0x3f800000),
 	                                  ConstantU32(s, ~0u), ConstantU32(s, 0)};

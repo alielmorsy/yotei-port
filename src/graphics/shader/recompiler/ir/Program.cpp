@@ -435,9 +435,10 @@ void ValidateProgram(const Program& program) {
 				              memory.component_count == 4u || memory.component_count == 8u ||
 				              memory.component_count == 16u
 				        : memory.component_count >= 1u && memory.component_count <= 4u;
-				if (memory.data_bits != address_info.data_bits || memory.data_dwords != 1u ||
-				    !valid_group_width || memory.component_index >= memory.component_count ||
-				    memory.sampler != 0u) {
+				const auto expected_dwords = AddressComponentCount(inst.GetOpcode());
+				if (memory.data_bits != address_info.data_bits ||
+				    memory.data_dwords != expected_dwords || !valid_group_width ||
+				    memory.component_index >= memory.component_count || memory.sampler != 0u) {
 					return Fail(fmt::format("{} has inconsistent address-memory metadata",
 					                        ValueOpcodeName(inst.GetOpcode())));
 				}

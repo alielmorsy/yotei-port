@@ -244,17 +244,12 @@ uint32_t EmitBallotLaneActiveBool(EmitterState& state, uint32_t active_ballot, u
 	state.builder.AddFunction(spv::OpShiftLeftLogical, TypeU32(state), bit, ConstantU32(state, 1),
 	                          lane_low);
 
-	const auto hit      = state.builder.AllocateId();
-	const auto active   = state.builder.AllocateId();
-	const auto in_range = state.builder.AllocateId();
-	const auto ret      = state.builder.AllocateId();
+	const auto hit    = state.builder.AllocateId();
+	const auto active = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpBitwiseAnd, TypeU32(state), hit, mask, bit);
 	state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), active, hit,
 	                          ConstantU32(state, 0));
-	state.builder.AddFunction(spv::OpULessThan, TypeBool(state), in_range, lane,
-	                          ConstantU32(state, state.program.wave_size));
-	state.builder.AddFunction(spv::OpLogicalAnd, TypeBool(state), ret, active, in_range);
-	return ret;
+	return active;
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter
