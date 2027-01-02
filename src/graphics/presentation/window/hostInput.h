@@ -2,6 +2,8 @@
 #define KYTY_GRAPHICS_PRESENTATION_WINDOW_HOST_INPUT_H_
 
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 struct SDL_Window;
 union SDL_Event;
@@ -58,6 +60,10 @@ void               HostInputToggleTouchPadMode();
 void               HostInputToggleMouseToJoystick();
 // While the cheat menu is open: nothing stays pressed, and the mouse is a pointer again.
 void               HostInputSetMenuOpen(bool open);
+// Whether the keymap asks for keys instead of the game's button icons, and the name of the first key or mouse button
+// of a control, as in the keymap; empty if it has none. MouseLook is its own name while the mouse moves the camera.
+[[nodiscard]] bool        HostInputShowsKeys();
+[[nodiscard]] std::string HostInputKeyOf(std::string_view control);
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
 
 } // namespace Libs::Graphics

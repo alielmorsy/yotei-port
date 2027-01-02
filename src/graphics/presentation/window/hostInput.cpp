@@ -317,6 +317,10 @@ public:
 				m_pad_layer = entry == "PadLayer=On";
 				continue;
 			}
+			if (entry == "KeyIcons=On") {
+				m_key_icons = true;
+				continue;
+			}
 			if (entry == "MouseAimFire=On") {
 				m_mouse_aim_fire = true;
 				continue;
@@ -374,6 +378,25 @@ public:
 	[[nodiscard]] std::optional<bool> PadLayer() const { return m_pad_layer; }
 	// The left button is R2 while L2 is held, as aiming and firing are on PC.
 	[[nodiscard]] bool MouseAimFire() const { return m_mouse_aim_fire; }
+	[[nodiscard]] bool KeyIcons() const { return m_key_icons; }
+
+	[[nodiscard]] std::string KeyOf(std::string_view name) const {
+		if (name == "MouseLook") {
+			return m_mouse_look ? "MouseLook" : "";
+		}
+		const auto control = ControlFromName(name);
+		const auto end     = m_bindings.begin() + m_size;
+		const auto binding = std::find_if(m_bindings.begin(), end, [control](const auto& item) { return item.control == control; });
+		if (control == INVALID_CONTROL || binding == end) {
+			return {};
+		}
+		for (const auto button: {"Mouse:Left", "Mouse:Middle", "Mouse:Right", "Mouse:X1", "Mouse:X2"}) {
+			if (binding->mouse_button != 0 && MouseButtonFromName(button) == binding->mouse_button) {
+				return button;
+			}
+		}
+		return SDL_GetKeyName(binding->key);
+	}
 
 	[[nodiscard]] std::size_t PadControl(std::size_t source) const {
 		return source < m_pad_controls.size() ? m_pad_controls[source] : INVALID_CONTROL;
@@ -447,6 +470,7 @@ private:
 	}
 
 	std::array<Binding, CONTROL_INFO.size() * 2> m_bindings {};
+	bool m_key_icons = false;
 	std::array<std::size_t, PAD_SOURCES.size()> m_pad_controls = [] {
 		std::array<std::size_t, PAD_SOURCES.size()> a {};
 		a.fill(INVALID_CONTROL);
@@ -1371,6 +1395,14 @@ void HostInputToggleMouseToJoystick() {
 	}
 	g_mouse.enabled = true;
 	LOGF("Mouse to right stick: enabled (F7 to release)\n");
+}
+
+bool HostInputShowsKeys() {
+	return GetInputMap().KeyIcons();
+}
+
+std::string HostInputKeyOf(std::string_view control) {
+	return GetInputMap().KeyOf(control);
 }
 
 bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
