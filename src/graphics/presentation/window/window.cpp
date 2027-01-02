@@ -684,11 +684,11 @@ void WindowContext::ProcessEvent(double time_s) {
 	if (event->type == SDL_EVENT_KEY_DOWN || event->type == SDL_EVENT_KEY_UP) {
 		const bool pressed = event->type == SDL_EVENT_KEY_DOWN && event->key.repeat == 0;
 		switch (event->key.key) {
-			case SDLK_F9:
-			case SDLK_F10:
+			case SDLK_PAGEDOWN:
+			case SDLK_PAGEUP:
 				// It goes on while the key is held.
 				if (event->type == SDL_EVENT_KEY_DOWN &&
-				    !HostInputChangeMouseSpeed(event->key.key == SDLK_F10 ? 1 : -1, static_cast<int>(event->key.key))) {
+				    !HostInputChangeMouseSpeed(event->key.key == SDLK_PAGEUP ? 1 : -1, static_cast<int>(event->key.key))) {
 					break;
 				}
 				return;

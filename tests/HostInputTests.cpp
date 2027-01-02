@@ -1072,14 +1072,14 @@ void TestMouseSpeed() {
 	UseKeymap({"MouseSensitivity=1.3"});
 	{
 		Inputs inputs;
-		Check(!HostInputChangeMouseSpeed(1, SDLK_F10), "a speed without a mouse camera");
+		Check(!HostInputChangeMouseSpeed(1, SDLK_PAGEUP), "a speed without a mouse camera");
 		WaitAt(1000);
 		Check(GetHostInputMouseSpeed().opacity == 0.0f, "the speed shows before it changes");
-		Check(HostInputChangeMouseSpeed(1, SDLK_F10), "the speed does not change");
+		Check(HostInputChangeMouseSpeed(1, SDLK_PAGEUP), "the speed does not change");
 		Check(std::abs(GetInputMap().MouseSensitivity() - 1.35f) < 1e-4f && GetHostInputMouseSpeed().opacity == 1.0f,
 		      "the new speed is not used and shown at once");
 		WaitAt(1500);
-		(void)HostInputChangeMouseSpeed(1, SDLK_F10);
+		(void)HostInputChangeMouseSpeed(1, SDLK_PAGEUP);
 		WaitAt(2100);
 		Check(Config::LoadFile(path).settings[2].arguments[1] == "MouseSensitivity=1.3", "each step is written");
 		WaitAt(2600);
@@ -1090,11 +1090,11 @@ void TestMouseSpeed() {
 		now = 3600;
 		Check(GetHostInputMouseSpeed().opacity == 0.0f, "the speed stays on the screen");
 		for (int i = 0; i < 200; i++) {
-			(void)HostInputChangeMouseSpeed(-1, SDLK_F9);
+			(void)HostInputChangeMouseSpeed(-1, SDLK_PAGEDOWN);
 		}
 		Check(GetInputMap().MouseSensitivity() == HOST_INPUT_LEAST_MOUSE_SPEED, "the mouse can stand still");
 		for (int i = 0; i < 200; i++) {
-			(void)HostInputChangeMouseSpeed(1, SDLK_F10);
+			(void)HostInputChangeMouseSpeed(1, SDLK_PAGEUP);
 		}
 		Check(GetInputMap().MouseSensitivity() == HOST_INPUT_MOST_MOUSE_SPEED, "the speed has no end");
 	}
