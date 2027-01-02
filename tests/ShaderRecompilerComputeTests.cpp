@@ -65872,6 +65872,18 @@ void CheckShaderStore(VulkanHarness &vulkan) {
               "a start did not build what the last one left");
     }
     {
+      ScopedEnv one_thread("KYTY_SHADER_THREADS", "1");
+      ScopedEnv rebuild_on_start("KYTY_REBUILD_ON_START", "1");
+      g_shader_build.pretend_slow_ms = 1500;
+      Config::Load({.other_shader_lists_seconds = 1, .other_shader_lists_background = false,
+                    .background_shaders_enabled = false, .pipelines_on_demand = false,
+                    .printf_direction = Config::LogDirection::Silent});
+      Require(name, "others, strict startup waits for in-flight work",
+              built() == 1 && in_all == 1 && start_seconds >= 1.4,
+              fmt::format("the start took {:.1f} s, and {} were built in all", start_seconds, in_all));
+      g_shader_build = build;
+    }
+    {
       // Sessions that end while the driver still works on them: with the third they are left alone. One that gets
       // done is forgotten.
       const auto tried = folder / "MINE00000.shaders.others_tried";

@@ -1834,12 +1834,27 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 		SetShaderWarmUpPipelineCounts(total - static_cast<uint32_t>(work.jobs.size()) - work.running, total);
 		(void)work.changed.wait_until(lock, std::min(work.deadline, Clock::now() + std::chrono::milliseconds {100}));
 	}
+	// A deliberate rebuild-before-play must not hand the game a driver compile
+	// still running from another shader list. Keep the existing time budget for
+	// starting work; once it is up, finish only the pieces already in flight.
+	const bool strict_start = RebuildOnStartEnabled() && !Config::BackgroundShadersEnabled() &&
+	                          !Config::OtherShaderListsBackground();
+	while (strict_start && work.running != 0 && !stop.stop_requested()) {
+		SetShaderWarmUpPipelineCounts(total - static_cast<uint32_t>(work.jobs.size()) - work.running, total);
+		(void)work.changed.wait_for(lock, std::chrono::milliseconds {100});
+	}
 	if (stop.stop_requested()) {
 		work.stop.request_stop();
 		return;
 	}
 	const auto running = work.running;
 	const auto left    = work.jobs.size();
+	if (strict_start) {
+		// No background worker starts in this mode. Free the imported list mappings
+		// now; unstarted recipes remain on disk for a later startup.
+		work.jobs.clear();
+		work.lists.clear();
+	}
 	lock.unlock();
 	TakeOthers();
 	// It took long, so a crash must not cost it. The end of the warm-up saves it: before that the store thread
