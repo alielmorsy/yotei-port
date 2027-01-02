@@ -627,6 +627,15 @@ static class UpdatesTests
         Directory.CreateDirectory(Emulator.Root);
         hub.Pages.Clear();
         var root = Root("page");
+
+        // If the swap cannot finish, the old executable can still be there with some new files.
+        var pending = Root("pending");
+        Put(pending, [("_update/ready", ""), ("_update/new/blocked/file.txt", "new"), ("blocked", "a file")]);
+        var interrupted = Open(pending, hub, page: "play");
+        var model = (Model)interrupted.DataContext!;
+        model.Info.GameOk = true;
+        Yes(model.Ready && !model.CanPlay, "a partly installed update blocks Play");
+        interrupted.Close();
         var w = Open(root, hub);
         Yes(!OfferVisible(w), "no popup when nothing published");
         Yes(Words(w).Contains("Nothing published yet."), "nothing published: " + Words(w));

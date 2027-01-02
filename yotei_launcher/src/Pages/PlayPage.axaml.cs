@@ -44,6 +44,7 @@ public partial class PlayPage : Page
         StyleStep(ExeStep, ExeStepText, hasExe, "1");
         StyleStep(GameStep, GameStepText, info.GameOk, "2");
         var wrong = info.GameOk && !Logic.Knows(info.PatchVersion) ? Tr("play.otherVersion", info.GameVersion, Logic.GameVersion, Logic.NewerVersion) : M.PatchWarning;
+        if (M.Still && Updates.Pending(Emulator.Root)) wrong = Tr("fault.updateCut");
         Wrong.IsVisible = wrong != null;
         Wrong.Text = wrong;
 
