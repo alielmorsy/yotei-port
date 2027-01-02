@@ -1684,6 +1684,14 @@ bool PipelineCache::IsDriverCacheFull() const {
 	return m_driver_cache_limit != 0 && HoldsDriverCache(m_driver_cache_limit - std::min(m_driver_cache_limit, Reserve));
 }
 
+uint64_t PipelineCache::DriverCacheBytes() const {
+	size_t size = 0;
+	return m_driver_cache != nullptr &&
+	               m_graphics.device.getPipelineCacheData(m_driver_cache, &size, nullptr) == vk::Result::eSuccess
+	           ? static_cast<uint64_t>(size)
+	           : 0u;
+}
+
 bool PipelineCache::HoldsDriverCache(uint64_t bytes) const {
 	size_t size = 0;
 	return m_driver_cache != nullptr &&

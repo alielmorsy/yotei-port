@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 
 namespace Common {
 
@@ -11,8 +12,35 @@ namespace Common {
 uint64_t FreeCommitBytes();
 // The same, but not more than the free RAM.
 uint64_t FreeMemoryBytes();
+// Total physical RAM in bytes, or 0 where unknown.
+uint64_t TotalMemoryBytes() noexcept;
 // Bytes currently committed (private usage) by this process, or 0 where unknown.
 uint64_t ProcessCommitBytes() noexcept;
+
+// Maximum total driver cache size up to which shader lists of other players may still add pipelines:
+// at most `added_limit` bytes beyond the share of `start_size` belonging to the player's own pipelines,
+// and never above a ceiling bounded by system RAM (at least `added_limit`, at most `max_total`).
+[[nodiscard]] constexpr uint64_t OthersDriverCacheLimit(uint64_t start_size, uint64_t own_pipelines,
+                                                        uint64_t other_pipelines, uint64_t added_limit,
+                                                        uint64_t total_ram,
+                                                        uint64_t max_total = uint64_t {2} << 30u) noexcept {
+	const uint64_t low     = std::min(added_limit, max_total);
+	const uint64_t ceiling = total_ram == 0 ? max_total : std::clamp(total_ram / 10u, low, max_total);
+	const uint64_t own_bytes =
+	    other_pipelines == 0
+	        ? start_size
+	        : (own_pipelines == 0
+	               ? 0u
+	               : std::min(start_size,
+	                          static_cast<uint64_t>(static_cast<double>(start_size) *
+	                                                (static_cast<double>(own_pipelines) /
+	                                                 (static_cast<double>(own_pipelines) +
+	                                                  static_cast<double>(other_pipelines))))));
+	const uint64_t with_added =
+	    own_bytes > std::numeric_limits<uint64_t>::max() - added_limit ? std::numeric_limits<uint64_t>::max()
+	                                                                   : own_bytes + added_limit;
+	return std::min(ceiling, with_added);
+}
 
 // Which driver compiles may run side by side. The driver takes memory by the size of the shader:
 // over 1 GB for the larger ones, and more than 10 GB for a few giants together. The caller holds
