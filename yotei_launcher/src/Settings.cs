@@ -32,7 +32,8 @@ public sealed class Settings : INotifyPropertyChanged
     double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
     string gpuPushDescriptorMode = "off";
     string[] patches = [];
-    Dictionary<string, string> keys = Logic.Preset("mouse"), padKeys = Logic.Preset("pad");
+    bool pcKeys = true;
+    Dictionary<string, string> keys = Logic.Preset("tsushima"), padKeys = Logic.Preset("pad");
 
     public int Version { get; set; } = 1;
     /// One of Info.Exes by name, or "" for the newest.
@@ -74,6 +75,7 @@ public sealed class Settings : INotifyPropertyChanged
     public int Gpu { get => gpu; set => Set(ref gpu, value); }
     /// Control id -> key or controller button. Replace the whole table to change it, so that everybody hears of it.
     public Dictionary<string, string> Keys { get => keys; set => Set(ref keys, value); }
+    public bool PcKeys { get => pcKeys && Logic.IsTsushimaMap(Keys); set => Set(ref pcKeys, value); }
     public Dictionary<string, string> PadKeys { get => padKeys; set => Set(ref padKeys, value); }
     public string MouseLook { get => mouseLook; set => Set(ref mouseLook, value ?? mouseLook); }
     public double MouseSpeed { get => mouseSpeed; set => Set(ref mouseSpeed, Math.Round(value, 1)); }

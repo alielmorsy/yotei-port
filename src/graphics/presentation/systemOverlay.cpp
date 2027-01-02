@@ -2593,6 +2593,10 @@ struct SystemOverlay::Impl {
 		DrawPadPanel(touchpad.pad, frame_extent);
 		DrawPadTilt(touchpad.pad, frame_extent);
 		DrawTouchPadCursor(touchpad);
+		if (touchpad.leave_key[0] != '\0') {
+			OverlayTheme::DrawKeyHints(io.DisplaySize, {{"LMB", Translate("touch.draw")},
+			                                            {touchpad.leave_key.data(), Translate("touch.leave")}});
+		}
 		DrawCheatMenu(frame_extent.width, frame_extent.height);
 		DrawQuit(frame_extent, quit_menu, quit_hold);
 		ImGui::Render();

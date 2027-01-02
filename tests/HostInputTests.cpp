@@ -12,11 +12,14 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <chrono>
+#include <thread>
 
 namespace {
 void Check(bool condition, const char* message) {
 	if (!condition) {
 		std::fprintf(stderr, "HostInputTests: %s\n", message);
+		std::fflush(stderr);
 		std::abort();
 	}
 }
@@ -157,6 +160,9 @@ void SetAxis(int id, Axis axis, int value) {
 	}
 	if (id == HOST_INPUT_CONTROLLER_ID && axis == Axis::TriggerRight) {
 		SetButton(id, PAD_BUTTON_R2, value != 0);
+	}
+	if (id == HOST_INPUT_CONTROLLER_ID && (axis == Axis::LeftX || axis == Axis::LeftY)) {
+		host_sticks[axis == Axis::LeftY ? 1 : 0] = value;
 	}
 	if (id == 1 && (axis == Axis::RightX || axis == Axis::RightY)) {
 		guest_stick[axis == Axis::RightY ? 1 : 0] = value;
@@ -815,57 +821,97 @@ void TestMouseLookNeedsKnownGame() {
 
 using Loader::PcInputHook;
 
+// What the character listens to in this test.
+const std::vector<int> CHARACTER {0, 4, 5, 12, 18, 19, 20, 22, 28, 29, 39, 40, 49, 50, 72};
+
 // The parts of the game that PcInputHook reads: a controller whose handlers are the character (the
 // last one) and, before it, one for each open menu.
 struct FakeGame {
 	using Hook = PcInputHook;
 	static constexpr size_t TABLE = 0x1000;
-	// The actions of this test and their buttons.
+	// The actions of this test and their buttons in the four schemes of the game.
 	struct Action {
-		int      number;
-		uint32_t button;
+		int                     number;
+		std::array<uint32_t, 4> buttons;
 	};
 	static constexpr std::array ACTIONS = {
-	    Action {0, Hook::R2},       Action {4, Hook::Cross},      Action {5, Hook::Options},
-	    Action {18, Hook::Square},  Action {19, Hook::Triangle},  Action {22, Hook::Circle},
-	    Action {29, Hook::R2},      Action {40, Hook::Square},    Action {49, Hook::R1},
-	    Action {72, Hook::L1 | Hook::R1}, Action {73, Hook::Cross}, Action {74, Hook::Circle},
-	    Action {84, Hook::Up},      Action {85, Hook::Down},      Action {93, Hook::Cross},
-	    Action {95, Hook::Circle},  Action {98, Hook::R1}};
-	static constexpr std::array<uint32_t, 11> BUTTONS = {
-	    Hook::R2, Hook::Cross, Hook::Options, Hook::Square, Hook::Triangle, Hook::Circle,
-	    Hook::R1, Hook::L1 | Hook::R1, Hook::Up, Hook::Down, 0};
+	    Action {0, {Hook::R2, Hook::L2, Hook::Triangle, Hook::Up}}, // Use
+	    Action {4, {Hook::Cross, Hook::Down, Hook::Cross, Hook::Down}}, // Jump
+	    Action {5, {Hook::Options, Hook::Options, Hook::Options, Hook::Options}}, // GameMenu
+	    Action {12, {Hook::Up, Hook::Triangle, Hook::Up, Hook::Triangle}}, // TargetLock
+	    Action {18, {Hook::Square, Hook::Right, Hook::R1, Hook::L1}}, // Attack1
+	    Action {19, {Hook::Triangle, Hook::Up, Hook::R2, Hook::L2}}, // Attack2
+	    Action {20, {Hook::L1, Hook::R1, Hook::L1, Hook::R1}}, // Block
+	    Action {22, {Hook::Circle, Hook::Left, Hook::Circle, Hook::Left}}, // Dash
+	    Action {28, {Hook::L2, Hook::R2, Hook::L2, Hook::R2}}, // RangedAim
+	    Action {29, {Hook::R2, Hook::L2, Hook::R2, Hook::L2}}, // RangedFire
+	    Action {39, {Hook::R2, Hook::L2, Hook::Triangle, Hook::Up}}, // StanceSelect
+	    Action {40, {Hook::Square, Hook::Left, Hook::L2, Hook::R2}}, // KatanaStance
+	    Action {49, {Hook::R1, Hook::L1, Hook::Square, Hook::Right}}, // QuickFire
+	    Action {50, {Hook::Left, Hook::Square, Hook::Left, Hook::Square}}, // QuickFire1
+	    Action {72, {Hook::L1 | Hook::R1, Hook::L1 | Hook::R1, Hook::Square | Hook::L1, Hook::Right | Hook::R1}}, // Ultimate
+	    Action {73, {Hook::Cross, Hook::Cross, Hook::Cross, Hook::Cross}}, // Yes
+	    Action {74, {Hook::Circle, Hook::Circle, Hook::Circle, Hook::Circle}}, // No
+	    Action {84, {Hook::Up, Hook::Up, Hook::Up, Hook::Up}}, // MenuUp
+	    Action {85, {Hook::Down, Hook::Down, Hook::Down, Hook::Down}}, // MenuDown
+	    Action {93, {Hook::Cross, Hook::Cross, Hook::Cross, Hook::Cross}}, // MenuX
+	    Action {95, {Hook::Circle, Hook::Circle, Hook::Circle, Hook::Circle}}, // MenuCircle
+	    Action {98, {Hook::R1, Hook::R1, Hook::R1, Hook::R1}}, // MenuR1
+	};
 
 	FakeGame() : game(Hook::ImageSize), controller(0x6000), table(0x400), states(0x1000) {
-		for (int action = 0; action < Hook::ActionCount; action++) {
-			BindTo(action, 0);
-		}
 		for (const auto& action: ACTIONS) {
-			BindTo(action.number, action.button);
-		}
-		for (size_t i = 0; i < BUTTONS.size(); i++) {
-			Put(table.data() + i * Hook::BindingSize, BUTTONS[i]);
+			Put(game.data() + Hook::Schemes + static_cast<size_t>(action.number) * Hook::SchemesSize,
+			    action.buttons);
 		}
 		Put(Map() + Hook::BindingTable, table.data());
-		Put(Map() + Hook::BindingCount, static_cast<int32_t>(BUTTONS.size()));
 		Put(controller.data() + Hook::States, states.data());
-		Put(controller.data() + Hook::StateCount, static_cast<int32_t>(BUTTONS.size()));
+		Choose(0);
 		Put(game.data() + Hook::FrameTime, 0.016f);
-		Handle({{0, 4, 5, 18, 19, 22, 29, 40, 49, 72}});
+		Handle({CHARACTER});
 	}
 	template <class T>
 	static void Put(uint8_t* address, T value) {
 		std::memcpy(address, &value, sizeof(value));
 	}
 	uint8_t* Map() { return game.data() + Hook::InputMap; }
-	void     BindTo(int action, uint32_t button) {
-        const auto index = std::ranges::find(BUTTONS, button) - BUTTONS.begin();
-        Put(Map() + Hook::Bindings + static_cast<size_t>(action) * 4, static_cast<int32_t>(index));
+	// Binds all actions again, as the game does after its options.
+	void Choose(uint32_t scheme, uint32_t orientation = 0) {
+		Put(game.data() + Hook::Scheme, scheme);
+		Put(game.data() + Hook::Orientation, orientation);
+		buttons.assign(1, 0);
+		for (int action = 0; action < Hook::ActionCount; action++) {
+			Put(Map() + Hook::Bindings + static_cast<size_t>(action) * 4, 0);
+		}
+		for (const auto& action: ACTIONS) {
+			uint32_t bound = action.buttons[scheme];
+			if (orientation == 3 && bound == Hook::Square) {
+				bound = Hook::Circle;
+			} else if (orientation == 3 && bound == Hook::Circle) {
+				bound = Hook::Square;
+			}
+			const auto index = std::ranges::find(buttons, bound) - buttons.begin();
+			if (static_cast<size_t>(index) == buttons.size()) {
+				buttons.push_back(bound);
+			}
+			Put(Map() + Hook::Bindings + static_cast<size_t>(action.number) * 4, static_cast<int32_t>(index));
+		}
+		for (size_t i = 0; i < buttons.size(); i++) {
+			Put(table.data() + i * Hook::BindingSize, buttons[i]);
+		}
+		Put(Map() + Hook::BindingCount, static_cast<int32_t>(buttons.size()));
+		Put(controller.data() + Hook::StateCount, static_cast<int32_t>(buttons.size()));
+	}
+	// A handler that follows a finger, if it gets it.
+	void Touch(size_t handler, bool has = true) {
+		handlers[handler][Hook::Wants] |= Hook::WantsTouch;
+		handlers[handler][Hook::Has] = has ? Hook::HasTouch : 0;
+		Hook::Read(game.data(), controller.data());
 	}
 	// The actions of each handler, the first one goes first.
 	void Handle(const std::vector<std::vector<int>>& wanted) {
 		handlers.assign(wanted.size(), std::vector<uint8_t>(0x200));
-		for (size_t i = 0; i < BUTTONS.size(); i++) {
+		for (size_t i = 0; i < buttons.size(); i++) {
 			Put(states.data() + i * Hook::StateSize, INT32_MAX);
 		}
 		for (size_t handler = wanted.size(); handler-- > 0;) {
@@ -900,6 +946,7 @@ struct FakeGame {
 
 	std::vector<uint8_t>              game, controller, table, states, part;
 	std::vector<std::vector<uint8_t>> handlers;
+	std::vector<uint32_t>             buttons; // One for each binding.
 };
 
 // The code that the hook looks for and replaces.
@@ -913,6 +960,7 @@ void PutPcInputCode(std::vector<uint8_t>& game) {
 	put(Hook::TextOffset, Hook::TextCode);
 	put(Hook::InterfaceOffset, Hook::InterfaceCode);
 	put(Hook::MenuOffset, Hook::MenuCode);
+	FakeCamera::Put(game, Hook::SchemesOffset, Hook::SchemesData);
 	std::array<uint8_t, Hook::StubSize> unused {};
 	unused.fill(Hook::Unused);
 	put(Hook::UpdateStub, unused);
@@ -1033,9 +1081,11 @@ void TestPcKeys() {
 		return Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CROSS && Press(-SDL_BUTTON_RIGHT) == PAD_BUTTON_CIRCLE &&
 		       Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_CIRCLE;
 	};
-	const std::vector<int> character {0, 4, 5, 18, 19, 22, 29, 40, 49, 72};
+	const auto& character = CHARACTER;
 	Check(plays(), "wrong keys in play");
 	Check(Press(SDL_SCANCODE_V) == (PAD_BUTTON_L1 | PAD_BUTTON_R1), "V is not the ultimate attack");
+	Check(Press(SDL_SCANCODE_X) == PAD_BUTTON_L1 && Press(SDL_SCANCODE_BACKSPACE) == 0,
+	      "Tsushima's standoff and menu back keys are wrong in play");
 
 	// A menu in front of the character, known by nothing but what it listens to.
 	game.Handle({{84, 85, 93, 95}, {18, 19, 29}});
@@ -1056,8 +1106,10 @@ void TestPcKeys() {
 	// The pause menu, whatever it listens to.
 	game.Handle({character});
 	game.Show(66, 0);
-	Check(PcInputHook::MenuOpen() && clicks() && Press(-SDL_BUTTON_MIDDLE) == 0 &&
-	          Press(SDL_SCANCODE_E) == PAD_BUTTON_R1,
+	Check(PcInputHook::MenuOpen() && Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CROSS &&
+	          Press(-SDL_BUTTON_RIGHT) == 0 && Press(-SDL_BUTTON_MIDDLE) == 0 && Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_CIRCLE &&
+	          Press(SDL_SCANCODE_E) == PAD_BUTTON_R1 && Press(SDL_SCANCODE_C) == PAD_BUTTON_R2 &&
+	          Press(SDL_SCANCODE_3) == PAD_BUTTON_CIRCLE && Press(SDL_SCANCODE_4) == PAD_BUTTON_CROSS,
 	      "a click does not reach the pause menu");
 
 	// A menu that opens or closes between press and release must not leave a button held.
@@ -1084,11 +1136,11 @@ void TestPcKeys() {
 	      "the numbers choose the wrong weapon");
 
 	// Another key can hold the same button.
-	HostInputKey(SDLK_LALT, true, SDL_SCANCODE_LALT);
-	HostInputKey(SDLK_BACKSPACE, true, SDL_SCANCODE_BACKSPACE);
-	HostInputKey(SDLK_LALT, false, SDL_SCANCODE_LALT);
-	Check(host_buttons == PAD_BUTTON_CIRCLE, "one key released a button that another one holds");
-	HostInputKey(SDLK_BACKSPACE, false, SDL_SCANCODE_BACKSPACE);
+	HostInputKey(SDLK_E, true, SDL_SCANCODE_E);
+	HostInputKey(SDLK_T, true, SDL_SCANCODE_T);
+	HostInputKey(SDLK_E, false, SDL_SCANCODE_E);
+	Check(host_buttons == PAD_BUTTON_R2, "one key released a button that another one holds");
+	HostInputKey(SDLK_T, false, SDL_SCANCODE_T);
 	Check(host_buttons == 0, "the button stays pressed");
 
 	// A dialog of the emulator took the release.
@@ -1096,6 +1148,157 @@ void TestPcKeys() {
 	HostInputReleaseGamepads();
 	Check(Press(SDL_SCANCODE_LALT) == PAD_BUTTON_CIRCLE && host_buttons == 0,
 	      "a key does nothing after a dialog");
+}
+
+void TestControlSchemes() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	WaitAt(1000);
+	const auto with = [](int held, int input) {
+		HostInputKey(SDLK_UNKNOWN, true, held);
+		const auto one  = host_buttons;
+		const auto both = Press(input);
+		HostInputKey(SDLK_UNKNOWN, false, held);
+		return both & ~one;
+	};
+	struct Expected {
+		uint32_t attack, interact, jump, lock, fire, katana, quickfire, ultimate;
+	};
+	constexpr std::array EXPECTED = {
+	    Expected {PAD_BUTTON_SQUARE, PAD_BUTTON_R2, PAD_BUTTON_CROSS, PAD_BUTTON_UP, PAD_BUTTON_R2,
+	              PAD_BUTTON_SQUARE, PAD_BUTTON_LEFT, PAD_BUTTON_L1 | PAD_BUTTON_R1},
+	    Expected {PAD_BUTTON_RIGHT, PAD_BUTTON_L2, PAD_BUTTON_DOWN, PAD_BUTTON_TRIANGLE, PAD_BUTTON_L2,
+	              PAD_BUTTON_LEFT, PAD_BUTTON_SQUARE, PAD_BUTTON_L1 | PAD_BUTTON_R1},
+	    Expected {PAD_BUTTON_R1, PAD_BUTTON_TRIANGLE, PAD_BUTTON_CROSS, PAD_BUTTON_UP, PAD_BUTTON_R2,
+	              PAD_BUTTON_L2, PAD_BUTTON_LEFT, PAD_BUTTON_SQUARE | PAD_BUTTON_L1},
+	    Expected {PAD_BUTTON_L1, PAD_BUTTON_UP, PAD_BUTTON_DOWN, PAD_BUTTON_TRIANGLE, PAD_BUTTON_L2,
+	              PAD_BUTTON_R2, PAD_BUTTON_SQUARE, PAD_BUTTON_RIGHT | PAD_BUTTON_R1}};
+	std::array<char, 64> out {};
+	bool                 symbols = false;
+	const auto           named   = [&](const char* text, std::string_view expected) {
+        return PcInputHook::NameKeys(game.game.data(), text, out.data(), out.size(), &symbols) &&
+               out.data() == expected;
+	};
+	for (uint32_t scheme = 0; scheme < 4; scheme++) {
+		game.Choose(scheme);
+		game.Handle({CHARACTER});
+		const auto& expected = EXPECTED[scheme];
+		Check(Press(-SDL_BUTTON_LEFT) == expected.attack && Press(SDL_SCANCODE_E) == expected.interact &&
+		          Press(SDL_SCANCODE_SPACE) == expected.jump && Press(-SDL_BUTTON_MIDDLE) == expected.lock &&
+		          Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_OPTIONS,
+		      "a key does something else in another control scheme");
+		Check(with(SDL_SCANCODE_LCTRL, -SDL_BUTTON_LEFT) == expected.fire &&
+		          with(SDL_SCANCODE_T, SDL_SCANCODE_1) == expected.katana &&
+		          with(SDL_SCANCODE_F, SDL_SCANCODE_1) == expected.quickfire &&
+		          Press(SDL_SCANCODE_V) == expected.ultimate && host_buttons == 0,
+		      "keys that belong together do not in another control scheme");
+		// Attack1, Use and Jump keep their keys.
+		Check(named("\xef\x8c\x8a", "LMB") && named("\xef\x82\x9d", "E") && named("\xef\x8c\x82", "Space"),
+		      "a text names another key in another control scheme");
+		// Menus are the same in all of them.
+		game.Handle({{84, 85, 93, 95}, CHARACTER});
+		Check(Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CROSS,
+		      "a click does not reach a menu in another control scheme");
+	}
+	// U+F082 is the symbol for Triangle, which locks the target in this scheme.
+	game.Choose(1);
+	game.Handle({CHARACTER});
+	Check(named("\xef\x82\x82", "MMB"), "the key of a button is that of another scheme");
+
+	// The controller held upside down.
+	game.Choose(0, 3);
+	game.Handle({CHARACTER});
+	Check(Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CIRCLE && Press(SDL_SCANCODE_LALT) == PAD_BUTTON_SQUARE,
+	      "keys turn with the controller");
+	WaitAt(1010);
+	HostInputKey(SDLK_UNKNOWN, true, SDL_SCANCODE_W);
+	Check(host_sticks[0] == 128 && host_sticks[1] == 255, "W turns with the controller");
+	// The same key goes on when the options change.
+	game.Choose(0, 1);
+	game.Handle({CHARACTER});
+	WaitAt(1020);
+	Check(host_sticks[0] == 255 && host_sticks[1] == 128, "a held key keeps the old direction");
+	game.Choose(1);
+	game.Handle({CHARACTER});
+	WaitAt(1030);
+	Check(host_sticks == std::array {128, 128, 128, 0}, "W looks up where the sticks are swapped");
+	while (MouseLookHook::Live()) { // From the test of the camera, in real time.
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	Fake::mouse_moved = {20.0f, 0.0f};
+	WaitAt(1100);
+	Check(host_sticks[0] > 128 && host_sticks[3] == 0, "the mouse moves where the sticks are swapped");
+	Fake::mouse_moved = {};
+	WaitAt(1200);
+	HostInputKey(SDLK_UNKNOWN, false, SDL_SCANCODE_W);
+	Check(host_sticks == std::array {128, 128, 128, 128}, "a stick stays");
+	game.Show(66, 0);
+	WaitAt(1210);
+	HostInputKey(SDLK_UNKNOWN, true, SDL_SCANCODE_S);
+	Check(host_sticks == std::array {128, 255, 128, 128}, "a menu gets the other stick");
+	HostInputKey(SDLK_UNKNOWN, false, SDL_SCANCODE_S);
+	game.Close();
+	game.Choose(0);
+	game.Handle({CHARACTER});
+	WaitAt(1400);
+}
+
+void TestGameWaitsForFinger() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Close();
+	WaitAt(1000);
+	// The character takes swipes at any time.
+	game.Handle({CHARACTER});
+	game.Touch(0);
+	WaitAt(1010);
+	Check(!TouchPadModeActive() && Fake::relative_mouse, "the mouse is a finger in play");
+	struct SwipeKey { SDL_Scancode key; float x; float y; };
+	for (const auto& swipe: {SwipeKey {SDL_SCANCODE_G, 0, -1}, SwipeKey {SDL_SCANCODE_Y, -1, 0},
+	                        SwipeKey {SDL_SCANCODE_5, 1, 0}, SwipeKey {SDL_SCANCODE_6, 0, 1}}) {
+		Check(Press(swipe.key) == 0 && g_swipe.active && g_swipe.x == swipe.x && g_swipe.y == swipe.y,
+		      "a directional gesture key does not start the correct swipe");
+	}
+	EndTouchPadSwipe();
+	// A painting.
+	game.Handle({{93, 95}, {5}});
+	game.Touch(0, false);
+	WaitAt(1020);
+	Check(!TouchPadModeActive(), "the mouse is a finger that nobody follows");
+	game.Touch(0);
+	WaitAt(1030);
+	Check(TouchPadModeActive() && !Fake::relative_mouse, "the mouse is no finger in a painting");
+	Check(GetHostInputTouchPadVisualState().leave_key[0] == 'B', "the screen does not name the key");
+	host_touches.clear();
+	HostInputMouseButton(SDL_BUTTON_LEFT, true);
+	HostInputMouseTouchPad(true, 10.0f, 10.0f);
+	Check(host_buttons == 0 && !host_touches.empty() && host_touches.back().down, "the left button does not draw");
+	HostInputMouseButton(SDL_BUTTON_LEFT, false);
+	HostInputMouseTouchPad(false, 10.0f, 10.0f);
+	Check(!host_touches.back().down, "the finger stays");
+	Check(Press(-SDL_BUTTON_RIGHT) == PAD_BUTTON_CIRCLE, "no way out of a painting");
+
+	// B gives the mouse back, until the next time.
+	Press(SDL_SCANCODE_B);
+	WaitAt(1040);
+	WaitAt(1200);
+	Check(!TouchPadModeActive() && Fake::relative_mouse, "B does not give the mouse back");
+	Press(SDL_SCANCODE_B);
+	Check(TouchPadModeActive(), "B does not make the mouse a finger");
+	game.Handle({CHARACTER});
+	WaitAt(1300);
+	WaitAt(1500);
+	Check(!TouchPadModeActive() && Fake::relative_mouse, "the mouse stays a finger after the painting");
+
+	// A gamepad has its own ways.
+	game.Handle({{93, 95}});
+	game.Touch(0);
+	PcInputHook::ShowKeys(false);
+	WaitAt(1510);
+	Check(!TouchPadModeActive(), "the mouse becomes a finger beside a gamepad");
+	PcInputHook::ShowKeys(true);
+	game.Handle({CHARACTER});
+	WaitAt(1700);
 }
 
 void TestMenuCursor() {
@@ -1111,10 +1314,10 @@ void TestMenuCursor() {
 	Fake::mouse_moved = {20.0f, 0.0f};
 	WaitAt(1100);
 	Check(host_sticks[2] == 128, "the cursor moves the right stick");
-	HostInputMouseButton(SDL_BUTTON_MIDDLE, true);
+	HostInputMouseButton(SDL_BUTTON_RIGHT, true);
 	WaitAt(1200);
-	Check(host_sticks[2] > 128, "the middle button does not move the right stick");
-	HostInputMouseButton(SDL_BUTTON_MIDDLE, false);
+	Check(host_sticks[2] > 128, "right drag does not move the right stick");
+	HostInputMouseButton(SDL_BUTTON_RIGHT, false);
 	WaitAt(1300);
 	Check(host_sticks[2] == 128, "the right stick stays");
 	Fake::mouse_moved = {};
@@ -1181,13 +1384,17 @@ void TestKeyNames() {
 	// U+F302 Jump, U+F30A Attack1, U+F336 MenuX, U+F315 RangedFire, U+F31E KatanaStance,
 	// U+F083 Cross, U+F343 a stick, U+F049 something else.
 	Check(named("Press \xef\x8c\x82 to jump", "Press [Space] to jump"), "the wrong key for an action");
-	Check(named("\xef\x8c\x8a", "LMB") && named("\xef\x8c\xb6 Continue", "[Enter] Continue") &&
+	Check(named("\xef\x8c\x8a", "LMB") && named("\xef\x8c\xb6 Continue", "[4] Continue") &&
 	          named("\xef\x8c\x95", "LMB") && named("\xef\x8c\x9e", "1") && named("\xef\x82\x83", "Space") &&
 	          named("\xef\x8d\x83", "WASD"),
 	      "the wrong name for a symbol");
+	PcInputHook::SetKeyArt([](std::string_view key) { return key == "Space"; });
+	Check(named("Press \xef\x8c\x82 to jump", "Press \xef\x82\x83 to jump") && kept("\xef\x82\x83"),
+	      "an action does not use the matching keycap glyph");
+	PcInputHook::SetKeyArt(nullptr);
 	Check(KeyName(SDL_SCANCODE_Z).data() == std::string_view("Y"), "the keys have names of another keyboard");
 	game.Show(66, 0);
-	Check(named("\xef\x82\x83", "Enter"), "a menu names the keys of the character");
+	Check(named("\xef\x82\x83", "Space"), "a menu names the keys of the character");
 	game.Close();
 	Check(kept("Continue") && !symbols && kept(nullptr) && kept("\xef\x81\x89") && kept("\xef"),
 	      "a text without symbols changes");
@@ -1244,6 +1451,8 @@ int main() {
 	TestPcKeysAreOnByDefault();
 	TestCheatMenu();
 	TestPcKeys();
+	TestControlSchemes();
+	TestGameWaitsForFinger();
 	TestMenuCursor();
 	TestMenuWheel();
 	TestKeyNames();

@@ -1,6 +1,8 @@
 #ifndef EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 #define EMULATOR_SRC_GRAPHICS_HOST_GPU_RENDERER_IMAGE_H_
 
+#include "graphics/host_gpu/renderer/cache/keyIcons.h"
+
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "common/slotVector.h"
@@ -312,6 +314,7 @@ public:
 	// The GPU wrote to its memory, but not from its start on, and only some images take note of that. Kept
 	// when idle, it would show the old bytes long after.
 	bool             missed_write       = false;
+	KeyIcons::State  key_icons;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
 	bool             gpu_written  = false; // The GPU wrote to it at some time, unlike IsGpuModified.

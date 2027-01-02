@@ -28,6 +28,20 @@ ImVec2 TextSize(float size, const std::string& text) {
 	                                       text.c_str());
 }
 
+// A key with its right edge at x. Returns the left edge.
+float DrawKey(ImDrawList* draw, float x, float center_y, float scale, const std::string& key,
+              float alpha) {
+	const float  size   = 20.0f * scale;
+	const ImVec2 extent = TextSize(size, key);
+	const float  half   = 15.0f * scale;
+	const float  width  = extent.x + 18.0f * scale;
+	draw->AddRectFilled({x - width, center_y - half}, {x, center_y + half}, Fade(PAPER, alpha),
+	                    5.0f * scale);
+	draw->AddText(nullptr, size, {x - width + 9.0f * scale, center_y - extent.y * 0.5f},
+	              Fade(INK, alpha), key.c_str());
+	return x - width;
+}
+
 // Draws a button's symbol and name with their right edge at x. Returns the left edge.
 float DrawPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
                  bool confirm, const std::string& text, float alpha) {
@@ -39,16 +53,7 @@ float DrawPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptB
 	const ImU32 paper = Fade(PAPER, alpha);
 	const ImU32 ink   = Fade(INK, alpha);
 	if (buttons == PromptButtons::Keyboard) {
-		const std::string key      = confirm ? "Enter" : "Esc";
-		const float       key_size = 20.0f * scale;
-		const ImVec2      extent   = TextSize(key_size, key);
-		const float       half     = 15.0f * scale;
-		const float       width    = extent.x + 18.0f * scale;
-		draw->AddRectFilled({x - width, center_y - half}, {x, center_y + half}, paper,
-		                    5.0f * scale);
-		draw->AddText(nullptr, key_size,
-		              {x - width + 9.0f * scale, center_y - extent.y * 0.5f}, ink, key.c_str());
-		return x - width;
+		return DrawKey(draw, x, center_y, scale, confirm ? "Enter" : "Esc", alpha);
 	}
 	const float  radius = 16.0f * scale;
 	const ImVec2 center {x - radius, center_y};
@@ -187,6 +192,30 @@ void DrawProgress(ImDrawList* draw, ImVec2 position, float width, float height, 
 float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
                        bool confirm, const std::string& text, float alpha) {
 	return DrawPrompt(draw, x, center_y, scale, buttons, confirm, text, alpha);
+}
+
+void DrawKeyHints(ImVec2 display, std::initializer_list<KeyHint> hints) {
+	auto*       draw   = ImGui::GetForegroundDrawList();
+	const float scale  = Scale(display);
+	const float size   = 26.0f * scale;
+	const float gap    = 12.0f * scale;
+	const float right  = display.x - 60.0f * scale;
+	const float height = 44.0f * scale;
+	// Above the place of the quit menu's buttons.
+	float y     = display.y - 110.0f * scale - height * static_cast<float>(hints.size() - 1);
+	float width = 0.0f;
+	for (const auto& hint: hints) {
+		width = std::max(width, HeadingSize(size, hint.text).x);
+	}
+	DrawBrushStroke(draw, {right - width - 130.0f * scale, y - 34.0f * scale},
+	                {right + width * 0.9f, y + height * static_cast<float>(hints.size() - 1) + 34.0f * scale},
+	                Fade(INK, 0.72f));
+	for (const auto& hint: hints) {
+		const float left = right - width;
+		DrawHeading(draw, size, {left, y - HeadingSize(size, hint.text).y * 0.5f}, PAPER, hint.text);
+		DrawKey(draw, left - gap, y, scale, hint.key, 1.0f);
+		y += height;
+	}
 }
 
 // Below the middle of the picture, before scaling.

@@ -113,43 +113,45 @@ These are the launcher's settings, not the built-in defaults.
 
 If DLSS, FSR 4 or frame generation is on but its DLL is missing, the emulator prints a warning and runs without it.
 
-## PC keys
+## Default keyboard and mouse controls
 
-Ghost of Yōtei 2.002 starts with a keyboard and mouse layout after the PC version of Ghost of Tsushima. `F7` switches it, together with the mouse camera, off and on again; `"MouseLook": "Off"` in `controller.keymap` keeps it off at the start. While it is on, it goes before the keys and mouse buttons in `controller.keymap`. Keys go by their place on a US keyboard: on a German one, `Z` below is the key labeled `Y`.
+**Tsushima PC** is the default in the launcher’s Controls page for Ghost of Yōtei `02.002.000`. It uses the shipped Ghost of Tsushima PC defaults where the games share an action. The handful of Yōtei-specific mappings are marked in the table. [Input research and Tsushima’s full default table](https://github.com/alielmorsy/yotei-port/discussions/108#discussioncomment-21021217)
 
-The emulator asks the game whether a menu, a question or the character takes a button, so the second column also holds for a question shown during play.
+Edit a binding or select another layout in the launcher to use your own controls. In `config.json`, `controller.pcKeys` selects the Tsushima layout when `true`, and `controller.keymap` supplies the custom bindings when it is `false`. A standalone emulator with no keyboard mappings defaults to Tsushima PC on the supported game version. `F7` toggles mouse capture and the PC input layer. `"MouseLook": "Off"` keeps capture off at startup.
 
-| Input | In play | Where a menu takes it |
+Keys below are physical positions on a US keyboard. The game shows the local key name or keycap. The game’s choice of controller scheme and stick settings do not change the PC layout.
+
+| Input | In play | In menus |
 |---|---|---|
-| `W` `A` `S` `D` | Move | Choose |
-| Arrow keys | D-pad | Choose |
-| Mouse | Camera | Cursor; right stick while the middle button is held |
-| Wheel | – | Choose up and down |
-| Left button | Light attack (□), fires while aiming (R2) | Confirm (✕) |
-| Right button | Heavy attack (△) | Back (○) |
-| Middle button | Target lock, spyglass (D-pad up) | See mouse |
-| `Space`, `Enter` | Jump (✕) | Confirm (✕) |
-| `Alt`, `Backspace` | Dodge (○) | Back (○) |
-| `Esc` | Options | Back (○) |
-| `O` | Options | Options |
-| `Shift` | Run (L3) | L3 |
-| `Ctrl` | Aim (L2) | L2 |
-| `Q` | Block, standoff (L1) | L1 |
-| `E` | Interact (R2) | R1 |
-| `T`, side button 1 | Hold for the weapons (R2) | R2 |
-| `F` | Quickfire (R1) | □ |
-| `R` | Quickfire (R1) | △ |
-| Side button 2 | Quickfire (R1) | R1 |
-| `1` to `5` while `R1` is held | D-pad left, up, right, down, L1 | Same |
-| `1` to `5` while `R2` or `L2` is held | □ ✕ △ ○ L2 (`5` only with `R2`) | Same |
-| `C` | Crouch (R3) | R3 |
-| `V` | Ultimate (L1 and R1) | R3 |
-| `X` | Target lock, spyglass (D-pad up) | R2 |
-| `Z` | Heal (D-pad down) | L2 |
-| `H`, `P` | Horse, photo mode (D-pad left, right) | D-pad left, right |
-| `G`, `Y`, `5`, `6` | Touchpad swipe up, left, right, down | Same |
-| `Tab`, `M` | Map (touchpad) | Touchpad |
+| `W` `A` `S` `D`, arrows | Move with WASD | Navigate |
+| Mouse movement | Turn the game camera | Move the cursor |
+| Wheel | | Navigate up or down |
+| Left click | Light attack, fire while aiming | Confirm the highlighted item |
+| Right click | Heavy attack, next ammo type while aiming | Hold and drag to pan the map or rotate the model |
+| Middle click | Target lock or spyglass (Yōtei’s use of the Focused Hearing slot) | |
+| `Space`, `Enter` | `Space` jumps | Confirm |
+| `Left Alt` | Dodge | |
+| `Esc`, `Backspace` | `Esc` opens Settings | Back |
+| `Shift` | Sprint | |
+| `Ctrl` | Aim | L2 |
+| `Q` | Block or parry, change aiming side while aiming | L1 |
+| `E` | Interact | R1 |
+| `T`, mouse side button 1 | Hold for the weapon or stance wheel | |
+| `F` | Use quickfire weapon | Square |
+| `R`, mouse side button 2 | Hold to select quickfire weapon | `R` is Triangle |
+| `1`–`4` | Choose Stone, Water, Wind, Moon on the stance wheel | `3` is Circle, `4` is Cross |
+| `1`–`5` | Choose a weapon or quickfire slot while its wheel is open (Yōtei adds slot five) | |
+| `C` | Crouch or concentrate | R2 |
+| `V` | Special ability | R3 |
+| `X` | Standoff | Touchpad click |
+| `Z` | Heal | L3 |
+| `H`, `P` | Call horse, photo mode | |
+| `G`, `Y`, `5`, `6` | Guiding Wind, shamisen, draw or stow weapon, bow | |
+| `Tab`, `M` | Open the map | `M` opens the map |
+| `B` | Toggle mouse drawing for Yōtei’s continuous touch gestures | |
 
-The cursor shows in the game's menus and in the emulator's own. In the game's menus a click confirms the entry that is highlighted, wherever the cursor is: choose it with the wheel or the keys first. In the emulator's menu to close the game, pointing at an entry chooses it.
+Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when the game requests a finger. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
 
-Texts of the game name the keys, such as `[E]`, instead of the controller's symbols, until a gamepad is used. Prompts that the game draws as pictures can still show the symbols.
+Game menus show the pointer. Clicking confirms the highlighted item. Use the wheel or navigation keys to change the highlight. The emulator’s close-game menu also supports selecting an item by pointing at it.
+
+The keycap art comes from [mertokert’s PR #86](https://github.com/alielmorsy/yotei-port/pull/86), with assets by andrew-bc. Known game prompt textures switch with the input device. Prompts whose keycap is unavailable use a key name or keep the game’s original symbol.

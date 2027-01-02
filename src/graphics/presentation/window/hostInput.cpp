@@ -163,6 +163,7 @@ MouseJoystickState g_mouse;
 bool               g_mouse_refused  = false; // Switched off with F7.
 bool               g_cheat_menu     = false; // Open, and the mouse is its pointer.
 bool               g_overlay_cursor = false; // A menu of the emulator needs the cursor.
+bool               g_touch_wanted   = false; // The game waits for a finger on the touchpad.
 SDL_Window*        g_mouse_window   = nullptr;
 uint64_t           g_cursor_hide_at = 0;
 
@@ -543,6 +544,43 @@ struct AxisKeys {
 // Held stick keys of the LeftX, LeftY, RightX and RightY axes.
 std::array<AxisKeys, 4> g_axis_keys;
 
+int AxisValue(const AxisKeys& keys) {
+	return keys.negative == keys.positive ? 128 : keys.positive ? 255 : 0;
+}
+
+// What the game does to the sticks of the PC keys, in the options of the player.
+Loader::PcInputHook::Sticks g_stick_options;
+
+// Moves, or looks around, in the direction that the player means: the game swaps and turns the sticks
+// later, so this does it the other way round.
+void SetGameStick(bool look, int x, int y) {
+	const int right = x - 128;
+	const int down  = y - 128;
+	const auto [to_right, to_down] = [&]() -> std::pair<int, int> {
+		switch (g_stick_options.orientation) {
+			case 1: return {-down, right};
+			case 2: return {down, -right};
+			case 3: return {-right, -down};
+			default: return {right, down};
+		}
+	}();
+	x = std::clamp(to_right + 128, 0, 255);
+	y = std::clamp(to_down + 128, 0, 255);
+	if (look != g_stick_options.swapped) {
+		Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, x, y);
+	} else {
+		Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, Controller::Axis::LeftX, x);
+		Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, Controller::Axis::LeftY, y);
+	}
+}
+
+void MoveByKeys() {
+	const auto value = [](Controller::Axis axis) {
+		return AxisValue(g_axis_keys[static_cast<std::size_t>(axis)]);
+	};
+	SetGameStick(false, value(Controller::Axis::LeftX), value(Controller::Axis::LeftY));
+}
+
 void SetStickKey(Controller::Axis axis, bool positive, bool down) {
 	auto& keys = g_axis_keys[static_cast<std::size_t>(axis)];
 	if (positive) {
@@ -550,13 +588,11 @@ void SetStickKey(Controller::Axis axis, bool positive, bool down) {
 	} else {
 		keys.negative = down;
 	}
-	int value = 128;
-	if (keys.negative && !keys.positive) {
-		value = 0;
-	} else if (keys.positive && !keys.negative) {
-		value = 255;
+	if (axis == Controller::Axis::LeftX || axis == Controller::Axis::LeftY) {
+		MoveByKeys();
+	} else {
+		Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, AxisValue(keys));
 	}
-	Controller::SetAxis(Controller::HOST_INPUT_CONTROLLER_ID, axis, value);
 }
 
 void CycleSettingOnPress(Controller::Setting setting, bool down) {
@@ -653,50 +689,52 @@ struct PcBinding {
 	std::string_view play;
 	std::string_view menu {}; // Where a menu takes this button; empty for the same one.
 	std::string_view also {}; // Pressed together with `play`.
+	// What the key is for, by the game's number: in another control scheme that is on another button.
+	int action = -1;
 };
 
+// Tsushima PC 1053.9.1110.1020 default action table, documented in discussion #108.
+// Comments identify the shipped action and explain the Yōtei equivalents and pointer additions.
 constexpr std::array PC_BINDINGS = {
-    PcBinding {SDL_SCANCODE_W, "LeftStickUp"},
-    PcBinding {SDL_SCANCODE_S, "LeftStickDown"},
-    PcBinding {SDL_SCANCODE_A, "LeftStickLeft"},
-    PcBinding {SDL_SCANCODE_D, "LeftStickRight"},
-    PcBinding {SDL_SCANCODE_UP, "Up"},
-    PcBinding {SDL_SCANCODE_DOWN, "Down"},
-    PcBinding {SDL_SCANCODE_LEFT, "Left"},
-    PcBinding {SDL_SCANCODE_RIGHT, "Right"},
-    PcBinding {-SDL_BUTTON_LEFT, "Square", "Cross"}, // Light attack; fires while aiming.
-    PcBinding {-SDL_BUTTON_RIGHT, "Triangle", "Circle"}, // Heavy attack.
-    PcBinding {-SDL_BUTTON_MIDDLE, "Up"}, // Target lock, spyglass.
-    PcBinding {-SDL_BUTTON_X1, "R2"}, // Hold for the weapons.
-    PcBinding {-SDL_BUTTON_X2, "R1"}, // Quickfire.
-    PcBinding {SDL_SCANCODE_SPACE, "Cross"}, // Jump.
-    PcBinding {SDL_SCANCODE_RETURN, "Cross"},
-    PcBinding {SDL_SCANCODE_KP_ENTER, "Cross"},
-    PcBinding {SDL_SCANCODE_LALT, "Circle"}, // Dodge.
-    PcBinding {SDL_SCANCODE_BACKSPACE, "Circle"},
-    PcBinding {SDL_SCANCODE_ESCAPE, "Options", "Circle"},
-    PcBinding {SDL_SCANCODE_O, "Options"},
-    PcBinding {SDL_SCANCODE_TAB, "TouchPad"}, // Map.
-    PcBinding {SDL_SCANCODE_M, "TouchPad"},
-    PcBinding {SDL_SCANCODE_LSHIFT, "L3"}, // Run.
-    PcBinding {SDL_SCANCODE_RSHIFT, "L3"},
-    PcBinding {SDL_SCANCODE_LCTRL, "L2"}, // Aim.
-    PcBinding {SDL_SCANCODE_RCTRL, "L2"},
-    PcBinding {SDL_SCANCODE_Q, "L1"}, // Block, standoff.
-    PcBinding {SDL_SCANCODE_E, "R2", "R1"}, // Interact.
-    PcBinding {SDL_SCANCODE_T, "R2"}, // Hold for the weapons.
-    PcBinding {SDL_SCANCODE_F, "R1", "Square"}, // Quickfire.
-    PcBinding {SDL_SCANCODE_R, "R1", "Triangle"},
-    PcBinding {SDL_SCANCODE_C, "R3"}, // Crouch.
-    PcBinding {SDL_SCANCODE_V, "L1", "R3", "R1"}, // Ultimate.
-    PcBinding {SDL_SCANCODE_X, "Up", "R2"},
-    PcBinding {SDL_SCANCODE_Z, "Down", "L2"}, // Heal.
-    PcBinding {SDL_SCANCODE_H, "Left"}, // Horse.
-    PcBinding {SDL_SCANCODE_P, "Right"}, // Photo mode.
-    PcBinding {SDL_SCANCODE_G, "TouchPadSwipeUp"}, // Wind.
-    PcBinding {SDL_SCANCODE_Y, "TouchPadSwipeLeft"}, // Shamisen.
-    PcBinding {SDL_SCANCODE_5, "TouchPadSwipeRight"}, // Draw or stow.
-    PcBinding {SDL_SCANCODE_6, "TouchPadSwipeDown"}, // Bow.
+    PcBinding {.input = SDL_SCANCODE_W, .play = "LeftStickUp", .menu = "Up"}, // Move forward; secondary Menu Up.
+    PcBinding {.input = SDL_SCANCODE_S, .play = "LeftStickDown", .menu = "Down"}, // Move back; secondary Menu Down.
+    PcBinding {.input = SDL_SCANCODE_A, .play = "LeftStickLeft", .menu = "Left"}, // Move left; secondary Menu Left.
+    PcBinding {.input = SDL_SCANCODE_D, .play = "LeftStickRight", .menu = "Right"}, // Move right; secondary Menu Right.
+    PcBinding {.input = SDL_SCANCODE_UP, .menu = "Up"}, // Primary Menu Up.
+    PcBinding {.input = SDL_SCANCODE_DOWN, .menu = "Down"}, // Primary Menu Down.
+    PcBinding {.input = SDL_SCANCODE_LEFT, .menu = "Left"}, // Primary Menu Left.
+    PcBinding {.input = SDL_SCANCODE_RIGHT, .menu = "Right"}, // Primary Menu Right.
+    PcBinding {.input = -SDL_BUTTON_LEFT, .play = "Square", .menu = "Cross", .action = 18}, // Light Attack and Fire. Click also confirms the highlighted menu item.
+    PcBinding {.input = -SDL_BUTTON_RIGHT, .play = "Triangle", .menu = "Circle", .action = 19}, // Heavy Attack and Next Ammo; hold to pan in full view menus.
+    PcBinding {.input = -SDL_BUTTON_MIDDLE, .play = "Up", .action = 12}, // Focused Hearing slot. Yōtei uses it for Target Lock and Spyglass.
+    PcBinding {.input = -SDL_BUTTON_X1, .play = "R2", .action = 39}, // Alternate Choose Stance. T opens Yōtei's weapon wheel.
+    PcBinding {.input = -SDL_BUTTON_X2, .play = "R1", .action = 49}, // Alternate Select Quickfire Weapon.
+    PcBinding {.input = SDL_SCANCODE_SPACE, .play = "Cross", .menu = "Cross", .action = 4}, // Jump; primary Confirm.
+    PcBinding {.input = SDL_SCANCODE_RETURN, .menu = "Cross"}, // Secondary Confirm.
+    PcBinding {.input = SDL_SCANCODE_KP_ENTER, .menu = "Cross"}, // Keypad equivalent of Enter.
+    PcBinding {.input = SDL_SCANCODE_LALT, .play = "Circle", .action = 22}, // Dodge / Dash.
+    PcBinding {.input = SDL_SCANCODE_BACKSPACE, .menu = "Circle"}, // Secondary Back.
+    PcBinding {.input = SDL_SCANCODE_ESCAPE, .play = "Options", .menu = "Circle", .action = 5}, // Settings Menu; primary Back.
+    PcBinding {.input = SDL_SCANCODE_TAB, .play = "TouchPad"}, // Game Menu. Yōtei opens its map with the pad click.
+    PcBinding {.input = SDL_SCANCODE_M, .play = "TouchPad"}, // Open the map.
+    PcBinding {.input = SDL_SCANCODE_LSHIFT, .play = "L3", .action = 3}, // Sprint / Run.
+    PcBinding {.input = SDL_SCANCODE_LCTRL, .play = "L2", .menu = "L2", .action = 28}, // Aim; Menu L2.
+    PcBinding {.input = SDL_SCANCODE_Q, .play = "L1", .menu = "L1", .action = 20}, // Block / Parry, Switch Reticle; Menu L1.
+    PcBinding {.input = SDL_SCANCODE_E, .play = "R2", .menu = "R1", .action = 0}, // Interact; Menu R1.
+    PcBinding {.input = SDL_SCANCODE_T, .play = "R2", .action = 39}, // Choose Stance; opens Yōtei's combined weapon and stance wheel.
+    PcBinding {.input = SDL_SCANCODE_F, .play = "R1", .menu = "Square", .action = 49}, // Use Quickfire Weapon; Menu Square.
+    PcBinding {.input = SDL_SCANCODE_R, .play = "R1", .menu = "Triangle", .action = 49}, // Select Quickfire Weapon; Menu Triangle. Yōtei shares tap and hold on R1.
+    PcBinding {.input = SDL_SCANCODE_C, .play = "R3", .menu = "R2", .action = 9}, // Crouch and Concentration; Menu R2.
+    PcBinding {.input = SDL_SCANCODE_V, .play = "L1", .menu = "R3", .also = "R1", .action = 72}, // Special Ability; Menu R3.
+    PcBinding {.input = SDL_SCANCODE_X, .play = "L1", .menu = "TouchPad", .action = 25}, // Standoff; Menu Touchpad Click.
+    PcBinding {.input = SDL_SCANCODE_Z, .play = "Down", .menu = "L3", .action = 23}, // Heal; Menu L3.
+    PcBinding {.input = SDL_SCANCODE_H, .play = "Left", .action = 21}, // Call Horse.
+    PcBinding {.input = SDL_SCANCODE_P, .play = "Right", .action = 26}, // Photo Mode.
+    PcBinding {.input = SDL_SCANCODE_G, .play = "TouchPadSwipeUp"}, // Guiding Wind.
+    PcBinding {.input = SDL_SCANCODE_Y, .play = "TouchPadSwipeLeft"}, // Play Flute, the equivalent of Yōtei's shamisen.
+    PcBinding {.input = SDL_SCANCODE_5, .play = "TouchPadSwipeRight"}, // Draw Sword.
+    PcBinding {.input = SDL_SCANCODE_6, .play = "TouchPadSwipeDown"}, // Bow Gesture.
+    PcBinding {.input = SDL_SCANCODE_B, .play = "TouchPadMode"}, // Manual override for Yōtei's continuous touch gestures. B is free in Tsushima.
 };
 
 // The numbers from 1 while R1 shows the quickfire choices, or R2 or L2 the weapons.
@@ -709,13 +747,45 @@ static_assert(std::ranges::all_of(PC_BINDINGS, [](const PcBinding& binding) {
 		return name.empty() ||
 		       std::ranges::any_of(CONTROL_INFO, [name](const auto& c) { return c.name == name; });
 	};
-	return !binding.play.empty() && known(binding.play) && known(binding.menu) && known(binding.also);
+	return (!binding.play.empty() || !binding.menu.empty()) && known(binding.play) && known(binding.menu) && known(binding.also);
 }));
 
+// The quickfire choices and the weapons, by the game's numbers.
+constexpr int QUICKFIRE_ACTION = 50;
+constexpr int WEAPON_ACTION    = 40;
+constexpr std::array PC_MOVE_KEYS {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D};
+constexpr std::array PC_SWIPE_CONTROLS {"TouchPadSwipeUp", "TouchPadSwipeLeft", "TouchPadSwipeDown", "TouchPadSwipeRight"};
+
+// The buttons as the game counts them.
+constexpr std::array GAME_BUTTONS = {
+    std::pair {std::string_view("Up"), PcInputHook::Up},
+    std::pair {std::string_view("Down"), PcInputHook::Down},
+    std::pair {std::string_view("Left"), PcInputHook::Left},
+    std::pair {std::string_view("Right"), PcInputHook::Right},
+    std::pair {std::string_view("Triangle"), PcInputHook::Triangle},
+    std::pair {std::string_view("Cross"), PcInputHook::Cross},
+    std::pair {std::string_view("Square"), PcInputHook::Square},
+    std::pair {std::string_view("Circle"), PcInputHook::Circle},
+    std::pair {std::string_view("L1"), PcInputHook::L1},
+    std::pair {std::string_view("L2"), PcInputHook::L2},
+    std::pair {std::string_view("L3"), PcInputHook::L3},
+    std::pair {std::string_view("R1"), PcInputHook::R1},
+    std::pair {std::string_view("R2"), PcInputHook::R2},
+    std::pair {std::string_view("R3"), PcInputHook::R3},
+    std::pair {std::string_view("Options"), PcInputHook::Options},
+    std::pair {std::string_view("TouchPad"), PcInputHook::TouchClick},
+};
+
+uint32_t GameButton(std::string_view name) {
+	const auto found = std::ranges::find(GAME_BUTTONS, name, [](const auto& b) { return b.first; });
+	return found != GAME_BUTTONS.end() ? found->second : 0;
+}
+
 struct PcHeld {
-	int         input   = 0;
-	std::size_t control = INVALID_CONTROL;
-	std::size_t also    = INVALID_CONTROL;
+	int input = 0;
+	// What it is in the default scheme of the game, and what it pressed in the player's.
+	std::string_view           role {};
+	std::array<std::size_t, 2> controls {INVALID_CONTROL, INVALID_CONTROL};
 };
 
 // What is held, and what it pressed: F7 or a menu can come before the release.
@@ -723,8 +793,12 @@ std::vector<PcHeld> g_pc_held;
 
 bool PcControlHeld(std::size_t control) {
 	return std::ranges::any_of(g_pc_held, [control](const auto& held) {
-		return held.control == control || held.also == control;
+		return std::ranges::find(held.controls, control) != held.controls.end();
 	});
+}
+
+bool PcRoleHeld(std::string_view role) {
+	return std::ranges::find(g_pc_held, role, &PcHeld::role) != g_pc_held.end();
 }
 
 // Whether the keys of the PC version are in use.
@@ -732,42 +806,52 @@ bool PcKeysActive() {
 	return g_mouse.enabled && PcInputHook::Installed();
 }
 
-// The button as the game counts them.
-uint32_t GameButton(std::string_view name) {
-	if (name == "Up") return PcInputHook::Up;
-	if (name == "Down") return PcInputHook::Down;
-	if (name == "Triangle") return PcInputHook::Triangle;
-	if (name == "Cross") return PcInputHook::Cross;
-	if (name == "Square") return PcInputHook::Square;
-	if (name == "Circle") return PcInputHook::Circle;
-	if (name == "L2") return PcInputHook::L2;
-	if (name == "R1") return PcInputHook::R1;
-	if (name == "R2") return PcInputHook::R2;
-	if (name == "R3") return PcInputHook::R3;
-	return 0;
-}
-
 bool MenuTakes(std::string_view name) {
 	return PcInputHook::MenuOpen() || (PcInputHook::MenuButtons() & GameButton(name)) != 0;
 }
 
+// Presses what the default scheme has on `name` and `also`, wherever the player's scheme has it.
+PcHeld PcResolve(int input, std::string_view name, std::string_view also, int action, bool menu) {
+	PcHeld     held {.input = input, .role = name};
+	const auto button = name == "TouchPad" && !menu ? 0u : GameButton(name);
+	if (button == 0) {
+		held.controls[0] = ControlFromName(name);
+		return held;
+	}
+	const auto pressed = PcInputHook::Pressed(button | GameButton(also), action, menu);
+	auto       control = held.controls.begin();
+	for (const auto& [other, bit]: GAME_BUTTONS) {
+		if ((pressed & bit) != 0 && control != held.controls.end()) {
+			*control++ = ControlFromName(other);
+		}
+	}
+	return held;
+}
+
 PcHeld PcPress(const PcBinding& binding) {
-	const auto press = [&](std::string_view control, std::string_view also = {}) {
-		return PcHeld {binding.input, ControlFromName(control), ControlFromName(also)};
-	};
 	const bool menu = PcInputHook::MenuOpen();
+	if (menu && (binding.input == -SDL_BUTTON_MIDDLE ||
+	             (binding.input == -SDL_BUTTON_RIGHT && PcInputHook::FullMenu()))) {
+		return {.input = binding.input}; // Right drag pans the map or rotates the character model.
+	}
 	// Escape skips nothing where it can open the game's menu.
-	if (!binding.menu.empty() && MenuTakes(binding.menu) &&
+	const bool menu_takes_key = binding.play.starts_with("LeftStick")
+	    ? (PcInputHook::MenuButtons() & GameButton(binding.menu)) != 0
+	    : MenuTakes(binding.menu);
+	if (!binding.menu.empty() && menu_takes_key &&
 	    (menu || binding.input != SDL_SCANCODE_ESCAPE || !PcInputHook::CanPause())) {
-		return press(binding.menu);
+		return PcResolve(binding.input, binding.menu, {}, -1, true);
 	}
-	if (menu && binding.input == -SDL_BUTTON_MIDDLE) {
-		return press({}); // Moves the right stick, see PollMouse.
+	if (binding.input == -SDL_BUTTON_LEFT && PcRoleHeld("L2")) {
+		return PcResolve(binding.input, "R2", {}, 29, menu); // Fire.
 	}
-	if (binding.input == -SDL_BUTTON_LEFT && PcControlHeld(ControlFromName("L2"))) {
-		return press("R2");
+	if (PcRoleHeld("L2") && binding.input == -SDL_BUTTON_RIGHT) {
+		return PcResolve(binding.input, "R1", {}, 30, menu); // Next Ammo Type.
 	}
-	return press(binding.play, binding.also);
+	if (PcRoleHeld("L2") && binding.input == SDL_SCANCODE_Q) {
+		return PcResolve(binding.input, "L3", {}, 16, menu); // Switch the aiming side.
+	}
+	return PcResolve(binding.input, binding.play, binding.also, binding.action, menu);
 }
 
 // The numbers choose what is shown while another button is held; by themselves they do nothing.
@@ -775,18 +859,29 @@ std::optional<PcHeld> PcPressNumber(int input) {
 	if (input < SDL_SCANCODE_1 || input > SDL_SCANCODE_5) {
 		return std::nullopt;
 	}
-	const auto index = static_cast<std::size_t>(input - SDL_SCANCODE_1);
-	const auto press = [&](std::string_view control) {
-		return PcHeld {input, ControlFromName(control), INVALID_CONTROL};
-	};
-	if (PcControlHeld(ControlFromName("R1"))) {
-		return press(QUICKFIRE_KEYS[index]);
+	if (PcInputHook::MenuOpen()) {
+		// Tsushima's menu face-button shortcuts, separate from Confirm and Back.
+		if (input == SDL_SCANCODE_3 || input == SDL_SCANCODE_4) {
+			return PcResolve(input, input == SDL_SCANCODE_3 ? "Circle" : "Cross", {}, -1, true);
+		}
+		return PcHeld {.input = input};
 	}
-	const bool aims = PcControlHeld(ControlFromName("L2"));
-	if ((aims || PcControlHeld(ControlFromName("R2"))) && !(aims && WEAPON_KEYS[index] == "L2")) {
-		return press(WEAPON_KEYS[index]);
+	const int  index = input - SDL_SCANCODE_1;
+	const auto at    = static_cast<std::size_t>(index);
+	if (PcRoleHeld("R1")) {
+		return PcResolve(input, QUICKFIRE_KEYS[at], {}, QUICKFIRE_ACTION + index, false);
 	}
-	return input == SDL_SCANCODE_5 ? std::nullopt : std::optional(press({}));
+	const bool aims = PcRoleHeld("L2");
+	if ((aims || PcRoleHeld("R2")) && !(aims && WEAPON_KEYS[at] == "L2")) {
+		// Tsushima numbers Stone, Water, Wind, Moon in this order. Yōtei also uses a
+		// five-slot weapon wheel, where 5 is only Odachi while the wheel is open.
+		constexpr std::array<std::string_view, 4> stances {"Cross", "Circle", "Triangle", "Square"};
+		if (at < stances.size() && PcInputHook::ActionLive(45 + index)) {
+			return PcResolve(input, stances[at], {}, 45 + index, false);
+		}
+		return PcResolve(input, WEAPON_KEYS[at], {}, WEAPON_ACTION + index, false);
+	}
+	return input == SDL_SCANCODE_5 ? std::nullopt : std::optional(PcHeld {.input = input});
 }
 
 // Returns false for what the layout does not have or did not press.
@@ -798,7 +893,7 @@ bool PcInput(int input, bool down) {
 		}
 		const auto released = *held;
 		g_pc_held.erase(held);
-		for (const auto control: {released.control, released.also}) {
+		for (const auto control: released.controls) {
 			// Another key can still hold the same button.
 			if (!PcControlHeld(control)) {
 				SetControl(control, false);
@@ -821,8 +916,9 @@ bool PcInput(int input, bool down) {
 		press = PcPress(*binding);
 	}
 	g_pc_held.push_back(*press);
-	SetControl(press->control, true);
-	SetControl(press->also, true);
+	for (const auto control: press->controls) {
+		SetControl(control, true);
+	}
 	return true;
 }
 
@@ -856,7 +952,7 @@ int PollWheel(uint64_t now_ms) {
 		g_wheel.until = now_ms + WheelState::PAUSE_MS;
 		return static_cast<int>(WheelState::PAUSE_MS);
 	}
-	g_wheel.held = ControlFromName(g_wheel.steps > 0 ? "Up" : "Down");
+	g_wheel.held = PcResolve(0, g_wheel.steps > 0 ? "Up" : "Down", {}, -1, true).controls[0];
 	g_wheel.steps += g_wheel.steps > 0 ? -1 : 1;
 	g_wheel.until = now_ms + WheelState::PRESS_MS;
 	SetControl(g_wheel.held, true);
@@ -901,22 +997,22 @@ void UpdateKeyNames() {
 		SDL_Scancode menu;
 	};
 	static constexpr std::array KEYS = {
-	    Keys {Hook::Up, SDL_SCANCODE_X, SDL_SCANCODE_UP},
+	    Keys {Hook::Up, SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_UP},
 	    Keys {Hook::Down, SDL_SCANCODE_Z, SDL_SCANCODE_DOWN},
 	    Keys {Hook::Left, SDL_SCANCODE_H, SDL_SCANCODE_LEFT},
 	    Keys {Hook::Right, SDL_SCANCODE_P, SDL_SCANCODE_RIGHT},
 	    Keys {Hook::Triangle, SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_R},
-	    Keys {Hook::Cross, SDL_SCANCODE_SPACE, SDL_SCANCODE_RETURN},
+	    Keys {Hook::Cross, SDL_SCANCODE_SPACE, SDL_SCANCODE_SPACE},
 	    Keys {Hook::Square, SDL_SCANCODE_UNKNOWN, SDL_SCANCODE_F},
 	    Keys {Hook::Circle, SDL_SCANCODE_LALT, SDL_SCANCODE_ESCAPE},
 	    Keys {Hook::L1, SDL_SCANCODE_Q, SDL_SCANCODE_Q},
-	    Keys {Hook::L2, SDL_SCANCODE_LCTRL, SDL_SCANCODE_Z},
+	    Keys {Hook::L2, SDL_SCANCODE_LCTRL, SDL_SCANCODE_LCTRL},
 	    Keys {Hook::R1, SDL_SCANCODE_F, SDL_SCANCODE_E},
-	    Keys {Hook::R2, SDL_SCANCODE_E, SDL_SCANCODE_X},
-	    Keys {Hook::Options, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_O},
-	    Keys {Hook::L3, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_LSHIFT},
-	    Keys {Hook::R3, SDL_SCANCODE_C, SDL_SCANCODE_C},
-	    Keys {Hook::TouchClick, SDL_SCANCODE_TAB, SDL_SCANCODE_TAB},
+	    Keys {Hook::R2, SDL_SCANCODE_E, SDL_SCANCODE_C},
+	    Keys {Hook::Options, SDL_SCANCODE_ESCAPE, SDL_SCANCODE_ESCAPE},
+	    Keys {Hook::L3, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_Z},
+	    Keys {Hook::R3, SDL_SCANCODE_C, SDL_SCANCODE_V},
+	    Keys {Hook::TouchClick, SDL_SCANCODE_TAB, SDL_SCANCODE_X},
 	};
 	Hook::KeyNames names {};
 	for (const auto& keys: KEYS) {
@@ -926,6 +1022,7 @@ void UpdateKeyNames() {
 		}
 		names.menu[bit] = KeyName(keys.menu);
 	}
+	names.play[std::countr_zero(static_cast<uint32_t>(Hook::Up))] = fixed("MMB");
 	names.play[std::countr_zero(static_cast<uint32_t>(Hook::Square))]   = fixed("LMB");
 	names.play[std::countr_zero(static_cast<uint32_t>(Hook::Triangle))] = fixed("RMB");
 	for (std::size_t i = 0; i < names.numbers.size(); i++) {
@@ -935,8 +1032,13 @@ void UpdateKeyNames() {
 	names.weapon_wheel = KeyName(SDL_SCANCODE_T);
 	// The four letters are one name, as they are on every keyboard.
 	std::string move;
-	for (const auto code: {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D}) {
-		move += KeyName(code).data();
+	for (size_t i = 0; i < PC_MOVE_KEYS.size(); i++) {
+		names.move_directions[i] = KeyName(PC_MOVE_KEYS[i]);
+		move += names.move_directions[i].data();
+	}
+	for (size_t i = 0; i < PC_SWIPE_CONTROLS.size(); i++) {
+		const auto binding = std::ranges::find(PC_BINDINGS, PC_SWIPE_CONTROLS[i], &PcBinding::play);
+		names.swipes[i] = KeyName(static_cast<SDL_Scancode>(binding->input));
 	}
 	names.move = fixed(move.c_str());
 	names.look = fixed("Mouse");
@@ -977,16 +1079,27 @@ void MouseToJoystick(float delta_x, float delta_y) {
 	const auto map_axis = [scale](float delta) {
 		return std::clamp(128 + static_cast<int>(std::lround(delta * scale)), 0, 255);
 	};
-	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, map_axis(delta_x),
-	                          map_axis(delta_y));
+	SetGameStick(true, map_axis(delta_x), map_axis(delta_y));
 }
 
 void CenterMouseStick() {
 	if (!g_mouse.output) {
 		return;
 	}
-	Controller::SetRightStick(Controller::HOST_INPUT_CONTROLLER_ID, 128, 128);
+	SetGameStick(true, 128, 128);
 	g_mouse.output = false;
+}
+
+// The player can swap the sticks for aiming only, so with keys held.
+void FollowStickOptions() {
+	const auto options = PcKeysActive() ? PcInputHook::StickOptions() : PcInputHook::Sticks {};
+	if (options == g_stick_options) [[likely]] {
+		return;
+	}
+	CenterMouseStick();
+	SetGameStick(false, 128, 128);
+	g_stick_options = options;
+	MoveByKeys();
 }
 
 bool SetRelativeMouseMode(bool enabled) {
@@ -1006,16 +1119,27 @@ void UpdateCursor(uint64_t now_ms) {
 	if (PcInputHook::MenuOpen()) {
 		g_mouse.menu_until = now_ms + MENU_CLOSE_MS;
 	}
-	const bool free = g_overlay_cursor || now_ms < g_mouse.menu_until;
+	const bool touch = TouchPadModeActive();
+	const bool free  = g_overlay_cursor || touch || now_ms < g_mouse.menu_until;
 	if (free == g_mouse.free || !SetRelativeMouseMode(!free)) {
 		return;
 	}
 	g_mouse.free = free;
 	CenterMouseStick();
 	Loader::MouseLookHook::Discard();
-	if (free) {
+	if (free && !touch) {
 		SDL_ShowCursor();
 		g_cursor_hide_at = Config::HideCursorEnabled() ? now_ms + CURSOR_IDLE_HIDE_MS : 0;
+	}
+}
+
+// The mouse is the finger for as long as the game waits for one, as in a painting.
+void FollowTouch() {
+	const bool wanted = PcKeysActive() && !g_overlay_cursor && PcInputHook::KeysShown() &&
+	                    PcInputHook::TouchWanted();
+	if (wanted != g_touch_wanted) {
+		g_touch_wanted = wanted;
+		HostInputSetTouchPadMode(wanted);
 	}
 }
 
@@ -1039,9 +1163,9 @@ int PollMouse(uint64_t now_ms) {
 	float delta_x = 0;
 	float delta_y = 0;
 	SDL_GetRelativeMouseState(&delta_x, &delta_y);
-	// In menus the cursor moves, and the right stick only with the middle button held.
+	// Tsushima pans the map and rotates the model while the right button is held.
 	const bool pointing =
-	    g_mouse.free && (g_overlay_cursor || std::ranges::find(g_pc_held, -SDL_BUTTON_MIDDLE,
+	    g_mouse.free && (g_overlay_cursor || std::ranges::find(g_pc_held, -SDL_BUTTON_RIGHT,
 	                                                           &PcHeld::input) == g_pc_held.end());
 	// Moved already, see HostInputWaitEvent.
 	if ((delta_x == 0 && delta_y == 0) || pointing ||
@@ -1519,6 +1643,8 @@ void HostInputShutdown() {
 	ForgetKeys();
 	g_mouse_refused  = false;
 	g_overlay_cursor = false;
+	g_touch_wanted   = false;
+	g_stick_options  = {};
 	g_mouse_window   = nullptr;
 	g_cursor_hide_at = 0;
 	if (Config::HideCursorEnabled()) {
@@ -1527,7 +1653,7 @@ void HostInputShutdown() {
 }
 
 void HostInputKey(int key_code, bool down, int scan_code) {
-	if (scan_code > 0 && PcInput(scan_code, down)) {
+	if (scan_code > 0 && (PcInput(scan_code, down) || PcKeysActive())) {
 		return;
 	}
 	const auto& map = GetInputMap();
@@ -1539,12 +1665,13 @@ void HostInputKey(int key_code, bool down, int scan_code) {
 }
 
 void HostInputMouseButton(uint8_t mouse_button, bool down) {
-	// The left button draws in the touchpad mode.
-	if (mouse_button != 0 && !(down && TouchPadModeActive()) && PcInput(-mouse_button, down)) {
+	// The left button draws in the touchpad mode, the others do what they always do.
+	const bool draws = down && mouse_button == SDL_BUTTON_LEFT && TouchPadModeActive();
+	if (mouse_button != 0 && !draws && PcInput(-mouse_button, down)) {
 		return;
 	}
 	const auto& map = GetInputMap();
-	if (map.Custom() && mouse_button != 0) {
+	if (map.Custom() && mouse_button != 0 && !draws && !PcKeysActive()) {
 		SetControl(map.FindMouseButton(mouse_button), down);
 	}
 }
@@ -1612,6 +1739,8 @@ void HostInputSetTouchPadMode(bool enabled) {
 		g_mouse_touchpad.enabled        = enabled;
 		g_mouse_touchpad.drawing        = false;
 		g_mouse_touchpad.position_valid = false;
+		g_mouse_touchpad.leave_key =
+		    enabled && PcKeysActive() ? KeyName(SDL_SCANCODE_B) : PcInputHook::Name {};
 		g_mouse_touchpad.gesture++;
 		g_mouse_touchpad.revision++;
 	}
@@ -1695,6 +1824,52 @@ void HostInputToggleMouseToJoystick() {
 	                                : "default");
 }
 
+bool HostInputHasCustomKeyboard() {
+	return GetInputMap().Custom();
+}
+
+std::string HostInputIconKey(std::string_view control, bool wheel) {
+	const bool menu = PcInputHook::MenuOpen();
+	if (control == "MouseLook") {
+		return "MouseLook";
+	}
+	if (control.starts_with("LeftStick") || control.starts_with("RightStick")) {
+		const bool right = control.starts_with("RightStick");
+		const auto sticks = PcInputHook::StickOptions();
+		if (right != sticks.swapped) {
+			return "MouseLook";
+		}
+		constexpr std::array directions {"Up", "Left", "Down", "Right"};
+		const auto direction = std::ranges::find(directions, control.substr(right ? 10 : 9));
+		if (direction == directions.end()) {
+			return {};
+		}
+		constexpr std::array<size_t, 4> UNROTATE {0, 1, 3, 2};
+		const auto index = static_cast<size_t>(direction - directions.begin());
+		return PcInputHook::IconDirection((index + UNROTATE[sticks.orientation]) % directions.size(), false).data();
+	}
+	const auto swipe = std::ranges::find(PC_SWIPE_CONTROLS, control);
+	if (swipe != PC_SWIPE_CONTROLS.end()) {
+		return PcInputHook::IconDirection(static_cast<size_t>(swipe - PC_SWIPE_CONTROLS.begin()), true).data();
+	}
+	const auto button = GameButton(control);
+	if (button == 0) {
+		return {};
+	}
+	if (wheel) {
+		if (const auto slot = PcInputHook::LiveWheelSlot(button); slot != 0) {
+			return std::string(1, slot);
+		}
+		for (size_t i = 0; i < WEAPON_KEYS.size(); i++) {
+			if (PcInputHook::Pressed(GameButton(WEAPON_KEYS[i]), WEAPON_ACTION + static_cast<int>(i), false) == button) {
+				return std::string(1, static_cast<char>('1' + i));
+			}
+		}
+	}
+	const auto name = PcInputHook::IconName(button, menu);
+	return std::string(PcInputHook::AssetName(name.data()));
+}
+
 bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	int        timeout = -1;
 	const bool focused = SDL_GetKeyboardFocus() == g_mouse_window;
@@ -1704,6 +1879,8 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		HostInputToggleMouseToJoystick();
 		g_mouse_refused = !g_mouse.enabled; // Not again and again.
 	}
+	FollowStickOptions();
+	FollowTouch();
 	UpdateCursor(SDL_GetTicks());
 	if (!g_mouse.enabled || !focused) {
 		g_mouse.next_poll = 0;

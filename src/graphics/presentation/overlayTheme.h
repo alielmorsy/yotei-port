@@ -4,6 +4,7 @@
 #include "imgui.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 
 // The look of the game's own menus for everything the emulator draws over it. Needs only ImGui.
@@ -42,6 +43,13 @@ enum class PromptButtons : uint8_t { Keyboard, Xbox, PlayStation };
 // A button's symbol and name with their right edge at x. Returns the left edge.
 float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
                        bool confirm, const std::string& text, float alpha);
+
+// Keys and what they do, in the lower right corner.
+struct KeyHint {
+	std::string key;
+	std::string text;
+};
+void DrawKeyHints(ImVec2 display, std::initializer_list<KeyHint> hints);
 
 struct QuitMenuText {
 	std::string title;

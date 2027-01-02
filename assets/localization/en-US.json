@@ -27,6 +27,8 @@
   "quit.select": "SELECT",
   "quit.back": "BACK",
   "quit.hold": "HOLD TO QUIT",
+  "touch.draw": "HOLD LEFT CLICK AND MOVE",
+  "touch.leave": "MOUSE AS BEFORE",
   "performance.generated_fps": "{0} FPS real, {1} shown   {2} ms",
   "performance.no_frames": "No frames for {0} s",
   "performance.waiting_for_frames": "Waiting for frames",

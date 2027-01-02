@@ -1,7 +1,10 @@
 #ifndef KYTY_GRAPHICS_PRESENTATION_WINDOW_HOST_INPUT_H_
 #define KYTY_GRAPHICS_PRESENTATION_WINDOW_HOST_INPUT_H_
 
+#include <array>
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 struct SDL_Window;
 union SDL_Event;
@@ -34,6 +37,8 @@ struct HostInputTouchPadVisualState {
 	float    y              = 0.5f;
 	uint64_t revision       = 0;
 	uint64_t gesture        = 0;
+	// The key that gives the mouse back, if the screen has to say how this works.
+	std::array<char, 16> leave_key {};
 
 	HostInputPadVisualState pad;
 };
@@ -63,6 +68,8 @@ void               HostInputToggleTouchPadMode();
 void               HostInputToggleMouseToJoystick();
 // While the cheat menu is open: nothing stays pressed, and the mouse is a pointer again.
 void               HostInputSetMenuOpen(bool open);
+[[nodiscard]] bool HostInputHasCustomKeyboard();
+[[nodiscard]] std::string HostInputIconKey(std::string_view control, bool wheel);
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
 
 } // namespace Libs::Graphics

@@ -138,7 +138,7 @@ public partial class ControlsPage : Page
         var s = M.S;
         Hint.Text = waiting switch
         {
-            null => keyboard ? Tr("controls.hintKeys") : Tr("controls.hintPad"),
+            null => keyboard ? Tr(Logic.TsushimaKeys(s) ? "controls.hintTsushima" : "controls.hintKeys") : Tr("controls.hintPad"),
             _ when !keyboard && M.Pad == null => Tr("controls.hintConnect"),
             _ when !keyboard && !M.Pad!.CanRead => Tr("controls.hintUnreadable"),
             _ => Tr(keyboard ? "controls.waitKey" : "controls.waitButton", chips.First(c => c.Control.Id == waiting).Control.Action)
@@ -175,7 +175,7 @@ public partial class ControlsPage : Page
 
     void DrawLayouts()
     {
-        var ready = (keyboard ? new[] { "mouse", "kyty" } : ["pad"]).Select(id => (Id: id, Name: Tr("controls.layout." + id))).ToArray();
+        var ready = (keyboard ? new[] { "tsushima", "mouse", "kyty" } : ["pad"]).Select(id => (Id: id, Name: Tr("controls.layout." + id))).ToArray();
         if (Layouts.Children.Count == 0 || (string)Layouts.Children[0].Tag! != ready[0].Id)
         {
             Layouts.Children.Clear();
@@ -184,13 +184,14 @@ public partial class ControlsPage : Page
                 var tick = new Avalonia.Controls.Shapes.Path { Data = Geometry.Parse("M1 6l4 4 8-9"), StrokeThickness = 2, Width = 14, Height = 12, VerticalAlignment = VerticalAlignment.Center };
                 var b = new Button { Classes = { "preset" }, Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { tick, new TextBlock { Text = name } } }, Tag = id };
                 tick.Stroke = Brush.Parse("#F2B01E");
-                b.Click += (_, _) => Change(Logic.Preset(id), Tr("controls.layoutSet", name));
+                b.Click += (_, _) => Change(Logic.Preset(id), Tr("controls.layoutSet", name), id == "tsushima");
                 Layouts.Children.Add(b);
             }
         }
         foreach (Button b in Layouts.Children)
         {
-            var active = Logic.SameKeys(Logic.Preset((string)b.Tag!), Map);
+            var id = (string)b.Tag!;
+            var active = id == "tsushima" ? Logic.TsushimaKeys(M.S) : Logic.SameKeys(Logic.Preset(id), Map);
             b.Classes.Set("active", active);
             var parts = ((StackPanel)b.Content!).Children;
             parts[0].Opacity = active ? 1 : 0;
@@ -246,16 +247,21 @@ public partial class ControlsPage : Page
     }
 
     /// Puts a whole new table in, with a way back.
-    void Change(Dictionary<string, string> next, string? say)
+    void Change(Dictionary<string, string> next, string? say, bool pcKeys = false)
     {
         var model = M;
         var (s, forKeys, before) = (model.S, keyboard, Map);
-        void Put(Dictionary<string, string> map) { if (forKeys) s.Keys = map; else s.PadKeys = map; }
-        if (Logic.SameKeys(before, next)) return;
-        Put(next);
+        var beforePcKeys = s.PcKeys;
+        void Put(Dictionary<string, string> map, bool usePcKeys)
+        {
+            if (forKeys) { s.Keys = map; s.PcKeys = usePcKeys; }
+            else s.PadKeys = map;
+        }
+        if (Logic.SameKeys(before, next) && (!forKeys || beforePcKeys == pcKeys)) return;
+        Put(next, pcKeys);
         if (say != null) M.Toast(say, Tr("message.undo"), () =>
         {
-            if (ReferenceEquals(model.S, s) && ReferenceEquals(forKeys ? s.Keys : s.PadKeys, next)) Put(before);
+            if (ReferenceEquals(model.S, s) && ReferenceEquals(forKeys ? s.Keys : s.PadKeys, next)) Put(before, beforePcKeys);
             else model.Toast(Tr("controls.changedSince"));
         });
     }

@@ -2198,14 +2198,28 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		if (image.IsCpuDirty() || !UploadStaleLayers(image)) {
 			// The levels it has no memory for may be out of RAM, and Image::Upload drops them.
-			const auto left_out = image.LeftOut();
-			const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(
-			    image.info.data.address, image.info.data.size,
-			    left_out.Empty() ? 0 : image.info.data.End() - left_out.address);
-			if (source == nullptr) {
-				EXIT("TextureCache: failed to obtain image upload source\n");
+			const auto& info = image.info;
+			const bool icon_format = info.resources.layers == 1 && info.extent.width == info.extent.height &&
+			                         info.tile_mode == Prospero::TileMode::kStandard4KB &&
+			                         (info.pixel_format == vk::Format::eBc3UnormBlock ||
+			                          info.pixel_format == vk::Format::eBc3SrgbBlock);
+			const auto key_icons = icon_format && image.IsCpuDirty() && !image.IsBufferModified()
+			    ? KeyIcons::Replacement(image.key_icons, info.data.address, info.data.size)
+			    : std::vector<uint8_t> {};
+			if (!key_icons.empty()) {
+				auto& staging = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Upload);
+				const auto offset = staging.Copy(key_icons.data(), key_icons.size(), 256);
+				UploadImage(image, staging, offset);
+			} else {
+				const auto left_out = image.LeftOut();
+				const auto [source, source_offset] = m_buffer_cache.ObtainBufferForImage(
+				    info.data.address, info.data.size,
+				    left_out.Empty() ? 0 : info.data.End() - left_out.address);
+				if (source == nullptr) {
+					EXIT("TextureCache: failed to obtain image upload source\n");
+				}
+				UploadImage(image, *source, source_offset);
 			}
-			UploadImage(image, *source, source_offset);
 			missed = false;
 		}
 		if (PerfDiag::g_enabled) {
@@ -2438,6 +2452,9 @@ void TextureCache::RefreshImage(ImageId id) {
 	TrackImage(id);
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
+	}
+	if (KeyIcons::NeedsRefresh(image.key_icons) && !image.gpu_written) {
+		image.MarkCpuDirty();
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
 	if (image.info.metadata.compression != VideoOutCompression::Uncompressed) {

@@ -97,8 +97,26 @@ public static class Logic
     /// Keys the emulator keeps for itself.
     public static readonly string[] Reserved = ["F1", "F2", "F7", "F8", "F11"];
 
-    /// A ready layout: "mouse" (keyboard and mouse), "kyty" (keyboard only) or "pad".
-    public static Dictionary<string, string> Preset(string name) => Controls.ToDictionary(c => c.Id, c => name switch { "mouse" => c.Mouse, "kyty" => c.Kyty, _ => c.Pad ?? "" });
+    // Primary gameplay keys shown by the launcher and used as a fallback on older game versions.
+    // The full Tsushima layout, including context and alternate keys, is in hostInput.cpp.
+    static readonly Dictionary<string, string> Tsushima = new()
+    {
+        ["Square"] = "Mouse:Left", ["Triangle"] = "Mouse:Right", ["Cross"] = "Space", ["Circle"] = "Left Alt",
+        ["L1"] = "Q", ["L2"] = "Left Ctrl", ["R1"] = "F", ["R2"] = "E", ["L3"] = "Left Shift", ["R3"] = "C",
+        ["Options"] = "Escape", ["TouchPad"] = "Tab", ["Up"] = "Mouse:Middle", ["Down"] = "Z", ["Left"] = "H", ["Right"] = "P",
+        ["LeftStickUp"] = "W", ["LeftStickDown"] = "S", ["LeftStickLeft"] = "A", ["LeftStickRight"] = "D",
+        ["RightStickUp"] = "Up", ["RightStickDown"] = "Down", ["RightStickLeft"] = "Left", ["RightStickRight"] = "Right",
+        ["TouchPadSwipeUp"] = "G", ["TouchPadSwipeLeft"] = "Y", ["TouchPadSwipeRight"] = "5", ["TouchPadSwipeDown"] = "6",
+        ["TouchPadMode"] = "B",
+    };
+
+    public static Dictionary<string, string> Preset(string name) => Controls.ToDictionary(c => c.Id, c => name switch
+    {
+        "tsushima" => Tsushima.GetValueOrDefault(c.Id, ""), "mouse" => c.Mouse, "kyty" => c.Kyty, _ => c.Pad ?? ""
+    });
+    public static bool IsTsushimaMap(Dictionary<string, string> keys) =>
+        Controls.All(c => Tsushima.GetValueOrDefault(c.Id, "") == keys.GetValueOrDefault(c.Id, ""));
+    public static bool TsushimaKeys(Settings s) => s.PcKeys;
     public static bool SameKeys(Dictionary<string, string> a, Dictionary<string, string> b) => Controls.All(c => a.GetValueOrDefault(c.Id, "") == b.GetValueOrDefault(c.Id, ""));
 
     public static Output OutputOf(Settings s) => Outputs.First(o => o.Id == s.Output);
@@ -246,7 +264,7 @@ public static class Logic
             entries.AddRange(pad.Length > 0 ? pad : ["Pad=Disabled"]);
         }
         if (s.MouseSpeed != 1) entries.Add("MouseSensitivity=" + Num(s.MouseSpeed));
-        if (mouseLook) entries.Add("MouseLook=On");
+        entries.Add(mouseLook ? "MouseLook=On" : "MouseLook=Off");
         return entries;
     }
 
@@ -284,12 +302,13 @@ public static class Logic
         Flag(s.TrophyNotice && s.TrophySeconds != 6, "--trophy-duration", Num(s.TrophySeconds));
         Flag(s.AmdCpu, "--amd-cpu");
         // An old emulator does not start with Esc as a key.
-        args.AddRange(Keymap(s, MouseLookOn(s, facts.PadConnected) && facts.MouseLookOption).Where(e => !e.EndsWith("=Escape")).SelectMany(e => new[] { "--keymap", e }));
+        args.AddRange(Keymap(s, MouseLookOn(s, facts.PadConnected) && facts.MouseLookOption).Where(e => !e.EndsWith("=Escape") && (facts.MouseLookOption || !e.StartsWith("MouseLook="))).SelectMany(e => new[] { "--keymap", e }));
         if (s.Logs) Flag(true, "--printf-direction", "File", "--printf-output-file", "_kyty_launcher.txt");
         else Flag(true, "--printf-direction", "Silent");
         args.AddRange(SplitArgs(s.Extra));
         var env = new Dictionary<string, string>
         {
+            ["KYTY_PC_KEYS"] = TsushimaKeys(s) ? "1" : "0",
             ["KYTY_PERF_LOG"] = s.Logs ? "1" : "0", ["KYTY_ASYNC_COMPUTE"] = "0", ["KYTY_GPU_PROFILE"] = "0", ["KYTY_READ_AHEAD"] = "1", ["KYTY_SHADER_THREADS"] = Num(s.ShaderThreads),
             ["KYTY_AUTO_PAUSE_WAIT_WORDS"] = Num(s.WaitWords), ["KYTY_AUTO_PAUSE_DRAW_WORDS"] = Num(s.DrawWords), ["KYTY_AUTO_PAUSE_SUM_WORDS"] = Num(s.SumWords),
         };

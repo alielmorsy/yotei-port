@@ -7,5 +7,7 @@
   "quit.quit": "SPIEL BEENDEN",
   "quit.select": "AUSWÄHLEN",
   "quit.back": "ZURÜCK",
-  "quit.hold": "ZUM BEENDEN HALTEN"
+  "quit.hold": "ZUM BEENDEN HALTEN",
+  "touch.draw": "LINKSKLICK HALTEN UND MAUS BEWEGEN",
+  "touch.leave": "MAUS WIE ZUVOR"
 }

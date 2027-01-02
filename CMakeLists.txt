@@ -1327,6 +1327,14 @@ add_custom_target(kyty_touch_cursors
 	VERBATIM)
 add_dependencies(kyty_emulator kyty_touch_cursors)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/cursors" DESTINATION assets)
+
+add_custom_target(kyty_keycaps
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/keycaps"
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/keycaps"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_keycaps)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/keycaps" DESTINATION assets)
 # Under another name than the player's own, beside which it is read, see StoreSites::Open.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/store_sites/PPSA26344_02.002.000.stores" DESTINATION assets/store_sites
 	RENAME PPSA26344_02.002.000.shipped.stores)

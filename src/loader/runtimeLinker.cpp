@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
+#include "graphics/presentation/window/hostInput.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -1793,7 +1794,12 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		if (known) {
 			MouseLookHook::Install(memory);
 		}
-		const bool keys = PcInputHook::Matches(title_id, version, memory, game->mapped_size);
+		// Off: the player has set own keys.
+		const char* chosen = std::getenv("KYTY_PC_KEYS");
+		const bool  wanted = chosen != nullptr ? std::string_view(chosen) != "0"
+		                                      : !Libs::Graphics::HostInputHasCustomKeyboard();
+		const bool  keys =
+		    wanted && PcInputHook::Matches(title_id, version, memory, game->mapped_size);
 		if (keys) {
 			PcInputHook::Install(memory);
 			const auto flush = [memory](uint64_t offset, size_t size) {
@@ -1809,8 +1815,9 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		}
 		Log::WriteToConsoleAndLog(known ? "Game: the mouse turns the camera directly (F7).\n"
 		                                : "Game: the mouse moves the right stick (F7), unknown code.\n");
-		Log::WriteToConsoleAndLog(keys ? "Game: PC keys, key names and a menu cursor are on (F7).\n"
-		                               : "Game: no PC keys, unknown code.\n");
+		Log::WriteToConsoleAndLog(keys     ? "Game: PC keys, key names and a menu cursor are on (F7).\n"
+		                          : wanted ? "Game: no PC keys, unknown code.\n"
+		                                   : "Game: PC keys are off. Using the configured bindings.\n");
 	}
 	// One line for every version of the game, so that nothing is off without notice.
 	if (std::string title_id, version;

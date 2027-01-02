@@ -44,7 +44,7 @@ static class LogicTests
             ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""), ("display.reflex", "\"off\""),
             ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "100"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", Logic.UsualShaderThreads(Environment.ProcessorCount).ToString()),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
-            ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
+            ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "\"Off\""), ("controller.pcKeys", "true"), ("log.output", "\"Silent\""), ("arguments", "[]"),
             ("graphics.asyncCompute", "false"), ("graphics.tessellation", "true"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
             ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"), ("advanced.chunks", "0"),
             ("gpuBackend.deviceBlockMb", "16"), ("gpuBackend.strictBudgetGc", "true"),
@@ -57,6 +57,16 @@ static class LogicTests
             ("gpuBackend.gpuDebugLabels", "false"), ("gpuBackend.cpuSampleStride", "64"),
         }) Same(At(plain, path), value, path);
         Same(At(Written(new Settings(), pad: false), "controller.keymap.MouseLook"), "\"On\"", "mouse look without a controller");
+
+        Yes(Logic.TsushimaKeys(Config.Read(plain)), "Tsushima is the default after a round trip");
+        var legacy = Written(With(s => s.Keys = Logic.Preset("mouse")));
+        legacy["controller"]!.AsObject().Remove("pcKeys");
+        Yes(Logic.TsushimaKeys(Config.Read(legacy)), "the old stock launcher preset migrates");
+        var custom = Config.Read(plain);
+        custom.Keys = new(custom.Keys) { ["Cross"] = "J" };
+        var customConfig = Written(custom);
+        Same(At(customConfig, "controller.pcKeys"), "false", "editing a key disables the PC layout");
+        Same(Config.Read(customConfig).Keys["Cross"], "J", "a custom key survives a round trip");
 
         // Everything comes back as it was.
         var full = new Settings

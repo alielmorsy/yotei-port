@@ -42,8 +42,8 @@ public:
 		R3         = 1u << 14u,
 		Touch      = 1u << 15u,
 		TouchClick = 1u << 17u,
-		SwipeUp    = 1u << 23u,
-		SwipeDown  = 1u << 24u,
+		SnapUp     = 1u << 23u,
+		SnapDown   = 1u << 24u,
 	};
 
 	// What a text shows for a button, empty to keep the symbol.
@@ -54,6 +54,8 @@ public:
 		std::array<Name, 5>  numbers; // Square, Cross, Triangle, Circle and L2 of a wheel.
 		Name                 fire;
 		Name                 weapon_wheel;
+		std::array<Name, 4> move_directions;
+		std::array<Name, 4> swipes;
 		Name                 move; // The left stick.
 		Name                 look; // The right stick.
 	};
@@ -64,6 +66,14 @@ public:
 	static constexpr uint64_t TextCount   = 0x7154ad8;
 	static constexpr uint64_t FrameTime   = 0x462c188; // 0 while the game is paused.
 	static constexpr uint64_t ImageSize   = InputMap + 0x16950;
+	// The button of each action in the four control schemes of the options, the default one first.
+	static constexpr uint64_t Schemes     = 0x1ba3890;
+	static constexpr size_t   SchemesSize = 16;
+	// Options of the player.
+	static constexpr uint64_t Scheme      = 0x4ff62c8;
+	static constexpr uint64_t Orientation = 0x4ff62cc; // How the controller is held.
+	static constexpr uint64_t SwapAiming  = 0x4ff62d0; // 1: the sticks change places while aiming.
+	static constexpr uint64_t Hero        = 0x464a5c8; // Points to the pointer to the character.
 	// Of the input map.
 	static constexpr size_t Bindings     = 0x166f8; // For each action
 	static constexpr size_t BindingTable = 0x16940;
@@ -79,6 +89,10 @@ public:
 	static constexpr size_t Handlers     = 0x5760;
 	static constexpr size_t HandlerCount = 0x5960;
 	static constexpr size_t Enabled      = 0x50; // Of a handler: a bit for each action.
+	static constexpr size_t Wants        = 0x68; // The other things that it asks for,
+	static constexpr size_t Has          = 0x70; // and which of them no other one took.
+	static constexpr uint8_t WantsTouch  = 0x10;
+	static constexpr uint8_t HasTouch    = 0x04;
 	// Of a part of the interface.
 	static constexpr size_t Shown    = 0x7a2;
 	static constexpr size_t Pauses   = 0x830;
@@ -92,6 +106,13 @@ public:
 
 	static constexpr size_t InterfaceCount = 125;
 	static constexpr int    ActionCount    = 146;
+
+	// What a stick does, in the options of the player.
+	struct Sticks {
+		bool     swapped; // The right stick moves, the left one looks.
+		uint32_t orientation; // 1: what was up is right, 2: left, 3: down.
+		bool     operator==(const Sticks&) const = default;
+	};
 
 	// mov eax, [r12+0x51d4]; test bl, bl; je +0xa: the buttons of this update are known, and nothing
 	// that a call may change is in use.
@@ -107,6 +128,9 @@ public:
 	// cmp byte [rdi+0x259], 0: a text that has to be laid out again.
 	static constexpr uint64_t               TextOffset = 0x15a40e2;
 	static constexpr std::array<uint8_t, 7> TextCode {0x80, 0xbf, 0x59, 0x02, 0x00, 0x00, 0x00};
+	// Light attack in the four schemes.
+	static constexpr uint64_t                SchemesOffset = Schemes + 18 * SchemesSize;
+	static constexpr std::array<uint32_t, 4> SchemesData {Square, Right, R1, L1};
 	// lea rdi, [Interface]
 	static constexpr uint64_t               InterfaceOffset = 0x160537c;
 	static constexpr std::array<uint8_t, 7> InterfaceCode {0x48, 0x8d, 0x3d, 0x35, 0xdb, 0xb4, 0x05};
@@ -131,7 +155,9 @@ public:
 		return title_id == "PPSA26344" && version == "02.002.000" && size >= ImageSize &&
 		       code(UpdateOffset, UpdateCode) && code(LayoutOffset, LayoutCode) &&
 		       code(TextOffset, TextCode) && code(InterfaceOffset, InterfaceCode) &&
-		       code(MenuOffset, MenuCode) && unused(UpdateStub) && unused(LayoutStub) &&
+		       code(MenuOffset, MenuCode) &&
+		       std::memcmp(game + SchemesOffset, SchemesData.data(), sizeof(SchemesData)) == 0 &&
+		       unused(UpdateStub) && unused(LayoutStub) &&
 		       std::ranges::all_of(LayoutCalls, [&](uint64_t call) {
 			       return game[call] == 0xe8 && Load<int32_t>(game + call + 1) ==
 			                                        static_cast<int32_t>(LayoutOffset - call - 5);
@@ -157,24 +183,57 @@ public:
 
 	[[nodiscard]] static bool Installed() { return s_game != nullptr; }
 
-	// The buttons that go to a menu or a question right now, and not to the character.
+	// The buttons, as in the default scheme, that go to a menu or a question right now, and not to the
+	// character.
 	[[nodiscard]] static uint32_t MenuButtons() { return s_menu_buttons.load(std::memory_order_relaxed); }
 	// Whether a menu is open that a cursor fits.
 	[[nodiscard]] static bool MenuOpen() { return s_menu_open.load(std::memory_order_relaxed); }
+	// Whether the game follows a finger on the touchpad, and the character does nothing else meanwhile.
+	[[nodiscard]] static bool FullMenu() { return MenuOpen() && !s_popup.load(std::memory_order_relaxed); }
+	[[nodiscard]] static bool TouchWanted() { return s_touch.load(std::memory_order_relaxed); }
 	// Whether Options opens the game's menu right now.
 	[[nodiscard]] static bool CanPause() { return s_can_pause.load(std::memory_order_relaxed); }
+
+	[[nodiscard]] static uint64_t IconRevision() { return s_icon_revision.load(std::memory_order_acquire); }
+	using KeyArt = bool (*)(std::string_view);
+	static void SetKeyArt(KeyArt has_key) {
+		if (s_key_art.exchange(has_key, std::memory_order_acq_rel) != has_key) {
+			s_texts_changed.store(true, std::memory_order_release);
+		}
+	}
+	[[nodiscard]] static std::string_view AssetName(std::string_view name) {
+		if (name == "LMB") return "Mouse:Left";
+		if (name == "RMB") return "Mouse:Right";
+		if (name == "MMB") return "Mouse:Middle";
+		if (name == "Enter") return "Return";
+		if (name == "Esc") return "Escape";
+		if (name == "Shift") return "Left Shift";
+		if (name == "Alt") return "Left Alt";
+		if (name == "Ctrl") return "Left Ctrl";
+		return name;
+	}
+	[[nodiscard]] static Name IconName(uint32_t button, bool menu) {
+		std::scoped_lock lock(s_names_mutex);
+		const auto named = Named(button, menu);
+		return (menu ? s_names.menu : s_names.play)[std::countr_zero(named)];
+	}
+
+	[[nodiscard]] static Name IconDirection(size_t index, bool swipe) {
+		std::scoped_lock lock(s_names_mutex);
+		return (swipe ? s_names.swipes : s_names.move_directions)[index];
+	}
 
 	static void SetKeyNames(const KeyNames& names) {
 		{
 			std::scoped_lock lock(s_names_mutex);
 			s_names = names;
 		}
-		s_texts_changed.store(true, std::memory_order_release);
+		RefreshPrompts();
 	}
 	// Whether texts show keys or the symbols of the controller.
 	static void ShowKeys(bool show) {
 		if (s_show_keys.exchange(show, std::memory_order_acq_rel) != show) {
-			s_texts_changed.store(true, std::memory_order_release);
+			RefreshPrompts();
 		}
 	}
 	[[nodiscard]] static bool KeysShown() { return s_show_keys.load(std::memory_order_acquire); }
@@ -185,14 +244,19 @@ public:
 		    std::min<uint32_t>(Load<uint32_t>(controller + HandlerCount), MAX_HANDLERS);
 		const auto* states      = Load<const uint8_t*>(controller + States);
 		const auto  state_count = Load<int32_t>(controller + StateCount);
-		uint32_t    menu        = 0;
 		uint32_t    play        = 0;
 		bool        can_pause   = false;
+		bool        usual       = true;
+		std::array<uint64_t, 2> live {};
 		for (int action = 0; action <= LAST_MENU_ACTION; action++) {
+			const auto number  = static_cast<size_t>(action);
 			const auto kind    = KindOf(action);
 			const auto binding = Binding(game, action);
-			if (kind == Kind::Other || binding.index < 0 || binding.index >= state_count ||
-			    !std::has_single_bit(binding.buttons)) {
+			const auto named   = Load<uint32_t>(game + Schemes + number * SchemesSize);
+			s_named[number].store(named, std::memory_order_relaxed);
+			s_bound[number].store(binding.buttons, std::memory_order_relaxed);
+			usual = usual && (kind == Kind::Other || binding.index < 0 || binding.buttons == named);
+			if (kind == Kind::Other || binding.index < 0 || binding.index >= state_count) {
 				continue;
 			}
 			const auto owner = Load<int32_t>(states + static_cast<size_t>(binding.index) * StateSize);
@@ -200,18 +264,133 @@ public:
 				continue;
 			}
 			const auto* handler = Load<const uint8_t*>(controller + Handlers + static_cast<size_t>(owner) * 8);
-			const auto  enabled = Load<uint64_t>(handler + Enabled + static_cast<size_t>(action / 64) * 8);
-			if ((enabled >> static_cast<uint32_t>(action % 64) & 1u) == 0) {
+			const auto  enabled = Load<uint64_t>(handler + Enabled + number / 64 * 8);
+			if ((enabled >> (number % 64) & 1u) == 0) {
 				continue;
 			}
-			(kind == Kind::Menu ? menu : play) |= binding.buttons;
-			can_pause = can_pause || action == ACTION_GAME_MENU;
+			live[number / 64] |= uint64_t {1} << (number % 64);
+			if (kind == Kind::Play && std::has_single_bit(binding.buttons)) {
+				play |= binding.buttons;
+				can_pause = can_pause || action == ACTION_GAME_MENU;
+			}
 		}
-		menu &= ~play;
+		uint32_t menu = 0;
+		for (size_t number = 0; number <= LAST_MENU_ACTION; number++) {
+			const auto bound = s_bound[number].load(std::memory_order_relaxed);
+			if ((live[number / 64] >> (number % 64) & 1u) != 0 &&
+			    KindOf(static_cast<int>(number)) == Kind::Menu && (bound & play) == 0) {
+				menu |= s_named[number].load(std::memory_order_relaxed);
+			}
+		}
+		const bool menu_open = ReadMenuOpen(game, (menu & Cross) != 0);
+		bool       touch     = false;
+		for (uint32_t i = 0; i < handlers; i++) {
+			const auto* handler = Load<const uint8_t*>(controller + Handlers + size_t {i} * 8);
+			touch = touch || ((handler[Wants] & WantsTouch) != 0 && (handler[Has] & HasTouch) != 0);
+		}
+		// Swipes are for the character too, so it must be busy with something else: no jump, no attack.
+		constexpr uint64_t CHARACTER = uint64_t {1} << 4u | uint64_t {1} << 18u | uint64_t {1} << 22u;
+		s_touch.store(touch && !menu_open && (live[0] & CHARACTER) == 0 && !Shows(game, SPYGLASS) &&
+		                  !Shows(game, PHOTO),
+		              std::memory_order_relaxed);
+		s_live[0].store(live[0], std::memory_order_relaxed);
+		s_live[1].store(live[1], std::memory_order_relaxed);
+		s_usual.store(usual, std::memory_order_relaxed);
+		const auto sticks = ReadSticks(game, menu_open);
+		s_sticks.store(sticks, std::memory_order_relaxed);
 		s_menu_buttons.store(menu, std::memory_order_relaxed);
 		s_can_pause.store(can_pause, std::memory_order_relaxed);
-		s_menu_open.store(ReadMenuOpen(game, (menu & Cross) != 0), std::memory_order_relaxed);
+		s_popup.store(Shows(game, POPUP), std::memory_order_relaxed);
+		s_menu_open.store(menu_open, std::memory_order_relaxed);
+		const auto icon_context = (Load<uint32_t>(game + Scheme) & 3u) | sticks.orientation << 2u |
+		                          static_cast<uint32_t>(sticks.swapped) << 4u |
+		                          static_cast<uint32_t>(menu_open) << 5u |
+		                          static_cast<uint32_t>((live[0] >> 40u) & 0x7fffu) << 6u;
+		if (s_icon_context.exchange(icon_context, std::memory_order_relaxed) != icon_context) {
+			RefreshPrompts();
+		}
 	}
+
+	[[nodiscard]] static bool ActionLive(int action) {
+		const auto number = static_cast<size_t>(action);
+		return (s_live[number / 64].load(std::memory_order_relaxed) >> (number % 64) & 1u) != 0;
+	}
+
+	[[nodiscard]] static char LiveWheelSlot(uint32_t button) {
+		// Stances, weapons and quickfire, in the order of the numbered keys for each wheel.
+		constexpr std::array actions {45, 46, 47, 48, 40, 41, 42, 43, 44, 50, 51, 52, 53, 54};
+		for (const int action: actions) {
+			if (ActionLive(action) && s_bound[static_cast<size_t>(action)].load(std::memory_order_relaxed) == button) {
+				const int start = action < 45 ? 40 : action < 50 ? 45 : 50;
+				return static_cast<char>('1' + action - start);
+			}
+		}
+		return '\0';
+	}
+
+	// Translate the default-scheme button to the player's scheme. Prefer the action that is listening.
+	[[nodiscard]] static uint32_t Pressed(uint32_t button, int action, bool menu) {
+		if (s_usual.load(std::memory_order_relaxed)) {
+			return button;
+		}
+		const auto bound = [](int number) {
+			return s_bound[static_cast<size_t>(number)].load(std::memory_order_relaxed);
+		};
+		const auto live = [](int number) {
+			return (s_live[static_cast<size_t>(number) / 64].load(std::memory_order_relaxed) >>
+			            (static_cast<size_t>(number) % 64) & 1u) != 0;
+		};
+		if (!menu && action >= 0 && live(action) && bound(action) != 0) {
+			return bound(action);
+		}
+		uint32_t any = 0;
+		for (const auto kind: {menu ? Kind::Menu : Kind::Play, menu ? Kind::Play : Kind::Menu}) {
+			for (int number = 0; number <= LAST_MENU_ACTION; number++) {
+				if (KindOf(number) != kind || bound(number) == 0 ||
+				    s_named[static_cast<size_t>(number)].load(std::memory_order_relaxed) != button) {
+					continue;
+				}
+				if (live(number)) {
+					return bound(number);
+				}
+				any = any == 0 ? bound(number) : any;
+			}
+		}
+		if (!menu && action >= 0 && bound(action) != 0) {
+			return bound(action);
+		}
+		return any != 0 ? any : button;
+	}
+	// The other way: the button of the default scheme whose key presses this one.
+	[[nodiscard]] static uint32_t Named(uint32_t button, bool menu) {
+		if (s_usual.load(std::memory_order_relaxed)) {
+			return button;
+		}
+		// Interact, both attacks, block, aim, quickfire, jump, dodge, run, crouch, target lock, heal, the
+		// horse and photo mode: every button has one of them in every scheme, or means the same.
+		constexpr std::array PLAY {0, 18, 19, 20, 28, 49, 4, 22, 3, 9, 12, 23, 21, 26};
+		const auto           find = [button](int number) {
+            const auto at = static_cast<size_t>(number);
+            return s_bound[at].load(std::memory_order_relaxed) == button
+			                  ? s_named[at].load(std::memory_order_relaxed)
+			                  : 0;
+		};
+		if (!menu) {
+			for (const int number: PLAY) {
+				if (const auto named = find(number); named != 0) {
+					return named;
+				}
+			}
+			return button;
+		}
+		for (int number = MENU_UP; number <= LAST_MENU_ACTION; number++) {
+			if (const auto named = find(number); named != 0) {
+				return named;
+			}
+		}
+		return button;
+	}
+	[[nodiscard]] static Sticks StickOptions() { return s_sticks.load(std::memory_order_relaxed); }
 
 	// Writes the text with the names of keys for its button symbols. Returns false if it has none
 	// that changes; `symbols` is whether it has any.
@@ -259,6 +438,18 @@ public:
 				i++;
 				continue;
 			}
+			const auto glyph = FontKey(game, symbol, label);
+			if (glyph != 0) {
+				const char encoded[] = {static_cast<char>(0xe0 | glyph >> 12u),
+				                        static_cast<char>(0x80 | (glyph >> 6u & 0x3fu)),
+				                        static_cast<char>(0x80 | (glyph & 0x3fu))};
+				if (!put(encoded, sizeof(encoded))) {
+					return false;
+				}
+				changed |= glyph != symbol;
+				i += 3;
+				continue;
+			}
 			if ((!alone && !put("[", 1)) || !put(label.text.data(), label.size) ||
 			    (!alone && !put("]", 1))) {
 				return false;
@@ -273,6 +464,7 @@ public:
 private:
 	static constexpr uint32_t MAX_HANDLERS     = 64;
 	static constexpr int      LAST_MENU_ACTION = 103;
+	static constexpr int      MENU_UP          = 84;
 	static constexpr int      ACTION_GAME_MENU = 5;
 	static constexpr int      ACTION_FIRE      = 29;
 	static constexpr int      ACTION_WEAPONS   = 39;
@@ -336,22 +528,54 @@ private:
 		return {index, Load<uint32_t>(table + static_cast<size_t>(index) * BindingSize)};
 	}
 
+	[[nodiscard]] static Sticks ReadSticks(const uint8_t* game, bool menu_open) {
+		Sticks sticks {};
+		sticks.orientation = std::min(Load<uint32_t>(game + Orientation), 4u) % 4u;
+		// Menus take the left stick as it is.
+		if (menu_open) {
+			return sticks;
+		}
+		const auto scheme = Load<uint32_t>(game + Scheme);
+		sticks.swapped    = scheme == 1 || scheme == 3; // The two that are the other way round.
+		if (Load<int32_t>(game + SwapAiming) == 1 && Aims(game)) {
+			sticks.swapped = !sticks.swapped;
+		}
+		return sticks;
+	}
+	// As the game asks before it swaps the sticks.
+	[[nodiscard]] static bool Aims(const uint8_t* game) {
+		const auto* holder = Load<const uint8_t*>(game + Hero);
+		const auto* hero   = holder != nullptr ? Load<const uint8_t*>(holder) : nullptr;
+		if (hero == nullptr) {
+			return false;
+		}
+		using Type       = uint32_t(KYTY_SYSV_ABI*)(const uint8_t*);
+		const auto* type = Load<const uint8_t*>(hero) + 0x28;
+		if ((Load<Type>(type)(hero) & ~3u) != 0xc) {
+			return false;
+		}
+		const auto* actions = Load<const uint8_t*>(hero + 0x780);
+		const auto* aim     = actions != nullptr ? Load<const uint8_t*>(actions + 0x138) : nullptr;
+		return aim != nullptr && Load<int32_t>(aim + 0x4c8) == INT32_MAX; // Until then, so without end.
+	}
+
+	// Parts of the interface. The first two look around with the mouse.
+	static constexpr size_t SPYGLASS = 93;
+	static constexpr size_t PHOTO    = 97;
+	static constexpr size_t POPUP    = 99;
+	[[nodiscard]] static bool Shows(const uint8_t* game, size_t number) {
+		const auto* object = Load<const uint8_t*>(game + Interface + number * 8);
+		return object != nullptr && object[Shown] != 0;
+	}
+
 	[[nodiscard]] static bool ReadMenuOpen(const uint8_t* game, bool takes_cross) {
 		const auto part = [game](size_t number) {
 			return Load<const uint8_t*>(game + Interface + number * 8);
 		};
-		const auto shown = [&](size_t number) {
-			const auto* object = part(number);
-			return object != nullptr && object[Shown] != 0;
-		};
-		// Both look around with the mouse.
-		constexpr size_t SPYGLASS = 93;
-		constexpr size_t PHOTO    = 97;
-		constexpr size_t POPUP    = 99;
-		if (shown(SPYGLASS) || shown(PHOTO)) {
+		if (Shows(game, SPYGLASS) || Shows(game, PHOTO)) {
 			return false;
 		}
-		if (shown(POPUP) || (takes_cross && Load<float>(game + FrameTime) == 0.0f)) {
+		if (Shows(game, POPUP) || (takes_cross && Load<float>(game + FrameTime) == 0.0f)) {
 			return true;
 		}
 		const auto base = reinterpret_cast<uint64_t>(game);
@@ -434,6 +658,32 @@ private:
 		return symbol == 0xf08a ? 0 : symbol == 0xf08c ? 1 : -1;
 	}
 
+	// The atlas is shared across play and menus. Use its icon only when it represents this action.
+	[[nodiscard]] static uint32_t FontKey(const uint8_t* game, uint32_t symbol, const Label& label) {
+		const auto has_key = s_key_art.load(std::memory_order_acquire);
+		const std::string_view key {label.text.data(), label.size};
+		if (has_key == nullptr || !has_key(AssetName(key))) {
+			return 0;
+		}
+		const int action = ActionOf(symbol);
+		const auto physical = action < 0 ? ButtonOf(symbol) : Binding(game, action).buttons;
+		if (!std::has_single_bit(physical)) {
+			return 0;
+		}
+		const bool menu = MenuOpen();
+		const auto named = Named(physical, menu);
+		const auto& font_name = (menu ? s_names.menu : s_names.play)[std::countr_zero(named)];
+		if (key != font_name.data()) {
+			return 0;
+		}
+		for (uint32_t glyph = 0xf080; glyph <= 0xf097; glyph++) {
+			if (ButtonOf(glyph) == physical) {
+				return glyph;
+			}
+		}
+		return 0;
+	}
+
 	[[nodiscard]] static Label LabelOf(const uint8_t* game, uint32_t symbol) {
 		Label label;
 		if (const int stick = StickOf(symbol); stick >= 0) {
@@ -441,9 +691,24 @@ private:
 			return label;
 		}
 		const int  action  = ActionOf(symbol);
-		const auto buttons = action >= 0 ? Binding(game, action).buttons : ButtonOf(symbol);
+		const bool menu    = action >= 0 ? KindOf(action) == Kind::Menu : MenuOpen();
+		// Keys go by the default scheme, whatever the player has.
+		const auto buttons = action >= 0 ? Load<uint32_t>(game + Schemes + static_cast<size_t>(action) * SchemesSize)
+		                                 : Named(ButtonOf(symbol), menu);
 		if (action == ACTION_FIRE) {
 			label.Add(s_names.fire);
+			return label;
+		}
+		if (action == 93 || action == 95) {
+			label.Add(s_names.numbers[action == 93 ? 3 : 2]); // Menu Cross and Circle, distinct from Confirm and Back.
+			return label;
+		}
+		if (action == 25) {
+			label.Add(s_names.menu[std::countr_zero(static_cast<uint32_t>(TouchClick))]); // X, also Menu Touchpad.
+			return label;
+		}
+		if (action == 16 || action == 30) {
+			label.Add(s_names.play[std::countr_zero(static_cast<uint32_t>(action == 16 ? L1 : Triangle))]);
 			return label;
 		}
 		if (action == ACTION_WEAPONS) {
@@ -456,7 +721,11 @@ private:
 			return label;
 		}
 		// Weapons and stances, and the faces of a wheel.
-		if ((action >= 40 && action <= 48) || (action >= 80 && action <= 83)) {
+		if (action >= 45 && action <= 48) {
+			label.Add(s_names.numbers[static_cast<size_t>(action - 45)]);
+			return label;
+		}
+		if ((action >= 40 && action <= 44) || (action >= 80 && action <= 83)) {
 			constexpr std::array<uint32_t, 5> ORDER {Square, Cross, Triangle, Circle, L2};
 			const auto found = std::ranges::find(ORDER, buttons);
 			if (found != ORDER.end()) {
@@ -464,8 +733,7 @@ private:
 			}
 			return label;
 		}
-		const auto& names =
-		    (action >= 0 ? KindOf(action) == Kind::Menu : MenuOpen()) ? s_names.menu : s_names.play;
+		const auto& names = menu ? s_names.menu : s_names.play;
 		for (uint32_t rest = buttons; rest != 0; rest &= rest - 1) {
 			const auto& name = names[static_cast<size_t>(std::countr_zero(rest))];
 			if (name[0] == '\0') {
@@ -509,10 +777,25 @@ private:
 		return result;
 	}
 
+	static void RefreshPrompts() {
+		s_icon_revision.fetch_add(1, std::memory_order_release);
+		s_texts_changed.store(true, std::memory_order_release);
+	}
+
+	inline static std::atomic<KeyArt> s_key_art {nullptr};
+	inline static std::atomic<uint64_t> s_icon_revision {1};
+	inline static std::atomic<uint32_t> s_icon_context {0};
 	inline static std::atomic<uint8_t*> s_game {nullptr};
 	inline static std::atomic<uint32_t> s_menu_buttons {0};
+	inline static std::array<std::atomic<uint32_t>, 104> s_named {}; // Buttons in the default scheme,
+	inline static std::array<std::atomic<uint32_t>, 104> s_bound {}; // and in the player's.
+	inline static std::array<std::atomic<uint64_t>, 2>   s_live {};  // Actions the game listens to.
+	inline static std::atomic<bool>     s_usual {true}; // Both are the same.
+	inline static std::atomic<Sticks>   s_sticks {Sticks {}};
 	inline static std::atomic<bool>     s_menu_open {false};
+	inline static std::atomic<bool>     s_popup {false};
 	inline static std::atomic<bool>     s_can_pause {false};
+	inline static std::atomic<bool>     s_touch {false};
 	inline static std::atomic<bool>     s_show_keys {false};
 	inline static std::atomic<bool>     s_texts_changed {false};
 	inline static std::mutex            s_names_mutex;

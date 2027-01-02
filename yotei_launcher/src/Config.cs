@@ -34,7 +34,7 @@ public static class Config
         ("gpuVmemStoreInPlace", "gpuBackend.vmemStoreInPlace"), ("gpuVmemFastWrites", "gpuBackend.vmemFastWrites"), ("gpuProfileGroups", "gpuBackend.gpuProfileGroups"),
         ("gpuDebugLabels", "gpuBackend.gpuDebugLabels"), ("gpuCpuSampleStride", "gpuBackend.cpuSampleStride"),
         ("audio", "audio.output"), ("audio3d", "audio.3d"),
-        ("vibration", "controller.vibration"), ("speaker", "controller.speakerVolume"),
+        ("pcKeys", "controller.pcKeys"), ("vibration", "controller.vibration"), ("speaker", "controller.speakerVolume"),
         ("trophyNotice", "trophies.notifications"), ("trophySeconds", "trophies.seconds"),
         ("amdCpu", "cpu.amd"),
         ("cheatMenu", "cheats.menu"),
@@ -128,7 +128,11 @@ public static class Config
         // "auto" was worked out at the last start, so the entry says nothing then.
         var look = Word(map["MouseLook"]) == "On";
         if (Word(flat["mouseLook"]) != "auto") flat["mouseLook"] = look ? "always" : flat["mouseLook"] == null ? "auto" : "never";
-        return Settings.Parse(flat);
+        var settings = Settings.Parse(flat);
+        if (Get(from, "controller.pcKeys") == null && Get(from, "launcher.defaults") != null &&
+            Logic.SameKeys(settings.Keys, Logic.Preset("mouse")))
+            settings.Keys = Logic.Preset("tsushima");
+        return settings;
     }
 
     static bool Logs(JsonObject from) => Word(Get(from, "log.output")) is not (null or "Silent");
@@ -160,6 +164,7 @@ public static class Config
         var flat = s.ToNode();
         foreach (var (key, path) in Places) Put(path, flat[key]?.DeepClone());
         foreach (var (path, on) in Usual) Missing(path, on);
+        Put("controller.pcKeys", Logic.TsushimaKeys(s));
         Put("controller.lightColor", s.LightMode == "mine" ? s.LightColor : "");
 
         var old = Get(to, "controller.keymap") as JsonObject;

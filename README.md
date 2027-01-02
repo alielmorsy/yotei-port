@@ -71,7 +71,7 @@ Everything stays in that one folder:
 |---|---|
 | `YoteiLauncher.exe` | The launcher. It also finds new versions and can install older ones. |
 | `kyty_emulator.exe` | The emulator. It can be started without the launcher and uses the same settings. |
-| `config.json` | All settings, see [docs/config.md](docs/config.md) |
+| `config.json` | All settings, including the [default Tsushima PC controls](docs/config.md#default-keyboard-and-mouse-controls) |
 | `game` | Your game |
 | `game_patches` | Extra patches, see [game_patches](game_patches/README.md) |
 | `fsr`, `dlss` | AMD's and NVIDIA's libraries |

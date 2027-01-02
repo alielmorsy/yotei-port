@@ -156,6 +156,7 @@ constexpr Key KEYS[] = {
     {"controller.vibration", Kind::Number, "--controller-vibration"},
     {"controller.speakerVolume", Kind::Number, "--controller-volume"},
     {"controller.keyboardPlayer", Kind::Number, "--keyboard-player"},
+    {"controller.pcKeys", Kind::Flag, "KYTY_PC_KEYS"},
     {"trophies.notifications", Kind::Flag, "--trophy-notifications"},
     {"trophies.seconds", Kind::Number, "--trophy-duration"},
     {"cpu.amd", Kind::Flag, "--amd-cpu"},

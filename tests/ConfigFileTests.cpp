@@ -134,7 +134,7 @@ TEST_F(ConfigFile, FullExample) {
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
-  "controller": { "lightColor": "", "vibration": 100, "speakerVolume": 50, "keyboardPlayer": 0, "keymap": { "Square": "Mouse:Left", "Pad:Square": "West", "MouseLook": "On" } },
+  "controller": { "lightColor": "", "vibration": 100, "speakerVolume": 50, "keyboardPlayer": 0, "pcKeys": false, "keymap": { "Square": "Mouse:Left", "Pad:Square": "West", "MouseLook": "On" } },
   "trophies": { "notifications": true, "seconds": 6 },
   "cpu": { "amd": false },
   "cheats": { "menu": true },
@@ -247,6 +247,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_PROTECT_MAX_GAP_PAGES"), "0");
 	EXPECT_EQ(Variable("KYTY_BDA_MAX_GAP_PAGES"), "48");
 	EXPECT_EQ(Variable("KYTY_PERF_LOG"), "0");
+	EXPECT_EQ(Variable("KYTY_PC_KEYS"), "0");
 
 	ASSERT_EQ(Launch({"--background-shaders", "--pipelines-on-demand"}), 0);
 	EXPECT_TRUE(g_run->config.background_shaders_enabled && g_run->config.pipelines_on_demand);

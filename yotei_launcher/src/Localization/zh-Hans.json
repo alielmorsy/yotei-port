@@ -232,6 +232,8 @@
   "controls.mouseOff": "启动时关闭。在游戏中按 F7 开启。",
   "controls.connect": "用数据线或蓝牙连接后会自动显示。",
   "controls.noBattery": "此手柄不提供电量信息。",
+  "controls.layout.tsushima": "对马岛之魂 PC（默认）",
+  "controls.hintTsushima": "对马岛之魂 PC 按键会随游戏场景切换。修改按键后将使用自定义布局。",
   "controls.layout.mouse": "键鼠布局",
   "controls.layout.kyty": "纯键盘",
   "controls.layout.pad": "标准按键",
