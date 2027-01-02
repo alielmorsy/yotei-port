@@ -297,6 +297,8 @@ public:
 	void Post(Common::UniqueFunction<void>&& job);
 	// Waits for what was posted before.
 	void Flush();
+	// Waits for queued writes and flushes the underlying file to disk.
+	bool Checkpoint();
 	// Runs the queued jobs and stops the thread; jobs posted later never run. Safe to call again.
 	void Finish() { m_thread = {}; }
 
@@ -1219,11 +1221,12 @@ private:
 	void InitializeDriverCache();
 	// Marks the driver cache changed and, once per interval, has m_saver write it.
 	// baked: at once, and if the file has the whole cache then, it gets the mark that says so.
-	void CheckpointDriverCache(bool baked = false);
+	void CheckpointDriverCache(bool baked = false, bool partial = false);
+	void CheckpointShaderFiles();
 	// False if the file does not hold the whole cache now.
-	bool WriteDriverCache();
-	bool WriteMappedDriverCache();
-	void NoteDriverCacheSaved(uint64_t size);
+	bool WriteDriverCache(bool partial = false);
+	bool WriteMappedDriverCache(bool partial);
+	void NoteDriverCacheSaved(uint64_t size, bool partial = false);
 	// Whether most of a driver cache of this size is likely to be of pipelines that nobody needs, and the
 	// driver's own cache on the disk has the others, so that making it anew takes seconds. expected is
 	// DriverCacheNote::Expected.

@@ -1354,10 +1354,11 @@ struct PipelineCacheTestAccess {
   }
 
   // Saves the driver cache as if there were so many pipelines, and it was made anew or had `size` bytes.
-  static void NoteDriverCacheSaved(PipelineCache &cache, bool anew, uint64_t size, uint64_t pipelines) {
+  static void NoteDriverCacheSaved(PipelineCache &cache, bool anew, uint64_t size, uint64_t pipelines,
+                                   bool partial = false) {
     const auto real = std::exchange(cache.m_driver_cache_size, anew ? 0 : size);
     cache.m_pipeline_count = pipelines;
-    cache.NoteDriverCacheSaved(size);
+    cache.NoteDriverCacheSaved(size, partial);
     cache.m_driver_cache_size = real;
   }
 
@@ -66237,7 +66238,14 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     const auto has_leftovers = [&](uint64_t size) {
       return leftovers(size, PipelineCacheTestAccess::ReadDriverCacheNote(driver_cache).Expected(), 1400 * MB);
     };
-    PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/true, 300 * MB, 5000);
+    PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/true, 200 * MB, 5000, /*partial=*/true);
+    const auto partial_note = PipelineCacheTestAccess::ReadDriverCacheNote(driver_cache);
+    Require(name, "partial driver checkpoint", partial_note.Expected() == 200 * MB && partial_note.compact_pipelines == 0,
+            "a partial driver cache was recorded as if all pipelines had been baked");
+    PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/false, 300 * MB, 5000);
+    const auto finished_note = PipelineCacheTestAccess::ReadDriverCacheNote(driver_cache);
+    Require(name, "completed driver checkpoint", finished_note.Expected() == 300 * MB && finished_note.compact_pipelines == 5000,
+            "a complete save did not replace the partial cache measurement");
     PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/false, 1200 * MB, 5000);
     const bool other_builds = has_leftovers(1200 * MB);
     PipelineCacheTestAccess::NoteDriverCacheSaved(cache, /*anew=*/false, 1200 * MB, 20000);
@@ -66314,6 +66322,22 @@ void CheckShaderManifest(VulkanHarness &vulkan) {
   const auto manifest = temp_dir / "TEST00000.v1.shadermanifest";
   const auto game_root = temp_dir / "game";
   const auto pack_path = game_root / "cache_ps5" / "all_shaders.xpps";
+
+  {
+    const auto checkpoint_path = temp_dir / "checkpoint.bin";
+    const std::array<uint8_t, 4> header{1, 2, 3, 4};
+    ShaderStoreWriter writer;
+    writer.Open(checkpoint_path, header, 0);
+    writer.AppendPacked({5, 6, 7, 8});
+    Require(name, "checkpoint file flush", writer.Checkpoint(), "the store checkpoint did not flush");
+    Common::File reader(checkpoint_path, Common::File::Mode::Read);
+    std::array<uint8_t, 8> got{};
+    uint32_t read = 0;
+    if (!reader.IsInvalid()) reader.Read(got.data(), static_cast<uint32_t>(got.size()), &read);
+    Require(name, "checkpoint readable before close", read == got.size() &&
+                got == std::array<uint8_t, 8>{1, 2, 3, 4, 5, 6, 7, 8},
+            "the checkpoint did not preserve the records while the writer was open");
+  }
 
   struct Session {
     std::array<size_t, 2> prewarmed{}, pipelines{};

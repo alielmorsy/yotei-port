@@ -584,6 +584,12 @@ bool RebuildOnStartEnabled() noexcept {
 	return env != nullptr && env[0] != '\0' && std::string_view(env) != "0";
 }
 
+// End each chunk on the warm-up thread, where module maps may be updated and
+// the existing cache writer can safely be flushed without a worker racing it.
+constexpr size_t WarmUpCheckpointBatch = 128;
+constexpr size_t WarmUpPipelineBatch = 32;
+constexpr auto WarmUpCheckpointInterval = std::chrono::seconds {60};
+
 // Captures rebuilt module records while WarmUp compacts an outdated store under
 // KYTY_REBUILD_ON_START=1 (single-threaded on the WarmUp thread after ParallelFor).
 struct RebuildStoreCapture {
@@ -866,6 +872,21 @@ void ShaderStoreWriter::Flush() {
 	done.get_future().wait();
 }
 
+bool ShaderStoreWriter::Checkpoint() {
+	std::promise<bool> done;
+	Post([this, &done] { done.set_value(!m_file.IsInvalid() && m_file.Flush()); });
+	return done.get_future().get();
+}
+
+void PipelineCache::CheckpointShaderFiles() {
+	// Rebuilding an old store is an atomic rewrite: its old file must remain intact.
+	if (g_rebuild_capture != nullptr) return;
+	if (m_store && !m_store.Checkpoint()) Log::WriteToConsoleAndLog("Shader cache: store checkpoint failed\n");
+	if (m_list != nullptr && *m_list && !m_list->Checkpoint()) {
+		Log::WriteToConsoleAndLog("Shader cache: list checkpoint failed\n");
+	}
+}
+
 bool ShaderStoreWriter::OpenToRead(const std::filesystem::path& path) {
 	const std::scoped_lock lock(m_read_mutex);
 	return !m_read_file.IsInvalid() || m_read_file.Open(path, Common::File::Mode::Read);
@@ -1042,6 +1063,9 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 		DropServedModules();
 		MergeListedModules(stop);
 	}
+	// In the cold path each batch is already durable. A final checkpoint before
+	// the potentially long PSO stage also covers modules from imported lists.
+	CheckpointShaderFiles();
 	const std::unordered_set<const GraphicsPipelineKey*> listed(listed_pipelines.begin(),
 	                                                            listed_pipelines.end());
 	if (compact_store) {
@@ -1171,31 +1195,51 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	const auto           run    = [&] {
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::CompilingPipelines);
 		SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(jobs.size()));
-		Common::ParallelFor(jobs.size(), [&](size_t i) {
-			auto& job = jobs[i];
-			if (stop.stop_requested()) {
-				return;
-			}
-			if (job.made) {
+		auto next_checkpoint = std::chrono::steady_clock::now() + WarmUpCheckpointInterval;
+		std::atomic_uint32_t completed = 0;
+		const auto checkpoint = [&] {
+			if (completed == 0) return;
+			CheckpointShaderFiles();
+			// Reuse the normal writer; this file is valid but must never receive the baked mark.
+			CheckpointDriverCache(false, true);
+			m_saver.Flush();
+			completed = 0;
+			next_checkpoint = std::chrono::steady_clock::now() + WarmUpCheckpointInterval;
+		};
+		for (size_t first = 0; first < jobs.size(); first += WarmUpPipelineBatch) {
+			if (stop.stop_requested()) break;
+			const auto count = std::min(WarmUpPipelineBatch, jobs.size() - first);
+			Common::ParallelFor(count, [&](size_t offset) {
+				const auto i = first + offset;
+				auto& job = jobs[i];
+				if (stop.stop_requested()) {
+					return;
+				}
+				if (job.made) {
+					IncrementShaderWarmUpPipelinesDone();
+					return;
+				}
+				const auto job_start = std::chrono::steady_clock::now();
+				Pipeline   unused;
+				auto&      pipeline = job.kept != nullptr ? *job.kept : unused;
+				Stages     stages(*this, job.stages);
+				stages.Load();
+				CreatePipelineLayouts(*this, m_graphics, pipeline, job.stages);
+				const bool cached = m_on_demand && !bake && !job.fresh;
+				if (!cached || !CreatePipeline(pipeline, job.key, stages.Get(), true)) {
+					missed += cached ? 1u : 0u;
+					(void)CreatePipeline(pipeline, job.key, stages.Get(), false);
+				}
+				if (pipeline.pipeline != nullptr) completed++;
+				DestroyPipeline(unused);
+				job.made = true;
+				LogSlowCompile(job.stages, job_start, job.fresh ? "the own shader list" : "the shader store");
 				IncrementShaderWarmUpPipelinesDone();
-				return;
-			}
-			const auto job_start = std::chrono::steady_clock::now();
-			Pipeline   unused;
-			auto&      pipeline = job.kept != nullptr ? *job.kept : unused;
-			Stages     stages(*this, job.stages);
-			stages.Load();
-			CreatePipelineLayouts(*this, m_graphics, pipeline, job.stages);
-			const bool cached = m_on_demand && !bake && !job.fresh;
-			if (!cached || !CreatePipeline(pipeline, job.key, stages.Get(), true)) {
-				missed += cached ? 1u : 0u;
-				(void)CreatePipeline(pipeline, job.key, stages.Get(), false);
-			}
-			DestroyPipeline(unused);
-			job.made = true;
-			LogSlowCompile(job.stages, job_start, job.fresh ? "the own shader list" : "the shader store");
-			IncrementShaderWarmUpPipelinesDone();
-		});
+			});
+			const auto now = std::chrono::steady_clock::now();
+			if (now >= next_checkpoint || stop.stop_requested()) checkpoint();
+		}
+		if (stop.stop_requested()) checkpoint();
 	};
 	run();
 	if (missed != 0 && !stop.stop_requested()) {
@@ -1231,7 +1275,7 @@ void PipelineCache::WarmUp(const std::filesystem::path& path, std::stop_token st
 	if (!stop.stop_requested() && !jobs.empty()) {
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::SavingCache);
 		// Everything was built anew, which can take many minutes: a crash must not cost that again.
-		if (m_driver_cache_size == 0) m_next_driver_cache_save = {};
+		m_next_driver_cache_save = {}; // The last partial checkpoint may have been recent.
 		CheckpointDriverCache(bake);
 	} else if (!stop.stop_requested() && m_driver_cache_dirty) {
 		CheckpointDriverCache(bake); // Only lists of others gave something.
@@ -1427,16 +1471,6 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 
 	SetShaderWarmUpPhase(ShaderWarmUpPhase::RebuildingShaders);
 	SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(missing.size()));
-	std::vector<std::optional<RebuiltModule>> results(missing.size());
-	Common::ParallelFor(missing.size(), [&](size_t i) {
-		if (stop.stop_requested()) {
-			return;
-		}
-		auto inputs = missing[i];
-		inputs.id   = 0; // The id may be another one now.
-		results[i]  = RebuildModule(std::move(inputs));
-		IncrementShaderWarmUpPipelinesDone();
-	});
 	const auto remove_outdated = [&](uint64_t old_id) {
 		const auto found = outdated_programs.find(old_id);
 		if (found == outdated_programs.end()) {
@@ -1488,38 +1522,52 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderList(std::stop_
 	uint32_t                               rebuilt = 0, renamed = 0;
 	std::unordered_set<uint64_t>           added;
 	std::unordered_map<uint64_t, uint64_t> remapped;
-	for (size_t i = 0; i < results.size(); ++i) {
-		auto& result = results[i];
-		if (!result) {
-			skipped++;
-			continue;
-		}
-		rebuilt++;
-		auto&      compiled     = result->compiled;
-		const auto id           = compiled.module.id;
-		const auto old_id       = missing[i].id;
-		const bool was_outdated = outdated_ids.contains(old_id);
-		current.insert_or_assign(identities.at(old_id), id);
-		if (was_outdated) {
-			remapped.insert_or_assign(old_id, id);
-			remove_outdated(old_id);
-			if (id != old_id && outdated_ids.contains(id)) {
-				remove_outdated(id);
+	for (size_t first = 0; first < missing.size(); first += WarmUpCheckpointBatch) {
+		if (stop.stop_requested()) break;
+		const auto count = std::min(WarmUpCheckpointBatch, missing.size() - first);
+		std::vector<std::optional<RebuiltModule>> results(count);
+		Common::ParallelFor(count, [&](size_t offset) {
+			if (stop.stop_requested()) return;
+			auto inputs = missing[first + offset];
+			inputs.id = 0;
+			results[offset] = RebuildModule(std::move(inputs));
+			IncrementShaderWarmUpPipelinesDone();
+		});
+		for (size_t offset = 0; offset < results.size(); ++offset) {
+			const auto i = first + offset;
+			auto& result = results[offset];
+			if (!result) {
+				skipped++;
+				continue;
 			}
+			rebuilt++;
+			auto&      compiled     = result->compiled;
+			const auto id           = compiled.module.id;
+			const auto old_id       = missing[i].id;
+			const bool was_outdated = outdated_ids.contains(old_id);
+			current.insert_or_assign(identities.at(old_id), id);
+			if (was_outdated) {
+				remapped.insert_or_assign(old_id, id);
+				remove_outdated(old_id);
+				if (id != old_id && outdated_ids.contains(id)) {
+					remove_outdated(id);
+				}
+			}
+			if (id != old_id) {
+				// Listed under its new id as well, so that the next start finds it in the store.
+				renamed++;
+				missing[i].id = id;
+				m_listed.erase(id); // Two records may become one module; each needs its entry.
+				ListInputs(missing[i]);
+			}
+			if ((loaded.contains(id) && !outdated_ids.contains(id)) || !added.insert(id).second) {
+				m_graphics.device.destroyShaderModule(compiled.module.module, nullptr);
+				continue;
+			}
+			AddRebuilt(std::move(*result));
+			m_rebuilt_now++;
 		}
-		if (id != old_id) {
-			// Listed under its new id as well, so that the next start finds it in the store.
-			renamed++;
-			missing[i].id = id;
-			m_listed.erase(id); // Two records may become one module; each needs its entry.
-			ListInputs(missing[i]);
-		}
-		if ((loaded.contains(id) && !outdated_ids.contains(id)) || !added.insert(id).second) {
-			m_graphics.device.destroyShaderModule(compiled.module.module, nullptr);
-			continue;
-		}
-		AddRebuilt(std::move(*result));
-		m_rebuilt_now++;
+		CheckpointShaderFiles();
 	}
 	for (const auto& [old_id, identity]: deduped_outdated) {
 		if (const auto module = current.find(identity); module != current.end()) {
@@ -3316,34 +3364,38 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderManifest(
 	if (!missing.empty()) {
 		SetShaderWarmUpPhase(ShaderWarmUpPhase::RebuildingShaders);
 		SetShaderWarmUpPipelineCounts(0, static_cast<uint32_t>(missing.size()));
-		std::vector<std::optional<RebuiltModule>> results(missing.size());
-		Common::ParallelFor(missing.size(), [&](size_t i) {
-			if (stop.stop_requested()) {
-				return;
-			}
-			auto inputs = missing[i];
-			inputs.id   = 0;
-			results[i]  = RebuildModule(std::move(inputs));
-			IncrementShaderWarmUpPipelinesDone();
-		});
 		std::unordered_set<uint64_t> added;
-		for (size_t i = 0; i < results.size(); ++i) {
-			auto& result = results[i];
-			if (!result) {
-				skipped++;
-				continue;
+		for (size_t first = 0; first < missing.size(); first += WarmUpCheckpointBatch) {
+			if (stop.stop_requested()) break;
+			const auto count = std::min(WarmUpCheckpointBatch, missing.size() - first);
+			std::vector<std::optional<RebuiltModule>> results(count);
+			Common::ParallelFor(count, [&](size_t offset) {
+				if (stop.stop_requested()) return;
+				auto inputs = missing[first + offset];
+				inputs.id = 0;
+				results[offset] = RebuildModule(std::move(inputs));
+				IncrementShaderWarmUpPipelinesDone();
+			});
+			for (size_t offset = 0; offset < results.size(); ++offset) {
+				const auto i = first + offset;
+				auto& result = results[offset];
+				if (!result) {
+					skipped++;
+					continue;
+				}
+				rebuilt++;
+				const auto id     = result->compiled.module.id;
+				const auto old_id = missing[i].id;
+				current.insert_or_assign(identities.at(old_id), id);
+				current_ids.insert(id);
+				if (loaded.contains(id) || !added.insert(id).second) {
+					m_graphics.device.destroyShaderModule(result->compiled.module.module, nullptr);
+					continue;
+				}
+				AddRebuilt(std::move(*result));
+				m_rebuilt_now++;
 			}
-			rebuilt++;
-			const auto id     = result->compiled.module.id;
-			const auto old_id = missing[i].id;
-			current.insert_or_assign(identities.at(old_id), id);
-			current_ids.insert(id);
-			if (loaded.contains(id) || !added.insert(id).second) {
-				m_graphics.device.destroyShaderModule(result->compiled.module.module, nullptr);
-				continue;
-			}
-			AddRebuilt(std::move(*result));
-			m_rebuilt_now++;
+			CheckpointShaderFiles();
 		}
 	}
 

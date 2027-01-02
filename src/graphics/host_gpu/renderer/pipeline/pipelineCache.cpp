@@ -1766,10 +1766,20 @@ void PipelineCache::CountPipelines() {
 	                                         added(m_compute_pipelines, m_known_compute));
 }
 
-void PipelineCache::NoteDriverCacheSaved(uint64_t size) {
+void PipelineCache::NoteDriverCacheSaved(uint64_t size, bool partial) {
 	auto&          note  = m_driver_cache_note;
+	if (partial) {
+		// Keep an existing completed baseline. For a cold start, a size without
+		// a pipeline count protects the partial file from the compaction heuristic.
+		if (m_driver_cache_size == 0 || note.compact_pipelines == 0) {
+			note = {size, 0, 0};
+			std::ofstream(CompactSizePath(m_driver_cache_path)) << size << " 0 0";
+		}
+		m_driver_cache_size = size;
+		return;
+	}
 	const uint64_t count = m_pipeline_count;
-	if (m_driver_cache_size == 0) {
+	if (m_driver_cache_size == 0 || note.compact_pipelines == 0) {
 		note = {size, count, count}; // The first save of a start that began without one.
 	} else if (note.compact_pipelines != 0) {
 		note.pipelines = count;
@@ -1797,23 +1807,23 @@ bool PipelineCache::IsCompilingLive() {
 	       progress.in_flight.load(std::memory_order_relaxed) != 0;
 }
 
-void PipelineCache::CheckpointDriverCache(bool baked) {
+void PipelineCache::CheckpointDriverCache(bool baked, bool partial) {
 	if (m_driver_cache == nullptr) {
 		return;
 	}
 	m_driver_cache_dirty = true;
 	const auto now   = std::chrono::steady_clock::now();
-	if (baked || now >= m_next_driver_cache_save) {
+	if (baked || partial || now >= m_next_driver_cache_save) {
 		m_driver_cache_dirty     = false;
 		m_next_driver_cache_save = now + DriverCacheSaveInterval;
 		m_next_others_save       = now + OtherWork::SaveInterval;
 		CountPipelines();
 		// The cache object is internally synchronized, so pipelines may be created meanwhile.
-		m_saver.Post([this, baked, others = std::exchange(m_others_unsaved, {})]() mutable {
+		m_saver.Post([this, baked, partial, others = std::exchange(m_others_unsaved, {})]() mutable {
 			Common::LongFrames::Watch(Common::LongFrames::Who::Store);
 			const Common::LongFrames::Scope saving(Common::LongFrames::Part::Save);
 			// Ahead of the file, the mark would outlive a crash that the pipelines do not.
-			if (!WriteDriverCache()) return;
+			if (!WriteDriverCache(partial)) return;
 			m_store.Post([this, baked, others = std::move(others)] {
 				NoteOthersSaved(others);
 				if (baked) NoteBaked();
@@ -1900,7 +1910,7 @@ void PipelineCache::Save() {
 
 // Lets the driver copy its cache straight into the new file. As a buffer it took as much memory
 // again as the cache, which grows to gigabytes. The old file stays until the new one is complete.
-bool PipelineCache::WriteMappedDriverCache() {
+bool PipelineCache::WriteMappedDriverCache(bool partial) {
 	const auto log_failure = [](std::string_view what, size_t size) {
 		PipelineCacheLog("Vulkan pipeline cache: not saved, {} ({:.2f} MB)", what,
 		                 static_cast<double>(size) / 1'000'000.0);
@@ -1913,6 +1923,7 @@ bool PipelineCache::WriteMappedDriverCache() {
 	}
 	// The cache only grows, so the same size means the file already holds everything.
 	if (size == m_driver_cache_size && Common::File::IsFileExisting(m_driver_cache_path)) {
+		if (!partial && m_driver_cache_note.compact_pipelines == 0) NoteDriverCacheSaved(size);
 		PipelineCacheLog("Vulkan pipeline cache: unchanged, not saved");
 		return true;
 	}
@@ -1954,16 +1965,16 @@ bool PipelineCache::WriteMappedDriverCache() {
 		            size);
 		return false;
 	}
-	NoteDriverCacheSaved(size);
+	NoteDriverCacheSaved(size, partial);
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(size) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
 	return true;
 }
 
-bool PipelineCache::WriteDriverCache() {
+bool PipelineCache::WriteDriverCache(bool partial) {
 	if (MapsDriverCache()) {
-		return WriteMappedDriverCache();
+		return WriteMappedDriverCache(partial);
 	}
 	size_t               size = 0;
 	vk::Result           result;
@@ -1977,6 +1988,7 @@ bool PipelineCache::WriteDriverCache() {
 		}
 		// The cache only grows, so the same size means the file already holds everything.
 		if (size == m_driver_cache_size && Common::File::IsFileExisting(m_driver_cache_path)) {
+			if (!partial && m_driver_cache_note.compact_pipelines == 0) NoteDriverCacheSaved(size);
 			PipelineCacheLog("Vulkan pipeline cache: unchanged, not saved");
 			return true;
 		}
@@ -2021,7 +2033,7 @@ bool PipelineCache::WriteDriverCache() {
 		                 Common::PathToString(m_driver_cache_path));
 		return false;
 	}
-	NoteDriverCacheSaved(payload.size());
+	NoteDriverCacheSaved(payload.size(), partial);
 	PipelineCacheLog("Vulkan pipeline cache: saved {:.2f} MB to {}",
 	                 static_cast<double>(payload.size()) / 1'000'000.0,
 	                 Common::PathToString(m_driver_cache_path));
