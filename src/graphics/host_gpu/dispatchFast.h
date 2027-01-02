@@ -180,10 +180,10 @@ inline bool g_keeps_lists_whole = g_whole_lists == 1; // GPU thread: now.
 
 // An image whose memory a dispatch of the clear shader just filled is cleared at its next use instead
 // of being detiled and loaded whole. KYTY_IMAGE_FILLS: 0 loads it, 1 clears, 2 also compares the memory
-// with the fill and counts what differs, 3 clears only by DCC and to NaN, as Ghost of Yotei does with its
-// motion vectors: loaded, 63 of 64 texels keep old numbers and get no camera motion. Off by default: with 3
-// the scene went black for good once, which a NaN in a temporal history would explain. Not constant for the
-// tests.
+// with the fill and counts what differs, 3 clears only by DCC, whose memory holds the color in one texel of
+// a block: loaded, the others keep what was there before. Ghost of Yotei clears its motion vectors so, to NaN
+// (they got no camera motion), and the target of fur and hair that it blends later (magenta fur). Off by
+// default. Not constant for the tests.
 inline int g_image_fills = [] {
 	const char* value = std::getenv("KYTY_IMAGE_FILLS");
 	return value == nullptr ? 0 : std::atoi(value);

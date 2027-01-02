@@ -312,7 +312,6 @@ static std::optional<ImageFill> ResolveImageFill(const ShaderComputeInputInfo& i
 	    resources.buffers.size() != 1u || resources.user_data.size() < 8u) [[likely]] {
 		return {};
 	}
-	const bool nan_heads = g_image_fills == 3;
 	const auto  descriptor = DecodeNativeDescriptor<ShaderBufferResource>(resources.buffers[0]);
 	const auto* v          = &resources.user_data[4];
 	uint32_t    words      = 0;
@@ -342,7 +341,7 @@ static std::optional<ImageFill> ResolveImageFill(const ShaderComputeInputInfo& i
 	    mode != (input.dispatch_thread_dimensions ? 0x61u : 0x41u)) {
 		return {};
 	}
-	if (nan_heads && (!heads || value != 0x7e007e007e007e00ull)) {
+	if (g_image_fills == 3 && !heads) {
 		return {};
 	}
 	return ImageFill {descriptor.Base48(), descriptor.GetSize(), value, heads ? words * 4u : 0u};

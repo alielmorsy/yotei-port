@@ -238,6 +238,9 @@ public:
 	}
 	[[nodiscard]] uint64_t ImageDownloadTick(uint64_t address, uint64_t size);
 	[[nodiscard]] bool     MayOverlapMetaFills(uint64_t address, uint64_t size) const noexcept {
+		if (MayOverlapWaitingFills(address, size)) [[unlikely]] {
+			return true;
+		}
 		const auto s0 = m_meta_fill_seq.load(std::memory_order_acquire);
 		if ((s0 & 1u) != 0) [[unlikely]] {
 			return true;
@@ -522,6 +525,24 @@ private:
 	// Records a copy of the texels, as ImageInfo::BufferCopies lays them out.
 	[[nodiscard]] std::shared_ptr<Buffer> ReadTexels(Image& image);
 	void CheckFill(Image& image, const Image::Fill& fill, std::shared_ptr<Buffer> loaded);
+	void                        ForgetWaitingFills(uint64_t address, uint64_t size);
+	void                        TakeWaitingFill(Image& image);
+	// Fills of block heads where no image was yet, as in the first frame the game uses a target again. Changed
+	// under the lock; only the GPU thread adds some. The end is 0 in those not in use.
+	struct WaitingFill {
+		std::atomic<uint64_t> begin {0}, end {0};
+		Image::Fill           fill;
+	};
+	std::array<WaitingFill, 8> m_waiting_fills;
+	uint32_t                   m_next_waiting_fill = 0;
+	std::atomic<uint32_t>      m_waiting_fill_count {0};
+	[[nodiscard]] bool         MayOverlapWaitingFills(uint64_t address, uint64_t size) const noexcept {
+		return m_waiting_fill_count.load(std::memory_order_relaxed) != 0 &&
+		       std::ranges::any_of(m_waiting_fills, [&](const WaitingFill& waiting) {
+			       return waiting.begin.load(std::memory_order_relaxed) < address + size &&
+			              address < waiting.end.load(std::memory_order_relaxed);
+		       });
+	}
 	[[nodiscard]] bool          TakeMetaFill(GuestRange range, uint32_t value);
 	uint64_t                    m_fill_epoch = 0; // GPU thread.
 	void                        ApplyMetaFills(const ImageMetadataInfo& metadata, MetaDataInfo& meta);
