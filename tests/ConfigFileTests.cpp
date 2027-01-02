@@ -59,6 +59,7 @@ protected:
 		                        "KYTY_RT_EARLY",
 		                        "KYTY_UNIFORM_DESCRIPTORS",
 		                        "KYTY_VECTOR_LOADS",
+		                        "KYTY_CURVES_PLAIN",
 		                        "KYTY_DRAW_SPIN",
 		                        "KYTY_PROTECT_MAX_GAP_PAGES",
 		                        "KYTY_BDA_MAX_GAP_PAGES"}) {
@@ -118,7 +119,7 @@ TEST_F(ConfigFile, FullExample) {
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
   "advanced": {
     "asyncEarlyLabels": false, "upscaleGuard": 2, "fastImageClears": false, "narrowImageStages": true, "skipEmptySubmits": false, "loadInPlace": true, "emitterLoads": 3,
-    "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
+    "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "particleCurves": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
   },
   "gpuBackend": {
     "deviceBlockMb": 32, "strictBudgetGc": false, "keepRenderTargets": false, "vramBudgetMb": 6000, "pipeCapacityMb": 8, "pipeSpinUs": 50, "sampleGameThread": true,
@@ -241,6 +242,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_EQ(Variable("KYTY_RT_EARLY"), "0");
 	EXPECT_EQ(Variable("KYTY_UNIFORM_DESCRIPTORS"), "1");
 	EXPECT_EQ(Variable("KYTY_VECTOR_LOADS"), "0");
+	EXPECT_EQ(Variable("KYTY_CURVES_PLAIN"), "0");
 	EXPECT_EQ(Variable("KYTY_DRAW_SPIN"), "100");
 	EXPECT_EQ(Variable("KYTY_PROTECT_MAX_GAP_PAGES"), "0");
 	EXPECT_EQ(Variable("KYTY_BDA_MAX_GAP_PAGES"), "48");

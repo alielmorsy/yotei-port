@@ -2306,7 +2306,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records, uint64_t offse
 			if (m_on_demand) {
 				m_store.NotePlace(module.id, offset, size);
 			} else {
-				module.module = CompileSPV(spirv, m_graphics.device);
+				module.module = CompileSPV(WithPlainCurves(spirv), m_graphics.device);
 			}
 			NoteSplitWaves(module, spirv);
 			entry->second.modules.push_back(std::move(module));
