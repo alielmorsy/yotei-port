@@ -126,7 +126,7 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 | `W` `A` `S` `D`, arrows | Move with WASD | Navigate |
 | Mouse movement | Turn the game camera | Move the cursor |
 | Wheel | | Navigate up or down |
-| Left click | Light attack, fire while aiming | Confirm the highlighted item |
+| Left click | Light attack, fire while aiming | Confirm the item under the cursor |
 | Right click | Heavy attack, next ammo type while aiming | Hold and drag to pan the map or rotate the model |
 | Middle click | Target lock or spyglass (Yōtei’s use of the Focused Hearing slot) | |
 | `Space`, `Enter` | `Space` jumps | Confirm |
@@ -152,6 +152,8 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 
 Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when an interaction, such as painting, has waited for a finger for half a second. It stays with the camera while you fight, aim, ride or dodge. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
 
-Game menus show the pointer. Clicking confirms the highlighted item. Use the wheel or navigation keys to change the highlight. The emulator’s close-game menu also supports selecting an item by pointing at it.
+Game menus show the pointer, and a click confirms the item under it. The game’s menus know no pointer, so the emulator moves the highlight there with the direction buttons, watches the picture to see where it is, and then confirms. That takes about a third of a second for the next item and longer for one further away. If the highlight does not get there, nothing is confirmed; a second click within two seconds confirms what is highlighted. Hold the button for items that want to be held. The wheel and the navigation keys move the highlight as well, and any key ends the search. The environment variable `KYTY_MENU_CLICK=0` makes every click confirm the highlighted item at once.
+
+The emulator’s close-game menu also supports selecting an item by pointing at it.
 
 The keycap art comes from [mertokert’s PR #86](https://github.com/alielmorsy/yotei-port/pull/86), with assets by andrew-bc. Known game prompt textures switch with the input device. The pictures in Settings show the keys used in play, because its Controls page lists the play actions. Prompts whose keycap is unavailable use a key name or keep the game’s original symbol.

@@ -109,6 +109,14 @@ SDL_Keycode GetKeyFromScancode(SDL_Scancode code, SDL_Keymod, bool) {
 		default: return SDL_GetKeyFromScancode(code, SDL_KMOD_NONE, false);
 	}
 }
+// None, or that of the pictures of a menu.
+std::array<int, 2> window_size {};
+
+bool GetWindowSize(SDL_Window*, int* w, int* h) {
+	*w = window_size[0];
+	*h = window_size[1];
+	return window_size[0] > 0;
+}
 bool HideCursor() {
 	return true;
 }
@@ -133,6 +141,7 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #define SDL_GetKeyboardFocus Fake::GetKeyboardFocus
 #define SDL_GetRelativeMouseState Fake::GetRelativeMouseState
 #define SDL_GetKeyFromScancode Fake::GetKeyFromScancode
+#define SDL_GetWindowSize    Fake::GetWindowSize
 #include "graphics/presentation/window/hostInput.cpp"
 #include "graphics/presentation/window/menuStick.h"
 #undef SDL_GetGamepadFromID
@@ -1419,6 +1428,86 @@ void TestMenuWheel() {
 	game.Close();
 }
 
+// Entries one below the other, of which the one with the highlight is brighter.
+void TestMenuClick() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Close();
+	game.Show(66, 0);
+	Fake::window_size = {MenuPicture::WIDTH, MenuPicture::HEIGHT};
+
+	int        focus   = 1;
+	uint32_t   last    = 0;
+	Uint64     time    = 1000;
+	const auto advance = [&](Uint64 until) {
+		int confirmed = -1;
+		for (; time < until; time += 5) {
+			WaitAt(time);
+			const uint32_t pressed = host_buttons & ~last;
+			last                   = host_buttons;
+			focus = std::clamp(focus + ((pressed & PAD_BUTTON_DOWN) != 0) - ((pressed & PAD_BUTTON_UP) != 0), 0, 4);
+			if ((pressed & PAD_BUTTON_CROSS) != 0) {
+				confirmed = focus;
+			}
+			if (time % 15 == 0 && MenuPictures::Begin()) {
+				auto picture = std::make_shared<MenuPicture>(MenuPicture {.taken_ms = time, .aspect = 16.0f / 9.0f});
+				picture->pixels.assign(size_t {MenuPicture::WIDTH} * MenuPicture::HEIGHT * 4, 0);
+				for (int entry = 0; entry < 5; entry++) {
+					for (int y = 100 + entry * 20; y < 110 + entry * 20; y++) {
+						std::fill_n(picture->pixels.begin() + (y * MenuPicture::WIDTH + 50) * 4, 400,
+						            static_cast<uint8_t>(entry == focus ? 240 : 120));
+					}
+				}
+				MenuPictures::Add(std::move(picture));
+			}
+		}
+		return confirmed;
+	};
+	const auto click = [](bool down, float y) { HostInputMouseButton(SDL_BUTTON_LEFT, down, 100.0f, y); };
+
+	advance(1100);
+	click(true, 145.0f); // The one below.
+	Check(host_buttons == 0, "a click confirms before the highlight is under the cursor");
+	Check(advance(2500) == 2 && host_buttons == PAD_BUTTON_CROSS, "a click does not confirm the entry under the cursor");
+	click(false, 145.0f); // Some entries want the button held.
+	advance(2600);
+	Check(host_buttons == 0 && !g_click.active && !MenuPictures::Begin(), "a click in a menu never ends");
+
+	// Below the last entry there is nothing. Another click confirms what has the highlight.
+	click(true, 250.0f);
+	click(false, 250.0f);
+	Check(advance(5000) == -1 && !g_click.active && focus != 2, "a click beside the entries confirms one");
+	click(true, 250.0f);
+	Check(host_buttons == PAD_BUTTON_CROSS, "the next click does not confirm the entry with the highlight");
+	click(false, 250.0f);
+	Check(host_buttons == 0, "the next click stays pressed");
+
+	// A key takes over.
+	advance(8000);
+	click(true, 105.0f);
+	click(false, 105.0f);
+	advance(8100);
+	HostInputKey(SDLK_RETURN, true, SDL_SCANCODE_RETURN);
+	advance(8200);
+	Check(!g_click.active && host_buttons == PAD_BUTTON_CROSS, "a click goes on after a key");
+	HostInputKey(SDLK_RETURN, false, SDL_SCANCODE_RETURN);
+
+	// Without any picture a click is what it was.
+	advance(10'000);
+	click(true, 145.0f);
+	for (const Uint64 end = time + 600; time < end; time += 5) {
+		WaitAt(time);
+	}
+	Check(host_buttons == PAD_BUTTON_CROSS, "a click needs a picture");
+	click(false, 145.0f);
+	WaitAt(time + 100);
+	game.Close();
+	click(true, 145.0f);
+	Check(host_buttons == PAD_BUTTON_SQUARE, "a click in play goes to a menu");
+	click(false, 145.0f);
+	Fake::window_size = {};
+}
+
 void TestKeyNames() {
 	Inputs inputs;
 	auto&  game = PcGame();
@@ -1516,6 +1605,7 @@ int main() {
 	TestSettingsPage();
 	TestMenuCursor();
 	TestMenuWheel();
+	TestMenuClick();
 	TestKeyNames();
 	Config::Shutdown();
 	return 0;

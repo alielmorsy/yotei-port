@@ -1062,9 +1062,11 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 	bool                premultiplied_alpha = false;
 	uint64_t            video_out_format    = 0;
 	bool                headset             = false;
+	bool                main                = false;
 	{
 		Common::LockGuard lock(cfg->mutex);
 		current = cfg->generation == generation;
+		main    = cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN;
 		headset = cfg->bus == VIDEO_OUT_BUS_TYPE_HMD2_MAIN;
 		special = special || (headset && !cfg->buffers[index].Occupied());
 		if (current && !special) {
@@ -1096,7 +1098,7 @@ void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
 		frame = &m_presenter.PrepareBlankFrame(m_width, m_height,
 		                                       index == VIDEO_OUT_BUFFER_INDEX_BLACK, &buffer);
 	} else {
-		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset, latency_frame);
+		frame = &m_presenter.PrepareFrame(buffer, source_info, video_out_format, headset, main, latency_frame);
 		if (headset) {
 			g_headset_mirror = true;
 		}

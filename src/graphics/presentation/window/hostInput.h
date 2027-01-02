@@ -47,7 +47,8 @@ void               HostInputInit(SDL_Window* window);
 void               HostInputShutdown();
 // The scan code is an SDL_Scancode, 0 if not known.
 void               HostInputKey(int key_code, bool down, int scan_code = 0);
-void               HostInputMouseButton(uint8_t mouse_button, bool down);
+// With where the cursor is in the window, if that is known.
+void               HostInputMouseButton(uint8_t mouse_button, bool down, float x = -1.0f, float y = -1.0f);
 void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
 // Steps through a menu of the game.

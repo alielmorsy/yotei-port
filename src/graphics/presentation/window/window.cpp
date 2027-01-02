@@ -301,7 +301,7 @@ static void GameEventMouse([[maybe_unused]] const EventMouse& mb) {
 			mouse_button = SDL_BUTTON_X2;
 		}
 
-		HostInputMouseButton(mouse_button, mb.down);
+		HostInputMouseButton(mouse_button, mb.down, static_cast<float>(mb.x), static_cast<float>(mb.y));
 		if (!mb.touch && mb.left) {
 			HostInputMouseTouchPad(mb.down, static_cast<float>(mb.x), static_cast<float>(mb.y));
 		}

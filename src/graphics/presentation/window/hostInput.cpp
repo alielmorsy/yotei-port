@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
+#include "graphics/presentation/window/menuClick.h"
 #include "libs/controller.h"
 #include "loader/mouseLookHook.h"
 #include "loader/pcInputHook.h"
@@ -20,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace Libs::Graphics {
@@ -965,9 +967,124 @@ int PollWheel(uint64_t now_ms) {
 	return static_cast<int>(WheelState::PRESS_MS);
 }
 
+// A click in a menu of the game. See MenuClick.
+struct MenuClickState {
+	static constexpr uint64_t AGAIN_MS = 2000;
+
+	MenuClick   seek;
+	bool        active = false;
+	bool        down   = false; // The button, whose release belongs to this.
+	bool        confirms  = false;
+	std::size_t held      = INVALID_CONTROL;
+	uint64_t    until     = 0;
+	uint64_t    plain_until = 0; // Until then a click confirms at once.
+};
+
+MenuClickState g_click;
+
+void EndMenuClick() {
+	if (g_click.held != INVALID_CONTROL && !PcControlHeld(g_click.held)) {
+		SetControl(g_click.held, false);
+	}
+	if (g_click.active) {
+		MenuPictures::Want(false);
+	}
+	g_click.active   = false;
+	g_click.confirms = false;
+	g_click.held     = INVALID_CONTROL;
+}
+
+// Whether the click is taken care of here.
+bool StartMenuClick(float x, float y) {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_MENU_CLICK");
+		return value == nullptr || std::string_view(value) != "0";
+	}();
+	int width  = 0;
+	int height = 0;
+	if (!enabled || x < 0.0f || y < 0.0f || !PcKeysActive() || !PcInputHook::MenuOpen() ||
+	    !SDL_GetWindowSize(g_mouse_window, &width, &height) || width <= 0 || height <= 0) {
+		return false;
+	}
+	const auto now_ms = SDL_GetTicks();
+	if (g_click.active) {
+		g_click.down = true; // One after the other.
+		return true;
+	}
+	if (now_ms < g_click.plain_until) {
+		g_click.plain_until = now_ms + MenuClickState::AGAIN_MS;
+		return false;
+	}
+	g_wheel = {.held = g_wheel.held, .until = g_wheel.until};
+	g_click = {.active = true, .down = true, .until = now_ms};
+	MenuPictures::Want(true);
+	const auto fw = static_cast<float>(width);
+	const auto fh = static_cast<float>(height);
+	g_click.seek.Start({x / fw, y / fh, Config::StretchEnabled() ? 0.0f : fw / fh}, now_ms,
+	                   !PcInputHook::SettingsOpen(), !PcInputHook::FullMenu());
+	return true;
+}
+
+// Returns the time until the next look, or -1.
+int PollMenuClick(uint64_t now_ms) {
+	constexpr int LOOK_MS = 5;
+	if (!g_click.active) [[likely]] {
+		return -1;
+	}
+	// Any other key takes over.
+	if (!PcKeysActive() || !g_pc_held.empty() || g_wheel.steps != 0 || (!g_click.confirms && !PcInputHook::MenuOpen())) {
+		EndMenuClick();
+		return -1;
+	}
+	if (now_ms < g_click.until || g_wheel.held != INVALID_CONTROL) {
+		return LOOK_MS;
+	}
+	if (g_click.confirms) {
+		if (!g_click.down) { // Some entries want the button held.
+			EndMenuClick();
+			return -1;
+		}
+		return LOOK_MS;
+	}
+	if (g_click.held != INVALID_CONTROL) {
+		SetControl(g_click.held, false);
+		g_click.held  = INVALID_CONTROL;
+		g_click.until = now_ms + WheelState::PAUSE_MS;
+		return LOOK_MS;
+	}
+	std::string_view name;
+	switch (g_click.seek.Update(now_ms, MenuPictures::Newest())) {
+		case MenuClick::Step::Wait: return LOOK_MS;
+		case MenuClick::Step::Up: name = "Up"; break;
+		case MenuClick::Step::Down: name = "Down"; break;
+		case MenuClick::Step::Left: name = "Left"; break;
+		case MenuClick::Step::Right: name = "Right"; break;
+		case MenuClick::Step::Confirm:
+			name             = "Cross";
+			g_click.confirms = true;
+			MenuPictures::Want(false);
+			// A map or so, where nothing has a highlight to move.
+			g_click.plain_until = g_click.seek.Reacted() ? 0 : now_ms + MenuClickState::AGAIN_MS;
+			break;
+		case MenuClick::Step::Stop:
+			// The player sees where the highlight is, and another click confirms that.
+			g_click.plain_until = now_ms + MenuClickState::AGAIN_MS;
+			EndMenuClick();
+			return -1;
+	}
+	g_click.held  = PcResolve(0, name, {}, -1, true).controls[0];
+	g_click.until = now_ms + WheelState::PRESS_MS;
+	SetControl(g_click.held, true);
+	return LOOK_MS;
+}
+
 // For when the controller lost what was held.
 void ForgetKeys() {
 	g_pc_held.clear();
+	if (g_click.active) {
+		MenuPictures::Want(false);
+	}
+	g_click     = {};
 	g_wheel     = {};
 	g_axis_keys = {};
 }
@@ -1689,9 +1806,17 @@ void HostInputKey(int key_code, bool down, int scan_code) {
 	}
 }
 
-void HostInputMouseButton(uint8_t mouse_button, bool down) {
+void HostInputMouseButton(uint8_t mouse_button, bool down, float x, float y) {
 	// The left button draws in the touchpad mode, the others do what they always do.
 	const bool draws = down && mouse_button == SDL_BUTTON_LEFT && TouchPadModeActive();
+	if (mouse_button == SDL_BUTTON_LEFT && !draws) {
+		if (!down && std::exchange(g_click.down, false)) {
+			return;
+		}
+		if (down && StartMenuClick(x, y)) {
+			return;
+		}
+	}
 	if (mouse_button != 0 && !draws && PcInput(-mouse_button, down)) {
 		return;
 	}
@@ -1918,6 +2043,9 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 			g_mouse.next_poll = SDL_GetTicks() + MOUSE_POLL_INTERVAL_MS;
 		}
 		timeout = PollMouse(SDL_GetTicks());
+	}
+	if (const int click_timeout = PollMenuClick(SDL_GetTicks()); click_timeout >= 0) {
+		timeout = timeout < 0 ? click_timeout : std::min(timeout, click_timeout);
 	}
 	if (const int wheel_timeout = PollWheel(SDL_GetTicks()); wheel_timeout >= 0) {
 		timeout = timeout < 0 ? wheel_timeout : std::min(timeout, wheel_timeout);
