@@ -327,30 +327,80 @@ TEST(Thread, MayLeaveItsReservedCoreOnlyForCoresAsEfficient) {
 	const std::array<CoreProcessor, 6> hybrid {
 	    {{10, 0, 1}, {11, 0, 1}, {12, 2, 1}, {13, 2, 1}, {14, 4, 0}, {15, 5, 0}}};
 	EXPECT_EQ(ProcessorsLikeCore(hybrid, 2), (Ids {10, 11, 12, 13}));
+	EXPECT_EQ(ProcessorsLikeCore(hybrid, 2, 0), (Ids {12, 13})); // Core 0 is another thread's.
+}
+
+TEST(Thread, SecondCoreIsTheBestOneBesideTheFirst) {
+	using Common::Thread::CoreBeside;
+	using Common::Thread::CoreProcessor;
+
+	// A Ryzen 7 5800X3D: core 0 has the highest class too, but serves the interrupts.
+	const std::array<CoreProcessor, 4> one_cache {{{10, 0, 0, 6}, {11, 4, 0, 6}, {12, 6, 0, 5}, {13, 14, 0, 0}}};
+	EXPECT_EQ(CoreBeside(one_cache, 4), 6);
+
+	// Two caches: the other one has a higher class and a higher number. Then an E-core beside the first.
+	const std::array<CoreProcessor, 5> two_caches {
+	    {{10, 2, 1, 3, 0}, {11, 4, 1, 9, 0}, {12, 8, 1, 8, 1}, {13, 10, 1, 8, 1}, {14, 12, 0, 9, 0}}};
+	EXPECT_EQ(CoreBeside(two_caches, 4), 2);
+	EXPECT_EQ(CoreBeside(two_caches, 12), -1); // No other core is of its kind.
 }
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-TEST(Thread, MainThreadGetsACoreThatTheOthersLeave) {
+TEST(Thread, MainThreadPrefersACoreThatTheOthersLeave) {
+	using Ids           = std::vector<ULONG>;
+	const auto selected = [] { // By the calling thread.
+		Ids   ids(256);
+		ULONG count = 0;
+		EXPECT_NE(GetThreadSelectedCpuSets(GetCurrentThread(), ids.data(), 256, &count), 0);
+		ids.resize(count);
+		return ids;
+	};
+	const auto defaults = [] {
+		Ids   ids(256);
+		ULONG count = 0;
+		EXPECT_NE(GetProcessDefaultCpuSets(GetCurrentProcess(), ids.data(), 256, &count), 0);
+		ids.resize(count);
+		return ids;
+	};
+	int              processor      = -1;
+	int              main_processor = -1;
+	PROCESSOR_NUMBER ideal {};
+	Ids              command, game;
+
+	// As in the emulator: the command thread comes first, and the game runs on a thread of its own, not
+	// on the one that calls InitializeThreads(), which waits for the window.
 	Common::InitializeThreads();
 	_putenv_s("KYTY_MAIN_CORE", "1");
-	int processor = -1;
-	std::thread([&] { processor = Common::Thread::ReserveCoreForCurrentThread(); }).join();
+	std::thread([&] {
+		processor = Common::Thread::ReserveCoreForCurrentThread();
+		command   = selected();
+	}).join();
 	_putenv_s("KYTY_MAIN_CORE", "");
-	std::array<ULONG, 64>  own {};
-	std::array<ULONG, 256> others {};
-	ULONG                  own_count    = 0;
-	ULONG                  others_count = 0;
-	ASSERT_NE(GetThreadSelectedCpuSets(GetCurrentThread(), own.data(), 64, &own_count), 0);
-	ASSERT_NE(GetProcessDefaultCpuSets(GetCurrentProcess(), others.data(), 256, &others_count), 0);
-	SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0);
+	const auto before = defaults();
+	std::thread([&] {
+		main_processor = Common::Thread::TakeMainCore();
+		game           = selected();
+		GetThreadIdealProcessorEx(GetCurrentThread(), &ideal);
+	}).join();
+	const auto after = defaults();
 	SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0);
+	EXPECT_TRUE(selected().empty());
 	if (processor < 0) {
+		EXPECT_EQ(main_processor, -1);
+		EXPECT_TRUE(after.empty());
 		GTEST_SKIP() << "no core is reserved on this PC";
 	}
-	EXPECT_GT(own_count, 0u);
-	EXPECT_GT(others_count, 0u);
-	for (ULONG i = 0; i < own_count; i++) {
-		EXPECT_EQ(std::ranges::count(std::span(others).first(others_count), own[i]), 0) << own[i];
+	ASSERT_GE(main_processor, 0);
+	EXPECT_NE(main_processor, processor);
+	EXPECT_EQ(ideal.Number, main_processor);
+	// The core is what the others left when the main thread took it.
+	Ids core = before;
+	std::erase_if(core, [&](ULONG id) { return std::ranges::count(after, id) != 0; });
+	EXPECT_FALSE(core.empty());
+	EXPECT_FALSE(after.empty());
+	for (const auto id: core) {
+		EXPECT_EQ(std::ranges::count(game, id), 1) << id;
+		EXPECT_EQ(std::ranges::count(command, id), 0) << id;
 	}
 }
 #endif
