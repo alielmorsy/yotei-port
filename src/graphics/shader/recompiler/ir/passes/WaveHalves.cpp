@@ -1317,7 +1317,8 @@ uint32_t HoistUniformLoopInvariants(Program& program) {
 uint32_t VectorizeMemoryOps(Program& program) {
 	uint32_t merged = 0;
 
-	// 1. Fold constant offsets into MemoryInfo::offset for direct shared/buffer ops.
+	// 1. Fold constant offsets into MemoryInfo::offset for shared memory. Not the scalar offset of buffers:
+	// it is added after swizzling, the offset of the instruction before it.
 	for (auto* block: program.blocks) {
 		for (auto& inst: *block) {
 			const auto op = inst.GetOpcode();
@@ -1335,17 +1336,6 @@ uint32_t VectorizeMemoryOps(Program& program) {
 							inst.SetArg(0, add->Arg(arm ^ 1u).Resolve());
 							break;
 						}
-					}
-				}
-			} else if (BufferAccessOf(op) != BufferAccess::None && op != ValueOpcode::ReadConstBuffer) {
-				auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
-				const auto soffset = inst.Arg(3).Resolve();
-				if (!memory.idxen && !memory.offen && soffset.IsImmediate() &&
-				    soffset.GetType() == Type::U32 && soffset.U32() != 0u) {
-					const uint64_t sum = uint64_t {memory.offset} + soffset.U32();
-					if (sum <= 0xfffu) {
-						memory.offset = static_cast<uint32_t>(sum);
-						inst.SetArg(3, Value(0u));
 					}
 				}
 			}

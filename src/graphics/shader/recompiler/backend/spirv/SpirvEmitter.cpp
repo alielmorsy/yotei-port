@@ -191,6 +191,19 @@ bool ComputeFusesMad(const Emitter::EmitterState& state) {
 	return false;
 }
 
+// Passes that draw the same surface with other shaders have to leave out the same pixels.
+bool LeavesOutPixels(const IR::Program& program) {
+	if (program.stage != ShaderType::Pixel) return false;
+	for (const auto* block: program.blocks) {
+		for (const auto& inst: *block) {
+			if (inst.GetOpcode() == IR::ValueOpcode::SetAttribute &&
+			    program.export_info.at(inst.Flags<IR::ExportFlags>().index).vm &&
+			    inst.Arg(1).Resolve() != IR::Value(true)) return true;
+		}
+	}
+	return false;
+}
+
 void CollectNoContractionInsts(Emitter::EmitterState& state) {
 	using Op = IR::ValueOpcode;
 	std::vector<const IR::Inst*> worklist;
@@ -335,7 +348,7 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	const bool  fuses        = program.stage == ShaderType::Compute
 	                               ? surgical_env != nullptr && std::strcmp(surgical_env, "1") == 0
 	                               : EnvEnabledByDefault("KYTY_SURGICAL_FMA");
-	state.surgical_fma = !state.fuse_mad && !places_vertices && !program.info.bvh && !program.info.bvh8 &&
+	state.surgical_fma = !state.fuse_mad && !places_vertices && !LeavesOutPixels(program) && !program.info.bvh && !program.info.bvh8 &&
 	                     !program.info.ray_query && fuses;
 	if (state.surgical_fma) {
 		CollectNoContractionInsts(state);

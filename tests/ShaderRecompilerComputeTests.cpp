@@ -36475,6 +36475,7 @@ private:
     device_features.shaderResourceMinLod = true;
     device_features.sampleRateShading = true;
     device_features.shaderInt64 = true;
+    device_features.shaderInt16 = available_features.shaderInt16;
     device_features.robustBufferAccess = s_replay; // robustBufferAccess2 needs it.
     m_sparse_buffers = GraphicContext::SupportsSparseBuffers(m_physical_device, m_queue_family);
     device_features.sparseBinding = m_sparse_buffers;
@@ -49434,6 +49435,24 @@ TestCase CoherentBufferLoadDwordx2Swizzled() {
   test.has_user_data = true;
   test.opcodes = {O::V_MOV_B32, O::BUFFER_LOAD_DWORDX2, O::BUFFER_STORE_DWORD,
                   O::S_ENDPGM};
+  return test;
+}
+
+// The scalar offset counts after swizzling: byte 4 is the second dword, offset 4 of the instruction the ninth.
+TestCase SwizzledBufferScalarOffset(bool store) {
+  using O = ShaderOpcode;
+  TestCase test = CoherentBufferLoadDwordx2Swizzled();
+  test.name = store ? "SwizzledBufferStoreScalarOffset" : "SwizzledBufferLoadScalarOffset";
+  test.code.clear();
+  AppendVMovLiteral(&test.code, 2, 0x44444444u);
+  test.code.push_back(EncodeMubuf0(store ? 0x1cu : 0x0cu, 0, false, false));
+  test.code.push_back(EncodeMubuf1(2, 0, 20, 132)); // Inline 4.
+  if (!store) AppendStoreVgpr(&test.code, 2, 9);
+  AppendEnd(&test.code);
+  test.expected = test.initial;
+  test.expected[store ? 1u : 9u] = store ? 0x44444444u : test.initial[1];
+  test.opcodes = {O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM};
+  if (!store) test.opcodes.push_back(O::BUFFER_LOAD_DWORD);
   return test;
 }
 
@@ -64455,6 +64474,7 @@ std::vector<TestCase> MakeCases() {
     cases.push_back(CoherentBufferPairContention(wave));
   }
   AddCase(CoherentBufferLoadDwordx2Swizzled);
+  for (const bool store : {false, true}) cases.push_back(SwizzledBufferScalarOffset(store));
   AddCase(BufferLoadDwordx3SnapshotsOverlappingAddress);
   AddCase(BufferLoadDwordx4SnapshotsOverlappingAddress);
   AddCase(BufferLoadDwordx4ZeroesOnlyOutOfBoundsTail);
@@ -74178,6 +74198,12 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     RunCase(&vulkan, ScalarZeroBitOps());
     RunCase(&vulkan, ScalarBitfieldPack());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--swizzled-offset-only") == 0) {
+    VulkanHarness vulkan;
+    RunCase(&vulkan, CoherentBufferLoadDwordx2Swizzled());
+    for (const bool store : {false, true}) RunCase(&vulkan, SwizzledBufferScalarOffset(store));
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-format-store-only") == 0) {

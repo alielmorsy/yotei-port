@@ -48,7 +48,7 @@
 
 ## 3. SPIR-V Backend Optimizations
 
-- **`surgical_fma` Enabled by Default** (`SpirvEmitter.{h,cpp}`, `spirvEmitterAlu.cpp`): Removes blanket `NoContraction` on MADs (48,966 occurrences in `_Shaders/`) while preserving `NoContraction` on depth, BVH, int-convert, floor, and trunc chains — enabling 1-cycle `v_fma_f32` (AMD) and `FFMA` (NVIDIA). Only pixel shaders by default; compute shaders can place vertices or cull, so they need `KYTY_SURGICAL_FMA=1`. The stages that place vertices keep `NoContraction` even with `--relaxed-shader-float`, since passes that draw the same mesh with other shaders need the same positions.
+- **`surgical_fma` Enabled by Default** (`SpirvEmitter.{h,cpp}`, `spirvEmitterAlu.cpp`): Removes blanket `NoContraction` on MADs (48,966 occurrences in `_Shaders/`) while preserving `NoContraction` on depth, BVH, int-convert, floor, and trunc chains — enabling 1-cycle `v_fma_f32` (AMD) and `FFMA` (NVIDIA). Only pixel shaders by default, and only those that leave out no pixel, as a depth pass may discard with another shader (2,887 of 3,425 in a shader list still fuse); compute shaders can place vertices or cull, so they need `KYTY_SURGICAL_FMA=1`. The stages that place vertices keep `NoContraction` even with `--relaxed-shader-float`, since passes that draw the same mesh with other shaders need the same positions.
 - **Memory & Aliasing Decorations** (`spirvEmitterModule.cpp`, `SpirvEmitter.cpp`): Added per-binding `NonWritable`, `NonReadable`, and `Restrict` on general `buffers[]` SSBOs and storage images; broadened `SeesOnlyOwnWorkgroup` (no longer bailing on read-only images); scoped `Aliased` per-width rather than array-wide.
 - **Vector Load/Store Widening** (`spirvEmitterMemory.cpp`, `spirvEmitterBvh.cpp`): Emits `uvec2`/`uvec4` (`Aligned 8`/`16`) for wide BDA/flat accesses, aligned SSBOs, same-page `LoadIndirectDwords`, `BvhNodeWord`, and explicit-layout `Workgroup` LDS when supported.
 - **Dynamic `OpVariable Function`/`Private` Spill Elimination** (`spirvEmitterMemoryHelpers.cpp`, `spirvEmitterMesh.cpp`): Avoids unnecessary local-array spills on small constant ranges and scalarizes 1-element `mesh_data_variable`, preventing `scratch_load` (AMD) and `LDL`/`STL` (NVIDIA).
@@ -151,7 +151,7 @@ RTX 3070 Ti, driver 621.01, 2560x1440 with DLSS, native ray tracing and frame ge
 | Intro | 22.1 ms | 21.7 ms |
 | Lighter still scene | 34.0 ms | 33.1 ms |
 
-The camera at the inn was not the same in every run, so take the gain there as about 5 to 10 %.
+The camera at the inn was not the same in every run, so take the gain there as about 5 to 10 %. Measured before pixel shaders that discard went back to strict maths.
 
 ---
 

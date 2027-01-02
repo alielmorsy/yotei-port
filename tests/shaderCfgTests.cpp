@@ -14737,6 +14737,29 @@ void TestShaderOptCore() {
           "vertex shaders should keep NoContraction on MAD");
   }
 
+  // Pixel shaders fuse only if they leave out no pixel: a depth pass may have another shader.
+  for (const bool discards : {false, true}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    program.stage = ShaderType::Pixel;
+    const auto pixel_info = std::make_unique<ShaderPixelInputInfo>();
+    const auto mad = Value(&block->AppendNewInst(
+        ValueOpcode::FPMad32, {Value::F32(1.5f), Value::F32(2.5f), Value::F32(3.5f)}));
+    const auto kept = Value(&block->AppendNewInst(
+        ValueOpcode::FPOrdGreaterThan32, {mad, Value::F32(0.5f)}));
+    program.export_info.push_back({.kind = ExportTargetKind::Null, .vm = true});
+    const auto color = Value(&block->AppendNewInst(
+        ValueOpcode::CompositeConstructU32x4, {Value(0u), Value(0u), Value(0u), Value(0u)}));
+    block->AppendNewInst(ValueOpcode::SetAttribute, {color, discards ? kept : Value(true)})
+        .SetFlags(ExportFlags{.index = 0});
+    CollectShaderInfo(program, {.pixel = pixel_info.get()});
+    const auto spv = Spirv::EmitProgram(program, {.pixel = pixel_info.get()}, {}, Spirv::Profile{});
+    CheckSpirvBinaryValidates(spv);
+    Check(CountText(DisassembleSpirvBinary(spv), "NoContraction") == (discards ? 2u : 0u),
+          "a pixel shader that discards should keep NoContraction");
+  }
+
   // AMD: the flush of f32 is declared unless the guest keeps denormals, and f16 denormals are always asked for.
   for (const uint8_t float_mode : {uint8_t{0xc0}, uint8_t{0xf0}}) {
     Program program;
