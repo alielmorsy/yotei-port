@@ -1631,6 +1631,7 @@ void RuntimeLinker::SaveProgram(Program* program, const std::filesystem::path& e
 
 void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patches) {
 	KYTY_PROFILER_THREAD("Thread_Main");
+	Common::Thread::TakeMainCore();
 
 	Libs::LibKernel::PthreadInitSelfForMainThread();
 	auto* main_stack_top = Libs::LibKernel::PthreadCreateMainGuestStack();

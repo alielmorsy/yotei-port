@@ -125,6 +125,15 @@ static CONDITION_VARIABLE* ToCv(void** storage) {
 	return reinterpret_cast<CONDITION_VARIABLE*>(storage);
 }
 
+// The second core, for the game's main thread. The command thread finds it, long before that thread runs.
+struct MainCore {
+	std::vector<ULONG> allowed; // Where that thread may run: not on the command thread's core.
+	std::vector<ULONG> others;  // Where the threads without a core run once it is taken.
+	int                first = MAXIMUM_PROC_PER_GROUP;
+};
+static MainCore          g_main_core;
+static std::atomic<bool> g_main_core_found = false;
+
 static int ReserveCore(bool* may_leave) {
 	// Leave explicit affinity/CPU-set policies and multi-group systems alone.
 	DWORD_PTR      process_mask = 0;
@@ -174,7 +183,8 @@ static int ReserveCore(bool* may_leave) {
 
 	std::vector<Common::Thread::CoreProcessor> processors;
 	for (const auto* set: sets) {
-		processors.push_back({set->Id, set->CoreIndex, set->EfficiencyClass});
+		processors.push_back({set->Id, set->CoreIndex, set->EfficiencyClass, set->SchedulingClass,
+		                      set->LastLevelCacheIndex});
 		if (set->CoreIndex == best->CoreIndex) {
 			reserved.push_back(set->Id);
 			first = std::min<int>(first, set->LogicalProcessorIndex);
@@ -191,13 +201,31 @@ static int ReserveCore(bool* may_leave) {
 		SetProcessDefaultCpuSets(GetCurrentProcess(), nullptr, 0);
 		return -1;
 	}
+	// KYTY_MAIN_CORE=1: a second core for the game's main thread. Everybody may use it until that thread takes
+	// it, see TakeMainCore, but this thread keeps off it from the start.
+	const char* own    = std::getenv("KYTY_MAIN_CORE");
+	const int   second = own != nullptr && std::strcmp(own, "1") == 0
+	                         ? Common::Thread::CoreBeside(processors, best->CoreIndex)
+	                         : -1;
+	if (second >= 0) {
+		g_main_core.allowed = Common::Thread::ProcessorsLikeCore(processors, static_cast<uint8_t>(second),
+		                                                         best->CoreIndex);
+		for (const auto* set: sets) {
+			if (set->CoreIndex == second) {
+				g_main_core.first = std::min<int>(g_main_core.first, set->LogicalProcessorIndex);
+			} else if (set->CoreIndex != best->CoreIndex) {
+				g_main_core.others.push_back(set->Id);
+			}
+		}
+		g_main_core_found = true;
+	}
 	// Other threads of the emulator leave that core, but this one may leave it too: a thread of a driver,
 	// which knows of no reserved cores, sometimes takes it for half a second. KYTY_STAY_ON_CORE=1 stays.
 	const char* stays = std::getenv("KYTY_STAY_ON_CORE");
 	if (stays != nullptr && std::strcmp(stays, "1") == 0) {
 		return first;
 	}
-	const auto allowed = Common::Thread::ProcessorsLikeCore(processors, best->CoreIndex);
+	const auto allowed = Common::Thread::ProcessorsLikeCore(processors, best->CoreIndex, second);
 	if (allowed.size() == reserved.size()) {
 		return first;
 	}
@@ -316,15 +344,35 @@ void Thread::SetCurrentPriorityNormal() {
 }
 
 std::vector<unsigned long> Thread::ProcessorsLikeCore(std::span<const CoreProcessor> processors,
-                                                      uint8_t                        core) {
+                                                      uint8_t core, int without) {
 	const auto own = std::ranges::find(processors, core, &CoreProcessor::core);
 	std::vector<unsigned long> ids;
 	for (const auto& processor: processors) {
-		if (own != processors.end() && processor.efficiency_class == own->efficiency_class) {
+		if (own != processors.end() && processor.efficiency_class == own->efficiency_class &&
+		    processor.core != without) {
 			ids.push_back(processor.id);
 		}
 	}
 	return ids;
+}
+
+int Thread::CoreBeside(std::span<const CoreProcessor> processors, uint8_t core) {
+	const auto own = std::ranges::find(processors, core, &CoreProcessor::core);
+	if (own == processors.end()) {
+		return -1;
+	}
+	const auto rank = [own](const CoreProcessor& processor) {
+		return std::tuple(processor.cache == own->cache, processor.core != 0, processor.scheduling_class,
+		                  processor.core);
+	};
+	const CoreProcessor* best = nullptr;
+	for (const auto& processor: processors) {
+		if (processor.core != core && processor.efficiency_class == own->efficiency_class &&
+		    (best == nullptr || rank(processor) > rank(*best))) {
+			best = &processor;
+		}
+	}
+	return best != nullptr ? best->core : -1;
 }
 
 int Thread::ReserveCoreForCurrentThread([[maybe_unused]] bool* may_leave) {
@@ -334,6 +382,34 @@ int Thread::ReserveCoreForCurrentThread([[maybe_unused]] bool* may_leave) {
 	const auto& core = GetCoreReservation();
 	return core.first >= 0 && sched_setaffinity(0, sizeof(core.cpus), &core.cpus) == 0 ? core.first
 	                                                                                   : -1;
+#else
+	return -1;
+#endif
+}
+
+int Thread::TakeMainCore() {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (!g_main_core_found.exchange(false)) {
+		return -1;
+	}
+	const auto& core = g_main_core;
+	// As for the command thread, the ideal processor keeps it on that core while it is free. The others
+	// leave the core last, so that it stays with them when one of these calls fails.
+	PROCESSOR_NUMBER ideal {0, static_cast<BYTE>(core.first), 0};
+	if (SetThreadIdealProcessorEx(GetCurrentThread(), &ideal, nullptr) == 0 ||
+	    SetThreadSelectedCpuSets(GetCurrentThread(), core.allowed.data(),
+	                             static_cast<ULONG>(core.allowed.size())) == 0 ||
+	    SetProcessDefaultCpuSets(GetCurrentProcess(), core.others.data(),
+	                             static_cast<ULONG>(core.others.size())) == 0) {
+		const auto error = GetLastError();
+		SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0);
+		Log::WriteToConsoleAndLog(fmt::format(
+		    "CPU: the game's main thread did not get a core of its own (Windows error {}).\n", error));
+		return -1;
+	}
+	Log::WriteToConsoleAndLog(fmt::format(
+	    "CPU: the game's main thread prefers the core of logical processor {}.\n", core.first));
+	return core.first;
 #else
 	return -1;
 #endif

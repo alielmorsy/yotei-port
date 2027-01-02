@@ -25,7 +25,7 @@ public sealed class Settings : INotifyPropertyChanged
         detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "", uiLanguage = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true, cheatMenu,
-        asyncCompute, tessellation = true, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, backgroundShaders = true;
+        asyncCompute, tessellation = true, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, mainThreadCore, backgroundShaders = true;
     int fps = 60, frameGenMultiplier = 2, textureSkip = 1, gpu = -1, language = Localization.SystemConsoleLanguage, upscaleGuard = 1, emitterLoads = 3, chunks, maxFps;
     double frameGenMax = 100, mouseSpeed = 1, vibration = 100, speaker = 50, trophySeconds = 6, shaderThreads = Logic.UsualShaderThreads(Environment.ProcessorCount), waitWords = 90000, drawWords = 90000, sumWords = 270000, drawSpin = 100, protectGapPages = 64, uploadGapPages = 32;
     bool gpuKeepRenderTargets = true, gpuStrictBudgetGc = true, gpuMemoryPriority = true, gpuAsyncCompute = true, gpuForceDescriptorPool, gpuLazyLinearReadback = true, gpuImageFills = true, gpuTrueCardTimes, gpuVmemLateCloses = true, gpuVmemLoadInPlace = true, gpuVmemStoreInPlace = true, gpuVmemFastWrites = true, gpuProfileGroups, gpuDebugLabels;
@@ -126,6 +126,7 @@ public sealed class Settings : INotifyPropertyChanged
     public bool RayTracingEarly { get => rayTracingEarly; set => Set(ref rayTracingEarly, value); }
     public bool UniformDescriptors { get => uniformDescriptors; set => Set(ref uniformDescriptors, value); }
     public bool VectorLoads { get => vectorLoads; set => Set(ref vectorLoads, value); }
+    public bool MainThreadCore { get => mainThreadCore; set => Set(ref mainThreadCore, value); }
     public bool BackgroundShaders { get => backgroundShaders; set => Set(ref backgroundShaders, value); }
     public int UpscaleGuard { get => upscaleGuard; set => Set(ref upscaleGuard, value); }
     public int EmitterLoads { get => emitterLoads; set => Set(ref emitterLoads, value); }
@@ -137,7 +138,7 @@ public sealed class Settings : INotifyPropertyChanged
     public static readonly string[] Advanced =
     [
         "asyncCompute", "tessellation", "lastParticleCount", "occlusionQueries", "asyncEarlyLabels", "fastImageClears", "narrowImageStages", "skipEmptySubmits", "loadInPlace",
-        "rayTracingEarly", "uniformDescriptors", "vectorLoads", "backgroundShaders", "upscaleGuard", "emitterLoads", "drawSpin", "protectGapPages", "uploadGapPages", "chunks",
+        "rayTracingEarly", "uniformDescriptors", "vectorLoads", "mainThreadCore", "backgroundShaders", "upscaleGuard", "emitterLoads", "drawSpin", "protectGapPages", "uploadGapPages", "chunks",
     ];
 
     // The "gpuBackend" group of config.json, for an emulator built with the V2 GPU backend. The start values are those of its config.h.

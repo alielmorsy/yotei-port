@@ -47,15 +47,26 @@ struct CoreProcessor {
 	unsigned long id;
 	uint8_t       core;
 	uint8_t       efficiency_class;
+	uint8_t       scheduling_class = 0;
+	uint8_t       cache            = 0; // The last level one.
 };
 // The ids of the processors as efficient as that core, its own among them: where the thread that
-// has it reserved may also run without landing on a slower kind of core.
-std::vector<unsigned long> ProcessorsLikeCore(std::span<const CoreProcessor> processors,
-                                              uint8_t                        core);
+// has it reserved may also run without landing on a slower kind of core. The core "without" is left
+// out, as another thread has it reserved.
+std::vector<unsigned long> ProcessorsLikeCore(std::span<const CoreProcessor> processors, uint8_t core,
+                                              int without = -1);
+// The best core for a thread that works with the one on that core, or -1: as efficient, if possible
+// with the same last level cache and not core 0, which serves interrupts, then the highest scheduling
+// class, then the last.
+int CoreBeside(std::span<const CoreProcessor> processors, uint8_t core);
 // Gives the calling thread the host's top-ranked physical core, which other emulator threads
 // leave. Returns the lowest logical processor it reserves, or -1 when no core is reserved.
 // may_leave is set when the thread only prefers that core (Windows).
 int ReserveCoreForCurrentThread(bool* may_leave = nullptr);
+// For the thread that runs the game's main thread, once a core is reserved as above: with
+// KYTY_MAIN_CORE=1 it prefers a second one, which the others leave then (Windows). Returns the lowest
+// logical processor of that core, or -1 when it gets none.
+int TakeMainCore();
 #ifdef __linux__
 // Gives the calling thread the affinity the process started with, which exec keeps.
 void RestoreProcessAffinity();
