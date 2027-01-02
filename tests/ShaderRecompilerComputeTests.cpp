@@ -65400,6 +65400,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
               LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
                                                        direct_offset, 0x10000) == 0,
           "output allocation or mapping failed");
+  ScopedEnv no_spare("KYTY_SPARE_TIME", "0"); // No flips in this test; a busy PC would hold background work up.
   const auto store = std::filesystem::temp_directory_path() /
                      fmt::format("kyty_shader_store_{}",
                                  std::chrono::steady_clock::now().time_since_epoch().count()) /

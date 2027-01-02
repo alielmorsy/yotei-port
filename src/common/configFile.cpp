@@ -140,6 +140,7 @@ constexpr Key KEYS[] = {
     {"shaders.otherLists.seconds", Kind::Number, "--other-shader-lists-seconds"},
     {"shaders.otherLists.background", Kind::Flag, "--other-shader-lists-background"},
     {"shaders.background", Kind::Flag, "KYTY_BACKGROUND_SHADERS"},
+    {"shaders.spareTime", Kind::Flag, "KYTY_SPARE_TIME"},
     {"shaders.onDemand", Kind::Flag, "KYTY_PIPELINES_ON_DEMAND"},
     {"shaders.threads", Kind::Number, "KYTY_SHADER_THREADS"},
     {"shaders.readAhead", Kind::Flag, "KYTY_READ_AHEAD"},

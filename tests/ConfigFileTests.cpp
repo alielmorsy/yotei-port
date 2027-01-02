@@ -44,7 +44,7 @@ protected:
 		                        "KYTY_AUTO_PAUSE_SUM_WORDS", "KYTY_AUTO_PAUSE_SKIP",
 		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU",
 		                        "KYTY_BACKGROUND_SHADERS", "KYTY_PIPELINES_ON_DEMAND",
-		                        "KYTY_PACED_CACHE_SAVE",
+		                        "KYTY_PACED_CACHE_SAVE", "KYTY_SPARE_TIME",
 		                        "KYTY_LAST_PARTICLE_COUNT", "KYTY_CHEAT_MENU",
 		                        "KYTY_ASYNC_EARLY_LABELS",
 		                        "KYTY_UPSCALE_GUARD",
@@ -130,7 +130,7 @@ TEST_F(ConfigFile, FullExample) {
     "drawBatch": 3, "drawWorthWaking": 6, "drawPriority": 0, "finishBuffers": 1, "runsPastWaits": 2, "parallelDraws": 2, "repeatDispatches": 2, "processorListsFirst": 0, "drawPipe": true, "submitBetweenPasses": false, "faultWindowKb": 32
   },
   "shaders": {
-    "cache": true, "list": true, "pacedCacheSave": false, "otherLists": { "seconds": 90, "minKb": 4, "background": false }, "background": false, "onDemand": false, "threads": 8, "readAhead": true,
+    "cache": true, "list": true, "pacedCacheSave": false, "otherLists": { "seconds": 90, "minKb": 4, "background": false }, "background": false, "spareTime": false, "onDemand": false, "threads": 8, "readAhead": true,
     "pauseOnCompile": { "mode": "auto", "auto": { "waitWords": 90000, "drawWords": 90000, "sumWords": 270000, "leaveOutDraws": true, "skipNonPausing": true } }
   },
   "audio": { "output": "TV", "3d": false, "microphone": "" },
@@ -217,6 +217,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_FALSE(config.background_shaders_enabled);
 	EXPECT_EQ(Variable("KYTY_BACKGROUND_SHADERS"), "0");
 	EXPECT_EQ(Variable("KYTY_PACED_CACHE_SAVE"), "0");
+	EXPECT_EQ(Variable("KYTY_SPARE_TIME"), "0");
 	EXPECT_FALSE(config.pipelines_on_demand);
 	EXPECT_TRUE(config.other_shader_lists_seconds == 90u && !config.other_shader_lists_background);
 	EXPECT_EQ(Variable("KYTY_ASYNC_COMPUTE"), "0");

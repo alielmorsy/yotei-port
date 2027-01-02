@@ -35,7 +35,10 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -43,9 +46,13 @@
 #include <deque>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -59,6 +66,11 @@
 #endif
 
 namespace Libs::Graphics {
+
+struct PipelineCacheTestAccess {
+  using OtherWork = PipelineCache::OtherWork;
+};
+
 namespace {
 
 void Check(bool value, const char *text) {
@@ -15773,6 +15785,133 @@ void TestWave64NativeGpuPath() {
   }
 }
 
+void TestOtherWorkStopDuringWaitDoesNotCountAsTried() {
+  using Clock = std::chrono::steady_clock;
+  using OtherWork = PipelineCacheTestAccess::OtherWork;
+  constexpr uint64_t JobId = 0x123456789abcdef0ull;
+
+  // Stop during the first wait (before load) and during the second wait (after load, before build)
+  // must neither start a build nor record a try in .others_tried.
+  for (int stop_on_wait : {1, 2}) {
+    OtherWork work;
+    std::mutex sync_mutex;
+    std::condition_variable sync_cv;
+    bool in_wait = false;
+    bool release_wait = false;
+    int wait_calls = 0;
+    int load_calls = 0;
+    int build_calls = 0;
+    bool built = true;
+
+    std::thread worker([&] {
+      built = work.RunBackground(
+          JobId, /*known_words=*/0,
+          [&](uint64_t /*needed*/, bool /*giant*/) -> std::unique_ptr<int> {
+            const int call = ++wait_calls;
+            if (call != stop_on_wait) {
+              return std::make_unique<int>(call);
+            }
+            std::unique_lock lock(sync_mutex);
+            in_wait = true;
+            sync_cv.notify_all();
+            sync_cv.wait(lock, [&] { return release_wait; });
+            return work.stop.stop_requested() ? nullptr : std::make_unique<int>(call);
+          },
+          [&]() -> std::optional<uint64_t> {
+            load_calls++;
+            return uint64_t{1000};
+          },
+          [&](uint64_t /*words*/) {},
+          [&] {
+            build_calls++;
+            return true;
+          });
+    });
+
+    {
+      std::unique_lock lock(sync_mutex);
+      sync_cv.wait(lock, [&] { return in_wait; });
+    }
+    work.stop.request_stop();
+    Check(!work.NoteTried(Clock::now(), std::chrono::seconds{0}),
+          "a job waiting for spare time must not count as tried");
+    Check(work.tries.empty(), "a stopped wait must not add a strike");
+    {
+      const std::scoped_lock lock{sync_mutex};
+      release_wait = true;
+    }
+    sync_cv.notify_all();
+    worker.join();
+
+    Check(!built, "a stopped wait must not report a built job");
+    Check(wait_calls == stop_on_wait, "worker did not stop on the expected wait");
+    Check(load_calls == (stop_on_wait == 1 ? 0 : 1), "unexpected load count on stopped wait");
+    Check(build_calls == 0, "build must not run after stop during wait");
+  }
+
+  // Stop arriving after admission but before RunTimedBuild acquires work.mutex must not enter open.
+  {
+    OtherWork work;
+    work.stop.request_stop();
+    int build_calls = 0;
+    Check(!work.RunTimedBuild(JobId,
+                              [&] {
+                                build_calls++;
+                                return true;
+                              }),
+          "RunTimedBuild must refuse to start once stop is requested");
+    Check(build_calls == 0, "build must not run once stop is requested");
+    Check(!work.NoteTried(Clock::now(), std::chrono::seconds{0}) && work.tries.empty(),
+          "refused RunTimedBuild must not count as tried");
+  }
+
+  // A stop while build() is actually running counts as tried; returning removes the entry.
+  {
+    OtherWork work;
+    std::mutex sync_mutex;
+    std::condition_variable sync_cv;
+    bool in_build = false;
+    bool release_build = false;
+    bool built = false;
+
+    std::thread worker([&] {
+      built = work.RunTimedBuild(JobId, [&] {
+        std::unique_lock lock(sync_mutex);
+        in_build = true;
+        sync_cv.notify_all();
+        sync_cv.wait(lock, [&] { return release_build; });
+        return true;
+      });
+    });
+
+    {
+      std::unique_lock lock(sync_mutex);
+      sync_cv.wait(lock, [&] { return in_build; });
+    }
+    work.stop.request_stop();
+    Check(work.NoteTried(Clock::now(), std::chrono::seconds{0}),
+          "an open build interrupted by Save must count as tried");
+    Check(work.tries[JobId] == 1u, "an open build must record one strike");
+    {
+      const std::scoped_lock lock{sync_mutex};
+      release_build = true;
+    }
+    sync_cv.notify_all();
+    worker.join();
+    Check(built, "interrupted build still returned true");
+    Check(work.open.empty(), "open entry must be removed when build returns");
+  }
+
+  // A build that finishes before Save leaves nothing in open.
+  {
+    OtherWork work;
+    Check(work.RunTimedBuild(JobId, [] { return true; }), "finished build should return true");
+    Check(work.open.empty(), "finished build must remove its open entry");
+    Check(!work.NoteTried(Clock::now(), std::chrono::seconds{0}) && work.tries.empty(),
+          "finished build must not count as tried");
+  }
+}
+
 } // namespace
 } // namespace Libs::Graphics
 
@@ -16015,6 +16154,7 @@ int main() {
   TestNewShaderRecompilerUnsupportedMemoryDecode();
 
   TestNewShaderRecompilerVop3LaneReadDestinationEncoding();
+  TestOtherWorkStopDuringWaitDoesNotCountAsTried();
 
   return 0;
 }
