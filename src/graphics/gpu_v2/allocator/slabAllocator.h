@@ -11,6 +11,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -83,6 +84,7 @@ struct SlabLoose {
 // A shared slab of the card in use that is less than three quarters full.
 struct LooseSlab {
 	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint64_t       id     = 0; // Creation generation, unique even if the driver reuses `memory`.
 	VkDeviceSize   size   = 0;
 	VkDeviceSize   used   = 0;
 	std::vector<uint64_t> owners; // One for each allocation, see SetOwner.
@@ -181,6 +183,38 @@ private:
 	std::vector<Node>               m_nodes;
 };
 
+// Summary of an empty shared slab for PickEmptySlabToTrim.
+struct EmptySlabInfo {
+	uint32_t                  type           = 0;
+	VkDeviceSize              size           = 0;
+	bool                      host           = false;
+	bool                      warm_protected = false; // Warmed host slab, or warmed device slab within 60 s of warming.
+	std::chrono::milliseconds idle {};
+};
+
+// Picks which empty shared slab to return to the driver, or SIZE_MAX if none should go yet.
+// Normal play keeps up to 2 empty 64 MiB slabs and up to 4 empty smaller slabs (at most 64 MiB) on the card, and
+// 3 per other memory type. Over the budget at most one stays per memory type. Warmed host slabs stay until over
+// budget, however long the menu lasts; warmed device slabs keep their protection for 60 s from warming regardless
+// of frames or reuse, then obey normal empty limits, and yield over budget after 5 s idle.
+[[nodiscard]] size_t PickEmptySlabToTrim(std::span<const EmptySlabInfo> slabs, uint32_t device_type,
+                                         VkDeviceSize small_slab_size, bool over_budget) noexcept;
+
+// Whether a slab chosen by TakeFromSlabs is a valid destination for an allocation moving out of a draining slab.
+// Refuses the draining slab itself, any empty 64 MiB slab, and any empty slab of the same size as the draining one
+// so two slabs cannot ping-pong into each other.
+[[nodiscard]] constexpr bool CanReuseSlabForDrain(bool same_memory, uint32_t count_after, VkDeviceSize target_size,
+                                                  VkDeviceSize draining_size) noexcept {
+	if (same_memory) {
+		return false;
+	}
+	if (count_after > 1) {
+		return true;
+	}
+	const bool same_size = draining_size != 0 && target_size == draining_size;
+	return !same_size && target_size != TlsfHeap::MAX_SIZE;
+}
+
 // Suballocates buffers and images from slabs that stay when they get empty, as the driver takes long to give
 // and take memory. Device memory up to half a slab goes into slabs of the configured size, up to 32 MiB into
 // slabs of 64 MiB, as all host memory up to there does. What is larger gets a block of its own. Up to 256 MiB of
@@ -236,8 +270,9 @@ public:
 	// Makes slabs ahead: of `slab_bytes` of a type of memory. False if the driver has no more.
 	bool                  Warmup(uint32_t type, uint32_t count, VkDeviceSize slab_bytes);
 	// Gives back at most one unused block or slab, not more often than every 250 ms, or 50 ms over the budget with
-	// strict_budget_gc. Three empty slabs of each type of memory may stay, over the budget one; warmed ones stay
-	// until then. None goes before it was empty for 5 s, or the next textures would make it anew.
+	// strict_budget_gc while no frames come. Warmed host slabs stay until over budget; warmed device slabs keep their
+	// protection for 60 s from warming whether frames come or not, then obey normal empty limits. None goes before it
+	// was empty for 5 s, or the next textures would make it anew.
 	void                  TrimOne(bool over_budget);
 	// Frees memory of any kind. What is not allocated, or no longer, is ignored.
 	void FreeDevice(const SlabAllocation& alloc);
@@ -265,8 +300,11 @@ public:
 	SlabStats    GetStats() const;
 
 private:
+	friend struct SlabAllocatorTestAccess;
+
 	struct Slab {
 		VkDeviceMemory memory = VK_NULL_HANDLE; // Null: the place is free.
+		uint64_t       id     = 0;              // Creation generation, unique across handle reuse.
 		VkDeviceSize   size   = 0;
 		uint32_t       type   = 0;
 		bool           host   = false; // Not device-local.
@@ -280,6 +318,7 @@ private:
 		uint64_t                              serial = 0;
 		VkDeviceSize                          used   = 0;
 		std::chrono::steady_clock::time_point idle_since; // Of all, while nothing is in use.
+		std::chrono::steady_clock::time_point warm_until; // Warm protection deadline for device slabs.
 
 		VkDeviceSize UsedBytes() const { return large ? used : heap.UsedBytes(); }
 	};
@@ -322,7 +361,8 @@ private:
 	std::vector<Slab>                     m_slabs;
 	std::vector<uint32_t>                 m_kept;       // Large blocks without a user, the longest unused first.
 	std::vector<Candidate>                m_candidates; // Of TakeFromSlabs, for its memory.
-	uint64_t                              m_serial = 0; // Goes on over Shutdown.
+	uint64_t                              m_serial       = 0; // Goes on over Shutdown.
+	uint64_t                              m_next_slab_id = 0; // Goes on over Shutdown.
 	SlabStats                             m_stats;
 	bool                                  m_warmup       = true;
 	uint32_t                              m_warmup_slabs = 0;

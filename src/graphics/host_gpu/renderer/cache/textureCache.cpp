@@ -219,6 +219,7 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 }
 
 void TextureCache::ConfigureGarbageCollectionBudget(uint64_t available_budget) {
+	m_gc_budget       = available_budget;
 	constexpr int64_t GiB = 1024ll * 1024 * 1024;
 	const auto budget = static_cast<int64_t>(std::min<uint64_t>(available_budget, INT64_MAX));
 	const auto threshold = std::min<int64_t>(budget, 8 * GiB);
@@ -534,8 +535,9 @@ void TextureCache::TrimRetiredImages() {
 			large_bytes += image.AccountedSize(); // Without those that take turns in every frame.
 		}
 	}
-	const auto max_large  = m_card_full ? MaxLargeBytesFull : MaxLargeBytes;
-	const auto max_parked = m_card_full ? 0 : MaxParkedBytes;
+	const bool card_spilling = m_card_full || m_graphics.CardRoom() < 0;
+	const auto max_large     = m_card_full ? MaxLargeBytesFull : MaxLargeBytes;
+	const auto max_parked    = card_spilling ? 0 : MaxParkedBytes;
 	std::erase_if(m_retired_images, [&](const auto& entry) { // Oldest first.
 		const auto& image = m_slot_images[entry.first];
 		const auto  age   = m_gc_tick - entry.second;
@@ -894,18 +896,47 @@ uint64_t TextureCache::KeptLimit() const noexcept {
 void TextureCache::TrimKeptTextures() {
 	// Halved at once, the limit freed hundreds of textures in a few frames that the game then loaded again,
 	// whenever the card's usage crossed its budget.
-	constexpr uint64_t CutPerFrame = 8ull << 20u;
-	const uint64_t     max_cut     = MaxKeptCut(m_max_kept_bytes);
-	m_kept_cut = m_card_full ? std::min(m_kept_cut + CutPerFrame, max_cut)
-	                         : m_kept_cut - std::min(m_kept_cut, CutPerFrame);
-	m_kept_raised = 0;
+	static_assert([] {
+		constexpr uint64_t MiB     = 1024ull * 1024;
+		constexpr uint64_t max_cut = 256 * MiB;
+		uint64_t           cut     = 0;
+		// Positive card room does not start a cut; spilling on host-only texture blocks does not either.
+		if (NeedsKeptTrim(100 * static_cast<int64_t>(MiB), cut) ||
+		    StepKeptCut(cut, max_cut, false, 100 * static_cast<int64_t>(MiB), false) != 0 ||
+		    StepKeptCut(cut, max_cut, false, -1, true) != 0) {
+			return false;
+		}
+		// Ten spilling frames with kept textures on the card raise the cut, clamped at max_cut.
+		for (int i = 0; i < 10; ++i) {
+			if (!NeedsKeptTrim(-1, cut)) {
+				return false;
+			}
+			cut = StepKeptCut(cut, max_cut, false, -1, false);
+		}
+		if (cut != 80 * MiB || StepKeptCut(max_cut, max_cut, false, -1, false) != max_cut) {
+			return false;
+		}
+		// Once room returns, the early-return check keeps stepping until the cut unwinds to zero.
+		constexpr int64_t roomy = 512 * static_cast<int64_t>(MiB);
+		for (int i = 0; i < 10; ++i) {
+			if (!NeedsKeptTrim(roomy, cut)) {
+				return false;
+			}
+			cut = StepKeptCut(cut, max_cut, false, roomy, false);
+		}
+		return cut == 0 && !NeedsKeptTrim(roomy, cut) && StepKeptCut(0, max_cut, true, roomy, true) == 8 * MiB;
+	}());
+	bool host_blocks = false;
+	m_kept_raised    = 0;
 	if (m_most_kept_bytes != 0) {
 		// Only the blocks in system memory. Thousands of these textures were freed there for a full card, no block
 		// got empty, and the game had most of them made again seconds later.
 		const auto [used, blocks] = m_graphics.GetTextureBlocks();
 		m_kept_room               = blocks - std::min(blocks, used);
-		m_kept_raised             = blocks != 0 ? RaisedKeptLimit(m_kept_bytes, m_kept_room, m_most_kept_bytes) : 0;
+		host_blocks               = blocks != 0;
+		m_kept_raised             = host_blocks ? RaisedKeptLimit(m_kept_bytes, m_kept_room, m_most_kept_bytes) : 0;
 	}
+	m_kept_cut = StepKeptCut(m_kept_cut, MaxKeptCut(m_max_kept_bytes), m_card_full, m_graphics.CardRoom(), host_blocks);
 	const uint64_t limit = KeptLimit();
 	if (m_kept_bytes <= limit) [[likely]] {
 		return;
@@ -4589,6 +4620,12 @@ void TextureCache::Evict() {
 		m_total_used_memory = m_graphics.GetCacheMemoryUsage();
 		m_card_full         = m_graphics.IsCardFull();
 		Common::LongFrames::NoteCard(m_card_full);
+		if (m_gc_tick != 0 && (tick % 64u) == 63u) [[unlikely]] {
+			const auto budget = m_graphics.GetTotalMemoryBudget();
+			if (std::max(budget, m_gc_budget) - std::min(budget, m_gc_budget) > (128ull << 20u)) {
+				ConfigureGarbageCollectionBudget(budget);
+			}
+		}
 	}
 	if (const auto now = std::chrono::steady_clock::now(); now - m_3s_start >= std::chrono::seconds(3)) {
 		m_frames_of_3s = std::clamp<uint64_t>(tick - m_3s_tick, 20, 80);
@@ -4597,6 +4634,9 @@ void TextureCache::Evict() {
 	}
 	// Holes in shared blocks do not count as used, but they are no room for what fits into none of them.
 	if (m_total_used_memory < m_trigger_gc_memory && !m_card_full) {
+		if (NeedsKeptTrim(m_graphics.CardRoom(), m_kept_cut)) {
+			TrimKeptTextures();
+		}
 		return;
 	}
 	bool pressured = m_total_used_memory >= m_pressure_gc_memory || m_card_full;

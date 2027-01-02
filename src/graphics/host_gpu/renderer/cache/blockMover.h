@@ -58,8 +58,9 @@ private:
 	void               Step(bool check);
 	[[nodiscard]] BlockStay Look(uint64_t owner, VkDeviceMemory block);
 	[[nodiscard]] Needs     NeedsOf(uint64_t owner); // Asks the driver, so only for one that is to move.
-	void               Choose();
+	[[nodiscard]] bool Choose();
 	void               Stop();
+	void               GiveUp(uint64_t& reason); // Stops, and looks at all others before it takes this block again.
 	// Gives the block it lies in then, or null if it could not move, and then nothing has changed.
 	[[nodiscard]] VkDeviceMemory Move(uint64_t owner, bool check);
 	// Compares old and new contents once the card has copied both out.
@@ -71,8 +72,10 @@ private:
 	void               CompareLater(std::unique_ptr<Buffer> both, uint64_t size, uint64_t address);
 
 	RenderContext&                        m_context;
-	VkDeviceMemory                        m_block = VK_NULL_HANDLE; // The one that is to run empty.
-	std::vector<uint64_t>                 m_to_move;                // Its users, see BlockUser.
+	VkDeviceMemory                        m_block    = VK_NULL_HANDLE; // The one that is to run empty.
+	uint64_t                              m_block_id = 0;              // Creation generation of m_block.
+	std::vector<uint64_t>                 m_to_move;                   // Its users, see BlockUser.
+	std::vector<uint64_t>                 m_given_up;                  // Creation generations skipped until a sweep fails.
 	std::chrono::steady_clock::time_point m_next_choice;
 	std::shared_ptr<Checks>               m_checks = std::make_shared<Checks>();
 	// Since the last print.

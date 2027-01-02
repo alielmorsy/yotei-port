@@ -497,6 +497,16 @@ private:
 		// Memory comes back only once the card is done with a texture, so not all that lacks at once.
 		return std::min(most, room >= ForNew ? kept + (room - ForNew) : kept - std::min(kept, (ForNew - room) / 4));
 	}
+	[[nodiscard]] static constexpr bool NeedsKeptTrim(int64_t card_room, uint64_t kept_cut) noexcept {
+		return card_room < 0 || kept_cut != 0;
+	}
+	[[nodiscard]] static constexpr uint64_t StepKeptCut(uint64_t cut, uint64_t max_cut, bool card_full,
+	                                                    int64_t card_room, bool host_blocks) noexcept {
+		constexpr uint64_t CutPerFrame = 8ull << 20u;
+		// Only cut on CardRoom() < 0 while kept textures sit on the card; host blocks give the card nothing back.
+		const bool         cut_now     = card_full || (card_room < 0 && !host_blocks);
+		return cut_now ? std::min(cut + CutPerFrame, max_cut) : cut - std::min(cut, CutPerFrame);
+	}
 	void                      TrimKeptTextures();
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -728,6 +738,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_full_gc_memory          = 4ull * 1024 * 1024 * 1024; // The whole budget.
+	uint64_t m_gc_budget               = 0;
 	uint64_t m_gc_tick                 = 0;
 	bool     m_card_full               = false;
 	// Frames in about 3 s, from 20 to 80, counted anew every 3 s.

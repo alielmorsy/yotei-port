@@ -254,14 +254,17 @@ bool GraphicContext::CreateAllocator() {
 		LOGF("vmaCreateAllocator failed: %s\n", vk::to_string(result).c_str());
 		return false;
 	}
-	if (PerfDiag::g_enabled && memory_budget_ext_enabled) {
+	m_card_luid.reset();
+	if (memory_budget_ext_enabled) {
 		vk::PhysicalDeviceIDProperties id;
 		vk::PhysicalDeviceProperties2  properties {.pNext = &id};
 		physical_device.getProperties2(&properties);
 		if (id.deviceLUIDValid) {
-			std::array<uint8_t, VK_LUID_SIZE> luid {};
-			std::copy_n(id.deviceLUID.data(), luid.size(), luid.begin());
-			g_moved_memory_log = std::jthread(LogMovedMemory, physical_device, luid);
+			m_card_luid.emplace();
+			std::copy_n(id.deviceLUID.data(), m_card_luid->size(), m_card_luid->begin());
+			if (PerfDiag::g_enabled) {
+				g_moved_memory_log = std::jthread(LogMovedMemory, physical_device, *m_card_luid);
+			}
 		}
 	}
 	if (physical_device_properties.deviceType == vk::PhysicalDeviceType::eDiscreteGpu) {
@@ -278,6 +281,10 @@ bool GraphicContext::CreateAllocator() {
 		m_texture_device_limit = local > 8192ull << 20u ? local - others : 0;
 		if (const auto* limit = std::getenv("KYTY_TEXTURE_VRAM_MB"); limit != nullptr) {
 			m_texture_device_limit = std::strtoull(limit, nullptr, 10) << 20u;
+		}
+		if (CanReportMemoryUsage() && m_card_luid) {
+			// Estimated threshold where Windows begins moving memory out (~15/16 of the device-local heap).
+			m_card_full_threshold = local / 16 * 15;
 		}
 	}
 	return true;
@@ -310,6 +317,10 @@ void GraphicContext::DestroyAllocator() {
 	}
 	m_blocks.clear();
 	m_levels.clear();
+	m_card_luid.reset();
+	m_card_full_threshold = 0;
+	m_card_limit.store(INT64_MAX, std::memory_order_relaxed);
+	m_next_card_look = {};
 	vmaDestroyAllocator(allocator);
 	allocator = nullptr;
 }
@@ -460,6 +471,38 @@ bool GraphicContext::IsOverBudget(int64_t more) const {
 		}
 	}
 	return over;
+}
+
+static_assert(GraphicContext::CardLimit(0, 5000, 7000) == INT64_MAX);
+static_assert(GraphicContext::CardLimit(9400, 0, 7000) == INT64_MAX);
+static_assert(GraphicContext::CardLimit(9400, 5000, 4000) == INT64_MAX);
+static_assert(GraphicContext::CardLimit(9400, 6000, 8000) == 7400);
+static_assert(GraphicContext::CardLimit(9400, 1000, 12000) == 0);
+
+int64_t GraphicContext::CardRoom() const {
+	const auto limit = m_card_limit.load(std::memory_order_relaxed);
+	if (limit == INT64_MAX || allocator == nullptr) {
+		return INT64_MAX;
+	}
+	std::array<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps {};
+	uint64_t                                   usage = 0; // Of the card's main heap. What Windows moved out still counts there.
+	const auto                                 count = GetHeapUsage(heaps);
+	for (uint32_t i = 0; i < count; ++i) {
+		usage = std::max(usage, heaps[i].device_local ? heaps[i].usage : 0);
+	}
+	return limit - static_cast<int64_t>(std::min<uint64_t>(usage, static_cast<uint64_t>(INT64_MAX)));
+}
+
+void GraphicContext::UpdateCardLimit() {
+	const auto now = std::chrono::steady_clock::now();
+	if (m_card_full_threshold == 0 || !m_card_luid || now < m_next_card_look) {
+		return;
+	}
+	m_next_card_look = now + std::chrono::milliseconds(500);
+	const auto seen  = Common::LongFrames::QueryMovedVideoMemory(*m_card_luid);
+	const auto own   = seen ? seen->asked - std::min(seen->asked, seen->moved) : 0; // What of it is there.
+	m_card_limit.store(seen ? CardLimit(m_card_full_threshold, own, seen->on_card) : INT64_MAX,
+	                   std::memory_order_relaxed);
 }
 
 uint32_t GraphicContext::GetHeapUsage(std::span<HeapUsage, VK_MAX_MEMORY_HEAPS> heaps) const {
@@ -760,7 +803,8 @@ void GraphicContext::TrimBlocks() {
 		return;
 	}
 	m_last_trim = now;
-	Kyty::GpuV2::TrimSlabs(allocator, IsCardFull());
+	UpdateCardLimit();
+	Kyty::GpuV2::TrimSlabs(allocator, IsCardFull() || CardRoom() < 0);
 #else
 	static const bool strict = EnabledByEnvironment("KYTY_VRAM_STRICT_GC");
 	const bool        full   = IsCardFull();
@@ -1314,10 +1358,14 @@ void GraphicContext::SaveTextures() {
 	VmaAllocationCreateInfo local {};
 	local.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	if (vmaFindMemoryTypeIndex(allocator, ~0u, &local, &last.other_type) == VK_SUCCESS) {
-		// Without what has a block of its own: that never lies in these. A third of them was holes in play.
+		// Without what has a block of its own: that never lies in these. Leave an eighth for fragmentation plus the
+		// allocator's normal empty reserve so the next launch does not preallocate hundreds of MB of unused slabs.
+		const auto needed = [&](uint64_t used, uint64_t empty) {
+			return used == 0 ? 0u : blocks_for(used / 8 * 9 + empty);
+		};
 		const auto shared = Kyty::GpuV2::GetSharedUsage(allocator, last.other_type);
-		last.others       = blocks_for((shared.used - shared.little) / 2 * 3);
-		last.little       = blocks_for(shared.little / 2 * 3);
+		last.others       = needed(shared.used - shared.little, 2 * MemoryBlockSize);
+		last.little       = needed(shared.little, MemoryBlockSize);
 	}
 #else
 	for (uint32_t type = 0; type < m_texture_pools.size(); type++) {
@@ -1628,14 +1676,17 @@ void GraphicContext::FreeThread(const std::stop_token& stop) {
 		// Unused blocks leave a full card also if nothing else is freed: the last one to come was too new to go.
 		// But not while the game ends frames: the card stands still for each.
 		constexpr auto NoFrames = std::chrono::seconds(1);
-		while (!m_free_added.wait_for(lock, stop, std::chrono::milliseconds(250), any)) {
+		bool           trims    = false; // A pause at a scene cut is short, so then as fast as TrimBlocks does.
+		while (!m_free_added.wait_for(lock, stop, std::chrono::milliseconds(trims ? 50 : 250), any)) {
 			if (stop.stop_requested()) {
 				return false;
 			}
 			lock.unlock();
+			UpdateCardLimit();
 			const std::chrono::steady_clock::time_point frame {
 			    std::chrono::steady_clock::duration(m_last_frame.load(std::memory_order_relaxed))};
-			if (std::chrono::steady_clock::now() - frame >= NoFrames && IsCardFull()) {
+			trims = std::chrono::steady_clock::now() - frame >= NoFrames && (IsCardFull() || CardRoom() < 0);
+			if (trims) {
 				const Common::LongFrames::Scope freeing(Common::LongFrames::Part::Free);
 				TrimBlocks();
 			}
