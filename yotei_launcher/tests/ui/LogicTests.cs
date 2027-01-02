@@ -219,9 +219,9 @@ static class LogicTests
         Same(string.Join(",", Names(some).Except(Names(none))), "Less fog,Next to it", "merged");
         var (_, refused) = Patches.Combine(some, files);
         Yes(refused["b.json"].Contains("“Less fog”") && refused["own.json"].Contains("Picture page"), "the reason is said");
-        // The files of the package all set size or detail, for use without the launcher.
+        // The files of the package set size or detail, for use without the launcher. Those of 2.002 can also be for a single effect.
         foreach (var version in new[] { Logic.GameVersion, Logic.NewerVersion }) foreach (var p in Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches"), version))
-            Yes(p.Picture && p.Fault == null == (p.Body!["version"]!.ToString() == version), p.File + ": " + p.Fault);
+            Yes((p.Picture || p.File.StartsWith("v2.002-")) && p.Fault == null == (p.Body!["version"]!.ToString() == version), p.File + ": " + p.Fault);
         Yes(Patches.Load(Path.Combine(AppContext.BaseDirectory, "game_patches")).Length > 0, "the package's patches");
         GamePatch[] lod = [Patches.Read("l.json", PatchFile("Lod", "1F9BFC4", "00000000"))];
         Yes(lod[0].Picture && Patches.Combine(none, lod).Refused.Count == 1 && !files[0].Picture, "what the Picture page sets is never a patch too");

@@ -1,0 +1,18 @@
+{
+  "name": "No ray tracing in cutscenes",
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "mods": [
+    {
+      "name": "A cutscene that asks for ray tracing counts as one that forbids it",
+      "memory": [
+        {
+          "offset": "DE0E76",
+          "off": "4183CC08",
+          "on": "4183E4F7"
+        }
+      ]
+    }
+  ]
+}
