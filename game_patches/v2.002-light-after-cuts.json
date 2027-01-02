@@ -1,0 +1,38 @@
+{
+  "name": "Light after camera cuts",
+  "id": "PPSA26344",
+  "version": "02.002.000",
+  "process": "eboot.bin",
+  "mods": [
+    {
+      "name": "Ambient light: at most 128 cells in one frame after a cut, the nearest first",
+      "memory": [
+        {
+          "offset": "13F15FC",
+          "off": "48833DDCCB770500BEFFFFFF7F4189C77520",
+          "on": "48833DDCCB770500BE800000004189C7EB20"
+        },
+        {
+          "offset": "13F3569",
+          "off": "0F84E1000000",
+          "on": "0F8442000000"
+        },
+        {
+          "offset": "13F3593",
+          "off": "0F83B7000000",
+          "on": "0F8318000000"
+        }
+      ]
+    },
+    {
+      "name": "Far shadows: 2 pages in one frame after a cut instead of 4 to 9",
+      "memory": [
+        {
+          "offset": "13C2BBA",
+          "off": "486305BBF4FF03",
+          "on": "BE02000000EB25"
+        }
+      ]
+    }
+  ]
+}
