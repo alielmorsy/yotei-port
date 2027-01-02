@@ -23,7 +23,7 @@ constexpr VkDeviceSize LargeSlab    = TlsfHeap::MAX_SIZE; // For what takes up t
 // Kept blocks that a frame uses again and again must not go, or every frame would wait for the driver.
 constexpr std::chrono::milliseconds KeptIdle {5000};
 constexpr std::chrono::milliseconds KeptIdleFull {250};
-// Warmed slabs stay across startup and loading, not forever once unused in play.
+// Warmed device slabs stay across startup and loading, not forever once unused in play.
 constexpr std::chrono::seconds WarmKeptIdle {60};
 
 // Of powers of two, as all of Vulkan's alignments are.
@@ -71,15 +71,7 @@ size_t PickEmptySlabToTrim(std::span<const EmptySlabInfo> slabs, uint32_t device
 		    split_device && slab.type == device_type && slab.size == LargeSlab ? VK_MAX_MEMORY_TYPES : slab.type;
 		auto& bucket = buckets[slot];
 		bucket.count++;
-		bool may_go = false;
-		if (!slab.warm_protected) {
-			may_go = slab.idle >= KeptIdle;
-		} else if (slab.host) {
-			// Keep freshly preallocated host-texture blocks for 60 s from warming, even over budget.
-			may_go = false;
-		} else {
-			may_go = over_budget && slab.idle >= KeptIdle;
-		}
+		const bool may_go = (over_budget || !slab.warm_protected) && slab.idle >= KeptIdle;
 		if (may_go && (bucket.best_index == SIZE_MAX || slab.size > slabs[bucket.best_index].size ||
 		               (slab.size == slabs[bucket.best_index].size && slab.idle > slabs[bucket.best_index].idle))) {
 			bucket.best_index = i;
@@ -663,8 +655,10 @@ bool SlabAllocator::Warmup(uint32_t type, uint32_t count, VkDeviceSize slab_byte
 		if (m_vk == nullptr || !MakeMemory(slab_bytes, type, nullptr, slab)) {
 			return false;
 		}
-		slab.warm       = true;
-		slab.warm_until = slab.idle_since + WarmKeptIdle;
+		slab.warm = true;
+		if (!slab.host) {
+			slab.warm_until = slab.idle_since + WarmKeptIdle;
+		}
 		slab.heap.Reset(static_cast<uint32_t>(slab_bytes), static_cast<uint32_t>(m_granularity));
 		std::scoped_lock lock(m_mutex);
 		(void)AddSlab(std::move(slab));
@@ -967,7 +961,7 @@ void SlabAllocator::TrimOne(bool over_budget) {
 				infos.push_back({.type           = slab.type,
 				                 .size           = slab.size,
 				                 .host           = slab.host,
-				                 .warm_protected = slab.warm && now < slab.warm_until,
+				                 .warm_protected = slab.warm && (slab.host || now < slab.warm_until),
 				                 .idle = std::chrono::duration_cast<std::chrono::milliseconds>(now - slab.idle_since)});
 				indices.push_back(i);
 			}

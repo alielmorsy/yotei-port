@@ -58,7 +58,7 @@ private:
 	void               Step(bool check);
 	[[nodiscard]] BlockStay Look(uint64_t owner, VkDeviceMemory block);
 	[[nodiscard]] Needs     NeedsOf(uint64_t owner); // Asks the driver, so only for one that is to move.
-	void               Choose();
+	[[nodiscard]] bool Choose();
 	void               Stop();
 	void               GiveUp(uint64_t& reason); // Stops, and looks at all others before it takes this block again.
 	// Gives the block it lies in then, or null if it could not move, and then nothing has changed.

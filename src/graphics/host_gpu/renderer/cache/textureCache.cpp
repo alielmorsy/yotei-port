@@ -878,8 +878,8 @@ void TextureCache::UnparkImage(ImageId id, Image& image) {
 // How far a full card lowers the limit of the kept textures.
 static uint64_t MaxKeptCut(uint64_t max_kept) noexcept {
 #if KYTY_GPU_BACKEND == KYTY_GPU_BACKEND_V2
-	// Leave a quarter (128 MiB) of the newest kept textures when spilling, opening holes for new textures.
-	return max_kept / 4 * 3;
+	// They lie among other textures, so without them hardly a block gets empty: the card stays as full.
+	return max_kept / 2;
 #else
 	static const bool allow_full_cut = [] {
 		const auto* value = std::getenv("KYTY_FULL_KEPT_CUT");
@@ -897,60 +897,53 @@ void TextureCache::TrimKeptTextures() {
 	// Halved at once, the limit freed hundreds of textures in a few frames that the game then loaded again,
 	// whenever the card's usage crossed its budget.
 	static_assert([] {
-		constexpr uint64_t MiB      = 1024ull * 1024;
-		constexpr uint64_t max_kept = 512 * MiB;
-		constexpr uint64_t max_cut  = max_kept / 4 * 3;
-		constexpr uint64_t most     = 1024 * MiB;
-		KeptLimitState     state {.cut = 0, .raised = RaisedKeptLimit(256 * MiB, 900 * MiB, most)};
-		// Ten tight frames raise the cut and step the raised allowance down.
+		constexpr uint64_t MiB     = 1024ull * 1024;
+		constexpr uint64_t max_cut = 256 * MiB;
+		uint64_t           cut     = 0;
+		// Positive card room does not start a cut; spilling on host-only texture blocks does not either.
+		if (NeedsKeptTrim(100 * static_cast<int64_t>(MiB), cut) ||
+		    StepKeptCut(cut, max_cut, false, 100 * static_cast<int64_t>(MiB), false) != 0 ||
+		    StepKeptCut(cut, max_cut, false, -1, true) != 0) {
+			return false;
+		}
+		// Ten spilling frames with kept textures on the card raise the cut, clamped at max_cut.
 		for (int i = 0; i < 10; ++i) {
-			if (!NeedsKeptTrim(100 * static_cast<int64_t>(MiB), state.cut)) {
+			if (!NeedsKeptTrim(-1, cut)) {
 				return false;
 			}
-			state = StepKeptLimits(state, max_kept, max_cut, 256 * MiB, 900 * MiB, most, true, false,
-			                       100 * static_cast<int64_t>(MiB));
+			cut = StepKeptCut(cut, max_cut, false, -1, false);
 		}
-		if (state.cut != 80 * MiB || state.raised != 692 * MiB) {
+		if (cut != 80 * MiB || StepKeptCut(max_cut, max_cut, false, -1, false) != max_cut) {
 			return false;
 		}
-		// Once room returns, the early-return check keeps updating until the cut unwinds and restores raised.
+		// Once room returns, the early-return check keeps stepping until the cut unwinds to zero.
 		constexpr int64_t roomy = 512 * static_cast<int64_t>(MiB);
-		if (!NeedsKeptTrim(roomy, state.cut)) {
-			return false;
-		}
-		state = StepKeptLimits(state, max_kept, max_cut, 256 * MiB, 900 * MiB, most, true, false, roomy);
-		if (state.cut != 72 * MiB || state.raised != 772 * MiB) {
-			return false;
-		}
-		for (int i = 0; i < 9; ++i) {
-			if (!NeedsKeptTrim(roomy, state.cut)) {
+		for (int i = 0; i < 10; ++i) {
+			if (!NeedsKeptTrim(roomy, cut)) {
 				return false;
 			}
-			state = StepKeptLimits(state, max_kept, max_cut, 256 * MiB, 900 * MiB, most, true, false, roomy);
+			cut = StepKeptCut(cut, max_cut, false, roomy, false);
 		}
-		return state.cut == 0 && state.raised == 772 * MiB && !NeedsKeptTrim(roomy, state.cut);
+		return cut == 0 && !NeedsKeptTrim(roomy, cut) && StepKeptCut(0, max_cut, true, roomy, true) == 8 * MiB;
 	}());
-	const int64_t card_room = m_graphics.CardRoom();
-	const bool    spilling  = m_card_full || card_room < 0;
-	bool          has_blocks = false;
+	bool host_blocks = false;
+	m_kept_raised    = 0;
 	if (m_most_kept_bytes != 0) {
 		// Only the blocks in system memory. Thousands of these textures were freed there for a full card, no block
 		// got empty, and the game had most of them made again seconds later.
 		const auto [used, blocks] = m_graphics.GetTextureBlocks();
 		m_kept_room               = blocks - std::min(blocks, used);
-		has_blocks                = blocks != 0;
+		host_blocks               = blocks != 0;
+		m_kept_raised             = host_blocks ? RaisedKeptLimit(m_kept_bytes, m_kept_room, m_most_kept_bytes) : 0;
 	}
-	const auto next = StepKeptLimits({m_kept_cut, m_kept_raised}, m_max_kept_bytes, MaxKeptCut(m_max_kept_bytes),
-	                                 m_kept_bytes, m_kept_room, m_most_kept_bytes, has_blocks, m_card_full, card_room);
-	m_kept_cut      = next.cut;
-	m_kept_raised   = next.raised;
+	m_kept_cut = StepKeptCut(m_kept_cut, MaxKeptCut(m_max_kept_bytes), m_card_full, m_graphics.CardRoom(), host_blocks);
 	const uint64_t limit = KeptLimit();
 	if (m_kept_bytes <= limit) [[likely]] {
 		return;
 	}
 	constexpr auto MostTime  = std::chrono::microseconds(500);
 	const auto     start     = std::chrono::steady_clock::now();
-	size_t         deletions = spilling ? 60 : 20;
+	size_t         deletions = m_card_full ? 60 : 20;
 	m_kept_textures.ForEachItemBelow(m_gc_tick, [&](ImageId id) {
 		auto& image = m_slot_images[id];
 		if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {

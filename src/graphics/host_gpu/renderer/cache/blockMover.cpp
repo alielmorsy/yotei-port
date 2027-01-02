@@ -115,9 +115,13 @@ void BlockMover::GiveUp(uint64_t& reason) {
 // The block with the most holes for the bytes to copy. Only one whose users can all move, and only if the holes of the
 // other loose ones of the same size could take them twice over: what lies between others seldom fits exactly.
 // 64 MiB blocks always go before smaller ones; smaller ones are only compacted once their loose holes reach 128 MiB.
-void BlockMover::Choose() {
+bool BlockMover::Choose() {
 	const auto allocator   = m_context.GetGraphics().allocator;
 	auto       blocks      = Kyty::GpuV2::ListLooseBlocks(allocator);
+	// Drop stale entries so m_given_up stays bounded and blocks that left the loose list can be retried.
+	std::erase_if(m_given_up, [&](uint64_t id) {
+		return std::ranges::none_of(blocks, [&](const auto& block) { return block.id == id; });
+	});
 	uint64_t   holes_large = 0;
 	uint64_t   holes_small = 0;
 	for (const auto& block: blocks) {
@@ -144,9 +148,10 @@ void BlockMover::Choose() {
 		m_block_id = best->id;
 		m_to_move  = std::move(best->users);
 		Kyty::GpuV2::DrainBlock(allocator, m_block);
-	} else {
-		m_given_up.clear();
+		return true;
 	}
+	m_given_up.clear();
+	return false;
 }
 
 void BlockMover::Run() {
@@ -188,8 +193,9 @@ void BlockMover::Step(bool check) {
 	const auto         most_time = far_over ? MostTime * 5 : MostTime;
 	if (m_block == VK_NULL_HANDLE) {
 		if (start >= m_next_choice) [[unlikely]] {
-			m_next_choice = start + std::chrono::seconds(heavy ? 1 : far_over ? 2 : 10);
-			Choose(); // Which is this frame's share.
+			const bool chosen = Choose(); // Which is this frame's share.
+			// When nothing is left to try, wait the normal 10 s before starting a new round over given-up blocks.
+			m_next_choice = start + std::chrono::seconds(chosen ? (heavy ? 1 : far_over ? 2 : 10) : 10);
 		}
 		return;
 	}

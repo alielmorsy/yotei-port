@@ -211,12 +211,17 @@ TEST(GpuV2SlabTrim, KeepsPerSizeReserveAndTrimsWarmedSlabsAfterLoad) {
 	warm_dev[2].warm_protected = false;
 	EXPECT_EQ(PickEmptySlabToTrim(warm_dev, DEV, SMALL, false), 2u);
 
-	// Freshly warmed host-texture slabs stay across loading even over budget, while warmed device slabs yield.
+	// Warmed host-texture slabs stay below budget regardless of idle time, and yield over budget after device slabs.
+	const std::vector<EmptySlabInfo> warm_host_under {
+	    {HOST, LARGE, true, true, ms {90000}}, {HOST, LARGE, true, true, ms {90000}},
+	    {HOST, LARGE, true, true, ms {90000}}, {HOST, LARGE, true, true, ms {90000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(warm_host_under, DEV, SMALL, false), SIZE_MAX);
 	const std::vector<EmptySlabInfo> warm_host_over {
 	    {HOST, LARGE, true, true, ms {10000}},
-	    {HOST, LARGE, true, true, ms {10000}},
+	    {HOST, LARGE, true, true, ms {12000}},
 	};
-	EXPECT_EQ(PickEmptySlabToTrim(warm_host_over, DEV, SMALL, true), SIZE_MAX);
+	EXPECT_EQ(PickEmptySlabToTrim(warm_host_over, DEV, SMALL, true), 1u);
 	const std::vector<EmptySlabInfo> warm_both_over {
 	    {HOST, LARGE, true, true, ms {10000}},
 	    {HOST, LARGE, true, true, ms {10000}},
@@ -263,7 +268,6 @@ VKAPI_ATTR void VKAPI_CALL FakeFreeSlab(VkDevice, VkDeviceMemory, const VkAlloca
 } // namespace
 
 TEST(GpuV2SlabTrim, WarmedSlabsKeepProtectionAcrossFramesAndReuse) {
-	constexpr uint32_t     HOST  = 0;
 	constexpr uint32_t     DEV   = 1;
 	constexpr VkDeviceSize LARGE = 64 * MIB;
 	g_fake_slab_handle           = 100;
@@ -277,27 +281,9 @@ TEST(GpuV2SlabTrim, WarmedSlabsKeepProtectionAcrossFramesAndReuse) {
 	ASSERT_TRUE(slabs.Initialize(vk, cfg, &err, false, {.allocate = FakeAllocateSlab, .free = FakeFreeSlab})) << err;
 	slabs.EndWarmup();
 
-	// Warm two host slabs, simulate a loading-screen flip, allocate, free, and trim at 6 s under pressure.
-	ASSERT_TRUE(slabs.Warmup(HOST, 2, LARGE));
-	slabs.NoteFrame();
-	SlabAllocation host_alloc;
-	ASSERT_TRUE(slabs.AllocateRequirements({.size = 1 * MIB, .alignment = 1024, .memoryTypeBits = 1u << HOST},
-	                                       SlabMemoryClass::HostTexture, SlabContent::Optimal, nullptr, host_alloc));
-	slabs.FreeDevice(host_alloc);
-	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(6));
-	slabs.TrimOne(true);
-	slabs.TrimOne(false);
-	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 0u);
-	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 2u);
-
-	// Once 60 s from warming has elapsed, the warmed host slab trims down to one empty slab over budget.
-	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(55));
-	slabs.TrimOne(true);
-	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 1u);
-	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 1u);
-
-	// Warmed device slabs also keep 60 s protection below budget across frames and reuse, but yield over budget.
-	ASSERT_TRUE(slabs.Warmup(DEV, 3, LARGE));
+	// Warmed device slabs keep 60 s protection below budget across frames and reuse, yield over budget, and trim
+	// down to the normal reserve once the 60 s window elapses.
+	ASSERT_TRUE(slabs.Warmup(DEV, 4, LARGE));
 	slabs.NoteFrame();
 	SlabAllocation dev_alloc;
 	ASSERT_TRUE(slabs.AllocateRequirements({.size = 16 * MIB, .alignment = 1024, .memoryTypeBits = 1u << DEV},
@@ -305,11 +291,55 @@ TEST(GpuV2SlabTrim, WarmedSlabsKeepProtectionAcrossFramesAndReuse) {
 	slabs.FreeDevice(dev_alloc);
 	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(6));
 	slabs.TrimOne(false);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 0u);
+	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 4u);
+	slabs.TrimOne(true);
 	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 1u);
 	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 3u);
-	slabs.TrimOne(true);
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(55));
+	slabs.TrimOne(false);
 	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 2u);
 	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 2u);
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(1));
+	slabs.TrimOne(false);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 2u);
+	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 2u);
+
+	slabs.Shutdown();
+}
+
+TEST(GpuV2SlabTrim, WarmedHostTextureSlabsStayPastMenuAndTrimWhenFull) {
+	constexpr uint32_t     HOST  = 0;
+	constexpr VkDeviceSize LARGE = 64 * MIB;
+	g_fake_slab_handle           = 150;
+	g_forced_slab_handle         = VK_NULL_HANDLE;
+
+	VkDeviceContext vk;
+	SlabAllocatorTestAccess::InitFakeDevice(vk);
+	SlabAllocator slabs;
+	GpuV2Config   cfg;
+	std::string   err;
+	ASSERT_TRUE(slabs.Initialize(vk, cfg, &err, false, {.allocate = FakeAllocateSlab, .free = FakeFreeSlab})) << err;
+	slabs.EndWarmup();
+
+	// Staying in the menu for more than 60 s leaves warmed host-texture slabs intact below budget.
+	ASSERT_TRUE(slabs.Warmup(HOST, 6, LARGE));
+	slabs.NoteFrame();
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(90));
+	for (int i = 0; i < 3; ++i) {
+		slabs.TrimOne(false);
+		SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(1));
+	}
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 0u);
+	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 6u);
+
+	// Once the card is full, warmed host-texture slabs may go down to one empty slab.
+	for (int i = 0; i < 6; ++i) {
+		slabs.TrimOne(true);
+		SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(1));
+	}
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 5u);
+	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 1u);
 
 	slabs.Shutdown();
 }
