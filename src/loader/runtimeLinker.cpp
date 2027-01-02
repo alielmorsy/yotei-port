@@ -1658,6 +1658,7 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		}
 	}
 	if (!m_programs.empty()) {
+		GamePatch::ApplySimplifiedControls(*m_programs.front());
 		Cheats::Install(*m_programs.front());
 	}
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS

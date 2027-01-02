@@ -31,6 +31,7 @@ constexpr Key KEYS[] = {
     {"game.language", Kind::Number, "--console-language"},
     {"game.skipIntro", Kind::Flag, "--no-splash"},
     {"game.skipIntro", Kind::Flag, "--skip-notice-screen"},
+    {"game.simplifiedControls", Kind::Flag, "KYTY_SIMPLIFIED_CONTROLS"},
     {"game.userName", Kind::Text, "--user-name"},
     {"display.width", Kind::Number, "--screen-width"},
     {"display.height", Kind::Number, "--screen-height"},

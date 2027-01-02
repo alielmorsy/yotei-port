@@ -1,4 +1,5 @@
 // Exercise the production controller with deterministic host output and time.
+#include "loader/simplifiedControls.h"
 #include <SDL3/SDL.h>
 #include <array>
 #include <cmath>
@@ -953,7 +954,41 @@ void TestVrControllerInformation() {
 
 } // namespace
 
+static void TestSimplifiedControls() {
+	using namespace Loader::SimplifiedControls;
+	const Pad xbox {SDL_GAMEPAD_TYPE_XBOXONE, 0x045e, 0};
+	const Pad others[] = {xbox, {SDL_GAMEPAD_TYPE_PS4, 0x054c, 0x09cc},
+	                      {SDL_GAMEPAD_TYPE_UNKNOWN, 0, 0}};
+	Check(ShouldApply({}) && ShouldApply(others), "keyboard, Xbox, DS4 and generic pads");
+	for (const Pad ps5: {Pad {SDL_GAMEPAD_TYPE_PS5, 0, 0},
+	                     Pad {SDL_GAMEPAD_TYPE_UNKNOWN, 0x054c, 0x0ce6},
+	                     Pad {SDL_GAMEPAD_TYPE_UNKNOWN, 0x054c, 0x0df2}}) {
+		const Pad mixed[] = {xbox, ps5};
+		Check(!ShouldApply(mixed), "any PS5 pad preserves game defaults");
+	}
+
+	std::vector<uint8_t> image(Sites[1].offset + Sites[1].original.size());
+	for (const auto& site: Sites) {
+		std::copy(site.original.begin(), site.original.end(), image.begin() + site.offset);
+	}
+	Check(Matches(image), "both initializers match");
+	for (const auto& site: Sites) {
+		const auto code = Replacement(site);
+		Check(code[6] == site.base && code[22] == 0x1c && code[23] == 1 &&
+		          code[26] == 0x24 && code[27] == 0 && code[30] == 0x28 && code[31] == 1,
+		      "set only the low bytes of forging, campfire and hold defaults");
+		for (size_t i = 0; i < site.original.size(); ++i) {
+			image[site.offset + i] ^= 1;
+			Check(!Matches(image), "one changed byte blocks both writes");
+			image[site.offset + i] ^= 1;
+		}
+	}
+	image.pop_back();
+	Check(!Matches(image), "truncated executable");
+}
+
 int main() {
+	TestSimplifiedControls();
 	Config::Initialize();
 	TestPlayerUserIds();
 	TestPadPortOwnership();
