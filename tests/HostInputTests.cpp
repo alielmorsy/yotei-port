@@ -1174,7 +1174,18 @@ void TestPcKeys() {
 	      "a click does not answer a question");
 	// Something to skip with Circle.
 	game.Handle({{74}, character});
-	Check(Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_OPTIONS, "Escape does not open the menu");
+	const auto start = now;
+	Check(Press(SDL_SCANCODE_ESCAPE) == 0 && host_buttons == PAD_BUTTON_OPTIONS, "Escape does not open the menu");
+	WaitAt(start + 100);
+	Check(host_buttons == 0, "a tap on Escape never ends");
+	HostInputKey(SDLK_UNKNOWN, true, SDL_SCANCODE_ESCAPE);
+	WaitAt(start + 200);
+	Check(host_buttons == 0, "Escape does something before it is clear what");
+	WaitAt(start + 360);
+	Check(host_buttons == PAD_BUTTON_CIRCLE, "holding Escape does not leave a camp");
+	HostInputKey(SDLK_UNKNOWN, false, SDL_SCANCODE_ESCAPE);
+	WaitAt(start + 500);
+	Check(host_buttons == 0, "Circle stays held");
 	// The character goes first, or takes both itself.
 	game.Handle({character, {73, 74, 84, 85, 93, 95, 98}});
 	Check(plays(), "a menu behind the character takes its keys");
@@ -1626,6 +1637,10 @@ void TestKeyNames() {
 	PcInputHook::SetKeyArt([](std::string_view key) { return key == "Space"; });
 	Check(named("Press \xef\x8c\x82 to jump", "Press \xef\x82\x83 to jump") && kept("\xef\x82\x83"),
 	      "an action does not use the matching keycap glyph");
+	// U+F33B MenuR1 and U+F08F No as at a camp: their keys are the pictures of R2 and Options.
+	PcInputHook::SetKeyArt([](std::string_view key) { return key == "Escape" || key == "E"; });
+	Check(named("\xef\x8c\xbb \xef\x82\x8f", "\xef\x82\x87 \xef\x82\x89"),
+	      "a button of a menu has no picture in play");
 	PcInputHook::SetKeyArt(nullptr);
 	Check(KeyName(SDL_SCANCODE_Z).data() == std::string_view("Y"), "the keys have names of another keyboard");
 	Fake::russian = true;

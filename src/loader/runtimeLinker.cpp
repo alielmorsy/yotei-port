@@ -1812,6 +1812,11 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			for (const auto call: PcInputHook::LayoutCalls) {
 				flush(call, 5);
 			}
+			if (MenuTextHook::Matches(title_id, version, memory, game->mapped_size)) {
+				MenuTextHook::Install(memory);
+				flush(MenuTextHook::Stub, MenuTextHook::StubSize);
+				flush(MenuTextHook::Call, 5);
+			}
 		}
 		Log::WriteToConsoleAndLog(known ? "Game: the mouse turns the camera directly.\n"
 		                                : "Game: the mouse moves the right stick, unknown code.\n");

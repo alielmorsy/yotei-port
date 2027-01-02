@@ -7,6 +7,7 @@
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "graphics/presentation/window/menuClick.h"
+#include "graphics/presentation/window/menuTextClick.h"
 #include "libs/controller.h"
 #include "loader/mouseLookHook.h"
 #include "loader/pcInputHook.h"
@@ -692,6 +693,7 @@ void DefaultKeyboardInput(int key_code, bool down) {
 	}
 }
 
+using Loader::MenuTextHook;
 using Loader::PcInputHook;
 
 // The keyboard and mouse of Ghost of Yotei while the mouse turns the camera, after the PC version of
@@ -840,6 +842,49 @@ PcHeld PcResolve(int input, std::string_view name, std::string_view also, int ac
 	return held;
 }
 
+// Escape where the game waits for Circle while the character can still pause, as at a camp, whose text
+// asks to hold Escape to leave. A tap opens the game's menu, and holding it is Circle.
+struct EscapeState {
+	static constexpr uint64_t HOLD_MS = 250;
+	static constexpr uint64_t TAP_MS  = 60;
+
+	uint64_t since = 0; // Held since then, and neither yet.
+	uint64_t until = 0; // A tap presses Options until then.
+};
+
+EscapeState g_escape;
+
+// Returns the time until the next step, or -1.
+int PollEscape(uint64_t now_ms) {
+	if (g_escape.since == 0 && g_escape.until == 0) [[likely]] {
+		return -1;
+	}
+	if (g_escape.until != 0) {
+		if (now_ms < g_escape.until) {
+			return static_cast<int>(g_escape.until - now_ms);
+		}
+		g_escape.until     = 0;
+		const auto options = ControlFromName("Options");
+		if (!PcControlHeld(options)) {
+			SetControl(options, false);
+		}
+	}
+	if (g_escape.since != 0) {
+		if (now_ms < g_escape.since + EscapeState::HOLD_MS) {
+			return static_cast<int>(g_escape.since + EscapeState::HOLD_MS - now_ms);
+		}
+		g_escape.since  = 0;
+		const auto held = std::ranges::find(g_pc_held, static_cast<int>(SDL_SCANCODE_ESCAPE), &PcHeld::input);
+		if (held != g_pc_held.end()) {
+			*held = PcResolve(held->input, "Circle", {}, -1, true);
+			for (const auto control: held->controls) {
+				SetControl(control, true);
+			}
+		}
+	}
+	return -1;
+}
+
 PcHeld PcPress(const PcBinding& binding) {
 	const bool menu = PcInputHook::MenuOpen();
 	if (menu && (binding.input == -SDL_BUTTON_MIDDLE ||
@@ -851,12 +896,14 @@ PcHeld PcPress(const PcBinding& binding) {
 	if (binding.input == SDL_SCANCODE_F && PcInputHook::SettingsOpen()) {
 		return PcResolve(binding.input, "R1", {}, -1, true);
 	}
-	// Escape skips nothing where it can open the game's menu.
 	const bool menu_takes_key = binding.play.starts_with("LeftStick")
 	    ? (PcInputHook::MenuButtons() & GameButton(binding.menu)) != 0
 	    : MenuTakes(binding.menu);
-	if (!binding.menu.empty() && menu_takes_key &&
-	    (menu || binding.input != SDL_SCANCODE_ESCAPE || !PcInputHook::CanPause())) {
+	if (!menu && binding.input == SDL_SCANCODE_ESCAPE && menu_takes_key && PcInputHook::CanPause()) {
+		g_escape.since = std::max<uint64_t>(SDL_GetTicks(), 1);
+		return {.input = binding.input};
+	}
+	if (!binding.menu.empty() && menu_takes_key) {
 		return PcResolve(binding.input, binding.menu, {}, -1, true);
 	}
 	if (binding.input == -SDL_BUTTON_LEFT && PcRoleHeld("L2")) {
@@ -910,6 +957,10 @@ bool PcInput(int input, bool down) {
 		}
 		const auto released = *held;
 		g_pc_held.erase(held);
+		if (input == SDL_SCANCODE_ESCAPE && g_escape.since != 0) {
+			g_escape = {.until = SDL_GetTicks() + EscapeState::TAP_MS};
+			SetControl(ControlFromName("Options"), true);
+		}
 		for (const auto control: released.controls) {
 			// Another key can still hold the same button.
 			if (!PcControlHeld(control)) {
@@ -976,11 +1027,15 @@ int PollWheel(uint64_t now_ms) {
 	return static_cast<int>(WheelState::PRESS_MS);
 }
 
-// A click in a menu of the game. See MenuClick.
+// A click in a menu of the game: by its texts, or by its pictures if the texts tell nothing. See
+// MenuTextClick and MenuClick.
 struct MenuClickState {
 	static constexpr uint64_t AGAIN_MS = 2000;
 
+	MenuTextClick texts;
+	bool          by_texts = false;
 	MenuClick   seek;
+	MenuClick::Point point;
 	bool        active = false;
 	bool        down   = false; // The button, whose release belongs to this.
 	bool        confirms  = false;
@@ -997,10 +1052,31 @@ void EndMenuClick() {
 	}
 	if (g_click.active) {
 		MenuPictures::Want(false);
+		MenuTextHook::Want(false);
 	}
 	g_click.active   = false;
 	g_click.confirms = false;
 	g_click.held     = INVALID_CONTROL;
+}
+
+void LookAtPictures(uint64_t now_ms) {
+	g_click.by_texts = false;
+	MenuTextHook::Want(false);
+	MenuPictures::Want(true);
+	g_click.seek.Start(g_click.point, now_ms, !PcInputHook::SettingsOpen(), !PcInputHook::FullMenu());
+}
+
+// The button that a click on a text with this symbol presses, or nothing.
+std::string_view ButtonInText(uint32_t symbol) {
+	bool       sure   = false;
+	const auto button = PcInputHook::MenuButtonOf(symbol, &sure);
+	// The settings have a page with what every button does in play. Directions are only shown to move.
+	constexpr uint32_t DIRECTIONS = PcInputHook::Up | PcInputHook::Down | PcInputHook::Left | PcInputHook::Right;
+	if (!std::has_single_bit(button) || (button & DIRECTIONS) != 0 || (!sure && PcInputHook::SettingsOpen())) {
+		return {};
+	}
+	const auto found = std::ranges::find(GAME_BUTTONS, button, [](const auto& b) { return uint32_t {b.second}; });
+	return found != GAME_BUTTONS.end() ? found->first : std::string_view {};
 }
 
 // Whether the click is taken care of here.
@@ -1020,17 +1096,35 @@ bool StartMenuClick(float x, float y) {
 		g_click.down = true; // One after the other.
 		return true;
 	}
-	if (now_ms < g_click.plain_until) {
+	// The same place again.
+	const bool again = std::abs(x / static_cast<float>(width) - g_click.point.x) < 0.03f &&
+	                   std::abs(y / static_cast<float>(height) - g_click.point.y) < 0.03f;
+	if (again && now_ms < g_click.plain_until) {
 		g_click.plain_until = now_ms + MenuClickState::AGAIN_MS;
 		return false;
 	}
 	g_wheel = {.held = g_wheel.held, .until = g_wheel.until};
-	g_click = {.active = true, .down = true, .until = now_ms};
-	MenuPictures::Want(true);
-	const auto fw = static_cast<float>(width);
-	const auto fh = static_cast<float>(height);
-	g_click.seek.Start({x / fw, y / fh, Config::StretchEnabled() ? 0.0f : fw / fh}, now_ms,
-	                   !PcInputHook::SettingsOpen(), !PcInputHook::FullMenu());
+	const auto fw     = static_cast<float>(width);
+	const auto fh     = static_cast<float>(height);
+	g_click.active      = true;
+	g_click.down        = true;
+	g_click.confirms    = false;
+	g_click.held        = INVALID_CONTROL;
+	g_click.until       = now_ms;
+	g_click.plain_until = 0;
+	g_click.point       = {x / fw, y / fh, Config::StretchEnabled() ? 0.0f : fw / fh};
+	g_click.by_texts    = MenuTextHook::Installed();
+	if (g_click.by_texts) {
+		MenuTextHook::Want(true);
+		g_click.texts.Start({.x             = g_click.point.x,
+		                     .y             = g_click.point.y,
+		                     .window_aspect = g_click.point.window_aspect,
+		                     .sideways      = !PcInputHook::SettingsOpen(),
+		                     .tabs          = PcInputHook::FullMenu()},
+		                    now_ms, &ButtonInText);
+	} else {
+		LookAtPictures(now_ms);
+	}
 	return true;
 }
 
@@ -1062,6 +1156,33 @@ int PollMenuClick(uint64_t now_ms) {
 		return LOOK_MS;
 	}
 	std::string_view name;
+	if (g_click.by_texts) {
+		const auto step = g_click.texts.Update(now_ms, MenuTextHook::Newest());
+		if (step.kind != MenuTextClick::Kind::Wait && step.kind != MenuTextClick::Kind::Press) {
+			constexpr std::array ENDS {"", "", "press ", "done", "not reached", "no texts to go by"};
+			Log::WriteToConsoleAndLog(fmt::format("Menu click at {:.3f}, {:.3f}: {}{} after {} steps\n", g_click.point.x,
+			                                      g_click.point.y, ENDS[static_cast<size_t>(step.kind)], step.control,
+			                                      g_click.texts.Presses()));
+		}
+		switch (step.kind) {
+			case MenuTextClick::Kind::Wait: return LOOK_MS;
+			case MenuTextClick::Kind::Press: break;
+			case MenuTextClick::Kind::Hold:
+				g_click.confirms = true;
+				MenuTextHook::Want(false);
+				break;
+			case MenuTextClick::Kind::Stop:
+				// The player sees where the highlight is, and another click confirms that.
+				g_click.plain_until = now_ms + MenuClickState::AGAIN_MS;
+				[[fallthrough]];
+			case MenuTextClick::Kind::Done: EndMenuClick(); return -1;
+			case MenuTextClick::Kind::Unknown: LookAtPictures(now_ms); return LOOK_MS;
+		}
+		g_click.held  = PcResolve(0, step.control, {}, -1, true).controls[0];
+		g_click.until = now_ms + WheelState::PRESS_MS;
+		SetControl(g_click.held, true);
+		return LOOK_MS;
+	}
 	switch (g_click.seek.Update(now_ms, MenuPictures::Newest())) {
 		case MenuClick::Step::Wait: return LOOK_MS;
 		case MenuClick::Step::Up: name = "Up"; break;
@@ -1092,9 +1213,11 @@ void ForgetKeys() {
 	g_pc_held.clear();
 	if (g_click.active) {
 		MenuPictures::Want(false);
+		MenuTextHook::Want(false);
 	}
 	g_click     = {};
 	g_wheel     = {};
+	g_escape    = {};
 	g_axis_keys = {};
 }
 
@@ -2128,6 +2251,9 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 			g_mouse.next_poll = SDL_GetTicks() + MOUSE_POLL_INTERVAL_MS;
 		}
 		timeout = PollMouse(SDL_GetTicks());
+	}
+	if (const int escape_timeout = PollEscape(SDL_GetTicks()); escape_timeout >= 0) {
+		timeout = timeout < 0 ? escape_timeout : std::min(timeout, escape_timeout);
 	}
 	if (const int click_timeout = PollMenuClick(SDL_GetTicks()); click_timeout >= 0) {
 		timeout = timeout < 0 ? click_timeout : std::min(timeout, click_timeout);

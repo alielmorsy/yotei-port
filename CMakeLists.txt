@@ -798,6 +798,10 @@ add_executable(menu_click_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuClickTes
 target_link_libraries(menu_click_tests common fmt::fmt)
 target_include_directories(menu_click_tests PRIVATE ${inc_headers})
 
+add_executable(menu_text_click_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuTextClickTests.cpp")
+target_link_libraries(menu_text_click_tests common fmt::fmt)
+target_include_directories(menu_text_click_tests PRIVATE ${inc_headers})
+
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
 )
@@ -1118,6 +1122,7 @@ if(BUILD_TESTING)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
 	add_test(NAME menu_click COMMAND $<TARGET_FILE:menu_click_tests>)
+	add_test(NAME menu_text_click COMMAND $<TARGET_FILE:menu_text_click_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
@@ -1259,6 +1264,7 @@ if(BUILD_TESTING)
 		controller_settings_tests
 		host_input_tests
 		menu_click_tests
+		menu_text_click_tests
 		save_data_memory_tests
 		png_enc_tests
 		jpeg_dec_tests

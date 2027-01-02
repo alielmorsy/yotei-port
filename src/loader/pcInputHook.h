@@ -2,6 +2,7 @@
 #define KYTY_LOADER_PC_INPUT_HOOK_H_
 
 #include "common/abi.h"
+#include "loader/menuTextHook.h"
 
 #include <algorithm>
 #include <array>
@@ -396,6 +397,29 @@ public:
 	}
 	[[nodiscard]] static Sticks StickOptions() { return s_sticks.load(std::memory_order_relaxed); }
 
+	// The button of the default scheme that a symbol in a menu is for, or 0. `sure` is whether only menus
+	// use that symbol, and not a picture of what the buttons do in play.
+	[[nodiscard]] static uint32_t MenuButtonOf(uint32_t symbol, bool* sure) {
+		const int action = ActionOf(symbol);
+		*sure            = action >= 0;
+		if (action < 0) {
+			return ButtonOf(symbol);
+		}
+		return KindOf(action) == Kind::Menu ? s_named[static_cast<size_t>(action)].load(std::memory_order_relaxed) : 0;
+	}
+	[[nodiscard]] static uint32_t FirstSymbol(const char* text, bool* alone) {
+		uint32_t first = 0;
+		*alone         = true;
+		for (size_t i = 0; text != nullptr && text[i] != '\0';) {
+			const auto symbol = SymbolAt(text + i);
+			const bool known  = IsSymbol(symbol);
+			first             = first == 0 && known ? symbol : first;
+			*alone            = *alone && (known || text[i] == ' ');
+			i += known ? 3 : 1;
+		}
+		return first;
+	}
+
 	// Writes the text with the names of keys for its button symbols. Returns false if it has none
 	// that changes; `symbols` is whether it has any.
 	[[nodiscard]] static bool NameKeys(const uint8_t* game, const char* text, char* out, size_t size,
@@ -686,30 +710,33 @@ private:
 		return symbol == 0xf08a ? 0 : symbol == 0xf08c ? 1 : -1;
 	}
 
-	// The atlas is shared across play and menus. Use its icon only when it represents this action.
+	// The symbol whose picture is this key right now, or 0. Some texts in play ask for buttons of menus,
+	// whose keys differ: at a camp Circle is Escape, which is the picture of Options then.
 	[[nodiscard]] static uint32_t FontKey(const uint8_t* game, uint32_t symbol, const Label& label) {
 		const auto has_key = s_key_art.load(std::memory_order_acquire);
 		const std::string_view key {label.text.data(), label.size};
 		if (has_key == nullptr || !has_key(AssetName(key))) {
 			return 0;
 		}
-		const int action = ActionOf(symbol);
+		const bool menu  = MenuOpen();
+		const auto shows = [&](uint32_t button) {
+			const auto named = Named(button, menu);
+			return key == (menu ? s_names.menu : s_names.play)[std::countr_zero(named)].data();
+		};
+		const int  action   = ActionOf(symbol);
 		const auto physical = action < 0 ? ButtonOf(symbol) : Binding(game, action).buttons;
-		if (!std::has_single_bit(physical)) {
-			return 0;
-		}
-		const bool menu = MenuOpen();
-		const auto named = Named(physical, menu);
-		const auto& font_name = (menu ? s_names.menu : s_names.play)[std::countr_zero(named)];
-		if (key != font_name.data()) {
-			return 0;
-		}
+		uint32_t   other    = 0;
 		for (uint32_t glyph = 0xf080; glyph <= 0xf097; glyph++) {
-			if (ButtonOf(glyph) == physical) {
+			const auto button = ButtonOf(glyph);
+			if (button == 0 || !shows(button)) {
+				continue;
+			}
+			if (button == physical) {
 				return glyph;
 			}
+			other = other == 0 ? glyph : other;
 		}
-		return 0;
+		return other;
 	}
 
 	[[nodiscard]] static Label LabelOf(const uint8_t* game, uint32_t symbol) {
@@ -778,6 +805,7 @@ private:
 	static uint32_t KYTY_SYSV_ABI Update(const uint8_t* controller) {
 		if (Load<int32_t>(controller + Handle) >= 0 && (controller[Connected] & 1u) != 0) {
 			Read(s_game, controller);
+			MenuTextHook::NextFrame();
 		}
 		if (s_texts_changed.exchange(false, std::memory_order_acq_rel)) {
 			auto* const* texts = Load<uint8_t* const*>(s_game + Texts);
@@ -798,6 +826,11 @@ private:
 		const bool changed = NameKeys(s_game, text, named.data(), named.size(), &symbols);
 		const int  result  = reinterpret_cast<Function>(s_game + LayoutOffset)(
             layout, font, changed ? named.data() : text, flags, width, height, size, spacing);
+		if (MenuTextHook::Installed()) {
+			bool       alone = false;
+			const auto first = symbols ? FirstSymbol(text, &alone) : 0;
+			MenuTextHook::SetSymbol(layout, first, alone);
+		}
 		if (symbols) {
 			// Puts the text on the list of those to lay out again.
 			layout[LayoutButtons] = 1;

@@ -40,7 +40,9 @@ struct Key {
 struct Cell {
 	uint32_t           x = 0, y = 0, w = 0, h = 0;
 	std::array<Key, 4> keys {};
-	bool               tinted = false; // The game also draws it in black, so the plate has to let light through.
+	// The game draws it in the color of the text beside it, black and gray too. Letter and rim stand out from that
+	// color only if the plate behind them is clear.
+	bool               tinted = false;
 	bool               framed = false; // With the empty space around the key.
 };
 
@@ -430,7 +432,7 @@ std::optional<Picture> Draw(const Keys& keys, const Cell& cell, bool in_text) {
 				const float py = static_cast<float>(y) * scale - top;
 				auto        c  = picture->Average(px, py, px + scale, py + scale);
 				if (cell.tinted) {
-					const float part = 0.45f + 0.55f * std::max({c.r, c.g, c.b}) / std::max(c.a, 1.0f);
+					const float part = 0.12f + 0.88f * std::max({c.r, c.g, c.b}) / std::max(c.a, 1.0f);
 					c                = {c.r * part, c.g * part, c.b * part, c.a * part};
 				}
 				out.pixels[size_t {key.y - cell.y + y} * cell.w + key.x - cell.x + x] = c;
