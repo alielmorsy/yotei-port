@@ -896,8 +896,9 @@ PcHeld PcPress(const PcBinding& binding) {
 	if (binding.input == SDL_SCANCODE_F && PcInputHook::SettingsOpen()) {
 		return PcResolve(binding.input, "R1", {}, -1, true);
 	}
+	// On the map W, A, S and D move freely, and the arrow keys go from one place to the next.
 	const bool menu_takes_key = binding.play.starts_with("LeftStick")
-	    ? (PcInputHook::MenuButtons() & GameButton(binding.menu)) != 0
+	    ? !PcInputHook::MenuStickFree() && (PcInputHook::MenuButtons() & GameButton(binding.menu)) != 0
 	    : MenuTakes(binding.menu);
 	if (!menu && binding.input == SDL_SCANCODE_ESCAPE && menu_takes_key && PcInputHook::CanPause()) {
 		g_escape.since = std::max<uint64_t>(SDL_GetTicks(), 1);
@@ -1120,7 +1121,8 @@ bool StartMenuClick(float x, float y) {
 		                     .y             = g_click.point.y,
 		                     .window_aspect = g_click.point.window_aspect,
 		                     .sideways      = !PcInputHook::SettingsOpen(),
-		                     .tabs          = PcInputHook::FullMenu()},
+		                     .tabs          = PcInputHook::FullMenu(),
+		                     .free          = PcInputHook::MenuStickFree()},
 		                    now_ms, &ButtonInText);
 	} else {
 		LookAtPictures(now_ms);
@@ -1157,7 +1159,10 @@ int PollMenuClick(uint64_t now_ms) {
 	}
 	std::string_view name;
 	if (g_click.by_texts) {
-		const auto step = g_click.texts.Update(now_ms, MenuTextHook::Newest());
+		auto step = g_click.texts.Update(now_ms, MenuTextHook::Newest());
+		if (step.kind == MenuTextClick::Kind::Unknown && PcInputHook::MenuStickFree()) {
+			step = {MenuTextClick::Kind::Hold, "Cross"}; // Nothing has a highlight to move.
+		}
 		if (step.kind != MenuTextClick::Kind::Wait && step.kind != MenuTextClick::Kind::Press) {
 			constexpr std::array ENDS {"", "", "press ", "done", "not reached", "no texts to go by"};
 			Log::WriteToConsoleAndLog(fmt::format("Menu click at {:.3f}, {:.3f}: {}{} after {} steps\n", g_click.point.x,
@@ -1386,6 +1391,12 @@ void CenterMouseStick() {
 
 // The player can swap the sticks for aiming only, so with keys held.
 void FollowStickOptions() {
+	static bool stick_free = false;
+	if (stick_free != PcInputHook::MenuStickFree()) {
+		stick_free = !stick_free;
+		Log::WriteToConsoleAndLog(stick_free ? "Menu: W, A, S and D move the left stick\n"
+		                                     : "Menu: W, A, S and D are the direction buttons again\n");
+	}
 	const auto options = PcKeysActive() ? PcInputHook::StickOptions() : PcInputHook::Sticks {};
 	if (options == g_stick_options) [[likely]] {
 		return;

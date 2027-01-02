@@ -46,6 +46,7 @@ public:
 		float window_aspect = 0.0f; // 0 if the picture fills the window whatever its shape.
 		bool  sideways      = false; // Left and Right only move the highlight.
 		bool  tabs          = false; // The menu can have tabs at its top.
+		bool  free          = false; // A map: the buttons would jump from place to place.
 	};
 
 	void Start(const Place& place, uint64_t now_ms, ButtonOf button_of) {
@@ -154,7 +155,7 @@ private:
 		}
 		const auto* target = Pick();
 		if (target == nullptr) {
-			return {Kind::Unknown};
+			return m_place.free ? Step {Kind::Hold, "Cross"} : Step {Kind::Unknown};
 		}
 		m_target = *target;
 		m_before = m_last;
@@ -163,6 +164,9 @@ private:
 		}
 		if (const auto tab = StartTabs()) {
 			return *tab;
+		}
+		if (m_place.free) {
+			return {Kind::Hold, "Cross"};
 		}
 		return Begin(Axis::Y);
 	}

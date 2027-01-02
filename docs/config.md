@@ -125,7 +125,7 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 
 | Input | In play | In menus |
 |---|---|---|
-| `W` `A` `S` `D`, arrows | Move with WASD | Navigate |
+| `W` `A` `S` `D`, arrows | Move with WASD | Navigate; on the map, WASD moves freely and the arrows go from one place to the next |
 | Mouse movement | Turn the game camera | Move the cursor |
 | Wheel | | Navigate up or down |
 | Left click | Light attack, fire while aiming | Confirm the item under the cursor |
@@ -154,7 +154,7 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 
 Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when an interaction, such as painting, has waited for a finger for half a second. It stays with the camera while you fight, aim, ride or dodge. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
 
-Game menus show the pointer, and a click confirms the item under it. The game’s menus know no pointer, so the emulator reads from the game where the texts of a menu are and which one is lit, moves the highlight to the one under the pointer with the direction buttons, and then confirms. That takes a moment for each step. A click on a page name at the top opens that page, and a click on a hint such as “Esc Exit” presses its button. Where the texts do not tell, it watches the picture instead. If the highlight does not get there, nothing is confirmed; a second click within two seconds confirms what is highlighted. Hold the button for items that want to be held. The wheel and the navigation keys move the highlight as well, and any key ends the search. The environment variable `KYTY_MENU_CLICK=0` makes every click confirm the highlighted item at once.
+Game menus show the pointer, and a click confirms the item under it. The game’s menus know no pointer, so the emulator reads from the game where the texts of a menu are and which one is lit, moves the highlight to the one under the pointer with the direction buttons, and then confirms. That takes a moment for each step. A click on a page name at the top opens that page, and a click on a hint such as “Esc Exit” presses its button. On the map a click confirms at the map’s own cursor. Where the texts do not tell, it watches the picture instead. If the highlight does not get there, nothing is confirmed; a second click within two seconds confirms what is highlighted. Hold the button for items that want to be held. The wheel and the navigation keys move the highlight as well, and any key ends the search. The environment variable `KYTY_MENU_CLICK=0` makes every click confirm the highlighted item at once.
 
 The emulator’s close-game menu also supports selecting an item by pointing at it.
 

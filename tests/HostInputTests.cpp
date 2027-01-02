@@ -921,6 +921,12 @@ struct FakeGame {
 		Put(Map() + Hook::BindingCount, static_cast<int32_t>(buttons.size()));
 		Put(controller.data() + Hook::StateCount, static_cast<int32_t>(buttons.size()));
 	}
+	// A handler that asks for the left stick, in one of the ways to do so.
+	void Stick(size_t handler, uint64_t wants, bool has = true) {
+		Put(handlers[handler].data() + Hook::Wants, wants);
+		handlers[handler][Hook::Has] = has ? Hook::HasLeft : 0;
+		Hook::Read(game.data(), controller.data());
+	}
 	// A handler that follows a finger, if it gets it.
 	void Touch(size_t handler, bool has = true) {
 		handlers[handler][Hook::Wants] |= Hook::WantsTouch;
@@ -1200,6 +1206,35 @@ void TestPcKeys() {
 	          Press(SDL_SCANCODE_E) == PAD_BUTTON_R1 && Press(SDL_SCANCODE_C) == PAD_BUTTON_R2 &&
 	          Press(SDL_SCANCODE_3) == PAD_BUTTON_CIRCLE && Press(SDL_SCANCODE_4) == PAD_BUTTON_CROSS,
 	      "a click does not reach the pause menu");
+
+	// Most menus take the stick for the direction buttons. On the map it moves freely.
+	const auto moves = [](int key) {
+		HostInputKey(SDLK_UNKNOWN, true, key);
+		const bool stick = host_sticks[1] < 128 && host_buttons == 0;
+		const bool up    = host_sticks[1] == 128 && host_buttons == PAD_BUTTON_UP;
+		HostInputKey(SDLK_UNKNOWN, false, key);
+		Check(host_sticks[1] == 128 && host_buttons == 0, "a key stays held in a menu");
+		return stick ? 's' : up ? 'u' : '-';
+	};
+	const std::vector<int> menu {84, 85, 93, 95, 98};
+	game.Handle({menu});
+	Check(moves(SDL_SCANCODE_W) == 'u', "W does not go up in a menu without the stick");
+	game.Stick(0, PcInputHook::WantsMenuMove);
+	Check(moves(SDL_SCANCODE_W) == 'u' && moves(SDL_SCANCODE_UP) == 'u', "W does not go up in a menu");
+	for (const auto wants: {PcInputHook::WantsMenuMove, PcInputHook::WantsLeft, PcInputHook::WantsMove}) {
+		game.Handle({menu, {}});
+		game.Stick(1, wants);
+		Check(moves(SDL_SCANCODE_W) == 's' && moves(SDL_SCANCODE_UP) == 'u', "W does not move freely on the map");
+		game.Stick(0, PcInputHook::WantsMenuMove);
+		game.Stick(1, wants, false);
+		Check(moves(SDL_SCANCODE_W) == 'u', "W moves the map behind a list");
+	}
+	game.Show(99); // A question, while the character can still walk.
+	game.Handle({menu, {0, 18}});
+	game.Stick(1, PcInputHook::WantsMove);
+	Check(moves(SDL_SCANCODE_W) == 'u', "W does not choose an answer");
+	game.Handle({character});
+	game.Show(66, 0);
 
 	// A menu that opens or closes between press and release must not leave a button held.
 	game.Close();

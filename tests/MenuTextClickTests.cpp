@@ -122,6 +122,7 @@ struct TextMenu {
 	}
 
 	MenuTextClick click;
+	bool          free = false; // A map.
 
 	// Clicks at a place and returns how it ended.
 	MenuTextClick::Kind Click(float x, float y, bool sideways = true, float window_aspect = 0.0f) {
@@ -132,7 +133,7 @@ struct TextMenu {
 		faded_at = time - 1000;
 		presses  = 0;
 		held.clear();
-		click.Start({x, y, window_aspect, sideways, true}, time, &ButtonOf);
+		click.Start({x, y, window_aspect, sideways, true, free}, time, &ButtonOf);
 		for (;; time += 5) {
 			if (!pushed.empty() && pushed.front().first <= time) {
 				Push(pushed.front().second, time);
@@ -285,6 +286,20 @@ void TestHints() {
 	Check(menu.Click(0.85f, 0.96f) == MenuTextClick::Kind::Hold && menu.held == "Circle", "a hint of one text does nothing");
 }
 
+// The direction buttons would jump from place to place, so a click only confirms.
+void TestMap() {
+	TextMenu menu = Settings();
+	menu.free     = true;
+	for (const auto& [x, y]: {std::pair {0.18f, 0.22f + 0.057f * 2}, std::pair {0.6f, 0.8f}}) {
+		Check(menu.Click(x, y) == MenuTextClick::Kind::Hold && menu.held == "Cross" && menu.presses == 0 && menu.focus == 0,
+		      "a click on the map jumps to another place");
+	}
+	auto exit   = TextMenu::At(400, 0.84f, 0.96f, 0.02f, WHITE);
+	exit.symbol = CIRCLE;
+	menu.others = {exit};
+	Check(menu.Click(0.85f, 0.96f) == MenuTextClick::Kind::Hold && menu.held == "Circle", "a hint on the map does nothing");
+}
+
 void TestNothingThere() {
 	TextMenu menu = Settings();
 	Check(menu.Click(0.6f, 0.8f) == MenuTextClick::Kind::Unknown && menu.presses == 0, "a click on nothing does something");
@@ -361,6 +376,7 @@ int main() {
 	TestGrid();
 	TestTabs();
 	TestHints();
+	TestMap();
 	TestNothingThere();
 	TestHook();
 	return failures == 0 ? 0 : 1;

@@ -94,6 +94,11 @@ public:
 	static constexpr size_t Has          = 0x70; // and which of them no other one took.
 	static constexpr uint8_t WantsTouch  = 0x10;
 	static constexpr uint8_t HasTouch    = 0x04;
+	// The left stick: as the one that moves, as the one of menus, and by its name.
+	static constexpr uint64_t WantsMove     = 0x001;
+	static constexpr uint64_t WantsMenuMove = 0x004;
+	static constexpr uint64_t WantsLeft     = 0x100;
+	static constexpr uint8_t  HasLeft       = 0x01;
 	// Of a part of the interface.
 	static constexpr size_t Shown    = 0x7a2;
 	static constexpr size_t Pauses   = 0x830;
@@ -194,6 +199,9 @@ public:
 	[[nodiscard]] static bool SettingsOpen() { return s_settings.load(std::memory_order_relaxed); }
 	// Whether something else than the character follows a finger on the touchpad, as a painting does.
 	[[nodiscard]] static bool TouchWanted() { return s_touch.load(std::memory_order_relaxed); }
+	// Whether the left stick does something else in the open menu than the direction buttons, as on the
+	// map, where it moves freely and the buttons go from one place to the next.
+	[[nodiscard]] static bool MenuStickFree() { return s_stick_free.load(std::memory_order_relaxed); }
 	// Whether Options opens the game's menu right now.
 	[[nodiscard]] static bool CanPause() { return s_can_pause.load(std::memory_order_relaxed); }
 
@@ -306,6 +314,7 @@ public:
 		s_popup.store(Shows(game, POPUP), std::memory_order_relaxed);
 		s_menu_open.store(menu_open, std::memory_order_relaxed);
 		s_settings.store(settings, std::memory_order_relaxed);
+		s_stick_free.store(menu_open && IsStickFree(game, controller, handlers), std::memory_order_relaxed);
 		const auto icon_context = (Load<uint32_t>(game + Scheme) & 3u) | sticks.orientation << 2u |
 		                          static_cast<uint32_t>(sticks.swapped) << 4u |
 		                          static_cast<uint32_t>(menu_open) << 5u |
@@ -597,6 +606,34 @@ private:
 		return object != nullptr && object[Shown] != 0;
 	}
 
+	// A menu that takes the stick for the direction buttons asks for both with the same handler. Anything
+	// else that has the stick wants to know how far it is moved.
+	[[nodiscard]] static bool IsStickFree(const uint8_t* game, const uint8_t* controller, uint32_t handlers) {
+		constexpr uint64_t DIRECTIONS = uint64_t {0xf} << (MENU_UP - 64); // Of the second 64 actions.
+		for (uint32_t i = 0; i < handlers; i++) {
+			const auto* handler = Load<const uint8_t*>(controller + Handlers + size_t {i} * 8);
+			const auto  wants   = Load<uint64_t>(handler + Wants);
+			if ((wants & (WantsMove | WantsMenuMove | WantsLeft)) == 0 || (handler[Has] & HasLeft) == 0) {
+				continue;
+			}
+			if ((wants & WantsMenuMove) != 0) {
+				return (Load<uint64_t>(handler + Enabled + 8) & DIRECTIONS) == 0;
+			}
+			// The character can walk while it is asked something.
+			return (wants & WantsLeft) != 0 || IsFullMenuActive(game);
+		}
+		return false;
+	}
+	[[nodiscard]] static bool IsFullMenuActive(const uint8_t* game) {
+		for (size_t number = 0; number < InterfaceCount; number++) {
+			const auto* menu = Load<const uint8_t*>(game + Interface + number * 8);
+			if (IsFullMenu(number) && menu != nullptr && IsMenu(game, menu) && menu[Active] != 0) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	[[nodiscard]] static bool IsSettingsOpen(const uint8_t* game) {
 		const auto* part = Load<const uint8_t*>(game + Interface + SETTINGS * 8);
 		return part != nullptr && part[IsMenu(game, part) ? Active : Shown] != 0;
@@ -858,6 +895,7 @@ private:
 	inline static std::atomic<bool>     s_can_pause {false};
 	inline static std::atomic<bool>     s_touch {false};
 	inline static std::atomic<bool>     s_settings {false};
+	inline static std::atomic<bool>     s_stick_free {false};
 	// Of IsForeignTouch, on the game's thread only.
 	inline static const uint8_t* s_touch_seen      = nullptr;
 	inline static const uint8_t* s_touch_character = nullptr;
