@@ -497,6 +497,39 @@ private:
 		// Memory comes back only once the card is done with a texture, so not all that lacks at once.
 		return std::min(most, room >= ForNew ? kept + (room - ForNew) : kept - std::min(kept, (ForNew - room) / 4));
 	}
+	struct KeptLimitState {
+		uint64_t cut    = 0;
+		uint64_t raised = 0;
+	};
+	static constexpr int64_t TightKeptRoom = 256ll << 20u;
+	[[nodiscard]] static constexpr bool NeedsKeptTrim(int64_t card_room, uint64_t kept_cut) noexcept {
+		return card_room < TightKeptRoom || kept_cut != 0;
+	}
+	[[nodiscard]] static constexpr KeptLimitState StepKeptLimits(KeptLimitState state, uint64_t max_kept,
+	                                                             uint64_t max_cut, uint64_t kept_bytes,
+	                                                             uint64_t kept_room, uint64_t most_kept,
+	                                                             bool has_blocks, bool card_full,
+	                                                             int64_t card_room) noexcept {
+		constexpr uint64_t CutPerFrame = 8ull << 20u;
+		const bool         spilling    = card_full || card_room < 0;
+		const bool         tight       = spilling || card_room < TightKeptRoom;
+		const uint64_t     target      = spilling ? max_cut : tight ? max_kept / 2 : 0;
+		if (state.cut < target) {
+			state.cut = std::min(state.cut + CutPerFrame, target);
+		} else {
+			state.cut = std::max(state.cut - std::min(state.cut, CutPerFrame), target);
+		}
+		const uint64_t last_raised = state.raised;
+		state.raised               = 0;
+		if (most_kept != 0) {
+			state.raised = has_blocks ? RaisedKeptLimit(kept_bytes, kept_room, most_kept) : 0;
+			if (state.raised != 0 && tight) {
+				// Card room is tight or Windows moved memory out, so step the raised limit down too.
+				state.raised = std::min(state.raised, last_raised - std::min(last_raised, CutPerFrame));
+			}
+		}
+		return state;
+	}
 	void                      TrimKeptTextures();
 	void                      TrackImage(ImageId id);
 	void                      UntrackImage(ImageId id);
@@ -728,6 +761,7 @@ private:
 	uint64_t                                          m_pressure_gc_memory = 1536ull * 1024 * 1024;
 	uint64_t m_critical_gc_memory      = 3ull * 1024 * 1024 * 1024;
 	uint64_t m_full_gc_memory          = 4ull * 1024 * 1024 * 1024; // The whole budget.
+	uint64_t m_gc_budget               = 0;
 	uint64_t m_gc_tick                 = 0;
 	bool     m_card_full               = false;
 	// Frames in about 3 s, from 20 to 80, counted anew every 3 s.

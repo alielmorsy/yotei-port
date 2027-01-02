@@ -214,7 +214,7 @@ public:
 		});
 	}
 	// No area has loaded for a second or more.
-	[[nodiscard]] bool     IsQuiet() const noexcept { return m_gc_tick - m_busy_tick >= 60; }
+	[[nodiscard]] bool     IsQuiet(uint64_t frames = 60) const noexcept { return m_gc_tick - m_busy_tick >= frames; }
 	[[nodiscard]] BufferId FindBuffer(uint64_t vaddr, uint64_t size);
 	// Finds the buffer of memory that shaders read by address, and keeps it from the collector as
 	// long as all such buffers that nothing else uses stay below a limit.

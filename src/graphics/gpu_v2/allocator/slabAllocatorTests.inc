@@ -244,10 +244,16 @@ TEST(GpuV2SlabTrim, KeepsPerSizeReserveAndTrimsWarmedSlabsAfterLoad) {
 
 namespace {
 
-uintptr_t g_fake_slab_handle = 0;
+uintptr_t      g_fake_slab_handle   = 0;
+VkDeviceMemory g_forced_slab_handle = VK_NULL_HANDLE;
 
 VKAPI_ATTR VkResult VKAPI_CALL FakeAllocateSlab(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*,
                                                 VkDeviceMemory* out) {
+	if (g_forced_slab_handle != VK_NULL_HANDLE) {
+		*out                 = g_forced_slab_handle;
+		g_forced_slab_handle = VK_NULL_HANDLE;
+		return VK_SUCCESS;
+	}
 	*out = reinterpret_cast<VkDeviceMemory>(++g_fake_slab_handle);
 	return VK_SUCCESS;
 }
@@ -261,6 +267,7 @@ TEST(GpuV2SlabTrim, WarmedSlabsKeepProtectionAcrossFramesAndReuse) {
 	constexpr uint32_t     DEV   = 1;
 	constexpr VkDeviceSize LARGE = 64 * MIB;
 	g_fake_slab_handle           = 100;
+	g_forced_slab_handle         = VK_NULL_HANDLE;
 
 	VkDeviceContext vk;
 	SlabAllocatorTestAccess::InitFakeDevice(vk);
@@ -304,6 +311,55 @@ TEST(GpuV2SlabTrim, WarmedSlabsKeepProtectionAcrossFramesAndReuse) {
 	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 2u);
 	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 2u);
 
+	slabs.Shutdown();
+}
+
+TEST(GpuV2SlabTrim, ReusedMemoryHandleGetsNewLooseSlabId) {
+	constexpr uint32_t     DEV           = 1;
+	const VkDeviceMemory   reused_handle = reinterpret_cast<VkDeviceMemory>(static_cast<uintptr_t>(0x1234));
+	g_fake_slab_handle                   = 200;
+	g_forced_slab_handle                 = VK_NULL_HANDLE;
+
+	VkDeviceContext vk;
+	SlabAllocatorTestAccess::InitFakeDevice(vk);
+	SlabAllocator slabs;
+	GpuV2Config   cfg;
+	std::string   err;
+	ASSERT_TRUE(slabs.Initialize(vk, cfg, &err, false, {.allocate = FakeAllocateSlab, .free = FakeFreeSlab})) << err;
+	slabs.EndWarmup();
+
+	// Keep one empty 16 MiB device slab so trimming over budget frees the larger 64 MiB slab first.
+	SlabAllocation small_alloc;
+	ASSERT_TRUE(slabs.AllocateRequirements({.size = 1 * MIB, .alignment = 1024, .memoryTypeBits = 1u << DEV},
+	                                       SlabMemoryClass::DeviceLocal, SlabContent::Optimal, nullptr, small_alloc));
+	slabs.FreeDevice(small_alloc);
+
+	g_forced_slab_handle = reused_handle;
+	SlabAllocation big_alloc;
+	ASSERT_TRUE(slabs.AllocateRequirements({.size = 16 * MIB, .alignment = 1024, .memoryTypeBits = 1u << DEV},
+	                                       SlabMemoryClass::DeviceLocal, SlabContent::Optimal, nullptr, big_alloc));
+	const auto first_loose = slabs.ListLoose();
+	ASSERT_EQ(first_loose.size(), 1u);
+	EXPECT_EQ(first_loose[0].memory, reused_handle);
+	const uint64_t first_id = first_loose[0].id;
+	EXPECT_NE(first_id, 0u);
+
+	slabs.FreeDevice(big_alloc);
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(6));
+	slabs.TrimOne(true);
+	ASSERT_EQ(slabs.GetStats().trimmed_slabs, 1u);
+
+	// Reusing the same driver handle for a new slab yields a strictly new creation generation.
+	g_forced_slab_handle = reused_handle;
+	SlabAllocation big_alloc2;
+	ASSERT_TRUE(slabs.AllocateRequirements({.size = 16 * MIB, .alignment = 1024, .memoryTypeBits = 1u << DEV},
+	                                       SlabMemoryClass::DeviceLocal, SlabContent::Optimal, nullptr, big_alloc2));
+	const auto second_loose = slabs.ListLoose();
+	ASSERT_EQ(second_loose.size(), 1u);
+	EXPECT_EQ(second_loose[0].memory, reused_handle);
+	EXPECT_NE(second_loose[0].id, first_id);
+
+	slabs.FreeDevice(big_alloc2);
 	slabs.Shutdown();
 }
 

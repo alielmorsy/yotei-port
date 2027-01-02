@@ -34,6 +34,7 @@ void SetBlockUser(VmaAllocator allocator, VmaAllocation allocation, BlockUser us
 
 struct LooseBlock {
 	VkDeviceMemory        memory = VK_NULL_HANDLE;
+	uint64_t              id     = 0;
 	uint64_t              used   = 0;
 	uint64_t              holes  = 0;
 	std::vector<uint64_t> users;

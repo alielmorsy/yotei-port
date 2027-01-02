@@ -84,6 +84,7 @@ struct SlabLoose {
 // A shared slab of the card in use that is less than three quarters full.
 struct LooseSlab {
 	VkDeviceMemory memory = VK_NULL_HANDLE;
+	uint64_t       id     = 0; // Creation generation, unique even if the driver reuses `memory`.
 	VkDeviceSize   size   = 0;
 	VkDeviceSize   used   = 0;
 	std::vector<uint64_t> owners; // One for each allocation, see SetOwner.
@@ -303,6 +304,7 @@ private:
 
 	struct Slab {
 		VkDeviceMemory memory = VK_NULL_HANDLE; // Null: the place is free.
+		uint64_t       id     = 0;              // Creation generation, unique across handle reuse.
 		VkDeviceSize   size   = 0;
 		uint32_t       type   = 0;
 		bool           host   = false; // Not device-local.
@@ -359,7 +361,8 @@ private:
 	std::vector<Slab>                     m_slabs;
 	std::vector<uint32_t>                 m_kept;       // Large blocks without a user, the longest unused first.
 	std::vector<Candidate>                m_candidates; // Of TakeFromSlabs, for its memory.
-	uint64_t                              m_serial = 0; // Goes on over Shutdown.
+	uint64_t                              m_serial       = 0; // Goes on over Shutdown.
+	uint64_t                              m_next_slab_id = 0; // Goes on over Shutdown.
 	SlabStats                             m_stats;
 	bool                                  m_warmup       = true;
 	uint32_t                              m_warmup_slabs = 0;

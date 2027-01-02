@@ -99,36 +99,53 @@ BlockMover::Needs BlockMover::NeedsOf(uint64_t owner) {
 
 void BlockMover::Stop() {
 	if (m_block != VK_NULL_HANDLE) {
-		m_block = VK_NULL_HANDLE;
+		m_block    = VK_NULL_HANDLE;
+		m_block_id = 0;
 		m_to_move.clear();
 		Kyty::GpuV2::DrainBlock(m_context.GetGraphics().allocator, VK_NULL_HANDLE);
 	}
 }
 
+void BlockMover::GiveUp(uint64_t& reason) {
+	reason++;
+	m_given_up.push_back(m_block_id);
+	Stop();
+}
+
 // The block with the most holes for the bytes to copy. Only one whose users can all move, and only if the holes of the
-// other loose ones could take them twice over: what lies between others seldom fits exactly. No smaller blocks than
-// 64 MB: they give little back, and two of them could take turns.
+// other loose ones of the same size could take them twice over: what lies between others seldom fits exactly.
+// 64 MiB blocks always go before smaller ones; smaller ones are only compacted once their loose holes reach 128 MiB.
 void BlockMover::Choose() {
-	const auto allocator = m_context.GetGraphics().allocator;
-	auto       blocks    = Kyty::GpuV2::ListLooseBlocks(allocator);
-	uint64_t   holes     = 0;
+	const auto allocator   = m_context.GetGraphics().allocator;
+	auto       blocks      = Kyty::GpuV2::ListLooseBlocks(allocator);
+	uint64_t   holes_large = 0;
+	uint64_t   holes_small = 0;
 	for (const auto& block: blocks) {
-		holes += block.holes;
+		(IsLarge(block) ? holes_large : holes_small) += block.holes;
 	}
 	std::ranges::sort(blocks, std::greater {}, [](const auto& block) {
 		return static_cast<double>(block.holes) / static_cast<double>(block.used);
 	});
-	const auto start = std::chrono::steady_clock::now();
-	const auto best = std::ranges::find_if(blocks, [&](const auto& block) {
-		return IsLarge(block) && std::chrono::steady_clock::now() - start < MostTime &&
-		       holes - block.holes >= block.used * 2 && std::ranges::all_of(block.users, [&](uint64_t owner) {
+	// Always empty 64 MiB blocks first: four times as much room per driver free.
+	std::ranges::stable_partition(blocks, IsLarge);
+	const bool compact_small = holes_small >= 128 * MiB;
+	const auto start         = std::chrono::steady_clock::now();
+	const auto best          = std::ranges::find_if(blocks, [&](const auto& block) {
+		const bool     large = IsLarge(block);
+		const uint64_t holes = large ? holes_large : holes_small;
+		return (large || compact_small) && std::chrono::steady_clock::now() - start < MostTime &&
+		       std::ranges::find(m_given_up, block.id) == m_given_up.end() &&
+		       holes >= block.holes + block.used * 2 && std::ranges::all_of(block.users, [&](uint64_t owner) {
 			       return Look(owner, block.memory) == BlockStay::Moves;
 		       });
 	});
 	if (best != blocks.end()) {
-		m_block   = best->memory;
-		m_to_move = std::move(best->users);
+		m_block    = best->memory;
+		m_block_id = best->id;
+		m_to_move  = std::move(best->users);
 		Kyty::GpuV2::DrainBlock(allocator, m_block);
+	} else {
+		m_given_up.clear();
 	}
 }
 
@@ -137,8 +154,21 @@ void BlockMover::Run() {
 	if (mode == 0) [[likely]] {
 		return;
 	}
-	if (!m_context.GetGraphics().IsCardFull() || !m_context.GetBufferCache().IsQuiet() || PassProbe::s_active ||
-	    !m_context.GetCommandScheduler().Active()) {
+	// An area that loads asks for hundreds of MB within seconds, so start compacting before the card spills.
+	constexpr int64_t Ahead     = 512 * MiB;
+	const auto&       graphics  = m_context.GetGraphics();
+	const int64_t     card_room = graphics.CardRoom();
+	const bool        want_work = graphics.IsCardFull() || graphics.IsOverBudget(Ahead) || card_room < Ahead;
+	if (!want_work || PassProbe::s_active || !m_context.GetCommandScheduler().Active()) {
+		Stop();
+		return;
+	}
+	if (graphics.IsCardFull() || card_room < 0) {
+		// While spilling, keep a partially drained block across brief upload bursts and resume sooner.
+		if (!m_context.GetBufferCache().IsQuiet(15)) {
+			return;
+		}
+	} else if (!m_context.GetBufferCache().IsQuiet()) {
 		Stop();
 		return;
 	}
@@ -146,14 +176,19 @@ void BlockMover::Run() {
 }
 
 void BlockMover::Step(bool check) {
-	// Windows takes about 15 ms for a block that goes back, so not more than six a minute.
-	constexpr auto     Pause     = std::chrono::seconds(10);
+	// Windows takes about 15 ms for a block that goes back, so normally not more than six a minute. Once the card
+	// is spilling, each frame loses more than that to what lies in system memory.
+	constexpr int64_t  FarOver   = 512 * MiB;
 	constexpr uint64_t MostBytes = 8 * MiB; // Except for a single larger one.
 	auto&              graphics  = m_context.GetGraphics();
-	const auto start = std::chrono::steady_clock::now();
+	const auto         start     = std::chrono::steady_clock::now();
+	const int64_t      card_room = graphics.CardRoom();
+	const bool         far_over  = graphics.IsOverBudget(-FarOver) || card_room < 0;
+	const bool         heavy     = card_room < -static_cast<int64_t>(256 * MiB);
+	const auto         most_time = far_over ? MostTime * 5 : MostTime;
 	if (m_block == VK_NULL_HANDLE) {
 		if (start >= m_next_choice) [[unlikely]] {
-			m_next_choice = start + Pause;
+			m_next_choice = start + std::chrono::seconds(heavy ? 1 : far_over ? 2 : 10);
 			Choose(); // Which is this frame's share.
 		}
 		return;
@@ -162,7 +197,7 @@ void BlockMover::Step(bool check) {
 		return; // New memory would wait for that.
 	}
 	uint64_t bytes = 0;
-	while (!m_to_move.empty() && std::chrono::steady_clock::now() - start < MostTime) {
+	while (!m_to_move.empty() && std::chrono::steady_clock::now() - start < most_time) {
 		const auto owner = m_to_move.back();
 		const auto stay  = Look(owner, m_block);
 		if (stay == BlockStay::Leaving) { // It went, or got other memory by itself.
@@ -170,8 +205,7 @@ void BlockMover::Step(bool check) {
 			continue;
 		}
 		if (stay != BlockStay::Moves) {
-			m_came_to_stay++;
-			Stop();
+			GiveUp(m_came_to_stay);
 			return;
 		}
 		const auto user = NeedsOf(owner);
@@ -179,22 +213,19 @@ void BlockMover::Step(bool check) {
 			return;
 		}
 		if (!Kyty::GpuV2::HasRoomInBlocks(graphics.allocator, user.size, user.alignment)) {
-			m_no_room++;
-			Stop();
+			GiveUp(m_no_room);
 			return;
 		}
 		const auto now_in = Move(owner, check);
 		if (now_in == VK_NULL_HANDLE) {
-			m_failed++;
-			Stop();
+			GiveUp(m_failed);
 			return;
 		}
 		m_to_move.pop_back();
 		bytes += user.size;
 		m_bytes += user.size;
 		if (now_in == m_block) [[unlikely]] {
-			m_no_room++; // Another thread took the room meanwhile.
-			Stop();
+			GiveUp(m_no_room); // Another thread took the room meanwhile.
 			return;
 		}
 	}
@@ -364,8 +395,13 @@ void BlockMover::DumpDiagStats(FILE* out) {
 	uint32_t                           movable = 0, buffers_only = 0;
 	uint64_t                           holes   = 0;
 	const auto blocks = Kyty::GpuV2::ListLooseBlocks(m_context.GetGraphics().allocator);
+	uint64_t   holes_small = 0;
 	for (const auto& block: blocks) {
-		bool moves = IsLarge(block), buffers = true;
+		holes_small += IsLarge(block) ? 0 : block.holes;
+	}
+	const bool compact_small = holes_small >= 128 * MiB;
+	for (const auto& block: blocks) {
+		bool moves = IsLarge(block) || compact_small, buffers = true;
 		for (const auto owner: block.users) {
 			const auto stay = Look(owner, block.memory);
 			moves &= stay == BlockStay::Moves;

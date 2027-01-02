@@ -416,6 +416,7 @@ bool SlabAllocator::MakeMemory(VkDeviceSize size, uint32_t type, const VkMemoryD
 
 // The mutex is held.
 uint32_t SlabAllocator::AddSlab(Slab&& slab) {
+	slab.id          = ++m_next_slab_id;
 	const auto place = std::ranges::find(m_slabs, VkDeviceMemory {VK_NULL_HANDLE}, &Slab::memory);
 	const auto index = static_cast<uint32_t>(place - m_slabs.begin());
 	if (place == m_slabs.end()) {
@@ -1041,6 +1042,7 @@ std::vector<LooseSlab> SlabAllocator::ListLoose() const {
 		    slab.size - used > slab.size / 4) {
 			auto& loose = found.emplace_back();
 			loose.memory = slab.memory;
+			loose.id     = slab.id;
 			loose.size   = slab.size;
 			loose.used   = used;
 			slab.heap.ForEachUsed(

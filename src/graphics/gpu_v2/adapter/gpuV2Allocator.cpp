@@ -163,7 +163,7 @@ void PrintHoles(VmaAllocator allocator, std::FILE* out) {
 std::vector<LooseBlock> ListLooseBlocks(VmaAllocator allocator) {
 	std::vector<LooseBlock> blocks;
 	for (auto& slab: Get(allocator).slabs.ListLoose()) {
-		blocks.push_back({slab.memory, slab.used, slab.size - slab.used, std::move(slab.owners)});
+		blocks.push_back({slab.memory, slab.id, slab.used, slab.size - slab.used, std::move(slab.owners)});
 	}
 	return blocks;
 }

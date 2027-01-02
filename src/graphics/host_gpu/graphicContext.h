@@ -191,6 +191,21 @@ struct GraphicContext {
 	[[nodiscard]] uint64_t GetCacheMemoryUsage() const;
 	// Whether the process holds more of the card than Windows grants it, those blocks included.
 	[[nodiscard]] bool     IsCardFull() const;
+	// Whether the card would be over its budget with `more` bytes.
+	[[nodiscard]] bool     IsOverBudget(int64_t more) const;
+	// Bytes that this process can still have on the card before Windows moves memory out for it, negative once it
+	// has. Vulkan's budget can sit well above that when other programs share the card. INT64_MAX while unknown.
+	[[nodiscard]] int64_t  CardRoom() const;
+	// What of the card this process can hold before Windows starts moving memory out, given the card's threshold
+	// and what this process and all processes currently hold there. INT64_MAX when unknown.
+	[[nodiscard]] static constexpr int64_t CardLimit(uint64_t full_threshold, uint64_t own_on_card,
+	                                                 uint64_t all_programs) noexcept {
+		if (full_threshold == 0 || own_on_card == 0 || all_programs < own_on_card) {
+			return INT64_MAX;
+		}
+		const uint64_t others = all_programs - own_on_card;
+		return others >= full_threshold ? int64_t {0} : static_cast<int64_t>(full_threshold - others);
+	}
 	// Whether the thread that frees has video memory left to give back, which new memory can wait for.
 	[[nodiscard]] bool     IsFreeing() const noexcept { return m_freeing_device_bytes != 0; }
 	// Whether copies of finished writes may not wait behind others (KYTY_READY_TRANSFER_QUEUE=0: off).
@@ -297,8 +312,6 @@ struct GraphicContext {
 	uint32_t screen_height = 0;
 
 private:
-	// Whether the card would be over its budget with `more` bytes.
-	[[nodiscard]] bool                     IsOverBudget(int64_t more) const;
 	[[nodiscard]] VmaAllocationCreateFlags DedicatedFlag(uint64_t size) const;
 	void DescribeImage(const vk::ImageCreateInfo& info, const VmaAllocationInfo& allocated,
 	                   bool texture, VulkanImage& image);
@@ -330,11 +343,16 @@ private:
 		uint64_t      device     = 0; // Bytes of the card that it surely gives back.
 		std::vector<vk::ImageView> views {};
 	};
-	void TrimBlocks(); // Frees empty ones beyond a few.
+	void UpdateCardLimit(); // Free thread: refreshes what other programs leave on the card.
+	void TrimBlocks();      // Frees empty ones beyond a few.
 	void Free(Freed freed);
 	void FreeThread(const std::stop_token& stop);
 
-	uint64_t              m_texture_device_limit = UINT64_MAX;
+	uint64_t                                          m_texture_device_limit = UINT64_MAX;
+	std::optional<std::array<uint8_t, VK_LUID_SIZE>>  m_card_luid;
+	uint64_t                                          m_card_full_threshold  = 0;
+	std::atomic<int64_t>                              m_card_limit {INT64_MAX};
+	std::chrono::steady_clock::time_point m_next_card_look; // Free thread.
 	std::atomic<uint64_t> m_texture_device_bytes {0};
 	std::atomic<uint64_t> m_hidden_host_blocks {0};
 	std::atomic<uint32_t> m_device_memories {0}; // Live VkDeviceMemory objects.
