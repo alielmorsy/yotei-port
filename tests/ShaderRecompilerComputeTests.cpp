@@ -21831,7 +21831,7 @@ public:
           Require(name, "blocks once", shows(after, 0x3c003c00u, 0x3c003c00u), "the image was cleared twice");
         }
       }
-      // With 3 only block heads of NaN clear.
+      // With 3 only block heads clear.
       const auto block_clears = [&] {
         return RenderExecutorTestAccess::ShadowCounts(context.GetRenderExecutor())[3];
       };
@@ -21844,20 +21844,40 @@ public:
           };
         };
         const auto counted = block_clears();
-        const auto nan = run(mode, velocity, by_heads(0x7e007e00u, 0x8000u));
-        Require(name, "usual blocks", nan.loaded == 0 && nan.cleared == velocity.info.data.size &&
-                    shows(nan, 0x7e007e00u, 0x7e007e00u) && block_clears() == counted + 1,
-                "motion vectors were not cleared to NaN");
+        const auto clears = [&](const char *at, const TextureCache::ImageDesc &desc, u32 a, u32 b) {
+          const auto after = run(mode, desc, by_heads(a, b));
+          Require(name, at, after.loaded == 0 && after.cleared == desc.info.data.size &&
+                      shows(after, a, desc.info.bytes_per_block == 4 ? a : b),
+                  "blocks were not cleared to their color");
+        };
+        clears("usual blocks of numbers", rg_dcc, 0xbc00bc00u, 0);
+        clears("usual blocks of four numbers", rgba_dcc, 0xbc00bc00u, 0x3c000000u);
+        clears("usual blocks of zeros", rgba_dcc, 0, 0);
+        clears("usual blocks, NaN in part", rgba_dcc, 0x7e007e00u, 0);
+        clears("usual blocks of NaN", velocity, 0x7e007e00u, 0x8000u);
+        const auto used = counted + 5;
         const auto loads = [&](const char *at, const TextureCache::ImageDesc &desc, auto &&writes) {
           const auto before = run(0, desc, writes);
           const auto after = run(mode, desc, writes);
           Require(name, at, after.loaded != 0 && after.cleared == 0 && before.texels == after.texels &&
-                      before.memory == after.memory && block_clears() == counted + 1,
-                  "a fill that is no clear to NaN was not loaded as before");
+                      before.memory == after.memory && block_clears() == used,
+                  "a fill that is no such clear was not loaded as before");
         };
-        loads("usual blocks of numbers", rg_dcc, by_heads(0xbc00bc00u, 0));
-        loads("usual blocks of four numbers", rgba_dcc, by_heads(0xbc00bc00u, 0xbc00bc00u));
-        loads("usual blocks, NaN in part", rgba_dcc, by_heads(0x7e007e00u, 0));
+        // The image is made after the fill.
+        for (const bool later_store : {false, true}) {
+          g_image_fills = mode;
+          Result fresh{.desc = rgba_dcc};
+          auto &filled = fresh.desc.info;
+          filled.data.address = allocate(filled.data.size);
+          filled.metadata.range.address = allocate(filled.metadata.range.size);
+          std::memset(reinterpret_cast<void *>(filled.data.address), 0x35, filled.data.size);
+          std::memset(reinterpret_cast<void *>(filled.metadata.range.address), 0xff, filled.metadata.range.size);
+          by_heads(0xbc00bc00u, 0x3c000000u)(fresh.desc);
+          if (later_store) fill(filled.data.address + 0x1000, 0x800, all(0x3c003c00u));
+          use(fresh);
+          Require(name, "blocks before the image", shows(fresh, 0xbc00bc00u, 0x3c000000u) != later_store,
+                  later_store ? "a store after the fill was lost" : "a new image shows what the blocks held before");
+        }
         loads("usual fill", rg(Tile::kRenderTarget), whole);
         loads("usual fill with NaN", rg(Tile::kRenderTarget), [&](const auto &filled) {
           fill(filled.info.data.address, filled.info.data.size, all(0x7e007e00u));

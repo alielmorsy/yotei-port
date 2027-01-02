@@ -2176,6 +2176,9 @@ void TextureCache::InitializeImage(ImageId id) {
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
 	bool       missed = image.missed_write; // Unless all of it is loaded.
+	if (upload && m_waiting_fill_count != 0 && !image.KnownFill()) [[unlikely]] {
+		TakeWaitingFill(image);
+	}
 	if (upload && image.KnownFill() && ClearFilledImage(id)) [[unlikely]] {
 		return;
 	}
@@ -3257,7 +3260,39 @@ bool TextureCache::NoteImageFill(uint64_t address, uint64_t size, uint64_t value
 			noted = true;
 		}
 	});
+	if (!noted && head_bytes != 0) {
+		ForgetWaitingFills(address, size);
+		auto& waiting = m_waiting_fills[m_next_waiting_fill++ % m_waiting_fills.size()];
+		m_waiting_fill_count += waiting.end == 0 ? 1u : 0u;
+		waiting.fill  = {value, m_fill_epoch, head_bytes};
+		waiting.begin = address;
+		waiting.end   = address + size;
+	}
 	return noted;
+}
+
+void TextureCache::ForgetWaitingFills(uint64_t address, uint64_t size) {
+	if (m_waiting_fill_count == 0) [[likely]] {
+		return;
+	}
+	for (auto& waiting: m_waiting_fills) {
+		if (waiting.begin < address + size && address < waiting.end) {
+			waiting.end = 0;
+			m_waiting_fill_count--;
+		}
+	}
+}
+
+void TextureCache::TakeWaitingFill(Image& image) {
+	const auto found = std::ranges::find_if(m_waiting_fills, [&](const WaitingFill& waiting) {
+		return waiting.end != 0 && GuestRange {waiting.begin, waiting.end - waiting.begin} == image.info.data;
+	});
+	if (found == m_waiting_fills.end() || image.depth_id || image.info.IsDepth()) {
+		return;
+	}
+	image.NoteFill(found->fill);
+	found->end = 0;
+	m_waiting_fill_count--;
 }
 
 // The clear that leaves the bytes of a fill in every texel, if a clear can.
@@ -3613,6 +3648,7 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	// Another image over these bytes may wait for a clear instead of a load, from a fill they replace.
 	m_texture_cache.ForEachImageInRegion(image.info.data.address, copy_size,
 	                                     [](ImageId, Image& other) { other.ForgetFill(); });
+	m_texture_cache.ForgetWaitingFills(image.info.data.address, copy_size);
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
 	return true;
 }
@@ -3801,6 +3837,7 @@ bool TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
 	}
 	std::scoped_lock lock {m_lock};
 	bool             found = DropMetaFills(address, size);
+	ForgetWaitingFills(address, size);
 	ForEachImageInRegion(address, size, [&](ImageId id, Image& image) {
 		found = true;
 		image.ForgetFill();
@@ -3913,6 +3950,7 @@ void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	}
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
+	ForgetWaitingFills(address, size);
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
 	const auto       page_end   = Common::AlignUp(address + size, TRACKER_PAGE_SIZE);
 	Common::SmallVector<ImageId, 8> image_ids;
