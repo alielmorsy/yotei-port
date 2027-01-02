@@ -215,7 +215,7 @@ static void PrintUsage() {
 	::printf("  --no-redzone                         Do not protect the guest SysV red zone.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n"
-	         "                                       MouseLook=On or Off: the mouse camera and PC keys (F7) at the start;\n"
+	         "                                       MouseLook=On or Off: the mouse turns the camera (always with the PC keys);\n"
 	         "                                       default: on for Ghost of Yotei 2.002.\n"
 	         "                                       PadLayer=On or Off: touchpad and tilt on the GyroToggle button\n"
 	         "                                       of every gamepad or of none; default: those without a touchpad.\n");
@@ -759,6 +759,9 @@ static void LoadConfig(const std::vector<std::string>& args) {
 	g_config_file = given || Common::File::IsFileExisting(path)
 	                    ? new Config::File(Config::LoadFile(path))
 	                    : nullptr;
+	if (g_config_file == nullptr) {
+		Config::SetNewFile(path);
+	}
 }
 
 static bool ApplyConfig(const Config::File& file, const RunOptions& command_line,

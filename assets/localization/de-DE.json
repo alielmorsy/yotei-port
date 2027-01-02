@@ -8,6 +8,7 @@
   "quit.select": "AUSWÄHLEN",
   "quit.back": "ZURÜCK",
   "quit.hold": "ZUM BEENDEN HALTEN",
+  "mouse.speed": "KAMERATEMPO DER MAUS",
   "touch.draw": "LINKSKLICK HALTEN UND MAUS BEWEGEN",
   "touch.leave": "MAUS WIE ZUVOR"
 }

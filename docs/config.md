@@ -117,7 +117,9 @@ If DLSS, FSR 4 or frame generation is on but its DLL is missing, the emulator pr
 
 **Tsushima PC** is the default in the launcher’s Controls page for Ghost of Yōtei `02.002.000`. It uses the shipped Ghost of Tsushima PC defaults where the games share an action. The handful of Yōtei-specific mappings are marked in the table. [Input research and Tsushima’s full default table](https://github.com/alielmorsy/yotei-port/discussions/108#discussioncomment-21021217)
 
-Edit a binding or select another layout in the launcher to use your own controls. In `config.json`, `controller.pcKeys` selects the Tsushima layout when `true`, and `controller.keymap` supplies the custom bindings when it is `false`. A standalone emulator with no keyboard mappings defaults to Tsushima PC on the supported game version. `F7` toggles mouse capture and the PC input layer. `"MouseLook": "Off"` keeps capture off at startup.
+Edit a binding or select another layout in the launcher to use your own controls. In `config.json`, `controller.pcKeys` selects the Tsushima layout when `true`, and `controller.keymap` supplies the custom bindings when it is `false`. A standalone emulator with no keyboard mappings defaults to Tsushima PC on the supported game version. Keyboard, mouse and controller all work at the same time, and the game shows the keys or buttons of whichever you used last. `"MouseLook": "Off"` keeps the mouse off the camera, but only with your own bindings.
+
+Press `F9` for a slower mouse camera or `F10` for a faster one while you play. Hold the key to keep going. The speed appears on screen, and is written to `controller.keymap.MouseSensitivity` (`0.1` to `5`) for the next start, in a new `config.json` if there is none. A binding of your own on `F9` or `F10` goes first.
 
 Keys below are physical positions on a US keyboard. The game shows the local key name or keycap. On a keyboard without Latin letters, such as a Russian one, it shows the US letter of the key, because the game’s font and the keycaps have no others. The game’s choice of controller scheme and stick settings do not change the PC layout.
 

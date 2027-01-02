@@ -43,6 +43,15 @@ struct HostInputTouchPadVisualState {
 	HostInputPadVisualState pad;
 };
 
+constexpr float HOST_INPUT_LEAST_MOUSE_SPEED = 0.1f;
+constexpr float HOST_INPUT_MOST_MOUSE_SPEED  = 5.0f;
+
+// Shown for a moment after a change.
+struct HostInputMouseSpeed {
+	float value   = 0.0f;
+	float opacity = 0.0f; // Zero: not shown.
+};
+
 void               HostInputInit(SDL_Window* window);
 void               HostInputShutdown();
 // The scan code is an SDL_Scancode, 0 if not known.
@@ -66,7 +75,9 @@ void               HostInputReleaseGamepads();
 void               HostInputSetTouchPadMode(bool enabled);
 void               HostInputToggleTouchPadMode();
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
-void               HostInputToggleMouseToJoystick();
+// Returns false if the mouse moves no camera, or if the player has that key for something else.
+[[nodiscard]] bool HostInputChangeMouseSpeed(int steps, int key_code);
+[[nodiscard]] HostInputMouseSpeed GetHostInputMouseSpeed();
 // While the cheat menu is open: nothing stays pressed, and the mouse is a pointer again.
 void               HostInputSetMenuOpen(bool open);
 [[nodiscard]] bool HostInputHasCustomKeyboard();

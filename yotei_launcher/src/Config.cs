@@ -125,9 +125,8 @@ public static class Config
             if (map.ContainsKey(off) || Logic.Controls.Any(c => map.ContainsKey(front + c.Id)))
                 flat[table] = new JsonObject(Logic.Controls.Select(c => KeyValuePair.Create<string, JsonNode?>(c.Id, map[front + c.Id]?.DeepClone() ?? "")));
         if (double.TryParse(map["MouseSensitivity"]?.ToString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var speed) && double.IsFinite(speed)) flat["mouseSpeed"] = speed;
-        // "auto" was worked out at the last start, so the entry says nothing then.
-        var look = Word(map["MouseLook"]) == "On";
-        if (Word(flat["mouseLook"]) != "auto") flat["mouseLook"] = look ? "always" : flat["mouseLook"] == null ? "auto" : "never";
+        // "auto" is from an older launcher: with a controller connected it wrote Off, and nobody had chosen that.
+        flat["mouseLook"] = Word(map["MouseLook"]) == "Off" && Word(flat["mouseLook"]) != "auto" ? "never" : "always";
         var settings = Settings.Parse(flat);
         if (Get(from, "controller.pcKeys") == null && Get(from, "launcher.defaults") != null &&
             Logic.SameKeys(settings.Keys, Logic.Preset("mouse")))
@@ -139,7 +138,7 @@ public static class Config
     static string Extra(JsonObject from) => string.Join(" ", (Get(from, "arguments") as JsonArray ?? []).Select(a => a?.ToString() ?? "").Select(a => a == "" || a.Any(char.IsWhiteSpace) ? $"\"{a}\"" : a));
 
     /// gameDir: where the game really is, or "" when it is not there yet.
-    public static void Write(JsonObject to, Settings s, string gameDir, bool padConnected)
+    public static void Write(JsonObject to, Settings s, string gameDir)
     {
         void Put(string path, JsonNode? value)
         {
@@ -169,7 +168,7 @@ public static class Config
 
         var old = Get(to, "controller.keymap") as JsonObject;
         var map = new JsonObject();
-        foreach (var entry in Logic.Keymap(s, Logic.MouseLookOn(s, padConnected))) { var cut = entry.IndexOf('='); map[entry[..cut]] = entry[(cut + 1)..]; }
+        foreach (var entry in Logic.Keymap(s, Logic.MouseLookOn(s))) { var cut = entry.IndexOf('='); map[entry[..cut]] = entry[(cut + 1)..]; }
         foreach (var (id, value) in old ?? []) if (!Mine(id)) map[id] = value?.DeepClone();
         Put("controller.keymap", map);
 

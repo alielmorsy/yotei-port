@@ -3,6 +3,7 @@
 #include <SDL3/SDL.h>
 
 #include "common/assert.h"
+#include "common/configFile.h"
 #include "common/emulatorConfig.h"
 #include "common/logging/log.h"
 #include "graphics/presentation/window/menuClick.h"
@@ -12,10 +13,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
+#include <fmt/format.h>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -162,13 +165,17 @@ struct MouseJoystickState {
 };
 
 MouseJoystickState g_mouse;
-bool               g_mouse_refused  = false; // Switched off with F7.
+bool               g_pc_keys_ready  = false; // The names of the keys are there.
 bool               g_cheat_menu     = false; // Open, and the mouse is its pointer.
 bool               g_overlay_cursor = false; // A menu of the emulator needs the cursor.
 bool               g_touch_wanted   = false; // The game waits for a finger on the touchpad.
 uint64_t           g_touch_asked_at = 0; // Since when it does, before the mouse follows.
 SDL_Window*        g_mouse_window   = nullptr;
 uint64_t           g_cursor_hide_at = 0;
+// On the window's thread, and the overlay reads them.
+std::atomic<float>    g_speed_shown {0.0f};
+std::atomic<uint64_t> g_speed_shown_at {0}; // Zero: not shown.
+uint64_t              g_speed_save_at = 0;   // Zero: nothing to save.
 
 constexpr int      PAD_POLL_MS         = 8;
 constexpr uint64_t PAD_TAP_MS          = 300;
@@ -330,8 +337,7 @@ public:
 			if (entry.starts_with(MOUSE_SENSITIVITY)) {
 				const float sensitivity =
 				    std::strtof(value.c_str() + MOUSE_SENSITIVITY.size(), nullptr);
-				m_mouse_sensitivity =
-				    std::clamp(std::isfinite(sensitivity) ? sensitivity : 1.0f, 0.1f, 5.0f);
+				SetMouseSensitivity(std::isfinite(sensitivity) ? sensitivity : 1.0f);
 				continue;
 			}
 			if (entry.starts_with(TOUCH_PARTICLE_SKIN) || entry.starts_with("TouchCursorImage=")) {
@@ -354,8 +360,7 @@ public:
 			}
 
 			const bool reserved = binding.key == SDLK_F1 || binding.key == SDLK_F2 ||
-			                      binding.key == SDLK_F7 || binding.key == SDLK_F8 ||
-			                      binding.key == SDLK_F11;
+			                      binding.key == SDLK_F8 || binding.key == SDLK_F11;
 			if (binding.control == INVALID_CONTROL || reserved ||
 			    (binding.key == SDLK_UNKNOWN && binding.mouse_button == 0)) {
 				EXIT("Invalid input mapping: %s\n", value.c_str());
@@ -372,6 +377,10 @@ public:
 	// Not set: on for games that have the PC keys.
 	[[nodiscard]] std::optional<bool> MouseLook() const { return m_mouse_look; }
 	[[nodiscard]] float MouseSensitivity() const { return m_mouse_sensitivity; }
+	void                SetMouseSensitivity(float value) {
+		m_mouse_sensitivity =
+		    std::clamp(value, HOST_INPUT_LEAST_MOUSE_SPEED, HOST_INPUT_MOST_MOUSE_SPEED);
+	}
 	// Not set: gamepads without a touchpad have the layer.
 	[[nodiscard]] std::optional<bool> PadLayer() const { return m_pad_layer; }
 
@@ -460,8 +469,8 @@ private:
 	float                                    m_mouse_sensitivity = 1.0f;
 };
 
-const InputMap& GetInputMap() {
-	static InputMap map; // Not const: the tests replace it.
+InputMap& GetInputMap() {
+	static InputMap map;
 	return map;
 }
 
@@ -791,7 +800,7 @@ struct PcHeld {
 	std::array<std::size_t, 2> controls {INVALID_CONTROL, INVALID_CONTROL};
 };
 
-// What is held, and what it pressed: F7 or a menu can come before the release.
+// What is held, and what it pressed: a menu can come before the release.
 std::vector<PcHeld> g_pc_held;
 
 bool PcControlHeld(std::size_t control) {
@@ -1177,22 +1186,52 @@ void UpdateKeyNames() {
 	Hook::SetKeyNames(names);
 }
 
-// The texts of the game name the buttons of what the player used last.
+// The texts and pictures of the game name the buttons of what the player used last.
+void ShowButtonsOf(bool keys) {
+	if (keys == PcInputHook::KeysShown()) {
+		return;
+	}
+	PcInputHook::ShowKeys(keys);
+	// Nobody points at a menu with a gamepad.
+	if (g_mouse.free && !g_overlay_cursor && !TouchPadModeActive()) {
+		(void)(keys ? SDL_ShowCursor() : SDL_HideCursor());
+	}
+}
+
+// From where a stick or trigger last counted as moved.
+std::unordered_map<SDL_JoystickID, std::array<int, SDL_GAMEPAD_AXIS_COUNT>> g_pad_axes;
+
 void UpdateShownButtons(const SDL_Event& event) {
-	constexpr int   STICK_MOVED = 12000;
-	constexpr float MOUSE_MOVED = 3.0f;
+	constexpr int      STICK_MOVED   = 12000;
+	constexpr float    MOUSE_MOVED   = 8.0f;
+	constexpr uint64_t MOUSE_REST_MS = 250;
+	// Without a rest. One event of a slow hand is a single count.
+	static float    moved    = 0.0f;
+	static uint64_t moved_at = 0;
 	switch (event.type) {
-		case SDL_EVENT_GAMEPAD_BUTTON_DOWN: PcInputHook::ShowKeys(false); return;
+		case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+		case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN: ShowButtonsOf(false); return;
 		case SDL_EVENT_GAMEPAD_AXIS_MOTION:
-			if (std::abs(static_cast<int>(event.gaxis.value)) > STICK_MOVED) {
-				PcInputHook::ShowKeys(false);
+			if (event.gaxis.axis < SDL_GAMEPAD_AXIS_COUNT) {
+				// A stick that is held or does not rest in the middle sends events as well.
+				auto& from = g_pad_axes[event.gaxis.which][event.gaxis.axis];
+				if (std::abs(event.gaxis.value - from) > STICK_MOVED) {
+					from = event.gaxis.value;
+					ShowButtonsOf(false);
+				}
 			}
 			return;
-		case SDL_EVENT_MOUSE_MOTION:
-			if (std::abs(event.motion.xrel) + std::abs(event.motion.yrel) < MOUSE_MOVED) {
+		case SDL_EVENT_MOUSE_MOTION: {
+			const auto now_ms = SDL_GetTicks();
+			moved             = now_ms - moved_at > MOUSE_REST_MS ? 0.0f : moved;
+			moved_at          = now_ms;
+			moved += std::abs(event.motion.xrel) + std::abs(event.motion.yrel);
+			if (moved < MOUSE_MOVED) {
 				return;
 			}
+			moved = 0.0f;
 			break;
+		}
 		case SDL_EVENT_KEY_DOWN:
 		case SDL_EVENT_MOUSE_BUTTON_DOWN:
 		case SDL_EVENT_MOUSE_WHEEL: break;
@@ -1200,7 +1239,7 @@ void UpdateShownButtons(const SDL_Event& event) {
 		default: return;
 	}
 	if (PcKeysActive()) {
-		PcInputHook::ShowKeys(true);
+		ShowButtonsOf(true);
 	}
 }
 
@@ -1259,7 +1298,12 @@ void UpdateCursor(uint64_t now_ms) {
 	g_mouse.free = free;
 	CenterMouseStick();
 	Loader::MouseLookHook::Discard();
-	if (free && !touch) {
+	if (!free || touch) {
+		return;
+	}
+	if (PcKeysActive() && !PcInputHook::KeysShown() && !g_overlay_cursor) {
+		SDL_HideCursor(); // Until the mouse is used again, see ShowButtonsOf.
+	} else {
 		SDL_ShowCursor();
 		g_cursor_hide_at = Config::HideCursorEnabled() ? now_ms + CURSOR_IDLE_HIDE_MS : 0;
 	}
@@ -1317,6 +1361,48 @@ int PollMouse(uint64_t now_ms) {
 		g_mouse.output = true;
 	}
 	return MOUSE_POLL_INTERVAL_MS;
+}
+
+void SetMouseLook(bool enabled) {
+	if (enabled == g_mouse.enabled || !SetRelativeMouseMode(enabled)) {
+		return;
+	}
+	CenterMouseStick();
+	g_mouse         = {};
+	g_mouse.enabled = enabled;
+	LOGF("Mouse camera: %s\n", enabled ? "on" : "off");
+}
+
+// Keys and mouse work from the start in the game that is made for them, whatever else is connected.
+// The window can be older than the game's code, so the names of the keys cannot come from where the
+// mouse gets switched on.
+void StartPcKeys(bool focused) {
+	// With keys of the player's own there is no such layer, and only the mouse can be switched off.
+	const bool keys = PcInputHook::Installed();
+	if (!keys && !(Loader::MouseLookHook::Installed() && GetInputMap().MouseLook().value_or(true))) {
+		return;
+	}
+	if (keys && !g_pc_keys_ready) {
+		g_pc_keys_ready = true;
+		UpdateKeyNames();
+		PcInputHook::ShowKeys(true);
+	}
+	if (!g_mouse.enabled && !g_cheat_menu && focused) {
+		// UpdateCursor takes the mouse, again and again if the system does not give it. Keys need none.
+		g_mouse = {.enabled = true, .free = true};
+	}
+}
+
+// For the next start, and the launcher shows it too.
+void SaveMouseSpeed() {
+	if (g_speed_save_at == 0) {
+		return;
+	}
+	g_speed_save_at = 0;
+	const auto text = fmt::format("{:.4g}", GetInputMap().MouseSensitivity());
+	if (!Config::SaveFileText("controller.keymap.MouseSensitivity", text)) {
+		LOGF("Mouse speed %s is not saved: config.json cannot be changed\n", text.c_str());
+	}
 }
 
 bool IsCursorActivity(const SDL_Event& event) {
@@ -1764,7 +1850,7 @@ void HostInputReleaseGamepads() {
 void HostInputInit(SDL_Window* window) {
 	g_mouse_window = window;
 	if (GetInputMap().MouseLook().value_or(false)) {
-		HostInputToggleMouseToJoystick();
+		SetMouseLook(true);
 	}
 	if (Config::HideCursorEnabled()) {
 		g_cursor_hide_at = SDL_GetTicks() + CURSOR_IDLE_HIDE_MS;
@@ -1782,7 +1868,10 @@ void HostInputShutdown() {
 		g_mouse = {};
 	}
 	ForgetKeys();
-	g_mouse_refused  = false;
+	SaveMouseSpeed();
+	g_speed_shown_at = 0;
+	g_pc_keys_ready  = false;
+	g_pad_axes.clear();
 	g_overlay_cursor = false;
 	g_touch_wanted   = false;
 	g_touch_asked_at = 0;
@@ -1941,37 +2030,38 @@ void HostInputSetMenuOpen(bool open) {
 		(void)SDL_ShowCursor();
 	}
 	if (mouse_look) {
-		HostInputToggleMouseToJoystick();
+		SetMouseLook(!open);
 	}
 	if (!open && Config::HideCursorEnabled()) {
 		(void)SDL_HideCursor();
 	}
 }
 
-void HostInputToggleMouseToJoystick() {
-	if (g_mouse.enabled) {
-		SetRelativeMouseMode(false);
-		CenterMouseStick();
-		g_mouse         = {};
-		g_mouse_refused = true;
-		PcInputHook::ShowKeys(false);
-		LOGF("Mouse to right stick: disabled\n");
-		return;
+bool HostInputChangeMouseSpeed(int steps, int key_code) {
+	constexpr float    STEP    = 0.05f;
+	constexpr uint64_t SAVE_MS = 1000;
+	auto&              map     = GetInputMap();
+	const bool         taken   = !PcKeysActive() && map.Custom() && map.FindKey(key_code) != INVALID_CONTROL;
+	if (!g_mouse.enabled || taken) {
+		return false;
 	}
+	map.SetMouseSensitivity((std::round(map.MouseSensitivity() / STEP) + static_cast<float>(steps)) * STEP);
+	g_speed_shown    = map.MouseSensitivity();
+	g_speed_shown_at = SDL_GetTicks();
+	g_speed_save_at  = SDL_GetTicks() + SAVE_MS; // Once, after the last step.
+	return true;
+}
 
-	if (!SetRelativeMouseMode(true)) {
-		return;
+HostInputMouseSpeed GetHostInputMouseSpeed() {
+	constexpr uint64_t SHOWN_MS = 2000;
+	constexpr float    FADE_MS  = 250.0f;
+	const auto         since    = g_speed_shown_at.load();
+	const auto         now_ms   = SDL_GetTicks();
+	if (since == 0 || now_ms >= since + SHOWN_MS) {
+		return {};
 	}
-	g_mouse.enabled = true;
-	g_mouse_refused = false;
-	if (PcInputHook::Installed()) {
-		UpdateKeyNames();
-		PcInputHook::ShowKeys(true);
-	}
-	LOGF("Mouse to right stick: enabled (F7 to release), %s keys\n",
-	     PcInputHook::Installed()   ? "PC"
-	     : GetInputMap().Custom() ? "mapped"
-	                                : "default");
+	const auto left = static_cast<float>(since + SHOWN_MS - now_ms);
+	return {.value = g_speed_shown, .opacity = std::min(left / FADE_MS, 1.0f)};
 }
 
 bool HostInputHasCustomKeyboard() {
@@ -2025,12 +2115,7 @@ std::string HostInputIconKey(std::string_view control, bool wheel, bool in_text)
 bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 	int        timeout = -1;
 	const bool focused = SDL_GetKeyboardFocus() == g_mouse_window;
-	// A game with the PC keys starts with them.
-	if (!g_mouse.enabled && !g_mouse_refused && !g_cheat_menu && focused &&
-	    PcInputHook::Installed() && GetInputMap().MouseLook().value_or(true)) [[unlikely]] {
-		HostInputToggleMouseToJoystick();
-		g_mouse_refused = !g_mouse.enabled; // Not again and again.
-	}
+	StartPcKeys(focused);
 	FollowStickOptions();
 	FollowTouch(SDL_GetTicks());
 	UpdateCursor(SDL_GetTicks());
@@ -2051,6 +2136,15 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		timeout = timeout < 0 ? wheel_timeout : std::min(timeout, wheel_timeout);
 	}
 
+	if (g_speed_save_at != 0) {
+		const auto now_ms = SDL_GetTicks();
+		if (now_ms >= g_speed_save_at) {
+			SaveMouseSpeed();
+		} else {
+			const int save_timeout = static_cast<int>(g_speed_save_at - now_ms);
+			timeout                = timeout < 0 ? save_timeout : std::min(timeout, save_timeout);
+		}
+	}
 	if (g_cursor_hide_at != 0 && !TouchPadModeActive()) {
 		const auto now_ms = SDL_GetTicks();
 		const int  cursor_timeout =

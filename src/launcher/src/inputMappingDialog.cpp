@@ -207,7 +207,7 @@ public:
 
 		auto* layout = new QVBoxLayout(this);
 		m_label      = new QLabel(
-		    tr("Press a key or mouse button.\nF1, F2, F7, F8, and F11 are reserved; Esc cancels."),
+		    tr("Press a key or mouse button.\nF1, F2, F8, and F11 are reserved; Esc cancels."),
 		    this);
 		m_label->setAlignment(Qt::AlignCenter);
 		layout->addWidget(m_label);
@@ -225,7 +225,7 @@ protected:
 			return;
 		}
 		if (event->key() == Qt::Key_F1 || event->key() == Qt::Key_F2 ||
-		    event->key() == Qt::Key_F7 || event->key() == Qt::Key_F8 ||
+		    event->key() == Qt::Key_F8 ||
 		    event->key() == Qt::Key_F11) {
 			m_label->setText(tr("That key is reserved by the emulator."));
 			return;
@@ -559,13 +559,13 @@ QWidget* InputMappingDialog::BuildTab(bool pad) {
 		m_sensitivity = new QDoubleSpinBox(page);
 		m_sensitivity->setObjectName(QStringLiteral("mouseSensitivity"));
 		m_sensitivity->setRange(0.1, 5.0);
-		m_sensitivity->setSingleStep(0.1);
-		m_sensitivity->setDecimals(1);
+		m_sensitivity->setSingleStep(0.05);
+		m_sensitivity->setDecimals(2);
 		m_sensitivity->setSuffix(QStringLiteral("×"));
 		m_sensitivity->setValue(DEFAULT_MOUSE_SENSITIVITY);
 		sensitivity_layout->addWidget(m_sensitivity);
 		sensitivity_layout->addWidget(
-		    new QLabel(tr("F7 in-game turns the mouse camera and the PC keys on or off."), page));
+		    new QLabel(tr("F9 and F10 change it while you play."), page));
 		sensitivity_layout->addStretch();
 		layout->addLayout(sensitivity_layout);
 
@@ -602,7 +602,7 @@ QStringList InputMappingDialog::Mapping() const {
 	}
 	if (m_sensitivity->value() != DEFAULT_MOUSE_SENSITIVITY) {
 		result.append(QLatin1String(MOUSE_SENSITIVITY) +
-		              QString::number(m_sensitivity->value(), 'f', 1));
+		              QString::number(m_sensitivity->value(), 'g', 4));
 	}
 	const auto skin = m_particle_skin->currentData().toString();
 	if (skin != QLatin1String("Classic")) {

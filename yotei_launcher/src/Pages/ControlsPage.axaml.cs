@@ -15,7 +15,7 @@ namespace Yotei;
 public partial class ControlsPage : Page
 {
     public static Choice[] Devices => [new("keyboard", Tr("controls.keyboard")), new("pad", Tr("pad.other"))];
-    public static Choice[] Looks => [new("auto", Tr("controls.lookAuto")), new("always", Tr("controls.lookAlways")), new("never", Tr("controls.lookNever"))];
+    public static Choice[] Looks => [new("always", Tr("controls.lookAlways")), new("never", Tr("controls.lookNever"))];
     public static Choice[] Lights => [new("game", Tr("controls.lightGame")), new("mine", Tr("controls.lightMine"))];
     static readonly (string Colour, string Id)[] Colours = [("#F0AE14", "ginkgo"), ("#C8102E", "maple"), ("#1F5BFF", "blue"), ("#00A86B", "pine"), ("#8A3FFC", "wisteria"), ("#FFFFFF", "snow")];
     static readonly Dictionary<string, string> Buttons = Logic.Preset("pad");
@@ -162,8 +162,9 @@ public partial class ControlsPage : Page
 
         MouseStrip.IsVisible = keyboard;
         PadStrip.IsVisible = !keyboard;
+        Look.IsEnabled = !Logic.TsushimaKeys(s);
         LookWarn.IsVisible = M.Exe?.MouseLook != true;
-        LookHelp.Text = M.Exe?.MouseLook != true ? Tr("controls.mouseF7") : Logic.MouseLookOn(s, M.Pad != null) ? Tr("controls.mouseOn") : Tr("controls.mouseOff");
+        LookHelp.Text = M.Exe?.MouseLook != true ? Tr("controls.mouseF7") : Logic.MouseLookOn(s) || Logic.TsushimaKeys(s) ? Tr("controls.mouseOn") : Tr("controls.mouseOff");
 
         PadName.Text = M.Pad?.Title ?? Tr("pad.none");
         PadPower.Text = M.Pad is not { } p ? Tr("controls.connect")

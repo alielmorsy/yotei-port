@@ -117,7 +117,7 @@ public sealed partial class Model : INotifyPropertyChanged
     void Write()
     {
         saving.Stop();
-        Emulator.SaveSettings(S, Info, Pad != null);
+        Emulator.SaveSettings(S, Info);
     }
     public void SaveIfWaiting() { if (saving.IsEnabled) Save(); }
 
@@ -198,7 +198,7 @@ public sealed partial class Model : INotifyPropertyChanged
     public int Multiplier => Math.Min(S.FrameGenMultiplier, Logic.MostFrames(Info));
     public Pixels OutputSize { get { var o = Logic.OutputOf(S); return new(o.W, o.H); } }
     public Pixels RenderSize => Logic.RenderSize(S);
-    public LaunchFacts Facts => new(Info.GameDir, Emulator.Full(S.UpdateDir), Emulator.PatchFile, RealUpscaler == "dlss" ? Info.DlssDir : "", Info.FsrDir, Pad != null, Exe?.MouseLook == true);
+    public LaunchFacts Facts => new(Info.GameDir, Emulator.Full(S.UpdateDir), Emulator.PatchFile, RealUpscaler == "dlss" ? Info.DlssDir : "", Info.FsrDir, Exe?.MouseLook == true);
 
     // ---- what the pages do ----
     public void Go(string page, string? row = null) => Went?.Invoke(page, row);
@@ -268,7 +268,7 @@ public sealed partial class Model : INotifyPropertyChanged
         get
         {
             if (Exe == null) return Tr("fault.noEmulator");
-            if (Modern) return Config.Text(Emulator.Fill(S, Info, Pad != null)).Replace("\r", "");
+            if (Modern) return Config.Text(Emulator.Fill(S, Info)).Replace("\r", "");
             var (args, env) = Launch;
             return Exe.Name + string.Concat(args.Select(a => (a.StartsWith("--") ? "\n  " : " ") + Emulator.Quote(a))) + "\n\n" + string.Join("\n", env.Select(p => p.Key + "=" + p.Value));
         }

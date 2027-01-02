@@ -65,7 +65,7 @@ static class ControlsTests
 
         Click(Mid(Chip("Cross"))); Click(Mid(Way("Cancel"))); Is((Waiting, m.S.Keys["Cross"]), ("", "J"), "Cancel, and the click is not taken as a mouse button");
         Click(Mid(Chip("Options"))); Key(PhysicalKey.Escape); Is((Waiting, m.S.Keys["Options"]), ("", "Escape"), "Esc can be used in the game");
-        Click(Mid(Chip("Cross"))); Key(PhysicalKey.F7); Is((Waiting, toasts[^1]), ("Cross", "F7 belongs to the emulator. Choose another key."), "reserved key");
+        Click(Mid(Chip("Cross"))); Key(PhysicalKey.F8); Is((Waiting, toasts[^1]), ("Cross", "F8 belongs to the emulator. Choose another key."), "reserved key");
         Key(PhysicalKey.MetaLeft); Is((Waiting, toasts[^1]), ("Cross", "The emulator does not know that key. Choose another one."), "unknown key");
         Click(Mid(Way("Leave empty"))); Is((Waiting, m.S.Keys["Cross"]), ("", ""), "Leave empty clears");
         Click(Mid(Chip("Cross"))); Key(PhysicalKey.Delete); Is((Waiting, m.S.Keys["Cross"]), ("", "Delete"), "Delete can be used too");

@@ -911,16 +911,17 @@ SystemOverlayVisualState GetSystemOverlayVisualState() noexcept {
 	const bool trophy_active      = g_trophy_notification_active.load(std::memory_order_acquire);
 	const bool quit               = g_quit_menu.load(std::memory_order_acquire).open ||
 	                  g_quit_fading.load(std::memory_order_acquire) || QuitHoldMs().has_value();
+	const bool mouse_speed        = GetHostInputMouseSpeed().opacity > 0.0f;
 	const bool splash             = g_splash_active.load(std::memory_order_acquire);
 	const auto cursor             = GetHostInputTouchPadVisualState();
 	const auto warmup             = GetShaderWarmUpSnapshot();
 	const auto compile_hud        = GetShaderCompileHudSnapshot();
 	const bool compile_hud_active =
 	    !warmup.active && IsShaderCompileHudVisible(compile_hud, SteadyNowMs());
-	return {core.active || dialog.active || system.active || trophy_active || splash || quit ||
+	return {core.active || dialog.active || system.active || trophy_active || mouse_speed || splash || quit ||
 	            cursor.enabled || warmup.active || compile_hud_active || CheatMenuVisible(),
 	        core.revision + dialog.revision + system.revision + (trophy_active ? 1u : 0u) +
-	            (splash ? 2u : 0u) + (quit ? 16u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
+	            (splash ? 2u : 0u) + (quit ? 16u : 0u) + (mouse_speed ? 32u : 0u) + static_cast<decltype(core.revision)>(cursor.revision) +
 	            (warmup.active ? 4u + warmup.done_pipelines + warmup.loaded_modules : 0u) +
 	            (compile_hud_active
 	                 ? 8u + static_cast<uint64_t>(compile_hud.active_compiles) +
@@ -2542,7 +2543,7 @@ struct SystemOverlay::Impl {
 		const auto quit_hold = QuitHoldMs();
 		if (!quit_menu.open && !quit_hold && quit_alpha <= 0.0f && quit_hold_alpha <= 0.0f && !has_overlay && !g_trophy_notification_active.load(std::memory_order_acquire) &&
 		    !g_splash_active.load(std::memory_order_acquire) &&
-		    !GetHostInputTouchPadVisualState().enabled && !PerformanceOverlayEnabled() &&
+		    !GetHostInputTouchPadVisualState().enabled && GetHostInputMouseSpeed().opacity <= 0.0f && !PerformanceOverlayEnabled() &&
 		    !warmup.active && !show_compile_hud && !CheatMenuVisible()) {
 			return false;
 		}
@@ -2596,6 +2597,13 @@ struct SystemOverlay::Impl {
 		if (touchpad.leave_key[0] != '\0') {
 			OverlayTheme::DrawKeyHints(io.DisplaySize, {{"LMB", Translate("touch.draw")},
 			                                            {touchpad.leave_key.data(), Translate("touch.leave")}});
+		}
+		if (const auto speed = GetHostInputMouseSpeed(); speed.opacity > 0.0f) {
+			// As much of the bar for twice the speed everywhere.
+			const float least = std::log(HOST_INPUT_LEAST_MOUSE_SPEED);
+			const float part  = (std::log(speed.value) - least) / (std::log(HOST_INPUT_MOST_MOUSE_SPEED) - least);
+			OverlayTheme::DrawSetting(io.DisplaySize, Translate("mouse.speed"), fmt::format("{:.2f}×", speed.value),
+			                          part, "F9", "F10", speed.opacity);
 		}
 		DrawCheatMenu(frame_extent.width, frame_extent.height);
 		DrawQuit(frame_extent, quit_menu, quit_hold);

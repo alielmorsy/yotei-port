@@ -27,6 +27,7 @@
   "quit.select": "SELECT",
   "quit.back": "BACK",
   "quit.hold": "HOLD TO QUIT",
+  "mouse.speed": "MOUSE CAMERA SPEED",
   "touch.draw": "HOLD LEFT CLICK AND MOVE",
   "touch.leave": "MOUSE AS BEFORE",
   "performance.generated_fps": "{0} FPS real, {1} shown   {2} ms",

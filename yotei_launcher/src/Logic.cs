@@ -21,7 +21,7 @@ public readonly record struct Pixels(int W, int H)
 {
     public override string ToString() => $"{W}\u00a0×\u00a0{H}";
 }
-public sealed record LaunchFacts(string GameDir, string UpdateDir, string PatchFile, string DlssDir, string FsrDir, bool PadConnected, bool MouseLookOption);
+public sealed record LaunchFacts(string GameDir, string UpdateDir, string PatchFile, string DlssDir, string FsrDir, bool MouseLookOption);
 
 /// The buttons of a controller by the emulator's names.
 [Flags]
@@ -95,7 +95,7 @@ public static class Logic
         new("TriggerEffectIntensity", "", "3", ""),
     ];
     /// Keys the emulator keeps for itself.
-    public static readonly string[] Reserved = ["F1", "F2", "F7", "F8", "F11"];
+    public static readonly string[] Reserved = ["F1", "F2", "F8", "F11"];
 
     // Primary gameplay keys shown by the launcher and used as a fallback on older game versions.
     // The full Tsushima layout, including context and alternate keys, is in hostInput.cpp.
@@ -246,7 +246,8 @@ public static class Logic
     // ---- command line, for an emulator that does not know config.json ----
     public static string[] SplitArgs(string text) => Regex.Matches(text, """(?:"[^"]*"|[^\s"])+""").Select(m => m.Value.Replace("\"", "")).ToArray();
 
-    public static bool MouseLookOn(Settings s, bool padConnected) => s.MouseLook == "always" || (s.MouseLook == "auto" && !padConnected);
+    /// A connected controller changes nothing: the game follows what was used last. With the Tsushima layout the emulator always has it on.
+    public static bool MouseLookOn(Settings s) => s.MouseLook != "never";
     static string Num(double n) => n.ToString(CultureInfo.InvariantCulture);
 
     /// "Control=Key" for everything the emulator's --keymap takes.
@@ -302,7 +303,7 @@ public static class Logic
         Flag(s.TrophyNotice && s.TrophySeconds != 6, "--trophy-duration", Num(s.TrophySeconds));
         Flag(s.AmdCpu, "--amd-cpu");
         // An old emulator does not start with Esc as a key.
-        args.AddRange(Keymap(s, MouseLookOn(s, facts.PadConnected) && facts.MouseLookOption).Where(e => !e.EndsWith("=Escape") && (facts.MouseLookOption || !e.StartsWith("MouseLook="))).SelectMany(e => new[] { "--keymap", e }));
+        args.AddRange(Keymap(s, MouseLookOn(s) && facts.MouseLookOption).Where(e => !e.EndsWith("=Escape") && (facts.MouseLookOption || !e.StartsWith("MouseLook="))).SelectMany(e => new[] { "--keymap", e }));
         if (s.Logs) Flag(true, "--printf-direction", "File", "--printf-output-file", "_kyty_launcher.txt");
         else Flag(true, "--printf-direction", "Silent");
         args.AddRange(SplitArgs(s.Extra));

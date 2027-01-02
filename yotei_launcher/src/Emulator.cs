@@ -115,14 +115,14 @@ namespace Yotei
         }
 
         /// config.json as it would be written now.
-        public JsonObject Fill(Settings s, Info info, bool padConnected)
+        public JsonObject Fill(Settings s, Info info)
         {
             var next = config.DeepClone().AsObject();
             var fitting = s.Copy();
             fitting.Upscaler = Logic.ChosenUpscaler(s, info);
             fitting.FrameGenMethod = Logic.ChosenGenerator(s, info);
             if (!Logic.IsNvidia(info)) fitting.Reflex = "off";
-            Config.Write(next, fitting, info.AskedGame == s.GameDir ? Short(info.GameDir) : "", padConnected);
+            Config.Write(next, fitting, info.AskedGame == s.GameDir ? Short(info.GameDir) : "");
             // The emulator does not start with a patch for another version. Without one, an unknown version runs as it is.
             if (!Logic.Knows(info.PatchVersion)) next["game"]!["patch"] = "";
             return next;
@@ -132,10 +132,10 @@ namespace Yotei
         public bool Says(string path) => Config.Get(config, path) != null;
 
         /// Writes config.json and the game patch that belongs to it.
-        public void SaveSettings(Settings s, Info info, bool padConnected)
+        public void SaveSettings(Settings s, Info info)
         {
             if (File.Exists(ConfigFile) && Edited) ReadConfig(out _); // for the keys that are not ours
-            var next = Fill(s, info, padConnected);
+            var next = Fill(s, info);
             Put(PatchFile, Config.Text(Patches.Combine(s, info.Patches, info.PatchVersion).Patch));
             Put(ConfigFile, Config.Text(next));
             config = next;

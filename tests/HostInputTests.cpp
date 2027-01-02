@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <climits>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -117,10 +119,14 @@ bool GetWindowSize(SDL_Window*, int* w, int* h) {
 	*h = window_size[1];
 	return window_size[0] > 0;
 }
+bool cursor = true;
+
 bool HideCursor() {
+	cursor = false;
 	return true;
 }
 bool ShowCursor() {
+	cursor = true;
 	return true;
 }
 SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
@@ -1025,21 +1031,80 @@ void TestPcKeysAreOnByDefault() {
 		      "the PC keys are not on by default");
 		HostInputKey(SDLK_LALT, true, SDL_SCANCODE_LALT);
 		Check(host_buttons == PAD_BUTTON_CIRCLE, "the PC keys do not work at once");
-		HostInputToggleMouseToJoystick();
 		HostInputKey(SDLK_LALT, false, SDL_SCANCODE_LALT);
-		WaitAt(1100);
-		Check(!g_mouse.enabled && !PcInputHook::KeysShown() && host_buttons == 0,
-		      "F7 does not switch the PC keys off");
-		HostInputKey(SDLK_J, true, SDL_SCANCODE_J);
-		Check(host_buttons == PAD_BUTTON_CROSS, "F7 does not bring the player's keys back");
-		HostInputKey(SDLK_J, false, SDL_SCANCODE_J);
 	}
+	// A launcher that met a controller writes Off.
 	UseKeymap({"MouseLook=Off"});
 	{
 		Inputs inputs;
 		WaitAt(1000);
-		Check(!g_mouse.enabled, "MouseLook=Off is ignored");
+		Check(g_mouse.enabled && PcInputHook::KeysShown(), "the PC keys wait for something");
 	}
+	UseKeymap({});
+}
+
+// The window opens before the game's code is there, and MouseLook=On takes the mouse at once.
+void TestPcKeysOfAnOlderWindow() {
+	PcGame().Close();
+	UseKeymap({"MouseLook=On"});
+	PcInputHook::SetKeyNames({});
+	PcInputHook::ShowKeys(false);
+	{
+		Inputs inputs;
+		HostInputInit(nullptr);
+		Check(g_mouse.enabled && !PcInputHook::KeysShown(), "the mouse is not on with the window");
+		WaitAt(1000);
+		Check(PcInputHook::KeysShown() && HostInputIconKey("L3", false) == "Left Shift",
+		      "the game shows a controller until the mouse camera is switched off and on");
+	}
+	UseKeymap({});
+}
+
+void TestMouseSpeed() {
+	PcGame().Close();
+	const auto path = std::filesystem::temp_directory_path() / "kyty_mouse_speed.json";
+	{
+		std::ofstream file(path);
+		file << R"({"future": [1, null], "controller": {"vibration": 40, "keymap": {"Square": "J", "MouseSensitivity": "1.3"}}})";
+	}
+	const auto loaded = Config::LoadFile(path);
+	Check(loaded.error.empty(), "the settings are not read");
+	UseKeymap({"MouseSensitivity=1.3"});
+	{
+		Inputs inputs;
+		Check(!HostInputChangeMouseSpeed(1, SDLK_F10), "a speed without a mouse camera");
+		WaitAt(1000);
+		Check(GetHostInputMouseSpeed().opacity == 0.0f, "the speed shows before it changes");
+		Check(HostInputChangeMouseSpeed(1, SDLK_F10), "the speed does not change");
+		Check(std::abs(GetInputMap().MouseSensitivity() - 1.35f) < 1e-4f && GetHostInputMouseSpeed().opacity == 1.0f,
+		      "the new speed is not used and shown at once");
+		WaitAt(1500);
+		(void)HostInputChangeMouseSpeed(1, SDLK_F10);
+		WaitAt(2100);
+		Check(Config::LoadFile(path).settings[2].arguments[1] == "MouseSensitivity=1.3", "each step is written");
+		WaitAt(2600);
+		const auto saved = Config::LoadFile(path);
+		Check(saved.settings[0].arguments[1] == "40" && saved.settings[1].arguments[1] == "Square=J" &&
+		          saved.settings[2].arguments[1] == "MouseSensitivity=1.4" && saved.unknown.size() == 1,
+		      "the speed is not kept for the next start, or something else changed");
+		now = 3600;
+		Check(GetHostInputMouseSpeed().opacity == 0.0f, "the speed stays on the screen");
+		for (int i = 0; i < 200; i++) {
+			(void)HostInputChangeMouseSpeed(-1, SDLK_F9);
+		}
+		Check(GetInputMap().MouseSensitivity() == HOST_INPUT_LEAST_MOUSE_SPEED, "the mouse can stand still");
+		for (int i = 0; i < 200; i++) {
+			(void)HostInputChangeMouseSpeed(1, SDLK_F10);
+		}
+		Check(GetInputMap().MouseSensitivity() == HOST_INPUT_MOST_MOUSE_SPEED, "the speed has no end");
+	}
+	Check(Config::LoadFile(path).settings[2].arguments[1] == "MouseSensitivity=5", "a speed is lost at the end");
+	std::filesystem::remove(path);
+	Config::SetNewFile(path);
+	Check(Config::SaveFileText("controller.keymap.MouseSensitivity", "0.7") &&
+	          Config::LoadFile(path).settings[0].arguments[1] == "MouseSensitivity=0.7",
+	      "no file for the next start where there was none");
+	std::filesystem::remove(path);
 	UseKeymap({});
 }
 
@@ -1334,6 +1399,34 @@ void TestGameWaitsForFinger() {
 	WaitAt(6300);
 }
 
+// A gamepad needs no cursor, also in the next menu, until the mouse moves again.
+void TestGamepadHidesCursor() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Show(66, 0);
+	WaitAt(1000);
+	WaitAt(1010);
+	SDL_Event event {};
+	event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+	Fake::events.push_back(event);
+	WaitAt(1020);
+	Check(!Fake::cursor, "the cursor stays in the way of a gamepad");
+	Fake::cursor = true;
+	game.Close();
+	WaitAt(1500);
+	WaitAt(1510);
+	game.Show(66, 0);
+	WaitAt(1520);
+	Check(!Fake::cursor, "a menu shows a gamepad the cursor");
+	event             = {};
+	event.type        = SDL_EVENT_MOUSE_MOTION;
+	event.motion.xrel = 10.0f;
+	Fake::events.push_back(event);
+	WaitAt(1530);
+	Check(Fake::cursor, "the mouse does not bring the cursor back");
+	game.Close();
+}
+
 // The settings show what the buttons do in play, in front of a menu that listens to other keys.
 void TestSettingsPage() {
 	Inputs inputs;
@@ -1566,6 +1659,33 @@ void TestKeyNames() {
 	event.type = SDL_EVENT_KEY_DOWN;
 	happens(event);
 	Check(PcInputHook::KeysShown(), "the names of the keys do not come back");
+
+	// What was used last counts, and not what only sends events.
+	const auto stick = [&](int value) {
+		SDL_Event moved {};
+		moved.type        = SDL_EVENT_GAMEPAD_AXIS_MOTION;
+		moved.gaxis.which = 1;
+		moved.gaxis.axis  = SDL_GAMEPAD_AXIS_LEFTX;
+		moved.gaxis.value = static_cast<Sint16>(value);
+		happens(moved);
+	};
+	stick(6000);
+	Check(PcInputHook::KeysShown(), "a stick that hardly moves counts as used");
+	stick(30000);
+	Check(!PcInputHook::KeysShown(), "a stick does not bring the symbols back");
+	event             = {};
+	event.type        = SDL_EVENT_MOUSE_MOTION;
+	event.motion.xrel = 2.0f;
+	for (int i = 0; i < 4; i++) {
+		happens(event);
+	}
+	Check(PcInputHook::KeysShown(), "a slow hand on the mouse does not count");
+	stick(29000);
+	stick(31000);
+	Check(PcInputHook::KeysShown(), "a stick that is only held takes the keys away");
+	stick(0);
+	Check(!PcInputHook::KeysShown(), "a stick that goes back does not count");
+	happens([] { SDL_Event key {}; key.type = SDL_EVENT_KEY_DOWN; return key; }());
 }
 } // namespace
 
@@ -1598,10 +1718,13 @@ int main() {
 	TestMouseLookNeedsKnownGame();
 	TestPcInputNeedsKnownGame();
 	TestPcKeysAreOnByDefault();
+	TestPcKeysOfAnOlderWindow();
+	TestMouseSpeed();
 	TestCheatMenu();
 	TestPcKeys();
 	TestControlSchemes();
 	TestGameWaitsForFinger();
+	TestGamepadHidesCursor();
 	TestSettingsPage();
 	TestMenuCursor();
 	TestMenuWheel();

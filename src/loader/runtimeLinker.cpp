@@ -1813,9 +1813,9 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 				flush(call, 5);
 			}
 		}
-		Log::WriteToConsoleAndLog(known ? "Game: the mouse turns the camera directly (F7).\n"
-		                                : "Game: the mouse moves the right stick (F7), unknown code.\n");
-		Log::WriteToConsoleAndLog(keys     ? "Game: PC keys, key names and a menu cursor are on (F7).\n"
+		Log::WriteToConsoleAndLog(known ? "Game: the mouse turns the camera directly.\n"
+		                                : "Game: the mouse moves the right stick, unknown code.\n");
+		Log::WriteToConsoleAndLog(keys     ? "Game: PC keys, key names and a menu cursor are on.\n"
 		                          : wanted ? "Game: no PC keys, unknown code.\n"
 		                                   : "Game: PC keys are off. Using the configured bindings.\n");
 	}

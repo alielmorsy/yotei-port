@@ -68,7 +68,7 @@
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="22"/><ColumnDefinition Width="*" MaxWidth="420"/><ColumnDefinition Width="26"/><ColumnDefinition Width="*" MaxWidth="360"/></Grid.ColumnDefinitions>
           <StackPanel Spacing="6" VerticalAlignment="Center">
             <TextBlock Classes="name" Text="{ui:Tr controls.mouseMovesTheCamera}"/>
-            <ComboBox ItemsSource="{x:Static ui:ControlsPage.Looks}" ui:Pick.Value="{Binding S.MouseLook}" AutomationProperties.Name="{ui:Tr controls.mouseMovesTheCamera}"/>
+            <ComboBox x:Name="Look" ItemsSource="{x:Static ui:ControlsPage.Looks}" ui:Pick.Value="{Binding S.MouseLook}" AutomationProperties.Name="{ui:Tr controls.mouseMovesTheCamera}"/>
           </StackPanel>
           <StackPanel Grid.Column="2" VerticalAlignment="Center" Spacing="2">
             <TextBlock x:Name="LookWarn" Classes="help warn" FontSize="13" Text="{ui:Tr controls.mouseTooOld}"/>
@@ -76,7 +76,7 @@
           </StackPanel>
           <StackPanel Grid.Column="4" Spacing="6" VerticalAlignment="Center">
             <TextBlock Classes="name" Text="{ui:Tr controls.cameraSpeed}"/>
-            <ui:Slide Minimum="0.1" Maximum="5" Step="0.1" Unit="×" Value="{Binding S.MouseSpeed}" AutomationProperties.Name="{ui:Tr controls.cameraSpeed}"/>
+            <ui:Slide Minimum="0.1" Maximum="5" Step="0.05" Unit="×" Value="{Binding S.MouseSpeed}" AutomationProperties.Name="{ui:Tr controls.cameraSpeed}"/>
           </StackPanel>
         </Grid>
         <Grid x:Name="PadStrip">

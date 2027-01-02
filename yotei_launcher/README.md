@@ -44,8 +44,8 @@ Settings of a launcher that did not live in the emulator's folder (`%LOCALAPPDAT
 
 ## Good to know
 - 2560 × 1440 has been played for hours. The other output sizes use the same patch addresses but are marked "not tested".
-- Mouse camera: F7 turns it on in the game. An emulator that knows `MouseLook=On` starts with it on.
-- The emulator reserves F1, F2, F7, F8 and F11.
+- Mouse camera: on beside a controller. F9 and F10 change its speed in the game, and the launcher takes that over. Emulators from before `MouseLook=On` need F7 once in the game.
+- The emulator reserves F1, F2, F8 and F11.
 - Battery, light and button test work with a DualSense; buttons and vibration also with Xbox style controllers. Others play fine, but are only shown as "Controller" after you press a button on the Controls page.
 
 ## Languages

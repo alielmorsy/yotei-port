@@ -50,6 +50,9 @@ struct KeyHint {
 	std::string text;
 };
 void DrawKeyHints(ImVec2 display, std::initializer_list<KeyHint> hints);
+// A setting that two keys change while the game runs, at the top where the game shows nothing.
+void DrawSetting(ImVec2 display, const std::string& title, const std::string& value, float fraction,
+                 const std::string& less, const std::string& more, float alpha);
 
 struct QuitMenuText {
 	std::string title;

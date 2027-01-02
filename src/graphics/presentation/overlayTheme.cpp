@@ -218,6 +218,31 @@ void DrawKeyHints(ImVec2 display, std::initializer_list<KeyHint> hints) {
 	}
 }
 
+void DrawSetting(ImVec2 display, const std::string& title, const std::string& value, float fraction,
+                 const std::string& less, const std::string& more, float alpha) {
+	auto*        draw   = ImGui::GetForegroundDrawList();
+	const float  scale  = Scale(display);
+	const float  size   = 28.0f * scale;
+	const ImVec2 number = HeadingSize(size, value);
+	// The value does not move the rest while it changes.
+	const float  width  = std::max(420.0f * scale, HeadingSize(size, title).x + 130.0f * scale);
+	const float  left   = (display.x - width) * 0.5f;
+	const float  right  = left + width;
+	const float  text_y = 84.0f * scale;
+	const float  bar_y  = 122.0f * scale;
+	DrawBrushStroke(draw, {left - 110.0f * scale, 46.0f * scale}, {right + 420.0f * scale, 156.0f * scale},
+	                Fade(INK, 0.78f * alpha));
+	DrawHeading(draw, size, {left, text_y - number.y * 0.5f}, Fade(PAPER, alpha), title);
+	DrawHeading(draw, size, {right - number.x, text_y - number.y * 0.5f}, Fade(GOLD, alpha), value);
+	const float thick = 3.0f * scale;
+	const float knob  = left + width * std::clamp(fraction, 0.0f, 1.0f);
+	draw->AddRectFilled({left, bar_y - thick * 0.5f}, {right, bar_y + thick * 0.5f}, Fade(PAPER, 0.25f * alpha));
+	draw->AddRectFilled({left, bar_y - thick * 0.5f}, {knob, bar_y + thick * 0.5f}, Fade(GOLD, alpha));
+	draw->AddCircleFilled({knob, bar_y}, 8.0f * scale, Fade(GOLD, alpha));
+	DrawKey(draw, left - 24.0f * scale, bar_y, scale, less, alpha);
+	DrawKey(draw, right + 24.0f * scale + TextSize(20.0f * scale, more).x + 18.0f * scale, bar_y, scale, more, alpha);
+}
+
 // Below the middle of the picture, before scaling.
 constexpr float QUIT_ENTRY_Y[]    = {20.0f, 98.0f};
 constexpr float QUIT_ENTRY_HEIGHT = 31.0f; // To each side.
