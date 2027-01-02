@@ -3170,6 +3170,7 @@ void TextureCache::CommitGpuWrite(Image& image) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
 	DropMetaFills(image.info.data.address, image.info.data.size);
+	ForgetWaitingFills(image.info.data.address, image.info.data.size);
 	image.ClearBufferModified();
 	image.RefreshComplete();
 	image.MarkGpuModified();
@@ -4279,6 +4280,7 @@ bool TextureCache::IsRegionRegistered(uint64_t address, uint64_t size) {
 void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	DropMetaFills(address, size);
+	ForgetWaitingFills(address, size);
 	m_resolve_cache.NoteClears();
 	m_surface_metas.erase(m_surface_metas.lower_bound(address),
 	                      m_surface_metas.lower_bound(address + size));

@@ -21889,6 +21889,40 @@ public:
           Require(name, "blocks before the image", shows(fresh, 0xbc00bc00u, 0x3c000000u) != later_store,
                   later_store ? "a store after the fill was lost" : "a new image shows what the blocks held before");
         }
+        // Nor does the fill replace what came into its memory later without a store: a draw into another image
+        // over half of it, or new contents once the range was unmapped and mapped again.
+        for (const bool unmapped : {false, true}) {
+          g_image_fills = mode;
+          Result fresh{.desc = rgba_dcc};
+          Result other{.desc = describe(vk::Format::eR32Uint, Format::k32UInt, 4, Tile::kRenderTarget, {128, 128, 1})};
+          auto &filled = fresh.desc.info;
+          filled.data.address = allocate(filled.data.size);
+          filled.metadata.range.address = allocate(filled.metadata.range.size);
+          other.desc.info.data.address = filled.data.address;
+          Require(name, "half of the blocks", other.desc.info.data.size * 2 == filled.data.size,
+                  "the other image has another size");
+          std::memset(reinterpret_cast<void *>(filled.data.address), 0x35, filled.data.size);
+          std::memset(reinterpret_cast<void *>(filled.metadata.range.address), 0xff, filled.metadata.range.size);
+          if (!unmapped) use(other);
+          by_heads(0xbc00bc00u, 0x3c000000u)(fresh.desc);
+          u32 later = 0x3c003c00u;
+          if (unmapped) {
+            later = 0x36363636u;
+            context.UnmapMemory(filled.data.address, filled.data.size);
+            std::memset(reinterpret_cast<void *>(filled.data.address), 0x36, filled.data.size);
+            context.MapMemory(filled.data.address, filled.data.size);
+          } else {
+            vk::ClearValue paint{};
+            paint.color.uint32 = std::array{later, later, later, later};
+            TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), other.id,
+                                               {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, paint);
+          }
+          use(fresh);
+          // The draw is not in the memory that the new image loads, so only the old fill must be gone there.
+          Require(name, unmapped ? "blocks before an unmap" : "blocks before a draw",
+                  unmapped ? shows(fresh, later, later) : !shows(fresh, 0xbc00bc00u, 0x3c000000u),
+                  "an old fill replaced newer contents");
+        }
         loads("usual fill", rg(Tile::kRenderTarget), whole);
         loads("usual fill with NaN", rg(Tile::kRenderTarget), [&](const auto &filled) {
           fill(filled.info.data.address, filled.info.data.size, all(0x7e007e00u));
