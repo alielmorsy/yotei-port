@@ -137,6 +137,7 @@ public:
 		m_gpu_modified       = false;
 		gpu_written          = false;
 		alias_parked         = false;
+		key_icons            = {};
 		drawn                = {};
 		cleared              = {};
 		depth_only           = {};

@@ -335,8 +335,8 @@ public:
 	[[nodiscard]] bool Has(std::string_view name) const { return m_numbers.contains(name); }
 
 	// The picture of the key on that control. Empty if it has none.
-	[[nodiscard]] std::vector<uint8_t> Read(Style style, std::string_view control) const {
-		const auto key = m_numbers.find(HostInputIconKey(control, style != Style::Prompt));
+	[[nodiscard]] std::vector<uint8_t> Read(Style style, std::string_view control, bool in_text = false) const {
+		const auto key = m_numbers.find(HostInputIconKey(control, style != Style::Prompt, in_text));
 		if (key == m_numbers.end() || key->second >= m_count) {
 			return {};
 		}
@@ -367,9 +367,9 @@ private:
 };
 
 // The key, without the empty space around it if not framed.
-std::optional<Picture> ReadPicture(const Keys& keys, std::string_view control, bool framed) {
+std::optional<Picture> ReadPicture(const Keys& keys, std::string_view control, bool framed, bool in_text) {
 	constexpr uint32_t Width = PromptWidth;
-	const auto         bytes = keys.Read(Style::Prompt, control);
+	const auto         bytes = keys.Read(Style::Prompt, control, in_text);
 	if (bytes.empty()) {
 		return std::nullopt;
 	}
@@ -404,7 +404,7 @@ std::optional<Picture> ReadPicture(const Keys& keys, std::string_view control, b
 }
 
 // What the cell holds then, or nothing if one of its controls has no key.
-std::optional<Picture> Draw(const Keys& keys, const Cell& cell) {
+std::optional<Picture> Draw(const Keys& keys, const Cell& cell, bool in_text) {
 	Picture out {cell.w, cell.h, std::vector<Color>(size_t {cell.w} * cell.h)};
 	auto    used = cell.keys;
 	// The camera is moved by the mouse then, not by four keys.
@@ -416,7 +416,7 @@ std::optional<Picture> Draw(const Keys& keys, const Cell& cell) {
 		if (key.control.empty()) {
 			continue;
 		}
-		const auto picture = ReadPicture(keys, key.control, cell.framed);
+		const auto picture = ReadPicture(keys, key.control, cell.framed, in_text);
 		if (!picture) {
 			return std::nullopt;
 		}
@@ -494,11 +494,14 @@ bool NeedsRefresh(State state) {
 	return state.recognized && state.revision != Loader::PcInputHook::IconRevision();
 }
 
+bool MayBeIcon(uint64_t size) {
+	return Loader::PcInputHook::Installed() && std::any_of(Textures.begin(), Textures.end(), [size](const auto& texture) {
+		       return SizeOf(texture.width) == size;
+	       });
+}
+
 std::vector<uint8_t> Replacement(State& state, uint64_t address, uint64_t size) {
-	if (!Loader::PcInputHook::Installed() ||
-	    std::none_of(Textures.begin(), Textures.end(), [size](const auto& texture) {
-		    return SizeOf(texture.width) == size;
-	    })) {
+	if (!MayBeIcon(size)) {
 		return {};
 	}
 	const auto& keys = Art();
@@ -523,7 +526,7 @@ std::vector<uint8_t> Replacement(State& state, uint64_t address, uint64_t size) 
 		return keys.Read(texture->style, texture->control);
 	}
 	for (const auto& cell: texture->cells) {
-		if (const auto picture = Draw(keys, cell)) {
+		if (const auto picture = Draw(keys, cell, texture->cells.data() == FontCells.data())) {
 			Put(bytes, texture->width, cell, *picture);
 		}
 	}

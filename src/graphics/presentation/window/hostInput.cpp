@@ -164,6 +164,7 @@ bool               g_mouse_refused  = false; // Switched off with F7.
 bool               g_cheat_menu     = false; // Open, and the mouse is its pointer.
 bool               g_overlay_cursor = false; // A menu of the emulator needs the cursor.
 bool               g_touch_wanted   = false; // The game waits for a finger on the touchpad.
+uint64_t           g_touch_asked_at = 0; // Since when it does, before the mouse follows.
 SDL_Window*        g_mouse_window   = nullptr;
 uint64_t           g_cursor_hide_at = 0;
 
@@ -834,6 +835,11 @@ PcHeld PcPress(const PcBinding& binding) {
 	             (binding.input == -SDL_BUTTON_RIGHT && PcInputHook::FullMenu()))) {
 		return {.input = binding.input}; // Right drag pans the map or rotates the character model.
 	}
+	// The tabs above the settings and the picture of the controls there share one texture for R1, which
+	// shows its key in play. So that one changes the tab as well, and no setting needs Square.
+	if (binding.input == SDL_SCANCODE_F && PcInputHook::SettingsOpen()) {
+		return PcResolve(binding.input, "R1", {}, -1, true);
+	}
 	// Escape skips nothing where it can open the game's menu.
 	const bool menu_takes_key = binding.play.starts_with("LeftStick")
 	    ? (PcInputHook::MenuButtons() & GameButton(binding.menu)) != 0
@@ -978,6 +984,15 @@ PcInputHook::Name KeyName(SDL_Scancode code) {
 		case SDL_SCANCODE_SPACE: text = "Space"; break;
 		case SDL_SCANCODE_TAB: text = "Tab"; break;
 		default: text = SDL_GetKeyName(SDL_GetKeyFromScancode(code, SDL_KMOD_NONE, false)); break;
+	}
+	// The game's fonts and the keycaps have no Cyrillic, Greek or other such letters. Keyboards with
+	// those have the Latin ones printed beside them.
+	const char* rest = text;
+	while (*rest != '\0') {
+		if (SDL_StepUTF8(&rest, nullptr) > 0xff) {
+			text = SDL_GetScancodeName(code);
+			break;
+		}
 	}
 	PcInputHook::Name name {};
 	SDL_utf8strlcpy(name.data(), text, name.size());
@@ -1133,10 +1148,19 @@ void UpdateCursor(uint64_t now_ms) {
 	}
 }
 
-// The mouse is the finger for as long as the game waits for one, as in a painting.
-void FollowTouch() {
-	const bool wanted = PcKeysActive() && !g_overlay_cursor && PcInputHook::KeysShown() &&
-	                    PcInputHook::TouchWanted();
+// The mouse is the finger for as long as the game waits for one, as in a painting. Not at once: the
+// game can ask for a moment between two things that the character does.
+void FollowTouch(uint64_t now_ms) {
+	constexpr uint64_t WAIT_MS = 500;
+	const bool asked = PcKeysActive() && !g_overlay_cursor && PcInputHook::KeysShown() &&
+	                   PcInputHook::TouchWanted() && !PcRoleHeld("L2") &&
+	                   (g_touch_wanted || !Loader::MouseLookHook::Live());
+	if (!asked) {
+		g_touch_asked_at = 0;
+	} else if (g_touch_asked_at == 0) {
+		g_touch_asked_at = now_ms;
+	}
+	const bool wanted = asked && (g_touch_wanted || now_ms - g_touch_asked_at >= WAIT_MS);
 	if (wanted != g_touch_wanted) {
 		g_touch_wanted = wanted;
 		HostInputSetTouchPadMode(wanted);
@@ -1644,6 +1668,7 @@ void HostInputShutdown() {
 	g_mouse_refused  = false;
 	g_overlay_cursor = false;
 	g_touch_wanted   = false;
+	g_touch_asked_at = 0;
 	g_stick_options  = {};
 	g_mouse_window   = nullptr;
 	g_cursor_hide_at = 0;
@@ -1828,8 +1853,10 @@ bool HostInputHasCustomKeyboard() {
 	return GetInputMap().Custom();
 }
 
-std::string HostInputIconKey(std::string_view control, bool wheel) {
-	const bool menu = PcInputHook::MenuOpen();
+std::string HostInputIconKey(std::string_view control, bool wheel, bool in_text) {
+	// The pictures in the settings tell what the buttons do in play. The symbols in texts there are
+	// what the menu listens to, as everywhere else.
+	const bool menu = PcInputHook::MenuOpen() && (in_text || !PcInputHook::SettingsOpen());
 	if (control == "MouseLook") {
 		return "MouseLook";
 	}
@@ -1880,7 +1907,7 @@ bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms) {
 		g_mouse_refused = !g_mouse.enabled; // Not again and again.
 	}
 	FollowStickOptions();
-	FollowTouch();
+	FollowTouch(SDL_GetTicks());
 	UpdateCursor(SDL_GetTicks());
 	if (!g_mouse.enabled || !focused) {
 		g_mouse.next_poll = 0;

@@ -2203,9 +2203,17 @@ void TextureCache::InitializeImage(ImageId id) {
 			                         info.tile_mode == Prospero::TileMode::kStandard4KB &&
 			                         (info.pixel_format == vk::Format::eBc3UnormBlock ||
 			                          info.pixel_format == vk::Format::eBc3SrgbBlock);
-			const auto key_icons = icon_format && image.IsCpuDirty() && !image.IsBufferModified()
+			const bool icon_known = icon_format && KeyIcons::MayBeIcon(info.data.size);
+			// What the GPU copied there is not in the guest's memory yet: NextFrame looks again.
+			const bool icon_waits = icon_known && ((image.IsBufferModified() && image.block_alias) ||
+			                                       m_buffer_cache.HasGpuDirtyBytes(info.data.address, info.data.size));
+			image.key_icons       = {.waits = icon_waits};
+			const auto key_icons  = icon_known && !icon_waits
 			    ? KeyIcons::Replacement(image.key_icons, info.data.address, info.data.size)
 			    : std::vector<uint8_t> {};
+			if ((image.key_icons.recognized || icon_waits) && std::ranges::find(m_key_icons, id) == m_key_icons.end()) {
+				m_key_icons.push_back(id);
+			}
 			if (!key_icons.empty()) {
 				auto& staging = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Upload);
 				const auto offset = staging.Copy(key_icons.data(), key_icons.size(), 256);
@@ -2453,7 +2461,7 @@ void TextureCache::RefreshImage(ImageId id) {
 	if (image.IsMaybeCpuDirty()) {
 		image.ResolveMaybeCpuHash(image.HashGuestEdges());
 	}
-	if (KeyIcons::NeedsRefresh(image.key_icons) && !image.gpu_written) {
+	if (KeyIcons::NeedsRefresh(image.key_icons) && !image.IsGpuModified()) {
 		image.MarkCpuDirty();
 	}
 	bool cpu_dirty = image.IsBufferModified() || image.IsDefinitelyCpuDirty();
@@ -4591,6 +4599,28 @@ void TextureCache::NextFrame() {
 	m_gc_tick++;
 	std::erase_if(m_meta_fills, [this](const auto& fill) { return m_gc_tick - fill.second.tick > 1; });
 	UpdateMetaFillRangeLocked();
+	RefreshKeyIcons();
+}
+
+// All at once: a table of textures keeps the images it found, and would show old keys beside new ones.
+void TextureCache::RefreshKeyIcons() {
+	std::erase_if(m_key_icons, [this](ImageId id) {
+		auto* image = m_slot_images.try_get(id);
+		if (image == nullptr || !image->registered || (!image->key_icons.recognized && !image->key_icons.waits)) {
+			return true;
+		}
+		if (image->IsGpuModified()) {
+			return false;
+		}
+		const auto& data = image->info.data;
+		if (image->key_icons.waits ? !image->block_alias && !m_buffer_cache.HasGpuDirtyBytes(data.address, data.size)
+		                           : KeyIcons::NeedsRefresh(image->key_icons)) {
+			image->key_icons.waits = false;
+			image->MarkCpuDirty();
+			return !image->key_icons.recognized; // It comes back with the upload if it is one.
+		}
+		return false;
+	});
 }
 
 void TextureCache::Evict() {

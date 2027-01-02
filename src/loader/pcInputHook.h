@@ -188,8 +188,10 @@ public:
 	[[nodiscard]] static uint32_t MenuButtons() { return s_menu_buttons.load(std::memory_order_relaxed); }
 	// Whether a menu is open that a cursor fits.
 	[[nodiscard]] static bool MenuOpen() { return s_menu_open.load(std::memory_order_relaxed); }
-	// Whether the game follows a finger on the touchpad, and the character does nothing else meanwhile.
 	[[nodiscard]] static bool FullMenu() { return MenuOpen() && !s_popup.load(std::memory_order_relaxed); }
+	// The settings of the game, whose first page shows what every button does in play.
+	[[nodiscard]] static bool SettingsOpen() { return s_settings.load(std::memory_order_relaxed); }
+	// Whether something else than the character follows a finger on the touchpad, as a painting does.
 	[[nodiscard]] static bool TouchWanted() { return s_touch.load(std::memory_order_relaxed); }
 	// Whether Options opens the game's menu right now.
 	[[nodiscard]] static bool CanPause() { return s_can_pause.load(std::memory_order_relaxed); }
@@ -283,15 +285,15 @@ public:
 			}
 		}
 		const bool menu_open = ReadMenuOpen(game, (menu & Cross) != 0);
-		bool       touch     = false;
-		for (uint32_t i = 0; i < handlers; i++) {
+		const bool settings  = menu_open && IsSettingsOpen(game);
+		const uint8_t* touch = nullptr; // Only one handler gets it.
+		for (uint32_t i = 0; i < handlers && touch == nullptr; i++) {
 			const auto* handler = Load<const uint8_t*>(controller + Handlers + size_t {i} * 8);
-			touch = touch || ((handler[Wants] & WantsTouch) != 0 && (handler[Has] & HasTouch) != 0);
+			if ((handler[Wants] & WantsTouch) != 0 && (handler[Has] & HasTouch) != 0) {
+				touch = handler;
+			}
 		}
-		// Swipes are for the character too, so it must be busy with something else: no jump, no attack.
-		constexpr uint64_t CHARACTER = uint64_t {1} << 4u | uint64_t {1} << 18u | uint64_t {1} << 22u;
-		s_touch.store(touch && !menu_open && (live[0] & CHARACTER) == 0 && !Shows(game, SPYGLASS) &&
-		                  !Shows(game, PHOTO),
+		s_touch.store(IsForeignTouch(touch, live[0]) && !menu_open && !Shows(game, SPYGLASS) && !Shows(game, PHOTO),
 		              std::memory_order_relaxed);
 		s_live[0].store(live[0], std::memory_order_relaxed);
 		s_live[1].store(live[1], std::memory_order_relaxed);
@@ -302,10 +304,12 @@ public:
 		s_can_pause.store(can_pause, std::memory_order_relaxed);
 		s_popup.store(Shows(game, POPUP), std::memory_order_relaxed);
 		s_menu_open.store(menu_open, std::memory_order_relaxed);
+		s_settings.store(settings, std::memory_order_relaxed);
 		const auto icon_context = (Load<uint32_t>(game + Scheme) & 3u) | sticks.orientation << 2u |
 		                          static_cast<uint32_t>(sticks.swapped) << 4u |
 		                          static_cast<uint32_t>(menu_open) << 5u |
-		                          static_cast<uint32_t>((live[0] >> 40u) & 0x7fffu) << 6u;
+		                          static_cast<uint32_t>((live[0] >> 40u) & 0x7fffu) << 6u |
+		                          static_cast<uint32_t>(settings) << 21u;
 		if (s_icon_context.exchange(icon_context, std::memory_order_relaxed) != icon_context) {
 			RefreshPrompts();
 		}
@@ -560,12 +564,39 @@ private:
 	}
 
 	// Parts of the interface. The first two look around with the mouse.
+	static constexpr size_t SETTINGS = 36;
 	static constexpr size_t SPYGLASS = 93;
 	static constexpr size_t PHOTO    = 97;
 	static constexpr size_t POPUP    = 99;
 	[[nodiscard]] static bool Shows(const uint8_t* game, size_t number) {
 		const auto* object = Load<const uint8_t*>(game + Interface + number * 8);
 		return object != nullptr && object[Shown] != 0;
+	}
+
+	[[nodiscard]] static bool IsSettingsOpen(const uint8_t* game) {
+		const auto* part = Load<const uint8_t*>(game + Interface + SETTINGS * 8);
+		return part != nullptr && part[IsMenu(game, part) ? Active : Shown] != 0;
+	}
+	[[nodiscard]] static bool IsMenu(const uint8_t* game, const uint8_t* part) {
+		const auto base = reinterpret_cast<uint64_t>(game);
+		return std::ranges::any_of(MenuClasses, [&](uint64_t offset) { return Load<uint64_t>(part) == base + offset; });
+	}
+
+	// The character follows swipes too, with the same handler all the time. It cannot jump or attack
+	// while it aims, rolls or talks either, so that alone does not tell of a painting.
+	[[nodiscard]] static bool IsForeignTouch(const uint8_t* handler, uint64_t live) {
+		constexpr auto BIT = [](int action) { return uint64_t {1} << static_cast<uint32_t>(action); };
+		// Jump, both attacks, block, dash, aim, fire.
+		constexpr uint64_t CHARACTER = BIT(4) | BIT(18) | BIT(19) | BIT(20) | BIT(22) | BIT(28) | BIT(ACTION_FIRE);
+		// So many updates in a row, as the handler of a painting can come before the character stops.
+		constexpr uint32_t OFTEN = 30;
+		const bool         plays = handler != nullptr && (live & CHARACTER) != 0;
+		s_touch_updates          = plays && handler == s_touch_seen ? s_touch_updates + 1 : 0;
+		s_touch_seen             = plays ? handler : nullptr;
+		if (s_touch_updates >= OFTEN) {
+			s_touch_character = handler;
+		}
+		return handler != nullptr && !plays && handler != s_touch_character;
 	}
 
 	[[nodiscard]] static bool ReadMenuOpen(const uint8_t* game, bool takes_cross) {
@@ -578,12 +609,9 @@ private:
 		if (Shows(game, POPUP) || (takes_cross && Load<float>(game + FrameTime) == 0.0f)) {
 			return true;
 		}
-		const auto base = reinterpret_cast<uint64_t>(game);
 		for (size_t number = 0; number < InterfaceCount; number++) {
 			const auto* menu = part(number);
-			if (menu == nullptr || !std::ranges::any_of(MenuClasses, [&](uint64_t offset) {
-				    return Load<uint64_t>(menu) == base + offset;
-			    })) {
+			if (menu == nullptr || !IsMenu(game, menu)) {
 				continue;
 			}
 			if (menu[Active] != 0 && (menu[Pauses] != 0 || IsFullMenu(number) ||
@@ -796,6 +824,11 @@ private:
 	inline static std::atomic<bool>     s_popup {false};
 	inline static std::atomic<bool>     s_can_pause {false};
 	inline static std::atomic<bool>     s_touch {false};
+	inline static std::atomic<bool>     s_settings {false};
+	// Of IsForeignTouch, on the game's thread only.
+	inline static const uint8_t* s_touch_seen      = nullptr;
+	inline static const uint8_t* s_touch_character = nullptr;
+	inline static uint32_t       s_touch_updates   = 0;
 	inline static std::atomic<bool>     s_show_keys {false};
 	inline static std::atomic<bool>     s_texts_changed {false};
 	inline static std::mutex            s_names_mutex;

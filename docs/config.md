@@ -119,7 +119,7 @@ If DLSS, FSR 4 or frame generation is on but its DLL is missing, the emulator pr
 
 Edit a binding or select another layout in the launcher to use your own controls. In `config.json`, `controller.pcKeys` selects the Tsushima layout when `true`, and `controller.keymap` supplies the custom bindings when it is `false`. A standalone emulator with no keyboard mappings defaults to Tsushima PC on the supported game version. `F7` toggles mouse capture and the PC input layer. `"MouseLook": "Off"` keeps capture off at startup.
 
-Keys below are physical positions on a US keyboard. The game shows the local key name or keycap. The game’s choice of controller scheme and stick settings do not change the PC layout.
+Keys below are physical positions on a US keyboard. The game shows the local key name or keycap. On a keyboard without Latin letters, such as a Russian one, it shows the US letter of the key, because the game’s font and the keycaps have no others. The game’s choice of controller scheme and stick settings do not change the PC layout.
 
 | Input | In play | In menus |
 |---|---|---|
@@ -137,7 +137,7 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 | `Q` | Block or parry, change aiming side while aiming | L1 |
 | `E` | Interact | R1 |
 | `T`, mouse side button 1 | Hold for the weapon or stance wheel | |
-| `F` | Use quickfire weapon | Square |
+| `F` | Use quickfire weapon | Square, R1 in Settings |
 | `R`, mouse side button 2 | Hold to select quickfire weapon | `R` is Triangle |
 | `1`–`4` | Choose Stone, Water, Wind, Moon on the stance wheel | `3` is Circle, `4` is Cross |
 | `1`–`5` | Choose a weapon or quickfire slot while its wheel is open (Yōtei adds slot five) | |
@@ -150,8 +150,8 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 | `Tab`, `M` | Open the map | `M` opens the map |
 | `B` | Toggle mouse drawing for Yōtei’s continuous touch gestures | |
 
-Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when the game requests a finger. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
+Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when an interaction, such as painting, has waited for a finger for half a second. It stays with the camera while you fight, aim, ride or dodge. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
 
 Game menus show the pointer. Clicking confirms the highlighted item. Use the wheel or navigation keys to change the highlight. The emulator’s close-game menu also supports selecting an item by pointing at it.
 
-The keycap art comes from [mertokert’s PR #86](https://github.com/alielmorsy/yotei-port/pull/86), with assets by andrew-bc. Known game prompt textures switch with the input device. Prompts whose keycap is unavailable use a key name or keep the game’s original symbol.
+The keycap art comes from [mertokert’s PR #86](https://github.com/alielmorsy/yotei-port/pull/86), with assets by andrew-bc. Known game prompt textures switch with the input device. The pictures in Settings show the keys used in play, because its Controls page lists the play actions. Prompts whose keycap is unavailable use a key name or keep the game’s original symbol.

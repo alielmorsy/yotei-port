@@ -69,7 +69,7 @@ void               HostInputToggleMouseToJoystick();
 // While the cheat menu is open: nothing stays pressed, and the mouse is a pointer again.
 void               HostInputSetMenuOpen(bool open);
 [[nodiscard]] bool HostInputHasCustomKeyboard();
-[[nodiscard]] std::string HostInputIconKey(std::string_view control, bool wheel);
+[[nodiscard]] std::string HostInputIconKey(std::string_view control, bool wheel, bool in_text = false);
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
 
 } // namespace Libs::Graphics

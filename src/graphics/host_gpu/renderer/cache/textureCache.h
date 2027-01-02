@@ -666,6 +666,7 @@ private:
 		uint64_t   tick   = 0;
 	};
 	std::deque<EarlyTarget>                           m_early_targets;
+	std::vector<ImageId>                              m_key_icons; // Images with KeyIcons::State.
 	uint64_t m_targets_early = 0, m_targets_early_bytes = 0, m_targets_again = 0; // Since the last print.
 	// Of GPU-written images, since the last print. See KYTY_KEEP_TARGETS.
 	uint64_t m_parked_reused = 0, m_target_refills = 0, m_target_refill_bytes = 0;
@@ -688,6 +689,7 @@ private:
 	std::vector<WriteBack>                            m_write_backs;
 	std::vector<WriteBack>                            m_image_downloads; // Not yet published.
 	void UpdateMetaFillRangeLocked();
+	void RefreshKeyIcons();
 
 	std::atomic<uint32_t>                             m_pending_write_backs {0};
 	std::atomic<uint32_t>                             m_pending_image_downloads {0};

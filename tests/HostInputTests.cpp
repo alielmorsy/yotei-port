@@ -97,8 +97,12 @@ SDL_MouseButtonFlags GetRelativeMouseState(float* x, float* y) {
 	}
 	return 0;
 }
-// A German keyboard.
+bool russian = false;
+// A German keyboard, or a Russian one.
 SDL_Keycode GetKeyFromScancode(SDL_Scancode code, SDL_Keymod, bool) {
+	if (russian && code >= SDL_SCANCODE_A && code <= SDL_SCANCODE_Z) {
+		return 0x430 + static_cast<SDL_Keycode>(code - SDL_SCANCODE_A);
+	}
 	switch (code) {
 		case SDL_SCANCODE_Z: return SDLK_Y;
 		case SDL_SCANCODE_Y: return SDLK_Z;
@@ -1260,13 +1264,32 @@ void TestGameWaitsForFinger() {
 		      "a directional gesture key does not start the correct swipe");
 	}
 	EndTouchPadSwipe();
-	// A painting.
-	game.Handle({{93, 95}, {5}});
-	game.Touch(0, false);
-	WaitAt(1020);
-	Check(!TouchPadModeActive(), "the mouse is a finger that nobody follows");
+	// It rolls, talks or climbs: it still takes swipes, but does nothing else.
+	for (int i = 0; i < 40; i++) {
+		PcInputHook::Read(game.game.data(), game.controller.data());
+	}
+	game.Handle({{5}, {93, 95}});
 	game.Touch(0);
-	WaitAt(1030);
+	WaitAt(1011);
+	WaitAt(2000);
+	Check(!TouchPadModeActive(), "the mouse is a finger while the character is busy");
+	// It aims.
+	game.Handle({{28}, {5}});
+	game.Touch(1);
+	WaitAt(2001);
+	WaitAt(3000);
+	Check(!TouchPadModeActive(), "the mouse is a finger while the character aims");
+	// A painting.
+	game.Handle({{5}, {93, 95}});
+	game.Touch(1, false);
+	WaitAt(3010);
+	WaitAt(4000);
+	Check(!TouchPadModeActive(), "the mouse is a finger that nobody follows");
+	game.Touch(1);
+	WaitAt(4010);
+	WaitAt(4500);
+	Check(!TouchPadModeActive(), "the mouse is a finger for a moment between two things");
+	WaitAt(4510);
 	Check(TouchPadModeActive() && !Fake::relative_mouse, "the mouse is no finger in a painting");
 	Check(GetHostInputTouchPadVisualState().leave_key[0] == 'B', "the screen does not name the key");
 	host_touches.clear();
@@ -1280,25 +1303,55 @@ void TestGameWaitsForFinger() {
 
 	// B gives the mouse back, until the next time.
 	Press(SDL_SCANCODE_B);
-	WaitAt(1040);
-	WaitAt(1200);
+	WaitAt(5040);
+	WaitAt(5200);
 	Check(!TouchPadModeActive() && Fake::relative_mouse, "B does not give the mouse back");
 	Press(SDL_SCANCODE_B);
 	Check(TouchPadModeActive(), "B does not make the mouse a finger");
 	game.Handle({CHARACTER});
-	WaitAt(1300);
-	WaitAt(1500);
+	WaitAt(5300);
+	WaitAt(5500);
 	Check(!TouchPadModeActive() && Fake::relative_mouse, "the mouse stays a finger after the painting");
 
 	// A gamepad has its own ways.
-	game.Handle({{93, 95}});
-	game.Touch(0);
+	game.Handle({{5}, {93, 95}});
+	game.Touch(1);
 	PcInputHook::ShowKeys(false);
-	WaitAt(1510);
+	WaitAt(5510);
+	WaitAt(6100);
 	Check(!TouchPadModeActive(), "the mouse becomes a finger beside a gamepad");
 	PcInputHook::ShowKeys(true);
 	game.Handle({CHARACTER});
-	WaitAt(1700);
+	WaitAt(6300);
+}
+
+// The settings show what the buttons do in play, in front of a menu that listens to other keys.
+void TestSettingsPage() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Close();
+	WaitAt(1000);
+	const auto icon = [](std::string_view control) { return HostInputIconKey(control, false); };
+	const auto text = [](std::string_view control) { return HostInputIconKey(control, false, true); };
+	Check(icon("R1") == "F" && icon("Circle") == "Left Alt" && icon("L3") == "Left Shift", "the wrong keys in play");
+	game.Show(66, 0);
+	Check(icon("R1") == "E" && icon("Circle") == "Escape" && Press(SDL_SCANCODE_E) == PAD_BUTTON_R1 &&
+	          Press(SDL_SCANCODE_F) == PAD_BUTTON_SQUARE,
+	      "the wrong keys in a menu");
+	const auto before = PcInputHook::IconRevision();
+	game.Show(36, 0);
+	Check(PcInputHook::IconRevision() != before, "the icons stay as they are in the settings");
+	Check(icon("Up") == "Mouse:Middle" && icon("Down") == "Y" && icon("Left") == "H" && icon("Right") == "P" &&
+	          icon("L3") == "Left Shift" && icon("R3") == "C" && icon("Circle") == "Left Alt" && icon("R2") == "E",
+	      "the picture of the controls does not show the keys in play");
+	Check(text("Circle") == "Escape" && text("Triangle") == "R", "the settings name keys that they do not listen to");
+	Check(icon("R1") == "F" && Press(SDL_SCANCODE_F) == PAD_BUTTON_R1 && Press(SDL_SCANCODE_E) == PAD_BUTTON_R1,
+	      "the key beside the tabs does not change them");
+	// Another tab.
+	game.part[PcInputHook::Active] = 0;
+	PcInputHook::Read(game.game.data(), game.controller.data());
+	Check(!PcInputHook::SettingsOpen(), "the settings stay open behind another tab");
+	game.Close();
 }
 
 void TestMenuCursor() {
@@ -1393,6 +1446,13 @@ void TestKeyNames() {
 	      "an action does not use the matching keycap glyph");
 	PcInputHook::SetKeyArt(nullptr);
 	Check(KeyName(SDL_SCANCODE_Z).data() == std::string_view("Y"), "the keys have names of another keyboard");
+	Fake::russian = true;
+	UpdateKeyNames();
+	Check(KeyName(SDL_SCANCODE_X).data() == std::string_view("X") && named("\xef\x8d\x83", "WASD") &&
+	          HostInputIconKey("L3", false) == "Left Shift" && HostInputIconKey("R3", false) == "C",
+	      "the keys have names that the game cannot write");
+	Fake::russian = false;
+	UpdateKeyNames();
 	game.Show(66, 0);
 	Check(named("\xef\x82\x83", "Space"), "a menu names the keys of the character");
 	game.Close();
@@ -1453,6 +1513,7 @@ int main() {
 	TestPcKeys();
 	TestControlSchemes();
 	TestGameWaitsForFinger();
+	TestSettingsPage();
 	TestMenuCursor();
 	TestMenuWheel();
 	TestKeyNames();
