@@ -66387,6 +66387,24 @@ void CheckShaderManifest(VulkanHarness &vulkan) {
             "corrupted shader hash was not skipped cleanly");
   }
 
+  // A short archive must not provide a partial program. The first compute slice
+  // remains intact; both graphics slices now begin beyond the end of the file.
+  std::filesystem::remove(store);
+  std::filesystem::remove(list);
+  pack_bytes[compute_off] ^= 0xffu;
+  {
+    std::ofstream out(pack_path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(pack_bytes.data()),
+              static_cast<std::streamsize>(compute_off + compute.size() * sizeof(u32)));
+  }
+  {
+    RenderContext context(vulkan.RuntimeContext(), store, true, list);
+    const auto truncated_loaded = PipelineCacheTestAccess::LoadedModules(context.GetPipelineCache());
+    Require(name, "truncated pack skips missing slices",
+            truncated_loaded == std::array<uint32_t, 4>{0, 0, 1, 0},
+            "the manifest did not retain only the complete compute shader");
+  }
+
   Loader::SystemContentSetGameDirs({}, {});
   std::filesystem::remove_all(temp_dir);
   Require(name, "release",
