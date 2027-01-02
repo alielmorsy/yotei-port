@@ -2236,6 +2236,87 @@ void TestCoherentAccessMasks() {
         "a load by address lost the scope that DLC asks for");
 }
 
+void TestPlainCurves() {
+  SetTestEnv("KYTY_CURVES_PLAIN", "1");
+  auto options = MakeCompileOptions(ShaderType::Compute);
+  ShaderComputeInputInfo compute{};
+  compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
+  compute.threads_num[1] = compute.threads_num[2] = 1;
+  options.input_info.compute = &compute;
+  std::array<uint32_t, 64> two_buffers{};
+  two_buffers[3] = two_buffers[7] = 3u << 28u; // Raw offset bounds.
+  options.user_data = two_buffers;
+  using Code = std::vector<uint32_t>;
+  // A loop with `loads` loads of the second buffer, after a load with GLC of the first.
+  const auto compile = [&](uint32_t loads, const Code &before = {}, const Code &inside = {}) {
+    Code code = before;
+    code.insert(code.end(), {EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(1, 0, 0),
+                             EncodeVop1(0x01, 2, 255), 0x3dcccccdu,   // v_mov_b32 v2, 0.1
+                             EncodeVop1(0x01, 3, 255), 0x3a360b61u,   // v_mov_b32 v3, 1/1440
+                             EncodeSMovB32(20, 128)});
+    code.insert(code.end(), inside.begin(), inside.end());
+    for (uint32_t i = 0; i < loads; i++) {
+      code.insert(code.end(), {EncodeMubuf0(0x0c, 4 * i, false), EncodeMubuf1(4 + i, 1, 0)});
+    }
+    code.insert(code.end(),
+                {EncodeSop2(0x00, 20, 20, 129), // s_add_u32 s20, s20, 1
+                 EncodeSopc(0x0a, 20, 130),     // s_cmp_lt_u32 s20, 2
+                 EncodeSopp(0x05, 0u - static_cast<uint32_t>(inside.size() + 2 * loads + 3))});
+    for (uint32_t i = 1; i < 4 + loads; i++) {
+      code.insert(code.end(), {EncodeMubuf0(0x1c, 4 * i, false), EncodeMubuf1(i, 0, 0)});
+    }
+    code.push_back(EncodeSopp(0x01));
+    auto spirv = RecompileForTest(code, options).spirv;
+    CheckSpirvBinaryValidates(spirv);
+    return spirv;
+  };
+
+  const auto spirv = compile(20);
+  const auto unchanged = [](const Code &broken) {
+    Check(WithPlainCurves(broken) == broken, "a malformed cached module must stay unchanged");
+  };
+  unchanged({0x3dcccccdu, 0x3a360b61u});
+  auto broken = spirv;
+  broken[0] = 0;
+  unchanged(broken);
+  for (uint32_t tail : {0u, 0xffff0000u, (1u << spv::WordCountShift) | spv::OpLoad}) {
+    broken = spirv;
+    broken.push_back(tail); // Zero length, past the end, or a load without operands.
+    unchanged(broken);
+  }
+  broken = spirv;
+  for (size_t at = 5; at < broken.size(); at += broken[at] >> spv::WordCountShift) {
+    if ((broken[at] & spv::OpCodeMask) == spv::OpLoopMerge) {
+      broken[at + 1] = spirv[3]; // No label has the bound as its id.
+      break;
+    }
+  }
+  unchanged(broken);
+  const auto plain = WithPlainCurves(spirv);
+  CheckSpirvBinaryValidates(plain);
+  const auto old_text = DisassembleSpirvBinary(spirv);
+  const auto text = DisassembleSpirvBinary(plain);
+  Check(CountText(old_text, " %buffers %") == CountText(text, " %buffers %") + 20,
+        "the loads of the curve loop, and only they, must leave the coherent view");
+  Check(CountText(old_text, " Coherent") == 1 && CountText(text, " Coherent") == 1 &&
+            CountText(text, " Aliased") == 2,
+        "both views must be Aliased, and only the old one Coherent");
+  const auto variable = text.find("%buffers = ");
+  const auto definition = text.substr(variable + 9, text.find('\n', variable) - variable - 9);
+  Check(text.find(definition) < variable, "the plain view must be declared in front");
+
+  const Code invalidate = {0xe1c40000u, 0u}; // buffer_gl0_inv
+  const Code store_table = {EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 1, 0)};
+  const Code store_other = {EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(1, 0, 0)};
+  const Code add_other = {EncodeMubuf0(0x32, 0, false), EncodeMubuf1(1, 0, 0)};
+  // Loads what ends the loop: v_readfirstlane_b32 s20, v1.
+  const Code poll = {EncodeMubuf0(0x0c, 0, false, true), EncodeMubuf1(1, 0, 0), EncodeVop1(0x02, 20, 257)};
+  for (const auto &kept : {compile(19), compile(20, invalidate), compile(20, store_table),
+                           compile(20, {}, store_other), compile(20, {}, add_other), compile(20, {}, poll)}) {
+    Check(WithPlainCurves(kept) == kept, "a loop that could wait for other stores must stay coherent");
+  }
+}
+
 // A vector load shares one check, and only addresses near 2^32 take the branch with one per dword.
 void TestVectorBufferLoads() {
   using namespace ShaderRecompiler;
@@ -15839,6 +15920,7 @@ int main() {
   TestSopkCompareImmediateExtension();
   TestNativeDataCacheInvalidation();
   TestCoherentAccessMasks();
+  TestPlainCurves();
   TestVectorBufferLoads();
   TestAtomicBarriersNeedAFollower();
   TestShaderPasses1228();

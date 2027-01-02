@@ -77,6 +77,7 @@ constexpr Key KEYS[] = {
     {"advanced.rayTracingEarly", Kind::Flag, "KYTY_RT_EARLY"},
     {"advanced.uniformDescriptors", Kind::Flag, "KYTY_UNIFORM_DESCRIPTORS"},
     {"advanced.vectorLoads", Kind::Flag, "KYTY_VECTOR_LOADS"},
+    {"advanced.particleCurves", Kind::Flag, "KYTY_CURVES_PLAIN"},
     {"advanced.drawSpin", Kind::Number, "KYTY_DRAW_SPIN"},
     {"advanced.protectGapPages", Kind::Number, "KYTY_PROTECT_MAX_GAP_PAGES"},
     {"advanced.uploadGapPages", Kind::Number, "KYTY_BDA_MAX_GAP_PAGES"},

@@ -926,7 +926,7 @@ PipelineCache::CompiledModule PipelineCache::CompileInputs(
 
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, key.hash, module.id));
 	ValidateShaderSpirv(stage_name, key.hash, result.spirv, options.profile->maintenance8);
-	module.module      = CompileSPV(result.spirv, m_graphics.device);
+	module.module      = CompileSPV(WithPlainCurves(result.spirv), m_graphics.device);
 	module.spirv_words = result.spirv.size();
 	// The inputs of these come from the stage's static key.
 	if (key.stage == ShaderType::Pixel &&
@@ -3099,11 +3099,11 @@ std::array<const ShaderModule*, 4> PipelineCache::Stages::Get() const {
 }
 
 bool PipelineCache::RestoreModule(ShaderModule& module) const {
-	const auto spirv = m_store.ReadSpirv(module.id, module.spirv_words);
+	auto spirv = m_store.ReadSpirv(module.id, module.spirv_words);
 	if (spirv.empty()) {
 		return false;
 	}
-	module.module = CompileSPV(spirv, m_graphics.device);
+	module.module = CompileSPV(WithPlainCurves(std::move(spirv)), m_graphics.device);
 	return true;
 }
 

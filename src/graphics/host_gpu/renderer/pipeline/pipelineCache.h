@@ -160,6 +160,13 @@ struct ShaderModule {
 	mutable bool                                 listed = false;
 };
 
+// What the driver gets of a guest shader. A particle effect that starts with an age is simulated in
+// steps of 0.1 s up to it, all in one dispatch, and every step looks its curves up in tables. One
+// guest load with GLC makes all buffers of a shader Coherent, and the card then loads the tables
+// past its first cache. Here the loads of that loop get a second view of the buffers without it.
+// The stored module stays as it is. KYTY_CURVES_PLAIN=0 turns it off.
+[[nodiscard]] std::vector<uint32_t> WithPlainCurves(std::vector<uint32_t> spirv);
+
 // What this build makes of guest shaders. Every start compares it with what the store was made by.
 struct ShaderBuild {
 	// Stored modules of another contract cannot be used at all, so every shader is built anew before
