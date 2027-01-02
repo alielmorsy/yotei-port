@@ -216,8 +216,7 @@ public sealed class Pads : IDisposable
                 otherCaps = new JoyCaps { name = new string('\0', 32), regKey = new string('\0', 32), oemVxD = new string('\0', 260) };
                 otherCapsId = joyGetDevCaps(i, ref otherCaps, Marshal.SizeOf<JoyCaps>()) == 0 ? i : -1;
             }
-            var name = otherCapsId == i && !string.IsNullOrWhiteSpace(otherCaps.name) ? otherCaps.name.TrimEnd('\0') : PadState.Other;
-            return DInput.Decode(joy, otherCapsId == i ? otherCaps : default, name);
+            return DInput.Decode(joy, otherCapsId == i ? otherCaps : default);
         }
         return null;
     }
@@ -245,20 +244,16 @@ public sealed class Pads : IDisposable
 }
 
 /// Reads DirectInput / legacy Windows joystick samples through joyGetPosEx.
-/// WinMM gives only numbered buttons and numbered axes, so known devices get a VID/PID table entry;
-/// everything else uses the common Xbox-style button order. Both are readable without rumble.
+/// WinMM gives only numbered buttons and numbered axes, so only devices with a known VID/PID layout are read:
+/// an unknown pad reports no input rather than guessed bindings that would be saved under the wrong button.
+/// Known pads are readable without rumble (CanRead vs CanShake).
 static class DInput
 {
-    // Bit i of JOYINFOEX.dwButtons. Names are the emulator's own (see PAD_SOURCES in hostInput.cpp).
-    static readonly PadButtons[] Xbox =
-    [
-        PadButtons.South, PadButtons.East, PadButtons.West, PadButtons.North, PadButtons.LeftShoulder, PadButtons.RightShoulder,
-        PadButtons.Back, PadButtons.Start, PadButtons.LeftStick, PadButtons.RightStick, PadButtons.Guide,
-    ];
-    // 8BitDo Ultimate 2C in DInput mode, 2.4G dongle (0x301C) and USB cable (0x301D).
-    // Button order from SDL/GameControllerDB for GUID 03000000c82d00001c30000000000000, as Windows DirectInput reports it:
-    //   a:b0 b:b1 paddle1(L4):b2 x:b3 y:b4 paddle2(R4):b5 leftshoulder:b6 rightshoulder:b7
-    //   lefttrigger(L2):b8 righttrigger(R2):b9 back:b10 start:b11 guide:b12 leftstick:b13 rightstick:b14.
+    // 8BitDo Ultimate 2C in DInput mode: 2.4G dongle 0x301C, USB cable 0x301D and Bluetooth 0x301B.
+    // Button order from SDL's 8BitDo driver: SDL_hidapi_8bitdo.c, HIDAPI_Driver8BitDo_Handle2CStatePacket
+    // reads report bits 0x04 as L4 and 0x20 as R4. Windows DirectInput exposes that as
+    // b0 A, b1 B, b2 L4, b3 X, b4 Y, b5 R4, b6 LB, b7 RB, b8 L2, b9 R2, b10 Back, b11 Start, b12 Guide, b13 L3, b14 R3.
+    // L2/R2 are digital buttons on these pads, so triggers come only from the table, never from an axis.
     // The 2C has no rumble in DInput mode, so these are read but not shaken here.
     static readonly PadButtons[] EightBitDo2C =
     [
@@ -272,14 +267,20 @@ static class DInput
     {
         (0x2DC8, 0x301C) => EightBitDo2C, // 8BitDo Ultimate 2C, 2.4G dongle in DInput mode
         (0x2DC8, 0x301D) => EightBitDo2C, // 8BitDo Ultimate 2C, USB cable in DInput mode
+        (0x2DC8, 0x301B) => EightBitDo2C, // 8BitDo Ultimate 2C, Bluetooth in DInput mode
         _ => null,
     };
 
-    /// Decodes one joyGetPosEx sample. caps is JOYCAPS (wCaps: HASZ=1, HASR=2, HASPOV=0x10; wMid/wPid identify the pad).
-    /// Axes are 0..65535 with centre ~32767; triggers Z/R are analog when present.
-    public static (PadState, PadInput) Decode(Pads.Joy joy, Pads.JoyCaps caps, string name)
+    const int Center = 32767; // A missing stick axis rests here, never at 0 (which would read as -1).
+
+    /// Decodes one joyGetPosEx sample. caps is JOYCAPS (wCaps: HASR=2, HASU=4, HASV=8, HASPOV=0x10; wMid/wPid identify the pad).
+    /// Axes are 0..65535 with stick centre ~32767. Unknown VID/PID returns PadInput.Nothing.
+    public static (PadState, PadInput) Decode(Pads.Joy joy, Pads.JoyCaps caps)
     {
-        var bits = Known(caps.mid, caps.pid) ?? Xbox;
+        var state = new PadState(PadState.Other, null, false, false, false, false);
+        var bits = Known(caps.mid, caps.pid);
+        if (bits is null) return (state, PadInput.Nothing);
+
         var down = PadButtons.None;
         for (var b = 0; b < Math.Min(32, bits.Length); b++)
             if ((joy.buttons & (1 << b)) != 0) down |= bits[b];
@@ -301,17 +302,17 @@ static class DInput
                 _ => PadButtons.DpadLeft | PadButtons.DpadUp,
             };
         }
-        // WinMM axis slots depend on the device's HID axes: with V present, R=Rz is the right trigger and U=Ry / V=Rx are the right stick.
-        // Without V (a 4-axis pad with buttons as triggers), U=Rx and R=Ry are the right stick, with no analog trigger axes.
-        var hasV = (caps.wCaps & 0x8) != 0;
-        var rx = hasV ? joy.v : (caps.wCaps & 0x4) != 0 ? joy.u : 0;
-        var ry = hasV ? joy.u : (caps.wCaps & 0x2) != 0 ? joy.r : 0;
-        var l2 = (caps.wCaps & 0x1) != 0 ? joy.z : 0;
-        var r2 = hasV && (caps.wCaps & 0x2) != 0 ? joy.r : 0;
-        if (l2 >= 32768) down |= PadButtons.LeftTrigger;
-        if (r2 >= 32768) down |= PadButtons.RightTrigger;
 
-        return (new PadState(name, null, false, false, false, false) { Readable = true },
-            new PadInput(down, N(joy.x), -N(joy.y), N(rx), -N(ry), (byte)Math.Clamp(l2 >> 8, 0, 255), (byte)Math.Clamp(r2 >> 8, 0, 255)));
+        // WinMM axis slots depend on which axes the device has. With six axes R=Rz, U=Ry, V=Rx.
+        // A four-axis pad (X,Y and a right stick) puts the right stick in R=Ry and U=Rx, with no V.
+        // A missing axis rests at the centre, never at 0 (which would look like full deflection).
+        var hasR = (caps.wCaps & 0x2) != 0;
+        var hasU = (caps.wCaps & 0x4) != 0;
+        var hasV = (caps.wCaps & 0x8) != 0;
+        var rx = hasV ? joy.v : hasU ? joy.u : Center;
+        var ry = hasV ? joy.u : hasR ? joy.r : Center;
+        var l2 = down.HasFlag(PadButtons.LeftTrigger) ? (byte)255 : (byte)0;
+        var r2 = down.HasFlag(PadButtons.RightTrigger) ? (byte)255 : (byte)0;
+        return (state with { Readable = true }, new PadInput(down, N(joy.x), -N(joy.y), N(rx), -N(ry), l2, r2));
     }
 }

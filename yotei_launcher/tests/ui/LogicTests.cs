@@ -513,23 +513,35 @@ static class LogicTests
             Yes(input.Down == (PadButtons.South | PadButtons.LeftShoulder | PadButtons.DpadRight) && input is { LeftY: -1, LeftX: 0 }, "buttons " + input);
         }
 
-        // DInput (joyGetPosEx): known 8BitDo Ultimate 2C order, generic order and POV hat.
+        // DInput (joyGetPosEx): only known VID/PID layouts are decoded, with missing axes at rest.
         static Pads.Joy Jy(uint buttons, int x = 32767, int y = 32767, int z = 0, int r = 0, int u = 32767, int v = 32767, int pov = -1, int number = 0) =>
             new() { buttons = (int)buttons, x = x, y = y, z = z, r = r, u = u, v = v, pov = pov, number = number };
-        static Pads.JoyCaps Cap(ushort mid, ushort pid, int caps) => new() { mid = mid, pid = pid, wCaps = caps, numButtons = 15 };
-        // 2C DInput: L4=b2 R4=b5 L2=b8 R2=b9 Guide=b12; POV up; axes X,Y,Rx(U),Ry(R) - no V.
+        static Pads.JoyCaps Cap(ushort mid, ushort pid, int caps) => new() { mid = mid, pid = pid, wCaps = caps, numButtons = 15, numAxes = 5 };
+        // 2C 2.4G DInput: L4=b2 R4=b5 L2=b8 R2=b9 Guide=b12; POV up; right stick in U/R, no V.
         var (cState, cInput) = DInput.Decode(Jy(1u << 2 | 1u << 5 | 1u << 8 | 1u << 9 | 1u << 12, x: 0, y: 65535, r: 0, u: 0, pov: 0),
-            Cap(0x2DC8, 0x301C, 0x16), "8BitDo Ultimate 2C");
+            Cap(0x2DC8, 0x301C, 0x16));
         Yes(cInput.Down == (PadButtons.LeftPaddle1 | PadButtons.RightPaddle1 | PadButtons.LeftTrigger | PadButtons.RightTrigger | PadButtons.Guide | PadButtons.DpadUp), "2C buttons " + cInput);
-        Yes(cInput is { LeftX: -1, LeftY: -1, RightX: -1, RightY: 1 }, "2C axes " + cInput);
-        Yes(cState is { Readable: true, CanShake: false, CanRead: true }, "2C readable without rumble");
-        var (gState, gInput) = DInput.Decode(Jy(1u << 0 | 1u << 4 | 1u << 6, z: 65535, r: 0, pov: 9000, v: 65535, u: 0),
-            Cap(0x045E, 0x028E, 0x1F), "Generic pad");
-        Yes(gInput.Down == (PadButtons.South | PadButtons.LeftShoulder | PadButtons.Back | PadButtons.DpadRight | PadButtons.LeftTrigger), "generic buttons " + gInput);
-        Yes(gInput is { L2: 255, R2: 0, RightX: 1, RightY: 1 }, "generic triggers/axes " + gInput);
-        Yes(gState is { Readable: true, CanRead: true, CanShake: false }, "generic state");
-        Yes(DInput.Decode(Jy(0, pov: 0xFFFF), Cap(0x1234, 0x5678, 0x10), "x").Item2.Down == PadButtons.None, "POV centred");
-        Yes(DInput.Decode(Jy(0, pov: 13500), Cap(0x1234, 0x5678, 0x10), "x").Item2.Down == (PadButtons.DpadDown | PadButtons.DpadRight), "POV diagonal");
+        Yes(cInput is { LeftX: -1, LeftY: -1, RightX: -1, RightY: 1, L2: 255, R2: 255 }, "2C axes/triggers " + cInput);
+        Yes(cState is { Name: PadState.Other, Readable: true, CanShake: false, CanRead: true }, "2C readable without rumble");
+        // Bluetooth 2C uses the same DInput button order (b2=L4, b5=R4, b8=L2, b9=R2); axes are chosen from JOYCAPS.
+        var (bState, bInput) = DInput.Decode(Jy(1u << 2 | 1u << 5 | 1u << 8 | 1u << 9 | 1u << 12, r: 0, u: 0),
+            Cap(0x2DC8, 0x301B, 0x16));
+        Yes(bInput.Down == (PadButtons.LeftPaddle1 | PadButtons.RightPaddle1 | PadButtons.LeftTrigger | PadButtons.RightTrigger | PadButtons.Guide), "2C BT buttons " + bInput);
+        Yes(bInput is { RightX: -1, RightY: 1, L2: 255, R2: 255 }, "2C BT axes/triggers " + bInput);
+        Yes(bState is { Name: PadState.Other, Readable: true, CanRead: true }, "2C BT state");
+        // Review case: at rest with Z=32896 (8-bit centre), no U and no R axis: no buttons, right stick centred.
+        var (restState, restInput) = DInput.Decode(Jy(0, z: 32896, r: 0, u: 0, v: 0), Cap(0x2DC8, 0x301C, 0x11));
+        Yes(restInput == PadInput.Nothing, "at rest with Z centre, no U/R " + restInput);
+        Yes(restState is { Name: PadState.Other, Readable: true, CanRead: true }, "at-rest state");
+        // Unknown VID/PID: report no input rather than guessing Xbox-style bindings.
+        var (uState, uInput) = DInput.Decode(Jy(1u << 0 | 1u << 2 | 1u << 4, z: 65535, r: 65535), Cap(0x045E, 0x028E, 0x1F));
+        Yes(uInput == PadInput.Nothing, "unknown pad sends nothing " + uInput);
+        Yes(uState is { Name: PadState.Other, Readable: false, CanRead: false, CanShake: false }, "unknown pad is not offered for binding");
+        // joyGetDevCaps failed: no VID/PID -> no input.
+        Yes(DInput.Decode(Jy(1u << 0), default).Item2 == PadInput.Nothing, "missing caps sends nothing");
+        // POV centre and diagonal.
+        Yes(DInput.Decode(Jy(0, pov: 0xFFFF), Cap(0x2DC8, 0x301C, 0x10)).Item2.Down == PadButtons.None, "POV centred");
+        Yes(DInput.Decode(Jy(0, pov: 13500), Cap(0x2DC8, 0x301C, 0x10)).Item2.Down == (PadButtons.DpadDown | PadButtons.DpadRight), "POV diagonal");
         Same(Marshal.SizeOf<Pads.Joy>(), 52, "JOYINFOEX layout"); Same(Marshal.SizeOf<Pads.JoyCaps>(), 728, "JOYCAPS layout");
         Same(Logic.Label("LeftPaddle1"), "L4"); Same(Logic.Label("RightPaddle1"), "R4");
         Same(Emulator.Quote("a b\\"), "\"a b\\\\\""); Same(Emulator.Quote("a\"b"), "\"a\\\"b\"");
