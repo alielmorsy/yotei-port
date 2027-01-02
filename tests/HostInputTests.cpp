@@ -2,8 +2,15 @@
 #include <SDL3/SDL.h>
 #include <algorithm>
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <climits>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -24,6 +31,8 @@ bool                  guest_touch    = false;
 int                   real_touchpads = 0;
 int                   gyro_toggles   = 0;
 bool                  tilt_on        = false;
+uint32_t              host_buttons   = 0;
+std::array<int, 4>    host_sticks {128, 128, 128, 128};
 bool                  tilt_moving    = false;
 Uint64                now           = 1000;
 Sint32                wait_timeout  = 0;
@@ -55,9 +64,43 @@ int GetNumGamepadTouchpads(SDL_Gamepad*) {
 Uint64 GetTicks() {
 	return now;
 }
-bool WaitEventTimeout(SDL_Event*, Sint32 timeout) {
+// The next event of the window, if any.
+std::vector<SDL_Event> events;
+
+bool WaitEventTimeout(SDL_Event* event, Sint32 timeout) {
 	wait_timeout = timeout;
-	return false;
+	if (events.empty()) {
+		return false;
+	}
+	*event = events.front();
+	events.erase(events.begin());
+	return true;
+}
+bool relative_mouse = false;
+
+bool SetWindowRelativeMouseMode(SDL_Window*, bool enabled) {
+	relative_mouse = enabled;
+	return true;
+}
+SDL_Window* GetKeyboardFocus() {
+	return nullptr;
+}
+std::array<float, 2> mouse_moved {};
+
+SDL_MouseButtonFlags GetRelativeMouseState(float* x, float* y) {
+	if (x != nullptr) {
+		*x = mouse_moved[0];
+		*y = mouse_moved[1];
+	}
+	return 0;
+}
+// A German keyboard.
+SDL_Keycode GetKeyFromScancode(SDL_Scancode code, SDL_Keymod, bool) {
+	switch (code) {
+		case SDL_SCANCODE_Z: return SDLK_Y;
+		case SDL_SCANCODE_Y: return SDLK_Z;
+		default: return SDL_GetKeyFromScancode(code, SDL_KMOD_NONE, false);
+	}
 }
 bool HideCursor() {
 	return true;
@@ -79,7 +122,12 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #define SDL_HideCursor       Fake::HideCursor
 #define SDL_ShowCursor       Fake::ShowCursor
 #define SDL_GetMouseState    Fake::GetMouseState
+#define SDL_SetWindowRelativeMouseMode Fake::SetWindowRelativeMouseMode
+#define SDL_GetKeyboardFocus Fake::GetKeyboardFocus
+#define SDL_GetRelativeMouseState Fake::GetRelativeMouseState
+#define SDL_GetKeyFromScancode Fake::GetKeyFromScancode
 #include "graphics/presentation/window/hostInput.cpp"
+#include "graphics/presentation/window/menuStick.h"
 #undef SDL_GetGamepadFromID
 #undef SDL_GetGamepadAxis
 #undef SDL_GetNumGamepadTouchpads
@@ -88,6 +136,10 @@ SDL_MouseButtonFlags GetMouseState(float* x, float* y) {
 #undef SDL_HideCursor
 #undef SDL_ShowCursor
 #undef SDL_GetMouseState
+#undef SDL_SetWindowRelativeMouseMode
+#undef SDL_GetKeyboardFocus
+#undef SDL_GetRelativeMouseState
+#undef SDL_GetKeyFromScancode
 
 namespace Libs::Controller {
 void SetButton(int id, uint32_t button, bool down) {
@@ -95,8 +147,17 @@ void SetButton(int id, uint32_t button, bool down) {
 		guest_buttons = down ? guest_buttons | button : guest_buttons & ~button;
 		seen_buttons |= guest_buttons;
 	}
+	if (id == HOST_INPUT_CONTROLLER_ID) {
+		host_buttons = down ? host_buttons | button : host_buttons & ~button;
+	}
 }
 void SetAxis(int id, Axis axis, int value) {
+	if (id == HOST_INPUT_CONTROLLER_ID && axis == Axis::TriggerLeft) {
+		SetButton(id, PAD_BUTTON_L2, value != 0);
+	}
+	if (id == HOST_INPUT_CONTROLLER_ID && axis == Axis::TriggerRight) {
+		SetButton(id, PAD_BUTTON_R2, value != 0);
+	}
 	if (id == 1 && (axis == Axis::RightX || axis == Axis::RightY)) {
 		guest_stick[axis == Axis::RightY ? 1 : 0] = value;
 	}
@@ -117,12 +178,17 @@ void SetRightStick(int id, int x, int y) {
 	if (id == 1) {
 		guest_stick = {x, y};
 	}
+	if (id == HOST_INPUT_CONTROLLER_ID) {
+		host_sticks[2] = x;
+		host_sticks[3] = y;
+	}
 }
 void ResetInputState() {
 	guest_buttons = 0;
 	guest_trigger = 0;
 	guest_stick   = {128, 128};
 	guest_touch   = false;
+	host_buttons  = 0;
 }
 void ToggleGyroEmulation(int) {
 	gyro_toggles++;
@@ -645,6 +711,506 @@ void TestDisabledMappingTabs() {
 	Config::Load(options);
 	Check(InputMap().FindKey(SDLK_ESCAPE) == ControlFromName("Options"), "Esc cannot be mapped");
 }
+
+void TestMenuStick() {
+	MenuStick stick;
+	stick.Reset(1, 0);
+	Check(!stick.Move(1, 9000) && stick.Move(1, 20000), "pushing the stick did not step");
+	Check(!stick.Move(1, 32767) && !stick.Move(1, 15000) && !stick.Move(1, 20000),
+	      "a held stick stepped again");
+	Check(stick.Move(1, -32768), "the other direction did not step");
+	Check(!stick.Move(2, 300) && !stick.Move(1, -32768),
+	      "the resting stick of another controller released a held one");
+	Check(!stick.Move(1, 0) && stick.Move(1, -32768), "a second push did not step");
+	stick.Reset(1, 32767);
+	Check(!stick.Move(1, 32000) && !stick.Move(1, 0) && stick.Move(1, 32000),
+	      "a stick held since before the menu stepped, or stayed blocked");
+}
+
+using Loader::MouseLookHook;
+
+// A camera in normal play, with its manager and the time of the frame.
+struct FakeCamera {
+	FakeCamera() : game(MouseLookHook::FrameTime + sizeof(float)), camera(0x1000), manager(0x1000) {
+		Put(game, MouseLookHook::FrameTime, 0.033f);
+		Put(camera, MouseLookHook::Manager, manager.data());
+		Put(manager, MouseLookHook::ActiveCamera, camera.data());
+		Put(camera, MouseLookHook::YawWeight, 1.0f);
+		Put(camera, MouseLookHook::PitchWeight, 1.0f);
+	}
+	template <class T>
+	static void Put(std::vector<uint8_t>& memory, size_t offset, T value) {
+		std::memcpy(memory.data() + offset, &value, sizeof(value));
+	}
+	[[nodiscard]] float Get(size_t offset) const {
+		float value = 0;
+		std::memcpy(&value, camera.data() + offset, sizeof(value));
+		return value;
+	}
+	void Update() { MouseLookHook::Apply(camera.data(), game.data()); }
+	// Whether moving the mouse turns the camera to the right by this much.
+	[[nodiscard]] bool Turns(float radians) {
+		const float before = Get(MouseLookHook::Yaw);
+		MouseLookHook::Add(radians, 0.0f);
+		Update();
+		const float turned = before - Get(MouseLookHook::Yaw);
+		MouseLookHook::Discard();
+		return std::abs(turned - radians) < 1e-5f;
+	}
+
+	std::vector<uint8_t> game, camera, manager;
+};
+
+void TestMouseTurnsCamera() {
+	FakeCamera fake;
+	fake.Update();
+	Check(MouseLookHook::Live(), "the camera of normal play does not take the mouse");
+	Check(fake.Turns(0.25f) && fake.Turns(-0.5f), "the mouse does not turn the camera");
+
+	FakeCamera::Put(fake.camera, MouseLookHook::Yaw, -3.1f);
+	MouseLookHook::Add(0.1f, 0.0f);
+	fake.Update();
+	Check(std::abs(fake.Get(MouseLookHook::Yaw) - 3.0831853f) < 1e-4f, "the angle does not wrap");
+
+	MouseLookHook::Add(0.0f, 5.0f);
+	fake.Update();
+	Check(fake.Get(MouseLookHook::Pitch) == MouseLookHook::LowestPitch, "looks down too far");
+	MouseLookHook::Add(0.0f, -5.0f);
+	fake.Update();
+	Check(fake.Get(MouseLookHook::Pitch) == MouseLookHook::HighestPitch, "looks up too far");
+	FakeCamera::Put(fake.camera, MouseLookHook::Pitch, 1.2f);
+	MouseLookHook::Add(0.0f, 0.1f);
+	fake.Update();
+	Check(fake.Get(MouseLookHook::Pitch) == 1.2f, "a view past the limit jumps back");
+
+	const auto off = [](FakeCamera& camera) { return camera.Turns(0.0f) && !camera.Turns(0.25f); };
+	FakeCamera paused;
+	FakeCamera::Put(paused.game, MouseLookHook::FrameTime, 0.0f);
+	FakeCamera scripted;
+	FakeCamera::Put(scripted.camera, MouseLookHook::YawWeight, 0.0f);
+	FakeCamera inactive;
+	FakeCamera::Put<uint8_t*>(inactive.manager, MouseLookHook::ActiveCamera, nullptr);
+	Check(off(paused) && off(scripted) && off(inactive),
+	      "the mouse turns a camera that is paused, scripted or not shown");
+}
+
+void TestMouseLookNeedsKnownGame() {
+	std::vector<uint8_t> game(MouseLookHook::FrameTime + sizeof(float));
+	const auto           base = reinterpret_cast<uint64_t>(game.data());
+	const auto           put  = [&](uint64_t offset, const auto& code) {
+		std::copy(code.begin(), code.end(), game.begin() + static_cast<ptrdiff_t>(offset));
+	};
+	const auto matches = [&](std::string_view version) {
+		return MouseLookHook::Matches("PPSA26344", version, game.data(), game.size());
+	};
+	put(MouseLookHook::UpdateOffset, MouseLookHook::Update);
+	put(MouseLookHook::ThunkOffset, MouseLookHook::Thunk);
+	put(MouseLookHook::AnglesOffset, MouseLookHook::Angles);
+	FakeCamera::Put(game, MouseLookHook::UpdateSlot, base + MouseLookHook::UpdateOffset);
+	FakeCamera::Put(game, MouseLookHook::ThunkSlot, base + MouseLookHook::ThunkOffset);
+	Check(matches("02.002.000") && !matches("01.512.000"), "the known version is not recognized");
+	game[MouseLookHook::AnglesOffset + 6]++;
+	Check(!matches("02.002.000"), "changed code is taken for the known one");
+}
+
+using Loader::PcInputHook;
+
+// The parts of the game that PcInputHook reads: a controller whose handlers are the character (the
+// last one) and, before it, one for each open menu.
+struct FakeGame {
+	using Hook = PcInputHook;
+	static constexpr size_t TABLE = 0x1000;
+	// The actions of this test and their buttons.
+	struct Action {
+		int      number;
+		uint32_t button;
+	};
+	static constexpr std::array ACTIONS = {
+	    Action {0, Hook::R2},       Action {4, Hook::Cross},      Action {5, Hook::Options},
+	    Action {18, Hook::Square},  Action {19, Hook::Triangle},  Action {22, Hook::Circle},
+	    Action {29, Hook::R2},      Action {40, Hook::Square},    Action {49, Hook::R1},
+	    Action {72, Hook::L1 | Hook::R1}, Action {73, Hook::Cross}, Action {74, Hook::Circle},
+	    Action {84, Hook::Up},      Action {85, Hook::Down},      Action {93, Hook::Cross},
+	    Action {95, Hook::Circle},  Action {98, Hook::R1}};
+	static constexpr std::array<uint32_t, 11> BUTTONS = {
+	    Hook::R2, Hook::Cross, Hook::Options, Hook::Square, Hook::Triangle, Hook::Circle,
+	    Hook::R1, Hook::L1 | Hook::R1, Hook::Up, Hook::Down, 0};
+
+	FakeGame() : game(Hook::ImageSize), controller(0x6000), table(0x400), states(0x1000) {
+		for (int action = 0; action < Hook::ActionCount; action++) {
+			BindTo(action, 0);
+		}
+		for (const auto& action: ACTIONS) {
+			BindTo(action.number, action.button);
+		}
+		for (size_t i = 0; i < BUTTONS.size(); i++) {
+			Put(table.data() + i * Hook::BindingSize, BUTTONS[i]);
+		}
+		Put(Map() + Hook::BindingTable, table.data());
+		Put(Map() + Hook::BindingCount, static_cast<int32_t>(BUTTONS.size()));
+		Put(controller.data() + Hook::States, states.data());
+		Put(controller.data() + Hook::StateCount, static_cast<int32_t>(BUTTONS.size()));
+		Put(game.data() + Hook::FrameTime, 0.016f);
+		Handle({{0, 4, 5, 18, 19, 22, 29, 40, 49, 72}});
+	}
+	template <class T>
+	static void Put(uint8_t* address, T value) {
+		std::memcpy(address, &value, sizeof(value));
+	}
+	uint8_t* Map() { return game.data() + Hook::InputMap; }
+	void     BindTo(int action, uint32_t button) {
+        const auto index = std::ranges::find(BUTTONS, button) - BUTTONS.begin();
+        Put(Map() + Hook::Bindings + static_cast<size_t>(action) * 4, static_cast<int32_t>(index));
+	}
+	// The actions of each handler, the first one goes first.
+	void Handle(const std::vector<std::vector<int>>& wanted) {
+		handlers.assign(wanted.size(), std::vector<uint8_t>(0x200));
+		for (size_t i = 0; i < BUTTONS.size(); i++) {
+			Put(states.data() + i * Hook::StateSize, INT32_MAX);
+		}
+		for (size_t handler = wanted.size(); handler-- > 0;) {
+			for (const int action: wanted[handler]) {
+				handlers[handler][Hook::Enabled + static_cast<size_t>(action) / 8] |=
+				    static_cast<uint8_t>(1u << (static_cast<uint32_t>(action) % 8));
+				int32_t index = 0;
+				std::memcpy(&index, Map() + Hook::Bindings + static_cast<size_t>(action) * 4, 4);
+				Put(states.data() + static_cast<size_t>(index) * Hook::StateSize,
+				    static_cast<int32_t>(handler));
+			}
+			Put(controller.data() + Hook::Handlers + handler * 8, handlers[handler].data());
+		}
+		Put(controller.data() + Hook::HandlerCount, static_cast<int32_t>(wanted.size()));
+		Hook::Read(game.data(), controller.data());
+	}
+	// Opens a part of the interface, a menu if it has a class.
+	void Show(size_t number, std::optional<size_t> menu_class = {}) {
+		part.assign(0x900, 0);
+		part[Hook::Shown] = part[Hook::Active] = 1;
+		if (menu_class) {
+			Put(part.data(), reinterpret_cast<uint64_t>(game.data()) + Hook::MenuClasses[*menu_class]);
+		}
+		std::memset(game.data() + Hook::Interface, 0, Hook::InterfaceCount * 8);
+		Put(game.data() + Hook::Interface + number * 8, part.data());
+		Hook::Read(game.data(), controller.data());
+	}
+	void Close() {
+		std::memset(game.data() + Hook::Interface, 0, Hook::InterfaceCount * 8);
+		Hook::Read(game.data(), controller.data());
+	}
+
+	std::vector<uint8_t>              game, controller, table, states, part;
+	std::vector<std::vector<uint8_t>> handlers;
+};
+
+// The code that the hook looks for and replaces.
+void PutPcInputCode(std::vector<uint8_t>& game) {
+	using Hook      = PcInputHook;
+	const auto put  = [&](uint64_t offset, const auto& code) {
+        std::copy(code.begin(), code.end(), game.begin() + static_cast<ptrdiff_t>(offset));
+	};
+	put(Hook::UpdateOffset, Hook::UpdateCode);
+	put(Hook::LayoutOffset, Hook::LayoutCode);
+	put(Hook::TextOffset, Hook::TextCode);
+	put(Hook::InterfaceOffset, Hook::InterfaceCode);
+	put(Hook::MenuOffset, Hook::MenuCode);
+	std::array<uint8_t, Hook::StubSize> unused {};
+	unused.fill(Hook::Unused);
+	put(Hook::UpdateStub, unused);
+	put(Hook::LayoutStub, unused);
+	for (const auto call: Hook::LayoutCalls) {
+		game[call] = 0xe8;
+		FakeCamera::Put(game, call + 1, static_cast<int32_t>(Hook::LayoutOffset - call - 5));
+	}
+}
+
+FakeGame& PcGame() {
+	static FakeGame game;
+	return game;
+}
+
+void TestPcInputNeedsKnownGame() {
+	auto&      game    = PcGame().game;
+	const auto matches = [&](std::string_view version) {
+		return PcInputHook::Matches("PPSA26344", version, game.data(), game.size());
+	};
+	PutPcInputCode(game);
+	Check(matches("02.002.000") && !matches("01.512.000"), "the known version is not recognized");
+	game[PcInputHook::LayoutCalls[1] + 1]++;
+	Check(!matches("02.002.000"), "a call of something else is taken for a text");
+	PutPcInputCode(game);
+
+	// Other games keep the keys as they are, without being asked.
+	UseKeymap({});
+	{
+		Inputs inputs;
+		WaitAt(1000);
+		Check(!g_mouse.enabled, "the mouse is taken in other games");
+		g_mouse.enabled = true;
+		HostInputKey(SDLK_J, true, SDL_SCANCODE_Q);
+		Check(g_pc_held.empty() && host_buttons == PAD_BUTTON_CROSS, "the PC keys work in other games");
+		HostInputKey(SDLK_J, false, SDL_SCANCODE_Q);
+	}
+	PcInputHook::Install(game.data());
+	Check(!matches("02.002.000"), "the hook would go in twice");
+}
+
+void TestPcKeysAreOnByDefault() {
+	PcGame().Close();
+	UseKeymap({"Cross=J"});
+	{
+		Inputs inputs;
+		WaitAt(1000);
+		Check(g_mouse.enabled && Fake::relative_mouse && PcInputHook::KeysShown(),
+		      "the PC keys are not on by default");
+		HostInputKey(SDLK_LALT, true, SDL_SCANCODE_LALT);
+		Check(host_buttons == PAD_BUTTON_CIRCLE, "the PC keys do not work at once");
+		HostInputToggleMouseToJoystick();
+		HostInputKey(SDLK_LALT, false, SDL_SCANCODE_LALT);
+		WaitAt(1100);
+		Check(!g_mouse.enabled && !PcInputHook::KeysShown() && host_buttons == 0,
+		      "F7 does not switch the PC keys off");
+		HostInputKey(SDLK_J, true, SDL_SCANCODE_J);
+		Check(host_buttons == PAD_BUTTON_CROSS, "F7 does not bring the player's keys back");
+		HostInputKey(SDLK_J, false, SDL_SCANCODE_J);
+	}
+	UseKeymap({"MouseLook=Off"});
+	{
+		Inputs inputs;
+		WaitAt(1000);
+		Check(!g_mouse.enabled, "MouseLook=Off is ignored");
+	}
+	UseKeymap({});
+}
+
+void TestCheatMenu() {
+	PcGame().Close();
+	Inputs inputs;
+	HostInputSetMenuOpen(true);
+	WaitAt(1000);
+	Check(!g_mouse.enabled && !Fake::relative_mouse, "the cheat menu loses its pointer");
+	HostInputSetMenuOpen(false);
+	WaitAt(1100);
+	Check(g_mouse.enabled && Fake::relative_mouse, "the PC keys do not start after the cheat menu");
+
+	// The menu keeps the release of a key to itself.
+	HostInputKey(SDLK_SPACE, true, SDL_SCANCODE_SPACE);
+	HostInputSetMenuOpen(true);
+	WaitAt(1200);
+	Check(!g_mouse.enabled && host_buttons == 0, "a key stays pressed in the cheat menu");
+	HostInputSetMenuOpen(false);
+	WaitAt(1300);
+	Check(g_mouse.enabled, "the cheat menu switches the PC keys off");
+	HostInputKey(SDLK_SPACE, true, SDL_SCANCODE_SPACE);
+	Check(host_buttons == PAD_BUTTON_CROSS, "a key is stuck after the cheat menu");
+	HostInputKey(SDLK_SPACE, false, SDL_SCANCODE_SPACE);
+}
+
+// The buttons that the game gets for a key, a mouse button or both directions of the wheel.
+uint32_t Press(int input) {
+	const auto pass = [input](bool down) {
+		if (input < 0) {
+			HostInputMouseButton(static_cast<uint8_t>(-input), down);
+		} else {
+			HostInputKey(SDLK_UNKNOWN, down, input);
+		}
+	};
+	pass(true);
+	const auto pressed = host_buttons;
+	pass(false);
+	return pressed;
+}
+
+void TestPcKeys() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	WaitAt(1000);
+	const auto plays = [] {
+		return Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_SQUARE && Press(-SDL_BUTTON_RIGHT) == PAD_BUTTON_TRIANGLE &&
+		       Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_OPTIONS && Press(SDL_SCANCODE_E) == PAD_BUTTON_R2 &&
+		       Press(SDL_SCANCODE_SPACE) == PAD_BUTTON_CROSS && Press(SDL_SCANCODE_1) == 0;
+	};
+	const auto clicks = [] {
+		return Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CROSS && Press(-SDL_BUTTON_RIGHT) == PAD_BUTTON_CIRCLE &&
+		       Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_CIRCLE;
+	};
+	const std::vector<int> character {0, 4, 5, 18, 19, 22, 29, 40, 49, 72};
+	Check(plays(), "wrong keys in play");
+	Check(Press(SDL_SCANCODE_V) == (PAD_BUTTON_L1 | PAD_BUTTON_R1), "V is not the ultimate attack");
+
+	// A menu in front of the character, known by nothing but what it listens to.
+	game.Handle({{84, 85, 93, 95}, {18, 19, 29}});
+	Check(clicks() && Press(SDL_SCANCODE_E) == PAD_BUTTON_R2, "a click does not reach a menu");
+	// A question that leaves the rest to the character.
+	game.Handle({{73}, character});
+	Check(Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CROSS && Press(-SDL_BUTTON_RIGHT) == PAD_BUTTON_TRIANGLE,
+	      "a click does not answer a question");
+	// Something to skip with Circle.
+	game.Handle({{74}, character});
+	Check(Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_OPTIONS, "Escape does not open the menu");
+	// The character goes first, or takes both itself.
+	game.Handle({character, {73, 74, 84, 85, 93, 95, 98}});
+	Check(plays(), "a menu behind the character takes its keys");
+	game.Handle({{4, 18, 19, 22, 0, 5, 93, 95}});
+	Check(plays(), "the character's own questions take its keys");
+
+	// The pause menu, whatever it listens to.
+	game.Handle({character});
+	game.Show(66, 0);
+	Check(PcInputHook::MenuOpen() && clicks() && Press(-SDL_BUTTON_MIDDLE) == 0 &&
+	          Press(SDL_SCANCODE_E) == PAD_BUTTON_R1,
+	      "a click does not reach the pause menu");
+
+	// A menu that opens or closes between press and release must not leave a button held.
+	game.Close();
+	HostInputKey(SDLK_UNKNOWN, true, SDL_SCANCODE_ESCAPE);
+	game.Show(66, 0);
+	Check(host_buttons == PAD_BUTTON_OPTIONS, "a menu changed a held key");
+	HostInputKey(SDLK_UNKNOWN, false, SDL_SCANCODE_ESCAPE);
+	Check(host_buttons == 0, "a key stays held over a menu");
+	game.Close();
+
+	const auto with = [](int held, int input) {
+		HostInputKey(SDLK_UNKNOWN, true, held);
+		const auto both = Press(input);
+		const auto one  = host_buttons;
+		HostInputKey(SDLK_UNKNOWN, false, held);
+		return both & ~one;
+	};
+	Check(with(SDL_SCANCODE_LCTRL, -SDL_BUTTON_LEFT) == PAD_BUTTON_R2, "the left button does not fire");
+	Check(with(SDL_SCANCODE_T, SDL_SCANCODE_1) == PAD_BUTTON_SQUARE &&
+	          with(SDL_SCANCODE_T, SDL_SCANCODE_5) == PAD_BUTTON_L2 &&
+	          with(SDL_SCANCODE_LCTRL, SDL_SCANCODE_2) == PAD_BUTTON_CROSS &&
+	          with(SDL_SCANCODE_F, SDL_SCANCODE_1) == PAD_BUTTON_LEFT,
+	      "the numbers choose the wrong weapon");
+
+	// Another key can hold the same button.
+	HostInputKey(SDLK_LALT, true, SDL_SCANCODE_LALT);
+	HostInputKey(SDLK_BACKSPACE, true, SDL_SCANCODE_BACKSPACE);
+	HostInputKey(SDLK_LALT, false, SDL_SCANCODE_LALT);
+	Check(host_buttons == PAD_BUTTON_CIRCLE, "one key released a button that another one holds");
+	HostInputKey(SDLK_BACKSPACE, false, SDL_SCANCODE_BACKSPACE);
+	Check(host_buttons == 0, "the button stays pressed");
+
+	// A dialog of the emulator took the release.
+	HostInputKey(SDLK_LALT, true, SDL_SCANCODE_LALT);
+	HostInputReleaseGamepads();
+	Check(Press(SDL_SCANCODE_LALT) == PAD_BUTTON_CIRCLE && host_buttons == 0,
+	      "a key does nothing after a dialog");
+}
+
+void TestMenuCursor() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Close();
+	WaitAt(1000);
+	Check(Fake::relative_mouse && !g_mouse.free, "the cursor shows in play");
+	game.Show(66, 0);
+	WaitAt(1010);
+	Check(!Fake::relative_mouse && g_mouse.free, "no cursor in the pause menu");
+
+	Fake::mouse_moved = {20.0f, 0.0f};
+	WaitAt(1100);
+	Check(host_sticks[2] == 128, "the cursor moves the right stick");
+	HostInputMouseButton(SDL_BUTTON_MIDDLE, true);
+	WaitAt(1200);
+	Check(host_sticks[2] > 128, "the middle button does not move the right stick");
+	HostInputMouseButton(SDL_BUTTON_MIDDLE, false);
+	WaitAt(1300);
+	Check(host_sticks[2] == 128, "the right stick stays");
+	Fake::mouse_moved = {};
+
+	game.Close();
+	WaitAt(1310);
+	Check(!Fake::relative_mouse, "the cursor flickers between two menus");
+	WaitAt(1500);
+	Check(Fake::relative_mouse, "the cursor stays in play");
+	HostInputShowCursor(true);
+	WaitAt(1510);
+	Check(!Fake::relative_mouse, "no cursor in a menu of the emulator");
+	HostInputShowCursor(false);
+	WaitAt(1520);
+	Check(Fake::relative_mouse, "the cursor stays after a menu of the emulator");
+
+	game.Show(26, 0);
+	Check(!PcInputHook::MenuOpen(), "the choice of weapons stops the camera");
+	game.Show(97);
+	Check(!PcInputHook::MenuOpen(), "the photo mode has a cursor and no camera");
+	game.Show(99);
+	Check(PcInputHook::MenuOpen(), "no cursor for a question");
+	game.Close();
+}
+
+void TestMenuWheel() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Close();
+	WaitAt(1000);
+	HostInputMouseWheel(1.0f);
+	WaitAt(1010);
+	Check(host_buttons == 0, "the wheel presses buttons in play");
+	game.Show(66, 0);
+	HostInputMouseWheel(-0.5f);
+	HostInputMouseWheel(-1.5f);
+	int      presses = 0;
+	uint32_t last    = 0;
+	for (Uint64 time = 1020; time < 1400; time += 10) {
+		WaitAt(time);
+		Check((host_buttons & ~PAD_BUTTON_DOWN) == 0, "the wheel goes the wrong way");
+		presses += last == 0 && host_buttons != 0 ? 1 : 0;
+		last = host_buttons;
+	}
+	Check(presses == 2 && last == 0, "two steps of the wheel are not two presses");
+	game.Close();
+}
+
+void TestKeyNames() {
+	Inputs inputs;
+	auto&  game = PcGame();
+	game.Close();
+	WaitAt(1000);
+	bool       symbols = false;
+	const auto named   = [&](const char* text, std::string_view expected) {
+        std::array<char, 64> out {};
+        return PcInputHook::NameKeys(game.game.data(), text, out.data(), out.size(), &symbols) &&
+               out.data() == expected && symbols;
+	};
+	const auto kept = [&](const char* text) {
+		std::array<char, 64> out {};
+		return !PcInputHook::NameKeys(game.game.data(), text, out.data(), out.size(), &symbols);
+	};
+	// U+F302 Jump, U+F30A Attack1, U+F336 MenuX, U+F315 RangedFire, U+F31E KatanaStance,
+	// U+F083 Cross, U+F343 a stick, U+F049 something else.
+	Check(named("Press \xef\x8c\x82 to jump", "Press [Space] to jump"), "the wrong key for an action");
+	Check(named("\xef\x8c\x8a", "LMB") && named("\xef\x8c\xb6 Continue", "[Enter] Continue") &&
+	          named("\xef\x8c\x95", "LMB") && named("\xef\x8c\x9e", "1") && named("\xef\x82\x83", "Space") &&
+	          named("\xef\x8d\x83", "WASD"),
+	      "the wrong name for a symbol");
+	Check(KeyName(SDL_SCANCODE_Z).data() == std::string_view("Y"), "the keys have names of another keyboard");
+	game.Show(66, 0);
+	Check(named("\xef\x82\x83", "Enter"), "a menu names the keys of the character");
+	game.Close();
+	Check(kept("Continue") && !symbols && kept(nullptr) && kept("\xef\x81\x89") && kept("\xef"),
+	      "a text without symbols changes");
+	const std::string too_long = "\xef\x8c\x82" + std::string(70, 'x');
+	Check(kept(too_long.c_str()) && symbols, "a long text does not stay as it is");
+
+	const auto happens = [](SDL_Event event) {
+		Fake::events.push_back(event);
+		WaitAt(now + 1);
+	};
+	SDL_Event event {};
+	event.type = SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+	happens(event);
+	Check(!PcInputHook::KeysShown() && kept("\xef\x8c\x82") && symbols, "a gamepad sees the names of keys");
+	event        = {};
+	event.type   = SDL_EVENT_MOUSE_MOTION;
+	event.motion.xrel = 1.0f;
+	happens(event);
+	Check(!PcInputHook::KeysShown(), "a knock on the table counts as the mouse");
+	event.type = SDL_EVENT_KEY_DOWN;
+	happens(event);
+	Check(PcInputHook::KeysShown(), "the names of the keys do not come back");
+}
 } // namespace
 
 int main() {
@@ -671,6 +1237,16 @@ int main() {
 	TestPadLayerSwitch();
 	TestInterruptions();
 	TestDisabledMappingTabs();
+	TestMenuStick();
+	TestMouseTurnsCamera();
+	TestMouseLookNeedsKnownGame();
+	TestPcInputNeedsKnownGame();
+	TestPcKeysAreOnByDefault();
+	TestCheatMenu();
+	TestPcKeys();
+	TestMenuCursor();
+	TestMenuWheel();
+	TestKeyNames();
 	Config::Shutdown();
 	return 0;
 }

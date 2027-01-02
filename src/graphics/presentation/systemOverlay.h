@@ -96,6 +96,8 @@ void                     HideSplashScreen();
 void                     InitializeSystemOverlayInput(SDL_Window* window);
 void                     ShutdownSystemOverlayInput();
 bool                     ProcessSystemOverlayInput(const SDL_Event& event);
+// Whether a dialog or a text field of the emulator is open. Window thread only.
+[[nodiscard]] bool       SystemOverlayTakesInput() noexcept;
 void                     SetQuitMenu(QuitMenuState state) noexcept;
 // When the button that opens the quit menu went down, in SDL ticks. Zero when it is up.
 void                     SetQuitHold(uint64_t since) noexcept;

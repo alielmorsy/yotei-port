@@ -189,6 +189,20 @@ float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, P
 	return DrawPrompt(draw, x, center_y, scale, buttons, confirm, text, alpha);
 }
 
+// Below the middle of the picture, before scaling.
+constexpr float QUIT_ENTRY_Y[]    = {20.0f, 98.0f};
+constexpr float QUIT_ENTRY_HEIGHT = 31.0f; // To each side.
+
+int QuitMenuEntryAt(ImVec2 display, float y) {
+	const float from_middle = (y - display.y * 0.5f) / Scale(display);
+	for (int entry = 0; entry < 2; entry++) {
+		if (std::abs(from_middle - QUIT_ENTRY_Y[entry]) <= QUIT_ENTRY_HEIGHT) {
+			return entry;
+		}
+	}
+	return -1;
+}
+
 void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
                   PromptButtons buttons, float alpha) {
 	auto*       draw  = ImGui::GetForegroundDrawList();
@@ -218,7 +232,7 @@ void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
 	draw->AddText(nullptr, note_size, {left, mid_y - 70.0f * scale - note.y * 0.5f},
 	              Fade(MUTED, alpha), text.note.c_str());
 	const auto option = [&](float y, const std::string& line, bool selected) {
-		const float half = 31.0f * scale;
+		const float half = QUIT_ENTRY_HEIGHT * scale;
 		if (selected) {
 			DrawBrushStroke(draw, {left - 36.0f * scale, y - half}, {left + 560.0f * scale, y + half},
 			                Fade(PAPER, alpha));
@@ -226,8 +240,8 @@ void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
 		DrawHeading(draw, option_size, {left, y - HeadingSize(option_size, line).y * 0.5f},
 		            selected ? Fade(INK, alpha) : Fade(PAPER, 0.8f * alpha), line);
 	};
-	option(mid_y + 20.0f * scale, text.keep, !quit_selected);
-	option(mid_y + 98.0f * scale, text.quit, quit_selected);
+	option(mid_y + QUIT_ENTRY_Y[0] * scale, text.keep, !quit_selected);
+	option(mid_y + QUIT_ENTRY_Y[1] * scale, text.quit, quit_selected);
 
 	const float y    = display.y - 54.0f * scale;
 	const float back = DrawPrompt(draw, display.x - 60.0f * scale, y, scale, buttons, false,

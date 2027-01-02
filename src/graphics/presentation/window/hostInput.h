@@ -40,10 +40,15 @@ struct HostInputTouchPadVisualState {
 
 void               HostInputInit(SDL_Window* window);
 void               HostInputShutdown();
-void               HostInputKey(int key_code, bool down);
+// The scan code is an SDL_Scancode, 0 if not known.
+void               HostInputKey(int key_code, bool down, int scan_code = 0);
 void               HostInputMouseButton(uint8_t mouse_button, bool down);
 void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
+// Steps through a menu of the game.
+void               HostInputMouseWheel(float up);
+// Shows the cursor for a menu of the emulator.
+void               HostInputShowCursor(bool show);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
 // Returns true when the right stick does not go to the game as it is.

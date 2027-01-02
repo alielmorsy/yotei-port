@@ -112,3 +112,44 @@ These are the launcher's settings, not the built-in defaults.
 | `launcher` | Only for the launcher; the emulator skips it. |
 
 If DLSS, FSR 4 or frame generation is on but its DLL is missing, the emulator prints a warning and runs without it.
+
+## PC keys
+
+Ghost of Yōtei 2.002 starts with a keyboard and mouse layout after the PC version of Ghost of Tsushima. `F7` switches it, together with the mouse camera, off and on again; `"MouseLook": "Off"` in `controller.keymap` keeps it off at the start. While it is on, it goes before the keys and mouse buttons in `controller.keymap`. Keys go by their place on a US keyboard: on a German one, `Z` below is the key labeled `Y`.
+
+The emulator asks the game whether a menu, a question or the character takes a button, so the second column also holds for a question shown during play.
+
+| Input | In play | Where a menu takes it |
+|---|---|---|
+| `W` `A` `S` `D` | Move | Choose |
+| Arrow keys | D-pad | Choose |
+| Mouse | Camera | Cursor; right stick while the middle button is held |
+| Wheel | – | Choose up and down |
+| Left button | Light attack (□), fires while aiming (R2) | Confirm (✕) |
+| Right button | Heavy attack (△) | Back (○) |
+| Middle button | Target lock, spyglass (D-pad up) | See mouse |
+| `Space`, `Enter` | Jump (✕) | Confirm (✕) |
+| `Alt`, `Backspace` | Dodge (○) | Back (○) |
+| `Esc` | Options | Back (○) |
+| `O` | Options | Options |
+| `Shift` | Run (L3) | L3 |
+| `Ctrl` | Aim (L2) | L2 |
+| `Q` | Block, standoff (L1) | L1 |
+| `E` | Interact (R2) | R1 |
+| `T`, side button 1 | Hold for the weapons (R2) | R2 |
+| `F` | Quickfire (R1) | □ |
+| `R` | Quickfire (R1) | △ |
+| Side button 2 | Quickfire (R1) | R1 |
+| `1` to `5` while `R1` is held | D-pad left, up, right, down, L1 | Same |
+| `1` to `5` while `R2` or `L2` is held | □ ✕ △ ○ L2 (`5` only with `R2`) | Same |
+| `C` | Crouch (R3) | R3 |
+| `V` | Ultimate (L1 and R1) | R3 |
+| `X` | Target lock, spyglass (D-pad up) | R2 |
+| `Z` | Heal (D-pad down) | L2 |
+| `H`, `P` | Horse, photo mode (D-pad left, right) | D-pad left, right |
+| `G`, `Y`, `5`, `6` | Touchpad swipe up, left, right, down | Same |
+| `Tab`, `M` | Map (touchpad) | Touchpad |
+
+The cursor shows in the game's menus and in the emulator's own. In the game's menus a click confirms the entry that is highlighted, wherever the cursor is: choose it with the wheel or the keys first. In the emulator's menu to close the game, pointing at an entry chooses it.
+
+Texts of the game name the keys, such as `[E]`, instead of the controller's symbols, until a gamepad is used. Prompts that the game draws as pictures can still show the symbols.

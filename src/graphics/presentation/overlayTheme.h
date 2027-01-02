@@ -54,6 +54,8 @@ struct QuitMenuText {
 
 void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
                   PromptButtons buttons, float alpha);
+// The entry at this height of the picture: 0 keeps playing, 1 quits, -1 is none.
+[[nodiscard]] int QuitMenuEntryAt(ImVec2 display, float y);
 // Fills while the button that opens the quit menu is held.
 void DrawQuitHold(ImVec2 display, const std::string& text, float fraction, float alpha);
 

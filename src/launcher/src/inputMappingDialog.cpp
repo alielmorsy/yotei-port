@@ -565,7 +565,7 @@ QWidget* InputMappingDialog::BuildTab(bool pad) {
 		m_sensitivity->setValue(DEFAULT_MOUSE_SENSITIVITY);
 		sensitivity_layout->addWidget(m_sensitivity);
 		sensitivity_layout->addWidget(
-		    new QLabel(tr("F7 in-game toggles mouse movement on the right stick."), page));
+		    new QLabel(tr("F7 in-game turns the mouse camera and the PC keys on or off."), page));
 		sensitivity_layout->addStretch();
 		layout->addLayout(sensitivity_layout);
 

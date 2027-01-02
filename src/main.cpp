@@ -215,7 +215,8 @@ static void PrintUsage() {
 	::printf("  --no-redzone                         Do not protect the guest SysV red zone.\n");
 #endif
 	::printf("  --keymap <Control=Input>             DualSense mapping; may be repeated.\n"
-	         "                                       MouseLook=On starts with the mouse camera (F7) on.\n"
+	         "                                       MouseLook=On or Off: the mouse camera and PC keys (F7) at the start;\n"
+	         "                                       default: on for Ghost of Yotei 2.002.\n"
 	         "                                       PadLayer=On or Off: touchpad and tilt on the GyroToggle button\n"
 	         "                                       of every gamepad or of none; default: those without a touchpad.\n");
 	::printf("  --rd                                 Enable RenderDoc capture.\n");

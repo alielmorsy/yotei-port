@@ -263,7 +263,7 @@ static void GameEventKeyboard(const EventKeyboard& key) {
 		fullscreen_key = SDLK_UNKNOWN;
 	}
 	if ((key.down || key.up) && !key.repeat && !fullscreen_key_event) {
-		HostInputKey(key.key_code, key.down);
+		HostInputKey(key.key_code, key.down, key.scan_code);
 	}
 }
 
@@ -516,7 +516,54 @@ static OverlayTheme::PromptButtons QuitMenuButtons(SDL_JoystickID controller) {
 
 static void OpenQuitMenu(WindowLoopState& game) {
 	game.quit_menu = {.open = true, .buttons = QuitMenuButtons(game.quit_hold_controller)};
+	game.quit_menu_stick.Reset(game.quit_hold_controller,
+	                           SDL_GetGamepadAxis(SDL_GetGamepadFromID(game.quit_hold_controller),
+	                                              SDL_GAMEPAD_AXIS_LEFTY));
 	SetQuitMenu(game.quit_menu);
+}
+
+// For the left stick while the menu is open. Returns true when the game must not see the event.
+static bool ProcessQuitMenuStick(WindowLoopState& game, const SDL_GamepadAxisEvent& event) {
+	if (event.axis != SDL_GAMEPAD_AXIS_LEFTX && event.axis != SDL_GAMEPAD_AXIS_LEFTY) {
+		return false;
+	}
+	if (event.axis == SDL_GAMEPAD_AXIS_LEFTY &&
+	    game.quit_menu_stick.Move(event.which, event.value)) {
+		game.quit_menu.quit_selected ^= true;
+		game.quit_menu.buttons = QuitMenuButtons(event.which);
+		SetQuitMenu(game.quit_menu);
+	}
+	// Letting go still reaches the game, like the release of a button.
+	return !MenuStick::IsReleased(event.value);
+}
+
+// The cursor chooses, the left button confirms the entry below it, the right one goes back.
+static void ProcessQuitMenuMouse(WindowLoopState& game, SDL_Window* window, const SDL_Event& event) {
+	const bool  motion = event.type == SDL_EVENT_MOUSE_MOTION;
+	const float y      = motion ? event.motion.y : event.button.y;
+	int         width  = 0;
+	int         height = 0;
+	if (!SDL_GetWindowSizeInPixels(window, &width, &height)) {
+		return;
+	}
+	const int entry = OverlayTheme::QuitMenuEntryAt(
+	    {static_cast<float>(width), static_cast<float>(height)}, y * SDL_GetWindowPixelDensity(window));
+	if (entry >= 0) {
+		game.quit_menu.quit_selected = entry == 1;
+		game.quit_menu.buttons       = OverlayTheme::PromptButtons::Keyboard;
+		SetQuitMenu(game.quit_menu);
+	}
+	if (motion) {
+		return;
+	}
+	if (event.button.button == SDL_BUTTON_RIGHT) {
+		CloseQuitMenu(game);
+	} else if (event.button.button == SDL_BUTTON_LEFT && entry >= 0) {
+		CloseQuitMenu(game);
+		if (entry == 1) {
+			GameEventQuit(game);
+		}
+	}
 }
 
 // For a press while the menu is open.
@@ -564,7 +611,7 @@ static void ProcessQuitMenuPress(WindowLoopState& game, const SDL_Event& event) 
 	}
 }
 
-static bool ProcessQuitInput(WindowLoopState& game, const SDL_Event& event) {
+static bool ProcessQuitInput(WindowLoopState& game, SDL_Window* window, const SDL_Event& event) {
 	if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
 		SetQuitHoldSince(game, 0);
 		if (game.quit_menu.open) {
@@ -574,6 +621,22 @@ static bool ProcessQuitInput(WindowLoopState& game, const SDL_Event& event) {
 	}
 	if (event.type == SDL_EVENT_GAMEPAD_REMOVED && game.quit_hold_controller == event.gdevice.which) {
 		SetQuitHoldSince(game, 0);
+	}
+
+	if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && game.quit_menu.open) {
+		return ProcessQuitMenuStick(game, event.gaxis);
+	}
+	if ((event.type == SDL_EVENT_MOUSE_BUTTON_DOWN || event.type == SDL_EVENT_MOUSE_MOTION) &&
+	    game.quit_menu.open) {
+		ProcessQuitMenuMouse(game, window, event);
+		return true;
+	}
+	if (event.type == SDL_EVENT_MOUSE_WHEEL && game.quit_menu.open) {
+		if (event.wheel.y != 0.0f) {
+			game.quit_menu.quit_selected = event.wheel.y < 0.0f;
+			SetQuitMenu(game.quit_menu);
+		}
+		return true;
 	}
 
 	const bool key = event.type == SDL_EVENT_KEY_DOWN || event.type == SDL_EVENT_KEY_UP;
@@ -611,7 +674,7 @@ void WindowContext::ProcessEvent(double time_s) {
 	auto* event = &game.event;
 	const bool was_confirming = game.quit_menu.open;
 	if ((was_confirming || event->type == SDL_EVENT_WINDOW_FOCUS_LOST) &&
-	    ProcessQuitInput(game, *event)) {
+	    ProcessQuitInput(game, window, *event)) {
 		return;
 	}
 	if (ProcessCheatMenuInput(*event)) {
@@ -655,7 +718,7 @@ void WindowContext::ProcessEvent(double time_s) {
 		return;
 	}
 	if (!game.quit_menu.open && SDL_GetKeyboardFocus() == window) {
-		ProcessQuitInput(game, *event);
+		ProcessQuitInput(game, window, *event);
 	}
 	if (event->type >= SDL_EVENT_WINDOW_FIRST && event->type <= SDL_EVENT_WINDOW_LAST) {
 		ProcessWindowEvent(event->window);
@@ -737,6 +800,7 @@ void WindowContext::ProcessEvent(double time_s) {
 			mb.wheel             = true;
 			mb.x                 = event->wheel.x;
 			mb.y                 = event->wheel.y;
+			HostInputMouseWheel(event->wheel.y);
 			mb.motion            = false;
 			mb.motion_x          = 0;
 			mb.motion_y          = 0;
@@ -928,6 +992,7 @@ void WindowContext::Run() {
 			wait_ms = std::min(wait_ms,
 			                   static_cast<int>(loop.quit_hold_since + QUIT_HOLD_MS - now));
 		}
+		HostInputShowCursor(loop.quit_menu.open || SystemOverlayTakesInput());
 		if (!HostInputWaitEvent(&loop.event, wait_ms)) {
 			continue;
 		}
