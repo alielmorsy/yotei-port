@@ -80,6 +80,7 @@ constexpr Key KEYS[] = {
     {"advanced.drawSpin", Kind::Number, "KYTY_DRAW_SPIN"},
     {"advanced.protectGapPages", Kind::Number, "KYTY_PROTECT_MAX_GAP_PAGES"},
     {"advanced.uploadGapPages", Kind::Number, "KYTY_BDA_MAX_GAP_PAGES"},
+    {"advanced.releasedUploads", Kind::Flag, "KYTY_RELEASED_UPLOADS"},
     {"advanced.chunks", Kind::Number, "KYTY_CHUNKS"},
     {"gpuBackend.deviceBlockMb", Kind::Number, "--gpu-device-block-mb"},
     {"gpuBackend.strictBudgetGc", Kind::Flag, "--gpu-strict-budget-gc"},

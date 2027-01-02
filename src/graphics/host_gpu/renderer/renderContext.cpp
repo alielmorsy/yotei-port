@@ -872,16 +872,19 @@ void RenderContext::StoreOwn(uint64_t vaddr, const void* data, uint64_t size) {
 	if (!CommandScheduler::InDeferredOperation()) {
 		m_page_manager.NoteSignal();
 	}
+	const auto release = m_buffer_cache.LastRelease(); // Before the guest can answer the store.
 	// An odd stamp: stores to the page trap, and none of its bytes are GPU-written.
 	const bool closed = ((m_page_manager.Stamp(vaddr) | m_page_manager.Stamp(vaddr + size - 1u)) & 1u) != 0;
 	if (!closes_pages_ahead || !closed || !IsMapped(vaddr, size) || m_buffer_cache.IsRegionGpuModified(vaddr, size) ||
 	    m_texture_cache.WriteBackTick(vaddr, size) != 0 ||
 	    !LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
 		LibKernel::Memory::StoreOnce(reinterpret_cast<void*>(vaddr), data, size);
+		m_buffer_cache.NoteStored(vaddr, size, data, release);
 		return;
 	}
 	// As for a write fault.
 	m_buffer_cache.NoteOwnStore(vaddr, size);
+	m_buffer_cache.NoteStored(vaddr, size, data, release);
 	m_texture_cache.InvalidateMemory(vaddr, size);
 	m_image_heap.InvalidateMemory(vaddr, size);
 }

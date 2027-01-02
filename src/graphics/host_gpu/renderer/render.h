@@ -412,10 +412,11 @@ private:
 	// Whether anything was recorded since the scheduler began the buffer.
 	mutable bool          m_touched         = false;
 	static constexpr uint64_t NoWindow      = UINT64_MAX;
-	// The draw window, submission and state of the page table PrepareComputeBda last uploaded for.
+	// The draw window, submission, state of the page table and release PrepareComputeBda last uploaded for.
 	mutable uint64_t          m_bda_window   = NoWindow;
 	mutable uint64_t          m_bda_tick     = 0;
 	mutable uint64_t          m_bda_table    = 0;
+	mutable uint64_t          m_bda_release  = 0;
 	mutable bool              m_bda_followed = false; // By any other command.
 	HW::Context*        m_registers   = nullptr;
 	HW::UserConfig*     m_user_config = nullptr;

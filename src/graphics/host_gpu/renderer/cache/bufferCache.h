@@ -83,6 +83,20 @@ public:
 	void                   HandleWriteFault(uint64_t vaddr, uint64_t size = 1);
 	// Any thread: the pages a buffer holds that faulted since the last call.
 	[[nodiscard]] RangeSet TakeFaultedPages();
+	// See g_released_uploads. Any thread, before it hands a list over: the number of all stores until now, or 0.
+	[[nodiscard]] uint64_t NoteRelease();
+	[[nodiscard]] uint64_t LastRelease() const noexcept { return m_release.load(std::memory_order_acquire); }
+	// GPU thread, as the list begins: shaders that read by address get those stores from now on.
+	void                   TakeReleases(uint64_t release);
+	// The same for all stores until now.
+	void                   ReleaseAll() { TakeReleases(NoteRelease()); }
+	// GPU thread: another number asks for another PrepareBda.
+	[[nodiscard]] uint64_t TakenRelease() const noexcept { return m_taken_release; }
+	// GPU thread: a failed wait forgets the old label before the guest can signal the same value again.
+	void                   NoteWait(uint64_t vaddr, const void* value, uint64_t size, bool passed = true);
+	// After a store of the GPU thread or a deferred operation, as it makes no fault on an open page. label: its bytes, if
+	// the card can wait for them, with LastRelease from before the store.
+	void                   NoteStored(uint64_t vaddr, uint64_t size, const void* label = nullptr, uint64_t release = 0);
 	// Any thread: closes such pages before their upload is due.
 	void                   CloseAhead(uint64_t vaddr, uint64_t size);
 	// GPU thread: it stored to closed pages past their protection.
@@ -506,7 +520,10 @@ private:
 	// Whether one of the pages has opened to stores since the section began, see UploadFirst.
 	[[nodiscard]] bool     StoredInSection(uint64_t vaddr, uint64_t size);
 	// With m_bda_sync_mutex, before the pages of the range open to stores.
-	void                   NoteStorePages(uint64_t vaddr, uint64_t size);
+	// faulted: pages of a buffer, which can be closed ahead.
+	void                   NoteStorePages(uint64_t vaddr, uint64_t size, bool faulted = false);
+	// With m_bda_sync_mutex: whether stores to one of the pages wait for a release, see g_released_uploads.
+	[[nodiscard]] bool     IsWaiting(uint64_t vaddr, uint64_t size) const;
 	void                   NoteSectionStore(uint64_t vaddr, uint64_t size);
 	void                   BeginSection();
 	// Puts the copies ahead of what the section holds (KYTY_FRONT_COPIES), or returns false.
@@ -696,6 +713,19 @@ private:
 	RangeSet                                          m_bda_sync;
 	RangeSet                                          m_faulted_pages; // Not yet closed again.
 	RangeSet                                          m_section_stores; // See StoredInSection.
+	// See g_released_uploads, all with m_bda_sync_mutex: stores since the last release, those of them that
+	// m_faulted_pages gets then, and those of releases whose lists have not begun.
+	RangeSet                                          m_unreleased, m_unreleased_faults;
+	std::deque<std::pair<uint64_t, RangeSet>>         m_released;
+	std::atomic<uint64_t>                             m_release {0};
+	uint64_t                                          m_taken_release = 0; // Written by the GPU thread alone.
+	// A label that the GPU thread stored last, and the last release before that.
+	struct OwnWord {
+		uint64_t address = 0;
+		uint64_t release = 0;
+		uint32_t value   = 0;
+	};
+	std::array<OwnWord, 1024>                         m_own_words {}; // By address.
 	uint64_t                                          m_stores_section = 0; // Their SectionCount.
 	StreamBuffer                                      m_staging_buffer;
 	StreamBuffer                                      m_stream_buffer;

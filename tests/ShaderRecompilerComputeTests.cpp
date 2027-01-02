@@ -73830,6 +73830,8 @@ void CheckPm4RewindResume(RenderContext &renderer) {
 int main(int argc, char **argv) {
   // The collector tests expect GPU-written images to leave; CheckKeptTargets sets its own.
   Libs::Graphics::g_keep_targets = 0;
+  // Most tests store and call the renderer without a list, so nothing would release it. CheckAsyncCompute has lists.
+  Libs::Graphics::g_released_uploads = false;
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);

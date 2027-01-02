@@ -3756,6 +3756,7 @@ bool TextureCache::DownloadImageMemory(ImageId id, bool unlocked_copy, bool coll
 	m_scheduler.DeferPriorityOperation([this, download = std::move(download), range, trapped, close, closed] {
 		download.buffer->Invalidate(download.offset, range.size);
 		LibKernel::Memory::WriteBacking(range.address, download.mapped, range.size);
+		m_buffer_cache.NoteStored(range.address, range.size);
 		{
 			std::scoped_lock write_back_lock {m_write_back_mutex};
 			m_image_downloads.erase(m_image_downloads.begin());

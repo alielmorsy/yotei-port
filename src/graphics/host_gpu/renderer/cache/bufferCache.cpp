@@ -1202,6 +1202,7 @@ void BufferCache::PublishDownload(uint64_t vaddr, const uint8_t* data, uint64_t 
 			});
 		}
 		LibKernel::Memory::WriteBacking(begin, data + (begin - vaddr), end - begin);
+		NoteStored(begin, end - begin);
 	});
 }
 
@@ -1570,10 +1571,7 @@ void BufferCache::HandleWriteFault(uint64_t vaddr, uint64_t size) {
 	}
 	InvalidateRange(page, bytes, [this, page, bytes](bool in_buffer) {
 		std::lock_guard lock(m_bda_sync_mutex);
-		NoteStorePages(page, bytes);
-		if (in_buffer) {
-			m_faulted_pages.Add(page, bytes);
-		}
+		NoteStorePages(page, bytes, in_buffer);
 	});
 }
 
@@ -1620,10 +1618,7 @@ bool BufferCache::TryOpenPageForWrites(uint64_t page) {
 	return m_memory_tracker.TryInvalidateCpuRegion(
 	    page, TRACKER_PAGE_SIZE, [this, page](bool in_buffer) {
 		    std::lock_guard lock(m_bda_sync_mutex);
-		    NoteStorePages(page, TRACKER_PAGE_SIZE);
-		    if (in_buffer) {
-			    m_faulted_pages.Add(page, TRACKER_PAGE_SIZE);
-		    }
+		    NoteStorePages(page, TRACKER_PAGE_SIZE, in_buffer);
 	    });
 }
 
@@ -1632,6 +1627,7 @@ void BufferCache::ForgetClosedPages(uint64_t vaddr, uint64_t size) {
 	if (size != 0) {
 		std::lock_guard lock(m_bda_sync_mutex);
 		m_faulted_pages.Subtract(vaddr, size);
+		m_unreleased_faults.Subtract(vaddr, size);
 		NoteSectionStore(vaddr, size);
 	}
 	m_memory_tracker.MarkRegionAsCpuModified(vaddr, size);
@@ -2772,7 +2768,9 @@ void BufferCache::BeginSection() {
 
 bool BufferCache::StoredInSection(uint64_t vaddr, uint64_t size) {
 	std::lock_guard lock(m_bda_sync_mutex);
-	return m_stores_section == m_scheduler.SectionCount() && m_section_stores.Intersects(vaddr, size);
+	// Only the first store to a waiting page is noted, and those after it can be newer than a reader in the section.
+	return (m_stores_section == m_scheduler.SectionCount() && m_section_stores.Intersects(vaddr, size)) ||
+	       IsWaiting(vaddr, size);
 }
 
 void BufferCache::NoteSectionWrite(uint64_t vaddr, uint64_t size) {
@@ -2870,7 +2868,8 @@ bool BufferCache::UploadFirst(const Buffer& source, std::span<const BufferUpload
 	//   command that did have closed the page, and the next store opens it again. That holds whatever the
 	//   guest knows, also for a label that it gets before the card is done, and for memory it uses in turns.
 	// - Commands that read a copy (stream ring, images) do not look here. Shaders that read by address had
-	//   every such page uploaded when their draw window began.
+	//   every such page uploaded when their draw window began, but those that wait for a release, which count as
+	//   opened pages.
 	// - Unmapped memory, stores past the protection and those of other threads are noted like opened pages.
 	// - The compute queue's part of the submission comes after all of its uploads, wherever they are, and its
 	//   labels are held until it is done. Its parts before this submission were never ordered against them.
@@ -3267,6 +3266,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
+		NoteStored(vaddr, size);
 		// Often in place of a dispatch, which is no signal. A packet that fills is noted as one itself.
 		NoteUploadInPlace(vaddr, size);
 		m_texture_cache.NoteMetaFill(vaddr, size, value, true);
@@ -3290,11 +3290,13 @@ bool BufferCache::WriteKnownBytes(uint64_t vaddr, const void* data, uint64_t siz
 	if (!IsRegionGpuModified(vaddr, size)) {
 		// The write fault route updates every cache.
 		std::memcpy(reinterpret_cast<void*>(vaddr), data, size);
+		NoteStored(vaddr, size);
 		return true;
 	}
 	if (!LibKernel::Memory::TryWriteBacking(vaddr, data, size)) {
 		return false;
 	}
+	NoteStored(vaddr, size);
 	m_texture_cache.InvalidateMemoryFromGPU(vaddr, size);
 	auto& buffer = m_slot_buffers[FindBuffer(vaddr, size)];
 	TouchBuffer(buffer);
@@ -3590,6 +3592,7 @@ void BufferCache::CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t si
 		m_scheduler.NoteGuestSignal(); // As in WriteKnownBytes.
 		std::memcpy(reinterpret_cast<void*>(dst_vaddr), reinterpret_cast<const void*>(src_vaddr),
 		            size);
+		NoteStored(dst_vaddr, size);
 		return;
 	}
 
@@ -3891,6 +3894,7 @@ void BufferCache::RunGarbageCollector() {
 			{
 				std::lock_guard lock(m_bda_sync_mutex);
 				m_faulted_pages.Subtract(buffer.CpuAddress(), buffer.Size());
+				m_unreleased_faults.Subtract(buffer.CpuAddress(), buffer.Size());
 			}
 			m_memory_tracker.MarkRegionAsCpuModified(buffer.CpuAddress(), buffer.Size());
 			DeleteBuffer(id);
@@ -3921,6 +3925,7 @@ void BufferCache::RunGarbageCollector() {
 		{
 			std::lock_guard lock(m_bda_sync_mutex);
 			m_faulted_pages.Subtract(buffer.CpuAddress(), buffer.Size());
+			m_unreleased_faults.Subtract(buffer.CpuAddress(), buffer.Size());
 		}
 		std::atomic_thread_fence(std::memory_order_release);
 		UnmarkGpuModified(buffer.CpuAddress(), buffer.Size());
@@ -3964,9 +3969,92 @@ void BufferCache::QueueBdaSync(uint64_t vaddr, uint64_t size) {
 	NoteStorePages(begin, end - begin);
 }
 
-void BufferCache::NoteStorePages(uint64_t vaddr, uint64_t size) {
-	m_bda_sync.Add(vaddr, size);
+void BufferCache::NoteStorePages(uint64_t vaddr, uint64_t size, bool faulted) {
+	const bool waits = g_released_uploads && !GuestGpu::IsGpuThread() && !CommandScheduler::InDeferredOperation();
+	(waits ? m_unreleased : m_bda_sync).Add(vaddr, size);
+	if (faulted) {
+		(waits ? m_unreleased_faults : m_faulted_pages).Add(vaddr, size);
+	}
 	NoteSectionStore(vaddr, size);
+}
+
+uint64_t BufferCache::NoteRelease() {
+	if (!g_released_uploads) {
+		return 0;
+	}
+	std::lock_guard lock(m_bda_sync_mutex);
+	const auto release = m_release.fetch_add(1, std::memory_order_acq_rel) + 1;
+	if (!m_unreleased.Empty()) {
+		m_released.emplace_back(release, std::exchange(m_unreleased, {}));
+	}
+	m_unreleased_faults.ForEach([this](uint64_t begin, uint64_t end) { m_faulted_pages.Add(begin, end - begin); });
+	m_unreleased_faults.Clear();
+	return release;
+}
+
+void BufferCache::TakeReleases(uint64_t release) {
+	if (release <= m_taken_release) {
+		return; // Also lists that go on after a wait.
+	}
+	std::lock_guard lock(m_bda_sync_mutex);
+	m_taken_release = release;
+	for (; !m_released.empty() && m_released.front().first <= release; m_released.pop_front()) {
+		m_released.front().second.ForEach([this](uint64_t begin, uint64_t end) {
+			m_bda_sync.Add(begin, end - begin);
+			NoteSectionStore(begin, end - begin); // For StoredInSection, as it waits no longer.
+		});
+	}
+}
+
+void BufferCache::NoteWait(uint64_t vaddr, const void* value, uint64_t size, bool passed) {
+	if (!g_released_uploads) {
+		return;
+	}
+	bool own = true;
+	{
+		std::lock_guard lock(m_bda_sync_mutex);
+		for (uint64_t at = 0; at < size; at += sizeof(uint32_t)) {
+			auto& word = m_own_words[(vaddr + at) / sizeof(uint32_t) % m_own_words.size()];
+			if (word.address != vaddr + at) {
+				own = false;
+			} else if (!passed || word.release < m_taken_release ||
+			           std::memcmp(&word.value, static_cast<const uint8_t*>(value) + at, sizeof(uint32_t)) != 0) {
+				word = {};
+				own  = false;
+			}
+		}
+	}
+	if (passed && !own) {
+		ReleaseAll();
+	}
+}
+
+void BufferCache::NoteStored(uint64_t vaddr, uint64_t size, const void* label, uint64_t release) {
+	if (!g_released_uploads) {
+		return;
+	}
+	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
+	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
+	const auto first = Common::AlignDown(vaddr, sizeof(uint32_t)), last = vaddr + size;
+	std::lock_guard lock(m_bda_sync_mutex);
+	// Beyond the size of the array, each of its words has been looked at.
+	for (auto at = first; at < last && at - first < m_own_words.size() * sizeof(uint32_t); at += sizeof(uint32_t)) {
+		auto& word = m_own_words[at / sizeof(uint32_t) % m_own_words.size()];
+		if (label != nullptr) {
+			word = {at, release};
+			std::memcpy(&word.value, static_cast<const uint8_t*>(label) + (at - first), sizeof(uint32_t));
+		} else if (word.address >= first && word.address < last) {
+			word = {};
+		}
+	}
+	if (IsWaiting(begin, end - begin)) {
+		m_bda_sync.Add(begin, end - begin);
+	}
+}
+
+bool BufferCache::IsWaiting(uint64_t vaddr, uint64_t size) const {
+	return m_unreleased.Intersects(vaddr, size) ||
+	       std::ranges::any_of(m_released, [&](const auto& release) { return release.second.Intersects(vaddr, size); });
 }
 
 void BufferCache::NoteSectionStore(uint64_t vaddr, uint64_t size) {
@@ -3989,7 +4077,7 @@ bool BufferCache::IsQueuedForBdaSync(uint64_t vaddr, uint64_t size) {
 	const auto begin = Common::AlignDown(vaddr, TRACKER_PAGE_SIZE);
 	const auto end   = Common::AlignUp(vaddr + size, TRACKER_PAGE_SIZE);
 	std::lock_guard lock(m_bda_sync_mutex);
-	return m_bda_sync.Contains(begin, end - begin);
+	return m_bda_sync.Contains(begin, end - begin) || IsWaiting(begin, end - begin);
 }
 
 void BufferCache::SynchronizeBda(const RangeSet& mapped) {
@@ -4068,8 +4156,8 @@ void BufferCache::SynchronizeBda(const RangeSet& mapped) {
 			}
 		});
 	};
-	// Ranges a few pages apart are done as one. The pages between them are closed already, and one
-	// call that closes them all costs less than two, up to about 50 pages between them.
+	// Ranges a few pages apart are done as one. The pages between them are closed already, or wait for a
+	// release and go along. One call that closes them all costs less than two, up to about 50 pages between them.
 	// KYTY_BDA_MAX_GAP_PAGES sets how many; beyond KYTY_PROTECT_MAX_GAP_PAGES only lookups are saved.
 	static const uint64_t MaxGap = [] {
 		const char* value = std::getenv("KYTY_BDA_MAX_GAP_PAGES");

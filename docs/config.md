@@ -37,7 +37,7 @@ These are the launcher's settings, not the built-in defaults.
   "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": true, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": false },
   "advanced": {
     "asyncEarlyLabels": true, "upscaleGuard": 1, "fastImageClears": true, "narrowImageStages": true, "skipEmptySubmits": true, "loadInPlace": true, "emitterLoads": 3,
-    "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32
+    "rayTracingEarly": true, "uniformDescriptors": true, "vectorLoads": true, "drawSpin": 100, "protectGapPages": 64, "uploadGapPages": 32, "releasedUploads": true
   },
   "shaders": {
     "cache": true, "list": true, "pacedCacheSave": true, "otherLists": { "seconds": 60, "background": true }, "background": true, "onDemand": true, "threads": 8, "readAhead": true,
@@ -93,6 +93,7 @@ These are the launcher's settings, not the built-in defaults.
 | `advanced.uniformDescriptors`, `advanced.vectorLoads` | Shorter shader code. A change builds shaders anew. |
 | `advanced.drawSpin` | Microseconds a helper thread stays awake for the next draw, up to 100000. |
 | `advanced.protectGapPages`, `advanced.uploadGapPages` | Memory pages between two changed places up to which both are handled in one step: when pages are protected again (`0`: no limit), and when data goes to the card. |
+| `advanced.releasedUploads` | Sends memory that the game changed to the card only once the game has handed over a command list or given a signal since. `false`: at every wait and flush, also what the game is still writing. Also `KYTY_RELEASED_UPLOADS`. |
 | `gpuBackend.readSites` | `1` notes which loads in the game's code wait for data of the graphics card, how long, and which shaders wrote it. The table goes to `_PipelineCache/<title>_<version>.reads.txt` and to the log when the emulator is closed; a crash loses it. It holds places and names of instructions, no code. Needs no `log.performance`. Off by default; also `--gpu-read-sites 1`. |
 | `shaders.threads` | Threads that build shaders. `0`: 4, or one less than the processor has if that is fewer. |
 | `shaders.pacedCacheSave` | While the game runs, the graphics driver's cache goes to the disk every ten minutes in small pieces with pauses, so that a slow SSD can still read for the game meanwhile. `false`: all at once, which is quicker and fine on a fast SSD. At the end it is always written at once. Also `KYTY_PACED_CACHE_SAVE`. |
