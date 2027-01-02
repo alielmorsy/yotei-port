@@ -37,10 +37,9 @@
 - **Dominator-Tree GVN/CSE & Uniform-Only LICM** (`ir/passes/ConstantPropagation.cpp`): Added dominator-tree value numbering and strictly wave-uniform loop-invariant code motion (restricted to uniform values so divergent hoisting never inflates VGPR/register pressure).
 - **Algebraic & Bitfield Identities** (`ir/passes/ConstantPropagation.cpp`, `frontend/translate/Integer.cpp`): Added `(x+c1)+c2`, `x-x`, `x^x`, `x&x`, `BitFieldInsert`/`Extract` folding, `UMax32(a,0)->a`, bit-exact `FPNeg`/`FPAbs` folding, constant-mask `V_BFI_B32` -> `BitFieldInsert`, constant-selector `V_PERM_B32` collapsing (~35 ops -> 1–4 ops), and power-of-2 `UDiv`/`IMul` strength reduction.
 - **Known-Bits / Range Pruning** (`ir/passes/MovRelPruning.cpp`, `frontend/translate/Integer.cpp`): Generalized `MovRelPruning` (`UMin32`, `LShr`, `IAdd32`) to shrink `V_MOVRELS`/`V_MOVRELD` select trees and elided provably-in-range shift/lane masks.
-- **Tightened `LoadFollowsStore` Alias Check** (`ir/passes/WaveHalves.h`): Distinct non-BDA `BufferResource` bindings are no longer treated as conservatively aliasing.
 
 ### 16-Bit Packed Math, Vector Loads & Dead Exports
-- **Shared `UnpackHalf2x16` & `NativeFloat16` Coverage** (`frontend/translate/Translate.cpp`, `Float.cpp`, `ir/opcodes/ValueOpcodes.*`): Emits a shared `UnpackHalf2x16` in `ReadF16LaneAsF32` (enabling `.x`/`.y` CSE) and closes `NativeFloat16` bailouts on `omod != 0` and `V_MED3_F16`.
+- **Shared `UnpackHalf2x16`** (`frontend/translate/Translate.cpp`, `Float.cpp`, `ir/opcodes/ValueOpcodes.*`): Emits a shared `UnpackHalf2x16` in `ReadF16LaneAsF32` (enabling `.x`/`.y` CSE). `NativeFloat16` still leaves `omod != 0` and `V_MED3_F16` to the f32 path, whose rounding and NaN results the guest expects.
 - **Native Packed 16-Bit Integer ALU (`Int16Pk*`)** (`frontend/translate/Integer.cpp`, `ir/opcodes/ValueOpcodes.*`): Collapses 8–10 scalar unpack/op/repack ops into native packed `i16vec2`/`u16vec2` IR ops when `shaderInt16` is supported.
 - **Vectorized Flat / Scalar Loads & Stores** (`ir/opcodes/ValueOpcodes.*`, `ir/Serialize.h`): Preserves `LoadAddressU32x2/x3/x4` and `StoreAddressU32x2/x3/x4` vector widths through IR.
 - **Dead `EXP` Component Masking** (`frontend/translate/Attribute.cpp`): Drops disabled export channel operands so dead export chains are eliminated by DCE.
@@ -49,7 +48,7 @@
 
 ## 3. SPIR-V Backend Optimizations
 
-- **`surgical_fma` Enabled by Default** (`SpirvEmitter.{h,cpp}`, `spirvEmitterAlu.cpp`): Removes blanket `NoContraction` on MADs (48,966 occurrences in `_Shaders/`) while preserving `NoContraction` on depth, BVH, int-convert, floor, and trunc chains — enabling 1-cycle `v_fma_f32` (AMD) and `FFMA` (NVIDIA). Only pixel and compute shaders: the stages that place vertices keep `NoContraction` even with `--relaxed-shader-float`, since passes that draw the same mesh with other shaders need the same positions.
+- **`surgical_fma` Enabled by Default** (`SpirvEmitter.{h,cpp}`, `spirvEmitterAlu.cpp`): Removes blanket `NoContraction` on MADs (48,966 occurrences in `_Shaders/`) while preserving `NoContraction` on depth, BVH, int-convert, floor, and trunc chains — enabling 1-cycle `v_fma_f32` (AMD) and `FFMA` (NVIDIA). Only pixel shaders by default; compute shaders can place vertices or cull, so they need `KYTY_SURGICAL_FMA=1`. The stages that place vertices keep `NoContraction` even with `--relaxed-shader-float`, since passes that draw the same mesh with other shaders need the same positions.
 - **Memory & Aliasing Decorations** (`spirvEmitterModule.cpp`, `SpirvEmitter.cpp`): Added per-binding `NonWritable`, `NonReadable`, and `Restrict` on general `buffers[]` SSBOs and storage images; broadened `SeesOnlyOwnWorkgroup` (no longer bailing on read-only images); scoped `Aliased` per-width rather than array-wide.
 - **Vector Load/Store Widening** (`spirvEmitterMemory.cpp`, `spirvEmitterBvh.cpp`): Emits `uvec2`/`uvec4` (`Aligned 8`/`16`) for wide BDA/flat accesses, aligned SSBOs, same-page `LoadIndirectDwords`, `BvhNodeWord`, and explicit-layout `Workgroup` LDS when supported.
 - **Dynamic `OpVariable Function`/`Private` Spill Elimination** (`spirvEmitterMemoryHelpers.cpp`, `spirvEmitterMesh.cpp`): Avoids unnecessary local-array spills on small constant ranges and scalarizes 1-element `mesh_data_variable`, preventing `scratch_load` (AMD) and `LDL`/`STL` (NVIDIA).
@@ -65,7 +64,7 @@
 - **In-Pipeline `SPIRV-Tools-opt` Fast Linear Pass Subset** (`CMakeLists.txt`, `pipelineCache.{h,cpp}`):
   - Linked `SPIRV-Tools-opt` and added `OptimizeShaderSpirv()` immediately before writing `ShaderStorePath()` (zero cost on disk-cache hits):
     `StripDebugInfo` (Release) / `RedundantLineInfoElim` -> `EliminateDeadConstant` -> `DeadBranchElim` -> `LocalSingleBlockLoadStoreElim` -> `LocalSingleStoreElim` -> `AggressiveDCE` -> `Simplification` -> `AggressiveDCE` -> `CompactIds`.
-- **AMD RDNA2+ Native FP16 & Hardware FP32 FTZ** (`vulkanWindow.cpp`, `graphicContext.h`, `pipelineCache.cpp`):
+- **AMD RDNA2+ Native FP16 & Hardware FP32 FTZ** (`vulkanWindow.cpp`, `graphicContext.h`, `pipelineCache.cpp`). Both are off until an AMD card has run them: `advanced.amdNativeFloats` in config.json, `KYTY_AMD_NATIVE_FLOATS=1`, or the launcher's advanced settings. AMD shaders then ask for `DenormPreserve 16`, and the FP32 flush follows the guest's float mode:
   - Unlocked `native_f16_enabled` on AMD (`0x1002u`) alongside NVIDIA (`0x10deu`), keeping `DenormPreserve 16` off NVIDIA (where declaring it disables FP32 FTZ module-wide).
   - Enabled `denorm_flush_f32_enabled` (`ExecutionModeDenormFlushToZero 32`) on AMD when `shaderDenormFlushToZeroFloat32 && denormBehaviorIndependence == eAll`, eliminating 4-op software FTZ32 guards.
 - **Full Subgroups & Graphics Subgroup Size Control** (`vulkanWindow.cpp`, `shaders.cpp`, `pipelineCache.cpp`, `pipelineSerialization.cpp`):
@@ -84,7 +83,6 @@
 - Redundant `lane < wave_size` check and `source_exec` shuffle/ballot in `EmitDsMaskedLaneRead` when `exec == true && AllSubgroupLanesExist`.
 - Redundant `IsNan(numerator)` and IEEE `FMin`/`FMax` in `DefineBvhIntersect` (operands already validated non-NaN upfront -> `NMin`/`NMax`).
 - Provably-in-range shift/lane masks (`& 31u`/`& 15u`).
-- Conservative all-buffers-alias check in `LoadFollowsStore` for distinct non-BDA `BufferResource` bindings. Not proven safe: two bindings of the guest can name the same memory.
 
 ### Trustable via Vulkan HW Features or Opt-In Environment Flags (All Default `false`)
 - **Hardware-backed (auto-enabled when supported)**:
@@ -139,10 +137,21 @@
 ---
 
 ### Not verified yet
-- GPU time against `yotei`: no speed gain has been measured.
-- Any AMD card (native FP16 and the FP32 denormal flush are new there).
-- The game with default options: it was played on an RTX 3070 Ti with `--relaxed-shader-float` and all `KYTY_TRUST_*` flags on.
+- Any AMD card. All 8,986 modules of a shader list compile and pass `spirv-val` with an AMD profile (`shader_recompiler_compute_tests --list-spirv <list> <folder> amd`), but none has run on one.
 - The Vulkan validation layers.
+
+---
+
+### GPU time
+RTX 3070 Ti, driver 621.01, 2560x1440 with DLSS, native ray tracing and frame generation, default options, both builds with the same settings. Time the card was busy per frame (`CARD_BUSY`):
+
+| Scene | `yotei` 875fb9d | This branch |
+|---|---|---|
+| At the inn | 44.7, 45.4 and 46.6 ms (18.6 to 19.5 FPS) | 41.4 and 42.6 ms (20.5 to 21.0 FPS) |
+| Intro | 22.1 ms | 21.7 ms |
+| Lighter still scene | 34.0 ms | 33.1 ms |
+
+The camera at the inn was not the same in every run, so take the gain there as about 5 to 10 %.
 
 ---
 

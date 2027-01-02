@@ -437,9 +437,24 @@ uint32_t EmitFPMedTri32(ValueEmitContext& ctx, const IR::Inst& inst) {
 	return Select(state, TypeF32(state), any_nan_of(), min3, median);
 }
 
+bool CardFlushesF32Denorms(const EmitterState& state) {
+	if (!state.profile.flushes_f32_denorms || state.program.info.float64) {
+		return false;
+	}
+	if (!state.profile.denorm_flush_f32) {
+		return true; // NVIDIA always does.
+	}
+	const auto& input = state.input_info;
+	const auto  mode  = state.program.stage == ShaderType::Pixel
+	                        ? (input.pixel != nullptr ? input.pixel->float_mode : 0xc0u)
+	                    : state.program.stage == ShaderType::Compute
+	                        ? (input.compute != nullptr ? input.compute->float_mode : 0xc0u)
+	                        : (input.vertex != nullptr ? input.vertex->float_mode : 0xc0u);
+	return (mode & 0x30u) == 0u; // Else the guest keeps them, as inputs or as results.
+}
+
 uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
-	if (state.profile.relaxed_float ||
-	    (state.profile.flushes_f32_denorms && !state.program.info.float64)) {
+	if (state.profile.relaxed_float || CardFlushesF32Denorms(state)) {
 		return value;
 	}
 	// x * 0 keeps the sign of a denormal; NaN and infinity fail the ordered compare.

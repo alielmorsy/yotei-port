@@ -86,14 +86,19 @@ uint32_t EmitF32ToU32(EmitterState& state, uint32_t src, bool signed_value) {
 	              ConstantU32(state, 0), high);
 }
 
-// Two packed f16 lanes as f16vec2. Never declare DenormPreserve 16: on NVIDIA that turns the f32
-// denormal flush off for the whole module, and f16 denormals are kept without it.
+// Two packed f16 lanes as f16vec2. Never declare DenormPreserve 16 on NVIDIA: that turns the f32
+// denormal flush off for the whole module, and f16 denormals are kept without it. AMD has a mode for
+// each, and what it does with f16 denormals is its own choice unless it is asked.
 uint32_t HalvesOf(EmitterState& state, uint32_t bits) {
 	if (state.f16_pair_type == 0) {
 		state.builder.RequireExtension("SPV_KHR_float_controls");
 		state.builder.RequireCapability(spv::CapabilityFloat16);
 		state.builder.RequireCapability(spv::CapabilityRoundingModeRTE);
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeRoundingModeRTE, 16u);
+		if (state.profile.denorm_flush_f32) {
+			state.builder.RequireCapability(spv::CapabilityDenormPreserve);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormPreserve, 16u);
+		}
 		if (!state.profile.relaxed_float) {
 			state.builder.RequireCapability(spv::CapabilitySignedZeroInfNanPreserve);
 			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
@@ -448,15 +453,8 @@ uint32_t EmitFPMaxTri32(EmitterState& state, uint32_t arg0, uint32_t arg1, uint3
 	return EmitFMinMax3(state, arg0, arg1, arg2, true);
 }
 
-static uint32_t FlushDenormForMathOp(EmitterState& state, uint32_t value) {
-	if (state.profile.denorm_flush_f32 && !state.program.info.float64) {
-		return value;
-	}
-	return EmitFlushF32DenormToSignedZero(state, value);
-}
-
 uint32_t EmitFPRecip32(EmitterState& state, uint32_t arg0) {
-	const auto source = FlushDenormForMathOp(state, arg0);
+	const auto source = EmitFlushF32DenormToSignedZero(state, arg0);
 	return Binary(state, spv::OpFDiv, TypeF32(state), ConstantF32(state, 0x3f800000u), source);
 }
 
@@ -472,12 +470,12 @@ uint32_t EmitFPRecipIFlag32(EmitterState& state, uint32_t arg0) {
 
 uint32_t EmitFPRecipSqrt32(EmitterState& state, uint32_t arg0) {
 	return EmitExt(state, TypeF32(state), GLSLstd450InverseSqrt,
-	               {FlushDenormForMathOp(state, arg0)});
+	               {EmitFlushF32DenormToSignedZero(state, arg0)});
 }
 
 uint32_t EmitFPSqrt(EmitterState& state, uint32_t arg0) {
 	return EmitExt(state, TypeF32(state), GLSLstd450Sqrt,
-	               {FlushDenormForMathOp(state, arg0)});
+	               {EmitFlushF32DenormToSignedZero(state, arg0)});
 }
 
 uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0) {
@@ -487,7 +485,7 @@ uint32_t EmitFPExp2(EmitterState& state, uint32_t arg0) {
 
 uint32_t EmitFPLog2(EmitterState& state, uint32_t arg0) {
 	return EmitExt(state, TypeF32(state), GLSLstd450Log2,
-	               {FlushDenormForMathOp(state, arg0)});
+	               {EmitFlushF32DenormToSignedZero(state, arg0)});
 }
 
 uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1) {

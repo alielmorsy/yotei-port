@@ -44906,6 +44906,41 @@ void CheckNativeFloat16(VulkanHarness &vulkan) {
   std::printf("[compute] %-32s ok\n", "NativeFloat16");
 }
 
+// Where native 16-bit maths once differed from the f32 and u32 paths: a NaN in MED3, an output modifier,
+// and inline floats in packed integer maths.
+TestCase NativeHalfEdges(bool native) {
+  using O = ShaderOpcode;
+  static constexpr ShaderProfile profile{
+      .maintenance8 = true, .native_float_min_max = true, .flushes_f32_denorms = true, .native_f16 = true,
+      .native_i16 = true};
+  std::vector<u32> code;
+  const u32 inputs[] = {0x7e00u, 0x4000u, 0x3c00u, 0x7bffu, 0x00010002u, 0x00010001u};
+  for (u32 i = 0; i < std::size(inputs); ++i) { // Loaded, so that nothing is folded.
+    AppendVMovU32(&code, 30, i * 4u);
+    AppendBufferLoadDword(&code, i, 30);
+  }
+  for (u32 i = 10; i < 15u; ++i) AppendVMovU32(&code, i, 0);
+  AppendVop3(&code, 0x357, 10, Vgpr(0), Vgpr(1), Vgpr(2));                    // med3(NaN, 2, 1)
+  AppendVop3(&code, 0x34b, 11, Vgpr(3), Vgpr(2), Vgpr(3), 0, 0, false, 3);    // (65504 * 1 + 65504) / 2
+  AppendVop3p(&code, 0x0au, 12, Vgpr(4), 242, 0, 3);                          // v_pk_add_u16 with 1.0
+  AppendVop3p(&code, 0x04u, 13, Vgpr(5), 242, 0, 3);                          // 1.0 shifted by 1
+  AppendVop3p(&code, 0x04u, 14, 248, Vgpr(5), 0, 3);                          // shifted by 1 / (2 * pi)
+  TestCase test;
+  test.name = native ? "NativeHalfEdges" : "HalfEdges";
+  test.initial.assign(std::begin(inputs), std::end(inputs));
+  test.expected = test.initial;
+  for (const u32 result : {0x3c00u, 0x7bffu, 0x00013c02u, 0x00007800u, 0x00010100u}) {
+    const auto index = static_cast<u32>(test.expected.size());
+    AppendStoreVgpr(&code, 10u + index - static_cast<u32>(std::size(inputs)), index);
+    test.expected.push_back(result);
+  }
+  AppendEnd(&code);
+  test.code = std::move(code);
+  test.opcodes = {O::V_MED3_F16, O::V_FMA_F16, O::V_PK_ADD_U16, O::V_PK_LSHLREV_B16};
+  if (native) test.profile = &profile;
+  return test;
+}
+
 TestCase VectorMed3F32NanUsesMin3Path(u32 wave) {
   using O = ShaderOpcode;
   // Runtime inputs keep every MED3 in the emitted module; compare raw result bits.
@@ -73916,7 +73951,7 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--native-f16-only") == 0) {
     VulkanHarness vulkan;
     if (vulkan.IsNvidia()) {
-      CheckNativeFloat16(vulkan);
+      CheckNativeFloat16(vulkan); for (const bool native : {false, true}) RunCase(&vulkan, NativeHalfEdges(native));
       vulkan.CheckCacheProfile();
     }
     return 0;
@@ -73972,10 +74007,12 @@ int main(int argc, char **argv) {
   }
   if (argc >= 5 && std::strcmp(argv[1], "--list-spirv") == 0) {
     // A shader list, which is only read, a folder for the result, the least half_turns or "whole", and the hashes to write.
+    // "amd" is as "whole" with what an RDNA card offers, and without hashes it writes one module of each shader.
     std::set<uint64_t> hashes;
     for (int i = 5; i < argc; ++i) hashes.insert(std::strtoull(argv[i], nullptr, 16));
     return WriteListedSpirv(argv[2], argv[3], hashes, static_cast<u32>(std::strtoul(argv[4], nullptr, 10)),
-                            std::strcmp(argv[4], "whole") == 0) ? 0 : 1;
+                            std::strcmp(argv[4], "whole") == 0 || std::strcmp(argv[4], "amd") == 0,
+                            std::strcmp(argv[4], "amd") == 0) ? 0 : 1;
   }
   if (argc == 2 && std::strcmp(argv[1], "--draw-runs-only") == 0) {
     VulkanHarness vulkan;
@@ -75600,7 +75637,7 @@ int main(int argc, char **argv) {
   for (const u32 wave : {32u, 64u}) RunCase(&vulkan, IndirectLoadsAcrossPages(wave));
   if (vulkan.IsNvidia()) CheckHostFloatRules(vulkan);
   if (vulkan.IsNvidia()) {
-    CheckNativeFloat16(vulkan);
+    CheckNativeFloat16(vulkan); for (const bool native : {false, true}) RunCase(&vulkan, NativeHalfEdges(native));
     vulkan.CheckCacheProfile();
   }
   CheckComputeThreadDimensions(vulkan);

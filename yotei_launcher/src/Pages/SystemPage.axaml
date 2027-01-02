@@ -197,6 +197,9 @@
             <ui:Row x:Name="VectorLoads" Title="{ui:Tr system.vectorLoads}" Help="{ui:Tr system.vectorLoads.help}">
               <CheckBox IsChecked="{Binding S.VectorLoads}"/>
             </ui:Row>
+            <ui:Row x:Name="AmdNativeFloats" Title="{ui:Tr system.amdNativeFloats}" Help="{ui:Tr system.amdNativeFloats.help}">
+              <CheckBox IsChecked="{Binding S.AmdNativeFloats}"/>
+            </ui:Row>
             <ui:Row x:Name="DrawSpin" Title="{ui:Tr system.drawSpin}" Help="{ui:Tr system.drawSpin.help}">
               <ui:Slide Minimum="0" Maximum="1000" Step="50" Value="{Binding S.DrawSpin}"/>
             </ui:Row>

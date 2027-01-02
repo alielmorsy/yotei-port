@@ -13,7 +13,8 @@ std::optional<IR::U32> Translator::NativeFloat16(const Decoder::Instruction& ins
                                                  IR::ValueOpcode             opcode,
                                                  std::span<const Decoder::Operand> operands,
                                                  bool                              packed) {
-	if (!native_f16) return std::nullopt;
+	// A modifier scales before the one rounding to f16: 65504 + 65504 halved is not infinite.
+	if (!native_f16 || inst.dst.omod != 0u) return std::nullopt;
 	using O         = IR::ValueOpcode;
 	const auto bits = [](uint32_t value) { return IR::U32(IR::Value(value)); };
 	const auto read = [&](size_t index) {
@@ -38,21 +39,7 @@ std::optional<IR::U32> Translator::NativeFloat16(const Decoder::Instruction& ins
 		case O::FPMinTri32: result = fold(O::HalfPkMin); break;
 		case O::FPMax32:
 		case O::FPMaxTri32: result = fold(O::HalfPkMax); break;
-		case O::FPMedTri32: {
-			const auto a = read(0), b = read(1), c = read(2);
-			const auto lo = emit(O::HalfPkMin, a, b);
-			const auto hi = emit(O::HalfPkMax, a, b);
-			result        = emit(O::HalfPkMin, emit(O::HalfPkMax, lo, c), hi);
-			break;
-		}
 		default: return std::nullopt;
-	}
-	if (inst.dst.omod != 0u) {
-		// Packed f16 output modifier: 1 -> 2.0 (0x4000), 2 -> 4.0 (0x4400), 3 -> 0.5 (0x3800).
-		const uint32_t scale = inst.dst.omod == 1u ? 0x40004000u
-		                     : inst.dst.omod == 2u ? 0x44004400u
-		                                           : 0x38003800u;
-		result = emit(O::HalfPkMul, *result, bits(scale));
 	}
 	if (inst.dst.clamp) {
 		// The maximum turns a NaN into 0 first, as DX10 clamp does.

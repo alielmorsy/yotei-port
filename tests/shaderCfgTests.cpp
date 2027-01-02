@@ -14737,6 +14737,29 @@ void TestShaderOptCore() {
           "vertex shaders should keep NoContraction on MAD");
   }
 
+  // AMD: the flush of f32 is declared unless the guest keeps denormals, and f16 denormals are always asked for.
+  for (const uint8_t float_mode : {uint8_t{0xc0}, uint8_t{0xf0}}) {
+    Program program;
+    ShaderComputeInputInfo compute_info;
+    auto *block = make_compute(program, compute_info);
+    compute_info.float_mode = float_mode;
+    const auto id = Value(&block->AppendNewInst(
+        ValueOpcode::GetBuiltin,
+        {Value(static_cast<uint32_t>(StageInputKind::LocalInvocationId)), Value(0u)}));
+    block->AppendNewInst(ValueOpcode::ReferenceU32,
+                         {Value(&block->AppendNewInst(ValueOpcode::HalfPkAdd, {id, id}))});
+    CollectShaderInfo(program, {.compute = &compute_info});
+    Spirv::Profile profile{};
+    profile.native_f16 = profile.flushes_f32_denorms = profile.denorm_flush_f32 = true;
+    const auto spv =
+        Spirv::EmitProgram(program, {.compute = &compute_info}, {}, profile);
+    CheckSpirvBinaryValidates(spv);
+    const auto text = DisassembleSpirvBinary(spv);
+    Check(CountText(text, "DenormFlushToZero 32") == (float_mode == 0xc0 ? 1u : 0u),
+          "the f32 flush should follow the guest's float mode");
+    Check(CountText(text, "DenormPreserve 16") == 1u, "AMD should be asked to keep f16 denormals");
+  }
+
   // (d) KYTY_SURGICAL_FMA=1 preserves NoContraction on floor-feeding MAD only
   {
     const auto set_env = [](const char *name, const char *value) {

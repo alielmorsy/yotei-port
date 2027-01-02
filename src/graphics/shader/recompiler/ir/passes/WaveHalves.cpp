@@ -1169,20 +1169,9 @@ std::string WhyGroupingMatters(const BlockList& blocks, const Program* program) 
 }
 
 bool LoadFollowsStore(const Program& program) {
-	constexpr uint64_t AnyBuffer = 1ull << 0u;
-	constexpr uint64_t Images    = 1ull << 1u;
-	constexpr uint64_t AllBufs   = ~Images;
+	enum Memory : uint32_t { Buffers = 1, Images = 2 };
 	struct Access {
-		uint64_t reads = 0, writes = 0;
-	};
-	const auto buffer_mask = [&](const Inst& inst) -> uint64_t {
-		const auto& memory = program.memory_info[inst.Flags<MemoryFlags>().index];
-		if (memory.kind == ResourceKind::Buffer && memory.resource < 60u &&
-		    memory.resource < program.info.buffers.size() &&
-		    program.info.buffers[memory.resource].indirect_resources.empty()) {
-			return 1ull << (2u + memory.resource);
-		}
-		return AnyBuffer;
+		uint32_t reads = 0, writes = 0;
 	};
 	const auto access_of = [&](const Inst& inst) {
 		const auto op      = inst.GetOpcode();
@@ -1190,18 +1179,12 @@ bool LoadFollowsStore(const Program& program) {
 		const auto address = AddressOpcodeInfoOf(op).access;
 		const auto image   = ImageOpcodeInfoOf(op).access;
 		Access     access;
-		if (buffer == BufferAccess::Read || buffer == BufferAccess::Atomic) {
-			const auto mask = buffer_mask(inst);
-			access.reads |= mask == AnyBuffer ? AllBufs : (AnyBuffer | mask);
-		} else if (address == AddressAccess::Read || op == ValueOpcode::BvhIntersect ||
-		           op == ValueOpcode::Bvh8Intersect) {
-			access.reads |= AllBufs;
+		if (buffer == BufferAccess::Read || buffer == BufferAccess::Atomic || address == AddressAccess::Read ||
+		    op == ValueOpcode::BvhIntersect || op == ValueOpcode::Bvh8Intersect) {
+			access.reads |= Buffers;
 		}
-		if (buffer == BufferAccess::Write || buffer == BufferAccess::Atomic) {
-			const auto mask = buffer_mask(inst);
-			access.writes |= mask == AnyBuffer ? AllBufs : mask;
-		} else if (address == AddressAccess::Write) {
-			access.writes |= AllBufs;
+		if (buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write) {
+			access.writes |= Buffers;
 		}
 		if (image == ImageAccess::Write || image == ImageAccess::Atomic) access.writes |= Images;
 		if (image == ImageAccess::Atomic) access.reads |= Images;
@@ -1212,7 +1195,7 @@ bool LoadFollowsStore(const Program& program) {
 		}
 		return access;
 	};
-	std::unordered_map<const Block*, uint64_t> stored; // What stores can have come before a block.
+	std::unordered_map<const Block*, uint32_t> stored; // What stores can have come before a block.
 	for (bool changed = true; changed;) {
 		changed = false;
 		for (const auto* block: program.blocks) {

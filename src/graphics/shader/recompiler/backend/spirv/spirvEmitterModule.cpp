@@ -1050,8 +1050,7 @@ void DefineModule(EmitterState& state) {
 		state.builder.RequireExtension("SPV_KHR_float_controls2");
 		state.builder.RequireCapability(spv::CapabilityFloatControls2);
 	}
-	if (state.profile.denorm_flush_f32 && !state.profile.relaxed_float &&
-	    !state.program.info.float64) {
+	if (state.profile.denorm_flush_f32 && !state.profile.relaxed_float && CardFlushesF32Denorms(state)) {
 		state.builder.RequireExtension("SPV_KHR_float_controls");
 		state.builder.RequireCapability(spv::CapabilityDenormFlushToZero);
 		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormFlushToZero, 32u);

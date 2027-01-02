@@ -648,6 +648,8 @@
   "system.uniformDescriptors.help": "A change prepares effects anew.\nadvanced.uniformDescriptors",
   "system.vectorLoads": "Shorter memory access in effects",
   "system.vectorLoads.help": "A change prepares effects anew.\nadvanced.vectorLoads",
+  "system.amdNativeFloats": "Native 16-bit maths on AMD cards",
+  "system.amdNativeFloats.help": "Not tested yet, may be faster. Turn it off if light or colors look wrong. A change prepares effects anew.\nadvanced.amdNativeFloats",
   "system.drawSpin": "Helper threads stay awake for",
   "system.drawSpin.help": "Longer reacts faster and uses more processor.\nadvanced.drawSpin, in microseconds",
   "system.protectGapPages": "Join memory protection across",

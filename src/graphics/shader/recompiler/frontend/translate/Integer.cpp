@@ -50,8 +50,8 @@ void Translator::PackedInteger16Shift(const Decoder::Instruction& inst, IR::Valu
 		}
 		if (pk_op != IR::ValueOpcode::Count) {
 			const auto read_pk = [&](const Decoder::Operand& op) {
-				if (op.sdwa_sel == 6u && !op.op_sel && op.op_sel_hi && !op.negate &&
-				    !op.negate_hi && !op.absolute) {
+				if (op.kind != Decoder::OperandKind::FloatInlineConstant && op.sdwa_sel == 6u &&
+				    !op.op_sel && op.op_sel_hi && !op.negate && !op.negate_hi && !op.absolute) {
 					auto raw      = op;
 					raw.sdwa_sext = false;
 					return ApplyBitSourceModifiers(raw, ReadRawU32(raw));
@@ -90,8 +90,8 @@ void Translator::PackedInteger16Binary(const Decoder::Instruction& inst, IR::Val
 		}
 		if (pk_op != IR::ValueOpcode::Count) {
 			const auto read_pk = [&](const Decoder::Operand& op) {
-				if (op.sdwa_sel == 6u && !op.op_sel && op.op_sel_hi && !op.negate &&
-				    !op.negate_hi && !op.absolute) {
+				if (op.kind != Decoder::OperandKind::FloatInlineConstant && op.sdwa_sel == 6u &&
+				    !op.op_sel && op.op_sel_hi && !op.negate && !op.negate_hi && !op.absolute) {
 					auto raw      = op;
 					raw.sdwa_sext = false;
 					return ApplyBitSourceModifiers(raw, ReadRawU32(raw));

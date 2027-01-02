@@ -775,22 +775,22 @@ static vk::Device VulkanCreateDevice(GraphicContext&          graphics,
 	device_features.shaderFloat64 =
 	    supported2.features.shaderFloat64 && float_controls.shaderSignedZeroInfNanPreserveFloat64;
 
-	// Native FP16 on NVIDIA (preserves f16 denorms without DenormPreserve 16) and AMD RDNA2+.
+	// Native FP16 on NVIDIA (preserves f16 denorms without DenormPreserve 16) and on AMD, where the
+	// shaders ask for DenormPreserve 16 beside the flush of f32. Off on AMD until a player has tested it.
 	const auto vendor_id = graphics.physical_device_properties.vendorID;
+	const char* amd_floats = std::getenv("KYTY_AMD_NATIVE_FLOATS");
+	graphics.denorm_flush_f32_enabled =
+	    vendor_id == 0x1002u && amd_floats != nullptr && std::strcmp(amd_floats, "1") == 0 && float_controls.shaderDenormFlushToZeroFloat32 == VK_TRUE &&
+	    float_controls.denormBehaviorIndependence == vk::ShaderFloatControlsIndependence::eAll;
 	const bool fp16_denorms_ok =
 	    vendor_id == 0x10deu ||
-	    (vendor_id == 0x1002u &&
-	     (float_controls.shaderDenormPreserveFloat16 ||
-	      float_controls.denormBehaviorIndependence == vk::ShaderFloatControlsIndependence::eAll));
+	    (graphics.denorm_flush_f32_enabled && float_controls.shaderDenormPreserveFloat16 == VK_TRUE);
 	graphics.native_f16_enabled =
 	    (vendor_id == 0x10deu || vendor_id == 0x1002u) && supported12.shaderFloat16 &&
 	    float_controls.shaderRoundingModeRTEFloat16 &&
 	    float_controls.shaderSignedZeroInfNanPreserveFloat16 &&
 	    float_controls.roundingModeIndependence == vk::ShaderFloatControlsIndependence::eAll &&
 	    fp16_denorms_ok && ShaderRecompiler::Spirv::AllowsNativeF16();
-	graphics.denorm_flush_f32_enabled =
-	    vendor_id == 0x1002u && float_controls.shaderDenormFlushToZeroFloat32 == VK_TRUE &&
-	    float_controls.denormBehaviorIndependence == vk::ShaderFloatControlsIndependence::eAll;
 	features12.shaderFloat16 = graphics.native_f16_enabled;
 	graphics.shader_int16_enabled = supported2.features.shaderInt16 == VK_TRUE;
 	device_features.shaderInt16   = graphics.shader_int16_enabled;

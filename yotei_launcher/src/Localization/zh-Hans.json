@@ -648,6 +648,8 @@
   "system.uniformDescriptors.help": "更改后会重新编译着色器。\nadvanced.uniformDescriptors",
   "system.vectorLoads": "精简着色器的内存访问",
   "system.vectorLoads.help": "更改后会重新编译着色器。\nadvanced.vectorLoads",
+  "system.amdNativeFloats": "AMD 显卡原生 16 位运算",
+  "system.amdNativeFloats.help": "尚未测试，可能更快。如果光照或颜色异常，请关闭。更改后会重新编译着色器。\nadvanced.amdNativeFloats",
   "system.drawSpin": "辅助线程保持唤醒的时间",
   "system.drawSpin.help": "越长反应越快，但占用更多处理器。\nadvanced.drawSpin，单位为微秒",
   "system.protectGapPages": "合并内存保护的间隔",

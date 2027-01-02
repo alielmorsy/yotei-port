@@ -327,11 +327,16 @@ std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo inp
 	state.share_uniform_half = EnvEnabledByDefault("KYTY_SHARE_UNIFORM_HALF");
 	state.uniform_insts      = IR::FindUniformInstructions(program);
 	DefineModule(state);
-	// Not for vertices: passes that draw the same mesh with other shaders need the same positions.
+	// Not for vertices: passes that draw the same mesh with other shaders need the same positions. Compute
+	// shaders can place vertices too, or cull, so they need KYTY_SURGICAL_FMA=1.
 	const bool places_vertices = program.stage != ShaderType::Pixel && program.stage != ShaderType::Compute;
 	state.fuse_mad     = !places_vertices && ComputeFusesMad(state);
+	const auto* surgical_env = std::getenv("KYTY_SURGICAL_FMA");
+	const bool  fuses        = program.stage == ShaderType::Compute
+	                               ? surgical_env != nullptr && std::strcmp(surgical_env, "1") == 0
+	                               : EnvEnabledByDefault("KYTY_SURGICAL_FMA");
 	state.surgical_fma = !state.fuse_mad && !places_vertices && !program.info.bvh && !program.info.bvh8 &&
-	                     !program.info.ray_query && EnvEnabledByDefault("KYTY_SURGICAL_FMA");
+	                     !program.info.ray_query && fuses;
 	if (state.surgical_fma) {
 		CollectNoContractionInsts(state);
 	}
