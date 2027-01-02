@@ -27,6 +27,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/shaderReplace.h"
 #include "graphics/host_gpu/renderer/upscaler/frameGeneration.h"
 #include "graphics/host_gpu/renderer/upscaler/fsr.h"
 #include "graphics/host_gpu/renderer/upscaler/streamline.h"
@@ -67,6 +68,14 @@ static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::Descriptor
 			return false;
 	}
 	return true;
+}
+
+// With KYTY_SHADER_REPLACE it can be another one than that of the module, with the same layouts.
+static PipelineCache::Pipeline& FindPipeline(RenderContext& context, const ShaderComputeInputInfo& input) {
+	auto& pipeline = context.GetPipelineCache().GetComputePipeline(input);
+	auto* replace  = context.GetShaderReplace();
+	if (replace == nullptr) [[likely]] return pipeline;
+	return replace->Choose(input, pipeline);
 }
 
 bool RenderExecutor::TryConsumeComputeMetaClear(const ShaderComputeInputInfo& input,
@@ -951,7 +960,7 @@ void RenderExecutor::DispatchDirect(CommandBuffer& buffer, uint32_t thread_group
 	}
 
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	auto& pipeline = FindPipeline(m_context, input_info);
 	auto& bindings = BindingsOf(input_info.stage, m_compute_bindings);
 	m_draw_kind    = noted != nullptr ? "dispatch of a run" : "dispatch";
 	const LastDispatch* last =
@@ -1345,7 +1354,7 @@ bool RenderExecutor::DispatchIndirect(CommandBuffer& buffer, uint64_t args_addr,
 		(void)scheduler.GetComputeRuns().Moves(scheduler.GuestQueue(), PerfDiag::ComputeStay::Indirect);
 	}
 	buffer.EndRendering();
-	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
+	auto& pipeline = FindPipeline(m_context, input_info);
 	auto& bindings = m_compute_bindings;
 	m_draw_kind    = "indirect dispatch";
 	PrepareBindings(input_info.stage, bindings);

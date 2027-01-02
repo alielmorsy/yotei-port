@@ -25,6 +25,7 @@
 #include "kernel/pthread.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
+#include "loader/gameDrawHooks.h"
 #include "loader/systemContent.h"
 
 #include <algorithm>
@@ -1639,6 +1640,9 @@ int KYTY_SYSV_ABI AgcJumpPatchSetTarget(uint32_t* cmd, const volatile uint32_t* 
 int KYTY_SYSV_ABI AgcSuspendPoint() {
 	PRINT_NAME();
 
+	if (Loader::GameDrawHooks::g_on) [[unlikely]] {
+		Loader::GameDrawHooks::Frame();
+	}
 	EarlyNotes::Add(EarlyNotes::Kind::AllDone, nullptr, nullptr, nullptr, 0);
 	g_renderer->GetGpu().SuspendPoint();
 

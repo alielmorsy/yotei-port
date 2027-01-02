@@ -305,6 +305,7 @@ if(kyty_optimize_options)
 		"${KYTY_SOURCE_DIR}/kernel/pthread.cpp"
 		"${KYTY_SOURCE_DIR}/libs/libC.cpp"
 		"${KYTY_SOURCE_DIR}/libs/libKernel.cpp"
+		"${KYTY_SOURCE_DIR}/loader/gameDrawHooks.cpp"
 		"${KYTY_SOURCE_DIR}/loader/guestInstructionPatcher.cpp"
 		"${KYTY_SOURCE_DIR}/loader/runtimeLinker.cpp"
 		"${KYTY_SOURCE_DIR}/loader/x64InstructionEmulator.cpp"
@@ -598,6 +599,20 @@ add_executable(gap_booking_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(gap_booking_tests common kyty_test_gtest)
 target_include_directories(gap_booking_tests PRIVATE ${inc_headers})
+
+add_executable(shader_variants_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/ShaderVariantsTests.cpp"
+	"${KYTY_SOURCE_DIR}/graphics/host_gpu/renderer/pipeline/shaderVariants.cpp"
+)
+target_link_libraries(shader_variants_tests fmt::fmt common kyty_test_gtest)
+target_include_directories(shader_variants_tests PRIVATE ${inc_headers})
+
+add_executable(game_draw_hooks_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GameDrawHooksTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/gameDrawHooks.cpp"
+)
+target_link_libraries(game_draw_hooks_tests fmt::fmt common kyty_test_gtest xbyak::xbyak)
+target_include_directories(game_draw_hooks_tests PRIVATE ${inc_headers})
 
 add_executable(archive_file_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ArchiveFileTests.cpp"
@@ -1085,6 +1100,8 @@ if(BUILD_TESTING)
 	add_test(NAME chunk_stitcher COMMAND $<TARGET_FILE:chunk_stitcher_tests>)
 	add_test(NAME draw_pipe COMMAND $<TARGET_FILE:draw_pipe_tests>)
 	add_test(NAME gap_booking COMMAND $<TARGET_FILE:gap_booking_tests>)
+	add_test(NAME shader_variants COMMAND $<TARGET_FILE:shader_variants_tests>)
+	add_test(NAME game_draw_hooks COMMAND $<TARGET_FILE:game_draw_hooks_tests>)
 	add_test(NAME build_flags COMMAND $<TARGET_FILE:build_flags_tests>)
 	add_test(NAME archive_file COMMAND $<TARGET_FILE:archive_file_tests>)
 	add_test(NAME trophy_system COMMAND $<TARGET_FILE:trophy_system_tests>)
@@ -1227,6 +1244,8 @@ if(BUILD_TESTING)
 		chunk_stitcher_tests
 		draw_pipe_tests
 		gap_booking_tests
+		shader_variants_tests
+		game_draw_hooks_tests
 		build_flags_tests
 		archive_file_tests
 		trophy_system_tests

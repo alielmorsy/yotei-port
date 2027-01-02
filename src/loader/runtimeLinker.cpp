@@ -1,5 +1,6 @@
 #include "loader/runtimeLinker.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common.h"
 #include "common/debugCounters.h"
@@ -20,6 +21,7 @@
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
+#include "graphics/host_gpu/renderer/perfLog.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
@@ -28,6 +30,7 @@
 #include "loader/cheats.h"
 #include "loader/cpuOnlyLoads.h"
 #include "loader/elf.h"
+#include "loader/gameDrawHooks.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/particleCountHook.h"
@@ -700,6 +703,35 @@ static bool SkinMatricesWatched(uint64_t vaddr, uint64_t size) {
 		Libs::Graphics::PerfDiag::GetStats().skin_open.fetch_add(1, std::memory_order_relaxed);
 	}
 	return watched;
+}
+
+// KYTY_GAME_DRAWS, see GameDrawHooks.
+static void InstallGameDrawHooks(const Program& game) {
+	const auto sites     = GameDrawHooks::Sites2002();
+	const auto area_size = Common::AlignUp<uint64_t>(GameDrawHooks::AreaSize(sites.size()), 0x10000);
+	const auto area      = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+        0, area_size, Common::VirtualMemory::Mode::ExecuteReadWrite, "game_draw_hooks");
+	EXIT_NOT_IMPLEMENTED(area == 0);
+	const auto hooked = GameDrawHooks::Install(
+	    reinterpret_cast<uint8_t*>(game.base_vaddr), game.mapped_size, sites, GameDrawHooks::Level(),
+	    reinterpret_cast<uint8_t*>(area), area_size,
+	    {.log    = Log::WriteToConsoleAndLog,
+	     .report = Libs::Graphics::PerfLog::WriteLater,
+	     .read   = Libs::LibKernel::Memory::TryReadBacking,
+	     .thread_name =
+	         [] {
+		         std::array<char, 32> name {};
+		         if (const auto thread = Libs::LibKernel::PthreadSelfOrNull(); thread != nullptr) {
+			         (void)Libs::LibKernel::PthreadGetname(thread, name.data());
+		         }
+		         return std::string(name.data());
+	         }});
+	for (const auto& site: sites) {
+		(void)Common::VirtualMemory::FlushInstructionCache(game.base_vaddr + site.offset, site.code.size() / 2);
+	}
+	(void)Common::VirtualMemory::FlushInstructionCache(area, area_size);
+	Log::WriteToConsoleAndLog(
+	    fmt::format("KYTY_GAME_DRAWS: measures {} functions of the game, first report after 20 s.\n", hooked));
 }
 
 static void WriteSkinMatrices(void* out, const void* data, size_t size) {
@@ -1831,6 +1863,17 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 		});
 		reserved.insert(reserved.end(), Cheats::Written().begin(), Cheats::Written().end());
 		StoreSites::Patch(reserved, GamePatch::Written());
+	}
+	// Behind everything that patches code: what one of them changed is not hooked.
+	if (std::string title_id, version;
+	    GameDrawHooks::Level() != 0 && !m_programs.empty() &&
+	    SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    SystemContentParamSfoGetString("APP_VER", &version)) {
+		if (title_id == "PPSA26344" && version == "02.002.000") {
+			InstallGameDrawHooks(*m_programs.front());
+		} else {
+			Log::WriteToConsoleAndLog("KYTY_GAME_DRAWS: no effect, only for version 02.002.000 of Ghost of Yotei.\n");
+		}
 	}
 	CreateThreadTls();
 	Common::WriteFpEnv(Common::GuestFpEnv);

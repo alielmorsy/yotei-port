@@ -8,6 +8,7 @@
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "kernel/memory.h"
 #include "libs/agc.h"
+#include "loader/gameDrawHooks.h"
 
 #include <algorithm>
 #include <array>
@@ -761,8 +762,29 @@ KYTY_CP_OP_PARSER(CpOpDmaData) {
 	return 6;
 }
 
+// KYTY_GAME_DRAWS: compares a mesh draw with what the game knew when it made the packet.
+static void CheckGameDraw(CommandProcessor& cp, const uint32_t* packet_end) {
+	const auto& vertex  = cp.GetShCtx().GetVs();
+	const auto& pixel   = cp.GetShCtx().GetPs();
+	const auto& context = cp.GetCtx();
+	const auto& depth   = context.GetDepthRenderTarget();
+	const auto  size    = depth.size.x_max + 1u;
+	Loader::GameDrawHooks::AtCard(
+	    {.packet_end         = reinterpret_cast<uint64_t>(packet_end),
+	     .geometry           = {vertex.es_regs.data_addr, vertex.gs_regs.data_addr},
+	     .pixel              = pixel.ps_regs.data_addr,
+	     .geometry_registers = vertex.gs_user_sgpr.value,
+	     .pixel_registers    = pixel.ps_user_sgpr.value,
+	     .shadow = context.GetRenderTargetMask() == 0 && depth.z_info.format != Prospero::DepthFormat::kInvalid &&
+	               size >= 512 && depth.size.y_max + 1u == size});
+}
+
 KYTY_CP_OP_PARSER(CpOpDrawIndex) {
 	KYTY_PROFILER_FUNCTION();
+
+	if (Loader::GameDrawHooks::g_on) [[unlikely]] {
+		CheckGameDraw(cp, buffer + 5);
+	}
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0042700);
 
@@ -811,6 +833,10 @@ KYTY_CP_OP_PARSER(CpOpDrawIndirect) {
 	KYTY_PROFILER_FUNCTION();
 
 	EXIT_NOT_IMPLEMENTED(cmd_id != 0xc0032400 && cmd_id != 0xc0032500);
+
+	if (Loader::GameDrawHooks::g_on) [[unlikely]] {
+		CheckGameDraw(cp, buffer + 4);
+	}
 
 	const auto data_offset    = buffer[0];
 	const auto draw_initiator = buffer[3];
