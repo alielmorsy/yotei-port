@@ -300,6 +300,7 @@ private:
 	// Whether the card would be over its budget with `more` bytes.
 	[[nodiscard]] bool                     IsOverBudget(int64_t more) const;
 	[[nodiscard]] VmaAllocationCreateFlags DedicatedFlag(uint64_t size) const;
+	[[nodiscard]] bool                     HasTextureRoom() const; // In device memory, for one more.
 	void DescribeImage(const vk::ImageCreateInfo& info, const VmaAllocationInfo& allocated,
 	                   bool texture, VulkanImage& image);
 
@@ -335,6 +336,7 @@ private:
 	void FreeThread(const std::stop_token& stop);
 
 	uint64_t              m_texture_device_limit = UINT64_MAX;
+	uint32_t              m_texture_heap         = UINT32_MAX; // Whose budget the limit follows, if any.
 	std::atomic<uint64_t> m_texture_device_bytes {0};
 	std::atomic<uint64_t> m_hidden_host_blocks {0};
 	std::atomic<uint32_t> m_device_memories {0}; // Live VkDeviceMemory objects.

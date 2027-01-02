@@ -41,13 +41,13 @@ using PerGroup              = std::array<uint64_t, GroupCount>;
 	                               : Group::Other;
 }
 
-// Whether nothing is likely to need the page in RAM soon: its images are on the card with the same bytes,
-// no buffer has it, and it has a single address, where stores trap. Bytes of levels that are left out may
-// go at once, others after a while without a store.
+// Whether nothing is likely to need the page in RAM soon: its images are on the card with the same bytes and
+// no buffer has it. Bytes of levels that are left out may go at once. Stores do not trap there, as none
+// concerns the image, and a trimmed page keeps its bytes. Others have to have a single address, where stores
+// trap, and go after a while without one.
 [[nodiscard]] constexpr bool CanTrim(uint16_t page) noexcept {
-	return IsInRam(page) &&
-	       (page & (Texture | Closed | Changed | Buffer | Unused)) == (Texture | Closed) &&
-	       (page & (LeftOut | Quiet)) != 0;
+	return IsInRam(page) && (page & (Texture | Changed | Buffer | Unused)) == Texture &&
+	       ((page & LeftOut) != 0 || (page & (Closed | Quiet)) == (Closed | Quiet));
 }
 
 // Pages in RAM.

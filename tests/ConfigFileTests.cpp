@@ -45,6 +45,7 @@ protected:
 		                        "KYTY_ASYNC_SKIP_NONPAUSING", "KYTY_PERF_LOG", "KYTY_LAZY_LRU",
 		                        "KYTY_BACKGROUND_SHADERS", "KYTY_PIPELINES_ON_DEMAND",
 		                        "KYTY_LAST_PARTICLE_COUNT", "KYTY_CHEAT_MENU",
+		                        "KYTY_TEXTURE_VRAM_MB",
 		                        "KYTY_ASYNC_EARLY_LABELS",
 		                        "KYTY_UPSCALE_GUARD",
 		                        "KYTY_SNORM_IMAGE_CLEARS",
@@ -115,7 +116,7 @@ TEST_F(ConfigFile, FullExample) {
     "frameGeneration": { "enabled": true, "method": "dlss", "multiplier": 3, "maxPercent": 20, "overlayPercent": 50 },
     "streamline": { "folder": "nvidia" }
   },
-  "graphics": { "rayTracing": true, "skipTextureLevels": 1, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
+  "graphics": { "rayTracing": true, "skipTextureLevels": 1, "textureMemoryMb": 3000, "readbackLinearImages": true, "asyncCompute": false, "tessellation": false, "occlusionQueries": false, "relaxedShaderFloat": false, "lastParticleCount": true },
   "advanced": {
     "asyncEarlyLabels": false, "upscaleGuard": 2, "fastImageClears": false, "narrowImageStages": true, "skipEmptySubmits": false, "loadInPlace": true, "emitterLoads": 3,
     "rayTracingEarly": false, "uniformDescriptors": true, "vectorLoads": false, "drawSpin": 100, "protectGapPages": 0, "uploadGapPages": 48, "chunks": 2
@@ -219,6 +220,7 @@ TEST_F(ConfigFile, FullExample) {
 	EXPECT_TRUE(config.other_shader_lists_seconds == 90u && !config.other_shader_lists_background);
 	EXPECT_EQ(Variable("KYTY_ASYNC_COMPUTE"), "0");
 	EXPECT_EQ(Variable("KYTY_LAST_PARTICLE_COUNT"), "1");
+	EXPECT_EQ(Variable("KYTY_TEXTURE_VRAM_MB"), "3000");
 	EXPECT_EQ(Variable("KYTY_SHADER_THREADS"), "8");
 	EXPECT_EQ(Variable("KYTY_READ_AHEAD"), "1");
 	EXPECT_EQ(Variable("KYTY_AUTO_PAUSE_WAIT_WORDS"), "90000");

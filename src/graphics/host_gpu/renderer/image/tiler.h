@@ -44,8 +44,10 @@ public:
 
 	// Consume scratch results before the next acquisition, or pass their buffer as input.
 	// upload_memory: the input lies in system memory, so a large one is copied to the card first.
+	// first_level: the input ends after this level, and the finer ones stay out of the result, whose layout is
+	// the same.
 	[[nodiscard]] Result Detile(vk::Buffer tiled, uint64_t tiled_offset, const ImageInfo& info,
-	                            bool upload_memory = false);
+	                            bool upload_memory = false, uint32_t first_level = 0);
 	void Tile(vk::Buffer linear, uint64_t linear_offset, uint64_t linear_capacity, vk::Buffer tiled,
 	          uint64_t tiled_offset, uint64_t tiled_capacity, const ImageInfo& info,
 	          uint32_t levels = 0);
@@ -133,7 +135,7 @@ private:
 	                                             uint32_t max_groups) noexcept;
 	[[nodiscard]] Tiling Prepare(bool tile, uint64_t tiled_capacity, uint64_t linear_capacity,
 	                             const ImageInfo& info, uint32_t levels, uint64_t source_offset,
-	                             uint64_t target_offset);
+	                             uint64_t target_offset, uint32_t first_level = 0);
 	void                 Record(vk::Buffer source, uint64_t source_offset, uint64_t source_capacity,
 	                            vk::Buffer target, uint64_t target_offset, uint64_t target_capacity,
 	                            const Tiling& tiling);

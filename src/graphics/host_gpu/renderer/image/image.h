@@ -209,6 +209,11 @@ public:
 		const auto& mip0 = info.mip_layout[0];
 		return {info.data.address + last.offset, mip0.offset + mip0.size - last.offset};
 	}
+	// Where the guest bytes end that it holds, and so those that are loaded and watched. Stores, maps and unmaps
+	// past it do not concern the image.
+	[[nodiscard]] uint64_t LoadedEnd() const noexcept {
+		return info.data.address + info.SizeFromLevel(backing.first_level);
+	}
 	[[nodiscard]] uint64_t HashGuestEdges() const;
 	[[nodiscard]] vk::ImageLayout ReadLayout() const noexcept {
 		// A color image can record a stencil plane that its depth image holds.
@@ -261,7 +266,8 @@ public:
 	void QueueHeapChange() const {
 		if (heap_refs.load(std::memory_order_relaxed) != 0u) {
 			std::scoped_lock lock {heap_mutex};
-			heap_changes.push_back({info.data, serial});
+			// Without the levels that it leaves out: ImageHeap::UnmapMemory takes those it overlaps as gone.
+			heap_changes.push_back({{info.data.address, LoadedEnd() - info.data.address}, serial});
 			heap_has_changes.store(true, std::memory_order_release);
 		}
 	}

@@ -75107,6 +75107,7 @@ int main(int argc, char **argv) {
     vulkan.CheckSnormImageClear();
     vulkan.CheckForeignTargets();
     vulkan.CheckImageFills();
+    CheckLeftOutLevels(vulkan);
     CheckTrimmedTextures(vulkan);
     return 0;
   }
@@ -75579,6 +75580,7 @@ int main(int argc, char **argv) {
   CheckDepthBias(vulkan);
   CheckLeftOutDraws(vulkan);
   CheckQueriesOnCard(vulkan);
+  CheckLeftOutLevels(vulkan);
   CheckTrimmedTextures(vulkan);
   CheckRuns(vulkan);
   CheckSetterLoop(vulkan);

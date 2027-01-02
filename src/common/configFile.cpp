@@ -61,6 +61,7 @@ constexpr Key KEYS[] = {
     {"upscaling.streamline.folder", Kind::Text, "--streamline-folder"},
     {"graphics.rayTracing", Kind::Flag, "--native-rt"},
     {"graphics.skipTextureLevels", Kind::Number, "--skip-texture-levels"},
+    {"graphics.textureMemoryMb", Kind::Number, "KYTY_TEXTURE_VRAM_MB"},
     {"graphics.readbackLinearImages", Kind::Flag, "--readback-linear-images"},
     {"graphics.asyncCompute", Kind::Flag, "KYTY_ASYNC_COMPUTE"},
     {"graphics.tessellation", Kind::Flag, "--tessellation"},
