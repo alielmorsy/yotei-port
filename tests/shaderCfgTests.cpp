@@ -2272,6 +2272,26 @@ void TestPlainCurves() {
   };
 
   const auto spirv = compile(20);
+  const auto unchanged = [](const Code &broken) {
+    Check(WithPlainCurves(broken) == broken, "a malformed cached module must stay unchanged");
+  };
+  unchanged({0x3dcccccdu, 0x3a360b61u});
+  auto broken = spirv;
+  broken[0] = 0;
+  unchanged(broken);
+  for (uint32_t tail : {0u, 0xffff0000u, (1u << spv::WordCountShift) | spv::OpLoad}) {
+    broken = spirv;
+    broken.push_back(tail); // Zero length, past the end, or a load without operands.
+    unchanged(broken);
+  }
+  broken = spirv;
+  for (size_t at = 5; at < broken.size(); at += broken[at] >> spv::WordCountShift) {
+    if ((broken[at] & spv::OpCodeMask) == spv::OpLoopMerge) {
+      broken[at + 1] = spirv[3]; // No label has the bound as its id.
+      break;
+    }
+  }
+  unchanged(broken);
   const auto plain = WithPlainCurves(spirv);
   CheckSpirvBinaryValidates(plain);
   const auto old_text = DisassembleSpirvBinary(spirv);

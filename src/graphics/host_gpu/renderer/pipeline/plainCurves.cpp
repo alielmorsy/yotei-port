@@ -25,9 +25,11 @@ std::vector<uint32_t> WithPlainCurves(std::vector<uint32_t> spirv) {
 	constexpr uint32_t Step = 0x3dcccccdu, Tick = 0x3a360b61u;
 	// Of one round. A loop with fewer is not worth another pipeline.
 	constexpr ptrdiff_t FewestLoads = 20;
-	if (!enabled || std::ranges::find(spirv, Step) == spirv.end() ||
-	    std::ranges::find(spirv, Tick) == spirv.end() ||
-	    spirv[1] >= 0x00010400u) { // Its entry point would have to name the second view.
+	if (!enabled || spirv.size() < 5 || spirv[0] != spv::MagicNumber ||
+	    (spirv[1] & 0xffff00ffu) != 0x00010000u || spirv[1] >= 0x00010400u ||
+	    spirv[3] == 0 || spirv[3] > 0x3fffffu || spirv[4] != 0 ||
+	    std::ranges::find(spirv, Step) == spirv.end() ||
+	    std::ranges::find(spirv, Tick) == spirv.end()) {
 		return spirv;
 	}
 
@@ -63,22 +65,31 @@ std::vector<uint32_t> WithPlainCurves(std::vector<uint32_t> spirv) {
 		written.insert(index->second);
 		return true;
 	};
+	bool compute = false;
 	for (size_t at = 5; at < spirv.size(); at += spirv[at] >> spv::WordCountShift) {
 		const auto* words = &spirv[at];
 		const auto  count = words[0] >> spv::WordCountShift;
+		if (count == 0 || count > spirv.size() - at) return spirv;
 		switch (const auto op = words[0] & spv::OpCodeMask) {
 			case spv::OpEntryPoint:
-				if (words[1] != spv::ExecutionModelGLCompute) return spirv;
+				if (count < 4 || words[1] != spv::ExecutionModelGLCompute) return spirv;
+				compute = true;
 				break;
 			case spv::OpDecorate:
+				if (count < 3) return spirv;
 				if (words[2] == spv::DecorationCoherent) views.emplace(words[1], 0u);
 				if (words[2] == spv::DecorationAliased) aliased.insert(words[1]);
 				break;
-			case spv::OpConstant: constants[words[2]] = words[3]; break;
+			case spv::OpConstant:
+				if (count < 4) return spirv;
+				constants[words[2]] = words[3];
+				break;
 			case spv::OpVariable:
+				if (count < 4) return spirv;
 				if (words[3] != spv::StorageClassStorageBuffer) views.erase(words[2]);
 				break;
 			case spv::OpAccessChain:
+				if (count < 4) return spirv;
 				if (views.contains(words[3]) && count > 4u) {
 					chains[words[2]] = {words[3], words[4], at};
 				} else if (const auto base = chains.find(words[3]); base != chains.end()) {
@@ -86,9 +97,16 @@ std::vector<uint32_t> WithPlainCurves(std::vector<uint32_t> spirv) {
 					chains[words[2]] = chain;
 				}
 				break;
-			case spv::OpLabel: labels[words[1]] = at; break;
-			case spv::OpLoopMerge: loops.push_back({at, words[1]}); break;
+			case spv::OpLabel:
+				if (count != 2) return spirv;
+				labels[words[1]] = at;
+				break;
+			case spv::OpLoopMerge:
+				if (count < 4) return spirv;
+				loops.push_back({at, words[1]});
+				break;
 			case spv::OpLoad:
+				if (count < 4) return spirv;
 				if (count > 4u && (words[4] & spv::MemoryAccessVolatileMask) != 0u) {
 					effects.push_back(at);
 				} else if (const auto chain = chains.find(words[3]); chain != chains.end()) {
@@ -96,31 +114,43 @@ std::vector<uint32_t> WithPlainCurves(std::vector<uint32_t> spirv) {
 				}
 				break;
 			case spv::OpStore:
+				if (count < 3) return spirv;
 				if (!write(words[1])) return spirv;
 				effects.push_back(at);
 				break;
 			case spv::OpControlBarrier:
+				if (count != 4) return spirv;
 				// One of a subgroup only completes the own stores.
 				if (constants[words[1]] != spv::ScopeSubgroup) return spirv;
 				effects.push_back(at);
 				break;
 			case spv::OpMemoryBarrier:
+				if (count != 3) return spirv;
 				// The ones of atomics also release.
 				if ((constants[words[2]] & spv::MemorySemanticsAcquireMask) != 0u) return spirv;
 				effects.push_back(at);
 				break;
-			case spv::OpFunctionCall: effects.push_back(at); break;
+			case spv::OpFunctionCall:
+				if (count < 4) return spirv;
+				effects.push_back(at);
+				break;
 			default:
 				if (op >= spv::OpAtomicLoad && op <= spv::OpAtomicXor) {
+					const bool compare = op == spv::OpAtomicCompareExchange || op == spv::OpAtomicCompareExchangeWeak;
+					const bool unary   = op == spv::OpAtomicLoad || op == spv::OpAtomicIIncrement || op == spv::OpAtomicIDecrement;
+					if (count != (op == spv::OpAtomicStore ? 5u : compare ? 9u : unary ? 6u : 7u)) return spirv;
 					if (!write(words[op == spv::OpAtomicStore ? 1 : 3])) return spirv;
 					effects.push_back(at);
 				}
 		}
 	}
 
+	if (!compute) return spirv;
 	std::unordered_set<size_t> moved; // Chains that take the second view.
 	for (const auto& [begin, merge]: loops) {
-		const auto inside = [begin, end = labels.at(merge)](size_t at) {
+		const auto label = labels.find(merge);
+		if (label == labels.end()) return spirv;
+		const auto inside = [begin, end = label->second](size_t at) {
 			return at > begin && at < end;
 		};
 		if (std::ranges::any_of(effects, inside) ||
