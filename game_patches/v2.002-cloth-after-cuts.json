@@ -38,21 +38,6 @@
           "on": "448D44D2014183F8027E0641B80200000090"
         }
       ]
-    },
-    {
-      "name": "Cloth: at most 10 iterations per step instead of 20",
-      "memory": [
-        {
-          "offset": "AF3921",
-          "off": "83FA020F4CD1B91400000083FA140F4DD185F60F4FD6",
-          "on": "83FA020F4CD185F60F4FD6B90A00000083FA0A0F4DD1"
-        },
-        {
-          "offset": "AF47E2",
-          "off": "83F9020F4CCABA1400000083F9140F4DCA85F6488B9520DFFFFFC4E3791DC0080F4FCE",
-          "on": "83F9020F4CCA85F60F4FCEBA0A00000083F90A0F4DCA488B9520DFFFFFC4E3791DC008"
-        }
-      ]
     }
   ]
 }
