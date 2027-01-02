@@ -61,18 +61,50 @@ void EliminateDeadCode(const BlockList& blocks) {
 		changed = false;
 		for (auto* block: blocks) {
 			const auto& term = block->terminator;
-			if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header ||
-			    block->Condition().IsImmediate()) continue;
+			if (term.kind != CFG::TerminatorKind::ConditionalBranch || term.loop_header) continue;
+			if (block->Condition().IsImmediate() && block->Condition().GetType() == Type::U1) {
+				// If the untaken branch is a single-predecessor detour into merge, collapse its dead Phi arm.
+				const bool  take_true = block->Condition().U1();
+				const auto* dead      = take_true ? term.false_block : term.true_block;
+				auto*       live      = take_true ? term.true_block : term.false_block;
+				if (dead != nullptr && live != nullptr && !dead->terminator.loop_header &&
+				    !live->terminator.loop_header && dead->ImmPredecessors().size() == 1u &&
+				    dead->terminator.kind == CFG::TerminatorKind::Branch &&
+				    dead->terminator.true_block == live) {
+					for (auto& phi: *live) {
+						if (phi.GetOpcode() != ValueOpcode::Phi) continue;
+						Value live_val;
+						size_t dead_idx = phi.NumArgs();
+						for (size_t i = 0; i < phi.NumArgs(); ++i) {
+							if (phi.PhiBlock(i) == block) live_val = phi.Arg(i).Resolve();
+							if (phi.PhiBlock(i) == dead) dead_idx = i;
+						}
+						if (dead_idx < phi.NumArgs() && !live_val.IsEmpty() &&
+						    phi.Arg(dead_idx).Resolve() != live_val) {
+							phi.SetArg(dead_idx, live_val);
+							changed = true;
+						}
+					}
+				}
+				continue;
+			}
 			for (const bool take_true: {false, true}) {
 				const auto* empty = take_true ? term.false_block : term.true_block;
 				const auto* merge = take_true ? term.true_block : term.false_block;
 				if (empty == nullptr || merge == nullptr || !empty->empty() ||
 				    empty->terminator.loop_header || merge->terminator.loop_header ||
 				    empty->terminator.kind != CFG::TerminatorKind::Branch ||
-				    empty->terminator.true_block != merge ||
-				    std::ranges::any_of(*merge, [](const Inst& inst) {
-					    return inst.GetOpcode() == ValueOpcode::Phi;
-				    })) continue;
+				    empty->terminator.true_block != merge) continue;
+				const bool phi_differs = std::ranges::any_of(*merge, [&](const Inst& inst) {
+					if (inst.GetOpcode() != ValueOpcode::Phi) return false;
+					Value from_block, from_empty;
+					for (size_t i = 0; i < inst.NumArgs(); ++i) {
+						if (inst.PhiBlock(i) == block) from_block = inst.Arg(i).Resolve();
+						if (inst.PhiBlock(i) == empty) from_empty = inst.Arg(i).Resolve();
+					}
+					return from_block != from_empty;
+				});
+				if (phi_differs) continue;
 				// Keep the CFG and SSA edges intact; only the empty detour's predicate is dead.
 				block->SetCondition(Value(take_true));
 				changed = true;

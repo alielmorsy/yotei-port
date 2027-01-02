@@ -152,6 +152,7 @@ struct ShaderModule {
 	uint64_t                                     specialization_hash = 0; // HashSpecialization
 	std::vector<uint32_t>                        function_code;
 	uint64_t                                     spirv_words = 0;
+	std::array<uint32_t, 3>                      compute_local_size {0, 0, 0};
 	// Rectangle-list PS: the parameters it reads.
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.

@@ -71,6 +71,10 @@ void Translator::V_CVT_FLR_I32_F32(const Decoder::Instruction& inst) {
 
 void Translator::V_FREXP_EXP_I32_F32(const Decoder::Instruction& inst) {
 	const auto source = IR::F32(ReadOperand(SourceAt(inst, 0), IR::Type::F32));
+	if (relaxed_float) {
+		WriteOperand(DestinationOperand(inst), ir.Emit(IR::ValueOpcode::FPFrexpExp32, {source}));
+		return;
+	}
 	const auto bits   = ir.BitCastU32(source);
 	const auto exponent =
 	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {bits, IR::Value(23u), IR::Value(8u)}));

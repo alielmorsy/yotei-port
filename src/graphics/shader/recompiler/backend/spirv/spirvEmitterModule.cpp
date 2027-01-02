@@ -161,6 +161,11 @@ uint32_t TypePhysicalU32Pointer(EmitterState& state) {
 	return TypePointer(state, spv::StorageClassPhysicalStorageBuffer, TypeU32(state));
 }
 
+uint32_t TypePhysicalU32VectorPointer(EmitterState& state, uint32_t components) {
+	return TypePointer(state, spv::StorageClassPhysicalStorageBuffer,
+	                   TypeU32Vector(state, components));
+}
+
 uint32_t TypePhysicalU32BufferPointer(EmitterState& state) {
 	return TypePointer(state, spv::StorageClassPhysicalStorageBuffer,
 	                   StorageBufferType(state, state.storage_buffers[2]));
@@ -432,6 +437,10 @@ void DefineDescriptors(EmitterState& state) {
 					if (buffers_read_only) {
 						state.builder.AddAnnotation(spv::OpDecorate, buffer.variable,
 						                            spv::DecorationNonWritable);
+						if (!aliased) {
+							state.builder.AddAnnotation(spv::OpDecorate, buffer.variable,
+							                            spv::DecorationRestrict);
+						}
 					}
 					// RDNA2 stores publish to L2 even without GLC; every alias of the buffer
 					// must participate in visibility for cache-bypassing polling loads.
@@ -518,11 +527,29 @@ void DefineDescriptors(EmitterState& state) {
 				}
 				break;
 			default: {
-				EXIT_IF(IR::ImageBindingResourceClass(kind) ==
-				        IR::ImageResourceClass::None);
+				const auto resource_class = IR::ImageBindingResourceClass(kind);
+				EXIT_IF(resource_class == IR::ImageResourceClass::None);
 				auto& definition = state.images[IR::ImageBindingIndex(kind)];
 				DefineImageArray(state, definition, *image_types[IR::ImageBindingIndex(kind)],
 				                 counts[index], 0u, IR::NativeBinding(state.program.stage, kind));
+				if (resource_class == IR::ImageResourceClass::Storage &&
+				    EnvEnabledByDefault("KYTY_RO_NONWRITABLE")) {
+					bool any_read    = false;
+					bool any_written = false;
+					for (const auto& img: info.images) {
+						if (!img.heap && IR::DescriptorBindingForImage(img) == kind) {
+							any_read |= img.read || img.atomic;
+							any_written |= img.written || img.atomic;
+						}
+					}
+					if (!any_written) {
+						state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+						                            spv::DecorationNonWritable);
+					} else if (!any_read) {
+						state.builder.AddAnnotation(spv::OpDecorate, definition.variable,
+						                            spv::DecorationNonReadable);
+					}
+				}
 				state.builder.AddName(definition.variable,
 				                      ("image_" + std::to_string(static_cast<uint32_t>(kind))).c_str());
 				break;
@@ -785,6 +812,7 @@ void DefineOutputs(EmitterState& state) {
 		return;
 	}
 	if (state.program.stage == ShaderType::Vertex &&
+	    !state.profile.trust_valid_vs_position &&
 	    clip_distance_count + cull_distance_count < 8u && position) {
 		// Reserve one plane for the enabled PA_CL_CLIP_CNTL clipping-error cull.
 		state.invalid_position_clip_distance = clip_distance_count++;
@@ -1017,6 +1045,16 @@ void DefineModule(EmitterState& state) {
 	}
 	if (!state.profile.relaxed_float) {
 		state.builder.RequireExtension("SPV_KHR_float_controls");
+	}
+	if (state.profile.float_controls2 && !state.profile.relaxed_float) {
+		state.builder.RequireExtension("SPV_KHR_float_controls2");
+		state.builder.RequireCapability(spv::CapabilityFloatControls2);
+	}
+	if (state.profile.denorm_flush_f32 && !state.profile.relaxed_float &&
+	    !state.program.info.float64) {
+		state.builder.RequireExtension("SPV_KHR_float_controls");
+		state.builder.RequireCapability(spv::CapabilityDenormFlushToZero);
+		state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormFlushToZero, 32u);
 	}
 	state.builder.AddMemoryModel(physical_addresses ? spv::AddressingModelPhysicalStorageBuffer64
 	                                                : spv::AddressingModelLogical,

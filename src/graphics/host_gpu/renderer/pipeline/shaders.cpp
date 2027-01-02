@@ -215,6 +215,58 @@ static vk::Format InputFormat(uint8_t raw_format, uint32_t used_components) {
 	return NarrowInputFormat(format, used_components);
 }
 
+static void LogPipelineExecutableStats(const GraphicContext& graphics, vk::Pipeline pipeline,
+                                       std::string_view label) {
+	if (!graphics.pipeline_executable_properties_enabled || !pipeline) {
+		return;
+	}
+	const vk::PipelineInfoKHR pipe_info {.pipeline = pipeline};
+	uint32_t                  exec_count = 0;
+	if (graphics.device.getPipelineExecutablePropertiesKHR(&pipe_info, &exec_count, nullptr) !=
+	        vk::Result::eSuccess ||
+	    exec_count == 0) {
+		return;
+	}
+	std::vector<vk::PipelineExecutablePropertiesKHR> execs(exec_count);
+	if (graphics.device.getPipelineExecutablePropertiesKHR(&pipe_info, &exec_count, execs.data()) !=
+	    vk::Result::eSuccess) {
+		return;
+	}
+	for (uint32_t i = 0; i < exec_count; ++i) {
+		const vk::PipelineExecutableInfoKHR exec_info {.pipeline = pipeline, .executableIndex = i};
+		uint32_t                            stat_count = 0;
+		if (graphics.device.getPipelineExecutableStatisticsKHR(&exec_info, &stat_count, nullptr) !=
+		        vk::Result::eSuccess ||
+		    stat_count == 0) {
+			continue;
+		}
+		std::vector<vk::PipelineExecutableStatisticKHR> stats(stat_count);
+		if (graphics.device.getPipelineExecutableStatisticsKHR(&exec_info, &stat_count, stats.data()) !=
+		    vk::Result::eSuccess) {
+			continue;
+		}
+		std::string line = fmt::format("PipelineStats [{} / {} subgroup={}]:", label,
+		                               execs[i].name.data(), execs[i].subgroupSize);
+		for (const auto& s: stats) {
+			switch (s.format) {
+				case vk::PipelineExecutableStatisticFormatKHR::eBool32:
+					line += fmt::format(" {}={}", s.name.data(), s.value.b32 != 0);
+					break;
+				case vk::PipelineExecutableStatisticFormatKHR::eInt64:
+					line += fmt::format(" {}={}", s.name.data(), s.value.i64);
+					break;
+				case vk::PipelineExecutableStatisticFormatKHR::eUint64:
+					line += fmt::format(" {}={}", s.name.data(), s.value.u64);
+					break;
+				case vk::PipelineExecutableStatisticFormatKHR::eFloat64:
+					line += fmt::format(" {}={:.2f}", s.name.data(), s.value.f64);
+					break;
+			}
+		}
+		Log::WriteToConsoleAndLog(line + "\n");
+	}
+}
+
 // NOLINTNEXTLINE(readability-function-cognitive-complexity)
 bool CreatePipelineInternal(const PipelineCache& cache, GraphicContext& graphics,
                             PipelineCache::Pipeline& pipeline,
@@ -246,13 +298,22 @@ bool CreatePipelineInternal(const PipelineCache& cache, GraphicContext& graphics
 		tess_eval_shader_module    = modules.tes;
 	}
 
-	vk::PipelineShaderStageCreateInfo shader_stages[4] {};
-	uint32_t                          shader_stage_count = 0;
+	vk::PipelineShaderStageCreateInfo                     shader_stages[4] {};
+	vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo stage_subgroup_sizes[4] {};
+	uint32_t                                              shader_stage_count = 0;
 	for (const auto* stage: stages) {
 		if (stage != nullptr) {
-			shader_stages[shader_stage_count++] = {.stage  = NativeShaderStage(stage->info.stage),
-			                                       .module = stage->module,
-			                                       .pName  = "main"};
+			const auto native_stage = NativeShaderStage(stage->info.stage);
+			const auto idx          = shader_stage_count++;
+			shader_stages[idx]      = {.stage  = native_stage,
+			                           .module = stage->module,
+			                           .pName  = "main"};
+			const auto wave_size    = stage->info.wave_size;
+			if ((graphics.subgroup_size_control_stages & native_stage) &&
+			    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
+				stage_subgroup_sizes[idx].requiredSubgroupSize = wave_size;
+				shader_stages[idx].pNext                       = &stage_subgroup_sizes[idx];
+			}
 		}
 	}
 	if (task_module) {
@@ -420,6 +481,9 @@ bool CreatePipelineInternal(const PipelineCache& cache, GraphicContext& graphics
 	if (only_cached) {
 		pipeline_info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
 	}
+	if (graphics.pipeline_executable_properties_enabled) {
+		pipeline_info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
+	}
 
 	vk::Pipeline built;
 	const auto   result =
@@ -453,6 +517,10 @@ bool CreatePipelineInternal(const PipelineCache& cache, GraphicContext& graphics
 	}
 	SetVulkanObjectNameF(graphics.device, built, "Kyty.Pipeline[{} ]", names);
 #endif
+	if (graphics.pipeline_executable_properties_enabled) {
+		LogPipelineExecutableStats(graphics, built,
+		                           fmt::format("gfx vs=0x{:016x}", vertex.info.shader_hash));
+	}
 	pipeline.Publish(built);
 	return true;
 }
@@ -465,11 +533,20 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	comp_shader_stage_info.stage  = vk::ShaderStageFlagBits::eCompute;
 	comp_shader_stage_info.module = module.module;
 	comp_shader_stage_info.pName  = "main";
-	const auto wave_size = module.info.wave_size;
-	if (graphics.compute_subgroup_size_control_enabled &&
+	const auto wave_size          = module.info.wave_size;
+	uint32_t   effective_subgroup = graphics.subgroup_size;
+	if ((graphics.subgroup_size_control_stages & vk::ShaderStageFlagBits::eCompute) &&
 	    wave_size >= graphics.min_subgroup_size && wave_size <= graphics.max_subgroup_size) {
 		comp_subgroup_size.requiredSubgroupSize = wave_size;
 		comp_shader_stage_info.pNext            = &comp_subgroup_size;
+		effective_subgroup                      = wave_size;
+	}
+	if (graphics.compute_full_subgroups_enabled && effective_subgroup != 0u) {
+		const uint64_t wg_threads = uint64_t {module.compute_local_size[0]} *
+		                            module.compute_local_size[1] * module.compute_local_size[2];
+		if (wg_threads != 0u && (wg_threads % effective_subgroup) == 0u) {
+			comp_shader_stage_info.flags |= vk::PipelineShaderStageCreateFlagBits::eRequireFullSubgroups;
+		}
 	}
 
 	vk::ComputePipelineCreateInfo info {};
@@ -478,6 +555,9 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	}
 	if (only_cached) {
 		info.flags |= vk::PipelineCreateFlagBits::eFailOnPipelineCompileRequired;
+	}
+	if (graphics.pipeline_executable_properties_enabled) {
+		info.flags |= vk::PipelineCreateFlagBits::eCaptureStatisticsKHR;
 	}
 	info.stage  = comp_shader_stage_info;
 	info.layout = pipeline.pipeline_layout;
@@ -498,6 +578,10 @@ bool CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& p
 	SetVulkanObjectNameF(graphics.device, built, "Kyty.Pipeline[ cs=0x{:016x}(id={}) ]", module.info.shader_hash,
 	                     module.id);
 #endif
+	if (graphics.pipeline_executable_properties_enabled) {
+		LogPipelineExecutableStats(graphics, built,
+		                           fmt::format("cs=0x{:016x}", module.info.shader_hash));
+	}
 	pipeline.Publish(built);
 	return true;
 }

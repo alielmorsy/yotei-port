@@ -28,7 +28,16 @@ template <typename Bound>
 std::optional<uint32_t> Combine(const Inst& inst, Bound&& bound) {
 	switch (inst.GetOpcode()) {
 		case ValueOpcode::LogicalAnd:
-		case ValueOpcode::BitwiseAnd32: return std::min(bound(0), bound(1));
+		case ValueOpcode::BitwiseAnd32:
+		case ValueOpcode::UMin32: return std::min(bound(0), bound(1));
+		case ValueOpcode::IAdd32:
+			return static_cast<uint32_t>(
+			    std::min<uint64_t>(uint64_t {bound(0)} + bound(1), UINT32_MAX));
+		case ValueOpcode::ShiftRightLogical32: {
+			const auto shift = inst.Arg(1).Resolve();
+			if (!shift.IsImmediate() || shift.U32() >= 32u) return bound(0);
+			return bound(0) >> shift.U32();
+		}
 		case ValueOpcode::IMul32:
 			return static_cast<uint32_t>(
 			    std::min<uint64_t>(uint64_t {bound(0)} * bound(1), UINT32_MAX));

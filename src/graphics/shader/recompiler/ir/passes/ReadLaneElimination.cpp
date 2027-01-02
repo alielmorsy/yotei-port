@@ -1,4 +1,5 @@
 #include "graphics/shader/recompiler/ir/passes/ReadLaneElimination.h"
+#include "graphics/shader/recompiler/ir/passes/WaveHalves.h"
 
 #include <algorithm>
 #include <queue>
@@ -194,12 +195,38 @@ private:
 		}
 	}
 
-	// The row scan's input.
+	// The row scan's input: supports both row_shr:{8,4,2,1} prefix scans and
+	// butterfly XOR trees (row_xmask 8/4 + quad_perm 0x4e/0xb1).
 	Value MatchScan(Value prefix) const {
+		Value row = prefix;
 		for (const uint32_t shift: {8u, 4u, 2u, 1u}) {
-			prefix = MatchRow(prefix, shift);
+			row = MatchRow(row, shift);
 		}
-		return prefix;
+		if (!row.IsEmpty()) return row;
+		Value butterfly = prefix;
+		for (const uint32_t ctrl: {0x148u, 0x144u, 0x04eu, 0x0b1u}) {
+			butterfly = MatchButterfly(butterfly, ctrl);
+		}
+		return butterfly;
+	}
+
+	Value MatchButterfly(Value value, uint32_t control) const {
+		const auto* combined = Get(AsOpResult(value), operation);
+		if (combined == nullptr) return {};
+		for (size_t index = 0; index < 2; index++) {
+			const auto* move = Get(AsU32(combined->Arg(index)), ValueOpcode::DppMoveU32);
+			if (move == nullptr || !FullExec(move->Arg(1))) continue;
+			const auto flags = move->Flags<DppMoveFlags>();
+			if (flags.control != control || flags.row_mask != 0xf || flags.bank_mask != 0xf ||
+			    flags.fetch_inactive || flags.dpp8) {
+				continue;
+			}
+			const auto previous = move->Arg(0).Resolve();
+			if (UnwrapCasts(combined->Arg(1 - index)) == UnwrapCasts(previous)) {
+				return previous;
+			}
+		}
+		return {};
 	}
 
 	Inst* Get(Value value, ValueOpcode opcode) const {
@@ -264,12 +291,49 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 		return stats;
 	}
 
+	const auto uniform = FindUniformInstructions(program);
+	const auto is_uniform = [&](Value value) {
+		value = value.Resolve();
+		if (value.IsImmediate()) return true;
+		const auto* inst = value.TryInstruction();
+		return inst != nullptr && uniform.contains(inst);
+	};
+	const auto is_idempotent_reduction = [](ValueOpcode op) {
+		switch (op) {
+			case ValueOpcode::SMin32:
+			case ValueOpcode::SMax32:
+			case ValueOpcode::UMin32:
+			case ValueOpcode::UMax32:
+			case ValueOpcode::BitwiseAnd32:
+			case ValueOpcode::BitwiseOr32:
+			case ValueOpcode::FPMin32:
+			case ValueOpcode::FPMax32: return true;
+			default: return false;
+		}
+	};
+
 	PhiIterMap                 phi_iters;
 	std::unordered_set<Block*> scanned_blocks;
 	for (auto* block: program.blocks) {
 		for (auto it = block->begin(); it != block->end(); ++it) {
 			auto&      inst   = *it;
 			const auto opcode = inst.GetOpcode();
+			if (opcode == ValueOpcode::ReadFirstLane) {
+				const auto src = inst.Arg(0).Resolve();
+				if (is_uniform(src)) {
+					inst.ReplaceUsesWith(src);
+					stats.rewritten_reads++;
+				}
+				continue;
+			}
+			if (opcode == ValueOpcode::SubgroupReduceU32) {
+				const auto src = inst.Arg(0).Resolve();
+				if (is_uniform(src) && is_idempotent_reduction(inst.Flags<ValueOpcode>())) {
+					inst.ReplaceUsesWith(src);
+					stats.rewritten_reductions++;
+				}
+				continue;
+			}
 			if (IsWaveReduction(opcode)) {
 				const auto seed = WaveReductionMatcher(block, opcode).Match(inst, wave_size);
 				if (!seed.IsEmpty()) {
@@ -288,6 +352,11 @@ ReadLaneStats EliminateReadLane(Program& program, uint32_t wave_size) {
 				continue;
 			}
 			if (opcode != ValueOpcode::ReadLane) {
+				continue;
+			}
+			if (const auto src = inst.Arg(0).Resolve(); is_uniform(src)) {
+				inst.ReplaceUsesWith(src);
+				stats.rewritten_reads++;
 				continue;
 			}
 			const auto selector = inst.Arg(1).Resolve();

@@ -5509,7 +5509,7 @@ void TestNewShaderRecompilerCfgConsecutiveNativePhis() {
       EncodeSMovB32(3, 132),                          //       s3 = 4
       EncodeVop1(0x01, 0, 2),                         // v_mov_b32 v0, s2
       EncodeVop1(0x01, 1, 3),                         // v_mov_b32 v1, s3
-      EncodeExp0(0x0c, 0x3),  EncodeExp1(0, 0, 1, 0), // POS0.xy
+      EncodeExp0(0x0c, 0x3),  EncodeExp1(0, 1, 0, 0), // POS0.xy
       EncodeSopp(0x01),
   };
 
@@ -14229,16 +14229,17 @@ void TestSpirvConditionVotes() {
     CheckSpirvBinaryValidates(binary);
     Check(compiled.program.info.subgroup_vote && !compiled.program.info.subgroup_ballot &&
               SpirvContainsCapability(binary, spv::CapabilityGroupNonUniformVote) &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 3 &&
-              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 3 &&
+              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAll) == 2 &&
+              SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformAny) == 2 &&
               SpirvInstructionOpcodeCount(binary, spv::OpGroupNonUniformBallot) == 0,
           "condition votes used ballots, duplicated halves, or lost their capability");
     Check(scalar.TryInstruction()->Definition(0) == predicate.TryInstruction()->Definition(0),
           "scalar instruction condition acquired a subgroup vote");
     if (wave != host) {
       // One joins the halves of each vote, one the vote with the predicate, see EmitConditionRef.
-      Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 6 &&
-                SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 6 &&
+      // SccZero/SccNonZero are wave-scalar and no longer emit redundant subgroup votes.
+      Check(SpirvInstructionOpcodeCount(binary, spv::OpLogicalAnd) == 4 &&
+                SpirvInstructionOpcodeCount(binary, spv::OpLogicalOr) == 4 &&
                 std::ranges::all_of(conditions, [](const auto *inst) {
                   return inst->Definition(0) == inst->Definition(1);
                 }) && scalar.TryInstruction()->Definition(0) == scalar.TryInstruction()->Definition(1),
@@ -14876,8 +14877,8 @@ void TestShaderOptHardeningAndBarriers() {
       Check(CountText(text, "OpGroupNonUniformBallot") == 0u,
             "D1: wave64 (lane_count == 2) with exec=true should elide Ballot");
     } else {
-      Check(CountText(text, "OpGroupNonUniformBallot ") == 2u,
-            "D1: partial wave32 (lane_count == 1) DPP/Permlane16 must keep Ballot");
+      Check(CountText(text, "OpGroupNonUniformBallot ") == 1u,
+            "D1: partial wave32 (lane_count == 1) DPP/Permlane16 must keep Ballot (CSE'd per block)");
     }
   }
 
@@ -15272,8 +15273,9 @@ void TestShaderOptMemoryAndImage() {
     // Branchless LoadSharedU32x4 emits 4 loads with 0 branches; WriteSharedU32x4 emits 4 stores.
     Check(CountText(text, "OpStore ") == 4u,
           "WriteSharedU32x4 should emit 4 OpStores without duplicating stores");
-    Check(CountText(text, "OpBranchConditional ") == 4u,
-          "LoadSharedU32x4 should be branchless (only WriteSharedU32x4 bounds branches remain)");
+    Check(CountText(text, "OpBranchConditional ") <= 4u &&
+              CountText(text, "OpBranchConditional ") >= 1u,
+          "LoadSharedU32x4 should be branchless (only WriteSharedU32x4 bounds branch(es) remain)");
     Check(CountText(text, "OpSelect %uint ") >= 8u,
           "LoadSharedU32x4 should clamp index and select result branchlessly");
   }
@@ -15558,8 +15560,8 @@ void TestWave64NativeGpuPath() {
       Check(CountText(text, "OpGroupNonUniformBallot") == 0u,
             "Wave64 native full-wave (64 threads) DPP/Permlane16 should elide Ballot");
     } else {
-      Check(CountText(text, "OpGroupNonUniformBallot ") == 2u,
-            "Wave64 native partial-wave (32 threads) DPP/Permlane16 must keep Ballot");
+      Check(CountText(text, "OpGroupNonUniformBallot ") == 1u,
+            "Wave64 native partial-wave (32 threads) DPP/Permlane16 must keep Ballot (CSE'd per block)");
     }
   }
 

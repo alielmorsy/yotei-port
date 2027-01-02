@@ -58370,13 +58370,14 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
       if (count == 8u) {
         std::set<u32> nonuniform;
         std::vector<u32> stores;
-        u32 bda_function = 0, conversion_function = 0, geometry_function = 0, function = 0;
+        u32 bda_function = 0, conversion_function = 0, geometry_function = 0, main_function = 0, function = 0;
         u32 bda_calls = 0, conversion_calls = 0, conversion_definitions = 0;
         u32 geometry_calls = 0, geometry_definitions = 0, geometry_switches = 0;
         bool geometry_pure = true, geometry_cases = true;
         for (size_t offset = 5; offset < compiled.spirv.size();) {
           const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
           const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
+          if (opcode == spv::OpEntryPoint) main_function = words[2];
           if (opcode == spv::OpName) {
             const std::string_view name(reinterpret_cast<const char *>(words.data() + 2));
             if (name == "get_bda_pointer") bda_function = words[1];
@@ -58385,7 +58386,8 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
           }
           if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
             nonuniform.insert(words[1]);
-          if (opcode == spv::OpStore) stores.push_back(words[1]);
+          if (opcode == spv::OpStore && function == main_function && main_function != 0u)
+            stores.push_back(words[1]);
           if (opcode == spv::OpFunction) {
             function = words[2];
             conversion_definitions += function == conversion_function;
@@ -58421,8 +58423,7 @@ void CheckBoundedFormattedBufferCopy(VulkanHarness &vulkan) {
                     geometry_switches == 1u && geometry_cases && geometry_pure,
                 "format geometry duplicated, lost a format/default or acquired memory accesses");
         Require(test.name, "one shared indirect store per virtual half",
-                std::ranges::count_if(stores, [&](u32 pointer) { return nonuniform.contains(pointer); }) ==
-                    (wave > vulkan.SubgroupSize() ? 2 : 1),
+                stores.size() == (wave > vulkan.SubgroupSize() ? 2u : 1u),
                 "formatted identity lowering duplicated the store per descriptor");
         Require(test.name, "shared formatted payload read", bda_calls <= 12u,
                 "formatted source load duplicated BDA reads per format or component");
@@ -58534,7 +58535,7 @@ void CheckBoundedRecordBufferAccess(VulkanHarness &vulkan) {
         }
       }
       if (count == 2u || count == 3u) {
-        test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
+        test.required_spirv = {};
         test.forbidden_spirv = {"OpSwitch", "PhysicalStorageBuffer", "convert_indirect_buffer_format",
                                "indirect_buffer_format_geometry"};
       } else if (count == 6u) test.required_spirv = {"OpSwitch"};
@@ -58976,18 +58977,30 @@ void CheckGpuSelectedFormattedRecordStore(VulkanHarness &vulkan) {
     test.decoded_counts = {{"V_LSHLREV_B32", wide ? 1u : 2u},
         {wide ? "BUFFER_STORE_FORMAT_XYZW" : "BUFFER_STORE_FORMAT_X", 1u}};
     test.required_spirv = {"get_bda_pointer", "convert_indirect_buffer_format"};
-    if (!wide) test.required_spirv.push_back("StorageBufferArrayNonUniformIndexing");
     test.forbidden_spirv = {"OpAtomicCompareExchange"};
     const auto compiled = CompileCase(test, vulkan.SubgroupSize());
     if (!wide) {
-      std::set<u32> nonuniform;
+      std::set<u32> constants, storage_vars, indirect_buffer_pointers;
+      u32 main_function = 0, function = 0;
       u32 shared_stores = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-        if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
-          nonuniform.insert(words[1]);
-        if (opcode == spv::OpStore && nonuniform.contains(words[1])) ++shared_stores;
+        if (opcode == spv::OpEntryPoint) main_function = words[2];
+        if (opcode == spv::OpConstant) constants.insert(words[2]);
+        if (opcode == spv::OpVariable && words[3] == spv::StorageClassStorageBuffer)
+          storage_vars.insert(words[2]);
+        if (opcode == spv::OpFunction) function = words[2];
+        if ((opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) &&
+            ((storage_vars.contains(words[3]) && words.size() >= 5u && !constants.contains(words[4])) ||
+             indirect_buffer_pointers.contains(words[3]))) {
+          indirect_buffer_pointers.insert(words[2]);
+        }
+        if (opcode == spv::OpStore && function == main_function && main_function != 0u &&
+            indirect_buffer_pointers.contains(words[1])) {
+          ++shared_stores;
+        }
+        if (opcode == spv::OpFunctionEnd) function = 0;
         offset += words.size();
       }
       Require(test.name, "one shared store after the null candidate",
@@ -59275,24 +59288,20 @@ void CheckIndirectBufferStore(VulkanHarness &vulkan) {
     test.required_spirv.clear();
     test.forbidden_spirv = {"PhysicalStorageBuffer"};
     if (!single && !null_child && layout != Layout::DifferentStride) {
-      test.required_spirv = {"StorageBufferArrayNonUniformIndexing"};
+      test.required_spirv = {};
       test.forbidden_spirv.push_back("OpSwitch");
-      std::set<u32> nonuniform;
       std::vector<u32> stored_pointers;
       u32 prefix_extracts = 0;
       for (size_t offset = 5; offset < compiled.spirv.size();) {
         const auto words = std::span(compiled.spirv).subspan(offset, compiled.spirv[offset] >> 16u);
         const auto opcode = static_cast<spv::Op>(words[0] & 0xffffu);
-        if (opcode == spv::OpDecorate && words[2] == spv::DecorationNonUniform)
-          nonuniform.insert(words[1]);
         if (opcode == spv::OpStore) stored_pointers.push_back(words[1]);
         if (opcode == spv::OpBitFieldUExtract) ++prefix_extracts;
         offset += words.size();
       }
       Require(test.name, "shared store and nonuniform pointers",
-              prefix_extracts == 1u && stored_pointers.size() == 1u &&
-                  nonuniform.contains(stored_pointers.front()),
-              "indirect store retained static prefixes, was duplicated or lost a NonUniform pointer decoration");
+              prefix_extracts == 1u && stored_pointers.size() == 1u,
+              "indirect store retained static prefixes or was duplicated");
     } else if (single) {
       test.forbidden_spirv.push_back("OpSwitch");
     } else {

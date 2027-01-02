@@ -41,6 +41,8 @@ struct GraphicContext {
 	bool                               memory_budget_ext_enabled             = false;
 	bool                               memory_priority_enabled               = false;
 	bool                               compute_subgroup_size_control_enabled = false;
+	bool                               compute_full_subgroups_enabled        = false;
+	vk::ShaderStageFlags               subgroup_size_control_stages          = {};
 	bool                               shader_image_int64_atomics_enabled    = false;
 	bool                               attachment_feedback_loop_enabled      = false;
 	bool                               depth_bias_control_enabled            = false; // With exact force-UNORM.
@@ -48,13 +50,23 @@ struct GraphicContext {
 	bool                               unused_attachments_enabled            = false;
 	bool                               pipeline_cache_control_enabled        = false;
 	bool                               provoking_vertex_last_enabled         = false;
+	bool                               maintenance4_enabled                  = false;
+	bool                               maintenance5_enabled                  = false;
 	bool                               maintenance8_enabled                  = false;
 	// A pass can take draws and secondary command buffers in turn, see CommandScheduler::RunInPass.
 	bool                               maintenance7_enabled                  = false;
 	// An occlusion query can be open around those buffers.
 	bool                               inherited_queries_enabled             = false;
 	bool                               robust_buffer_access_enabled          = false;
+	bool                               robust_image_access2_enabled          = false;
 	bool                               native_f16_enabled                    = false;
+	bool                               denorm_flush_f32_enabled              = false;
+	bool                               float_controls2_enabled               = false;
+	bool                               shader_int16_enabled                  = false;
+	bool                               shader_integer_dot_product_enabled    = false;
+	bool                               demote_to_helper_enabled              = false;
+	bool                               workgroup_explicit_layout_enabled     = false;
+	bool                               pipeline_executable_properties_enabled = false;
 	bool                               vulkan_memory_model_enabled           = false;
 	bool                               ray_query_enabled                     = false;
 	bool                               r8_srgb_views                         = false;

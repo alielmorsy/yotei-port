@@ -13,7 +13,7 @@ std::optional<IR::U32> Translator::NativeFloat16(const Decoder::Instruction& ins
                                                  IR::ValueOpcode             opcode,
                                                  std::span<const Decoder::Operand> operands,
                                                  bool                              packed) {
-	if (!native_f16 || inst.dst.omod != 0u) return std::nullopt;
+	if (!native_f16) return std::nullopt;
 	using O         = IR::ValueOpcode;
 	const auto bits = [](uint32_t value) { return IR::U32(IR::Value(value)); };
 	const auto read = [&](size_t index) {
@@ -38,7 +38,21 @@ std::optional<IR::U32> Translator::NativeFloat16(const Decoder::Instruction& ins
 		case O::FPMinTri32: result = fold(O::HalfPkMin); break;
 		case O::FPMax32:
 		case O::FPMaxTri32: result = fold(O::HalfPkMax); break;
+		case O::FPMedTri32: {
+			const auto a = read(0), b = read(1), c = read(2);
+			const auto lo = emit(O::HalfPkMin, a, b);
+			const auto hi = emit(O::HalfPkMax, a, b);
+			result        = emit(O::HalfPkMin, emit(O::HalfPkMax, lo, c), hi);
+			break;
+		}
 		default: return std::nullopt;
+	}
+	if (inst.dst.omod != 0u) {
+		// Packed f16 output modifier: 1 -> 2.0 (0x4000), 2 -> 4.0 (0x4400), 3 -> 0.5 (0x3800).
+		const uint32_t scale = inst.dst.omod == 1u ? 0x40004000u
+		                     : inst.dst.omod == 2u ? 0x44004400u
+		                                           : 0x38003800u;
+		result = emit(O::HalfPkMul, *result, bits(scale));
 	}
 	if (inst.dst.clamp) {
 		// The maximum turns a NaN into 0 first, as DX10 clamp does.
@@ -70,7 +84,8 @@ void Translator::PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode
 		// A signaling NaN operand (0x7c01 to 0x7dff without its sign) gives itself quieted, src0
 		// first. The sums set bit 15 of their own lane from 0x7c01 and from 0x7e00 on.
 		const auto take_quiet = [&](const Decoder::Operand& operand) {
-			if (!quiet_snan || operand.kind == Decoder::OperandKind::FloatInlineConstant) return;
+			if (!quiet_snan || relaxed_float ||
+			    operand.kind == Decoder::OperandKind::FloatInlineConstant) return;
 			const auto bits = [](uint32_t value) { return IR::U32(IR::Value(value)); };
 			const auto x    = ReadPackedLanes(operand);
 			const auto magnitude = ir.BitwiseAnd(x, bits(0x7fff7fffu));
@@ -106,7 +121,7 @@ void Translator::PackedFloat16(const Decoder::Instruction& inst, IR::ValueOpcode
 	raw.omod    = 0u;
 	raw.clamp   = false;
 	auto result = PackHalf2x16(translate_lane(false), translate_lane(true));
-	if (quiet_snan) {
+	if (quiet_snan && !relaxed_float) {
 		const auto quiet_snan_lane = [&](const Decoder::Operand& operand, bool high) {
 			const auto bits     = ReadU16LaneAsU32(operand, high, false);
 			const auto exponent = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x7e00u)));
@@ -131,7 +146,7 @@ void Translator::Float16Unary(const Decoder::Instruction& inst, IR::ValueOpcode 
                               bool invalid_negative) {
 	const auto argument = ReadF16AsF32(inst.src0);
 	auto       result   = IR::F32(ir.Emit(opcode, {argument}));
-	if (!invalid_negative) {
+	if (!invalid_negative || relaxed_float) {
 		WriteF16(DestinationOperand(inst), result);
 		return;
 	}
@@ -145,9 +160,13 @@ void Translator::Float16Unary(const Decoder::Instruction& inst, IR::ValueOpcode 
 
 void Translator::Float16Trig(const Decoder::Instruction& inst, IR::ValueOpcode opcode) {
 	const auto argument = ReadF16AsF32(inst.src0);
+	auto       result   = IR::F32(ir.Emit(opcode, {argument}));
+	if (relaxed_float) {
+		WriteF16(DestinationOperand(inst), result);
+		return;
+	}
 	const auto magnitude =
 	    ir.BitwiseAnd(ir.BitCastU32(argument), IR::U32(IR::Value(0x7fffffffu)));
-	auto result = IR::F32(ir.Emit(opcode, {argument}));
 	if (opcode == IR::ValueOpcode::FPSin) {
 		const auto fraction = IR::F32(ir.Emit(IR::ValueOpcode::FPFract32, {argument}));
 		const auto whole = IR::U1(
@@ -213,7 +232,11 @@ void Translator::V_FRACT(const Decoder::Instruction& inst, IR::Type type) {
 	// one instead. The ordered compare lets NaN through.
 	const auto destination = DestinationOperand(inst);
 	if (type == IR::Type::F64) {
-		const auto result    = ir.Emit(IR::ValueOpcode::FPFract64, {ReadOperand(inst.src0, type)});
+		const auto result = ir.Emit(IR::ValueOpcode::FPFract64, {ReadOperand(inst.src0, type)});
+		if (relaxed_float) {
+			WriteOperand(destination, result);
+			return;
+		}
 		const auto below_one = ir.Emit(IR::ValueOpcode::BitCastF64U64,
 		                               {IR::Value(uint64_t {0x3fefffffffffffff})});
 		const auto above     = ir.Emit(IR::ValueOpcode::FPOrdGreaterThan64, {result, below_one});
@@ -223,6 +246,11 @@ void Translator::V_FRACT(const Decoder::Instruction& inst, IR::Type type) {
 	const bool half   = type == IR::Type::F16;
 	const auto source = half ? ReadF16AsF32(inst.src0) : IR::F32(ReadOperand(inst.src0, type));
 	const auto result = IR::F32(ir.Emit(IR::ValueOpcode::FPFract32, {source}));
+	if (relaxed_float) {
+		if (half) WriteF16(destination, result);
+		else WriteOperand(destination, result);
+		return;
+	}
 	// Clamp in the destination precision: 0x3f7fe000 is the half 0x3bff.
 	const auto below_one =
 	    IR::F32(IR::Value::F32(std::bit_cast<float>(half ? 0x3f7fe000u : 0x3f7fffffu)));
@@ -258,6 +286,12 @@ void Translator::FloatTernary(const Decoder::Instruction& inst, IR::ValueOpcode 
 }
 
 void Translator::V_FREXP_MANT_F32(const Decoder::Instruction& inst) {
+	if (relaxed_float) {
+		WriteOperand(DestinationOperand(inst),
+		             ir.Emit(IR::ValueOpcode::FPFrexpMant32,
+		                     {ReadOperand(inst.src0, IR::Type::F32)}));
+		return;
+	}
 	const auto bits = ReadU32(inst.src0);
 	const auto exponent =
 	    IR::U32(ir.Emit(IR::ValueOpcode::BitFieldUExtract, {bits, IR::Value(23u), IR::Value(8u)}));

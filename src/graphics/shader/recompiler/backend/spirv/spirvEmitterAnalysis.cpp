@@ -174,6 +174,7 @@ bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int 
 	if (value.IsImmediate()) return true;
 	const auto* inst = value.ResolveInstruction();
 	if (inst == nullptr) return false;
+	if (ctx.state.uniform_insts.contains(inst)) return true;
 	using Op = IR::ValueOpcode;
 	switch (inst->GetOpcode()) {
 		case Op::GetUserData:
@@ -198,14 +199,21 @@ bool IsProvablyUniformDescriptorKey(ValueEmitContext& ctx, IR::Value value, int 
 		case Op::IAdd32:
 		case Op::ISub32:
 		case Op::IMul32:
+		case Op::UDiv32:
+		case Op::UMin32:
+		case Op::UMax32:
+		case Op::SMin32:
+		case Op::SMax32:
 		case Op::BitwiseAnd32:
 		case Op::BitwiseOr32:
 		case Op::BitwiseXor32:
 		case Op::ShiftLeftLogical32:
 		case Op::ShiftRightLogical32:
+		case Op::ShiftRightArithmetic32:
 		case Op::BitFieldUExtract:
 		case Op::BitFieldSExtract:
 		case Op::SelectU1:
+		case Op::SelectU32:
 		case Op::SelectF32:
 		case Op::SelectF64:
 		case Op::BitCastU32F32:

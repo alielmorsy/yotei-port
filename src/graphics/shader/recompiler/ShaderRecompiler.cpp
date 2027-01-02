@@ -593,14 +593,17 @@ TranslateResult TranslateProgram(const Decoder::Program& decoded, const CompileO
 		}
 	}
 	Frontend::TranslateOptions translate_options {
-	    .stage            = options.stage,
-	    .wave_size        = options.wave_size,
-	    .shader_hash      = options.shader_hash,
-	    .user_data_base   = options.user_data_base,
-	    .user_data_count  = static_cast<uint32_t>(options.user_data.size()),
-	    .input_info       = options.input_info,
-	    .embedded_fetch   = embedded_fetch.loads.empty() ? nullptr : &embedded_fetch,
-	    .native_f16       = options.profile->native_f16,
+	    .stage                  = options.stage,
+	    .wave_size              = options.wave_size,
+	    .shader_hash            = options.shader_hash,
+	    .user_data_base         = options.user_data_base,
+	    .user_data_count        = static_cast<uint32_t>(options.user_data.size()),
+	    .input_info             = options.input_info,
+	    .embedded_fetch         = embedded_fetch.loads.empty() ? nullptr : &embedded_fetch,
+	    .native_f16             = options.profile->native_f16,
+	    .native_i16             = options.profile->native_i16,
+	    .relaxed_float          = options.profile->relaxed_float,
+	    .require_full_subgroups = options.profile->require_full_subgroups,
 	};
 	LOGF("ShaderRecompiler %s phase begin: hash=0x%016" PRIx64 " IR TranslateProgram\n", stage,
 	     options.shader_hash);
@@ -666,10 +669,12 @@ static void DropListedHalves(IR::Program& ir) {
 	const auto dropped = IR::DropOverwrittenHalves(ir);
 	if (dropped != 0) {
 		IR::ForwardActiveValues(ir);
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
+		LOGF("ShaderRecompiler: 0x%016" PRIx64 ": %u overwritten halves dropped, lane moves %zu, then %zu\n",
+		     ir.shader_hash, dropped, before, lane_moves());
 	}
-	std::fprintf(stderr, "ShaderRecompiler: 0x%016" PRIx64 ": %u overwritten halves dropped, lane moves %zu, then %zu\n",
-	             ir.shader_hash, dropped, before, lane_moves());
 }
 
 static void SplitListedLoops(IR::Program& ir) {
@@ -678,11 +683,11 @@ static void SplitListedLoops(IR::Program& ir) {
 	if (loops.split != 0) {
 		IR::RemoveIdentities(ir);
 		IR::EliminateDeadCode(ir.blocks);
+		auto text = fmt::format("ShaderRecompiler: 0x{:016x}: {} of {} loops over pieces split by thread",
+		                        ir.shader_hash, loops.split, loops.split + loops.refused.size());
+		for (const auto* why: loops.refused) text += fmt::format(" [{}]", why);
+		LOGF("%s\n", text.c_str());
 	}
-	auto text = fmt::format("ShaderRecompiler: 0x{:016x}: {} of {} loops over pieces split by thread",
-	                        ir.shader_hash, loops.split, loops.split + loops.refused.size());
-	for (const auto* why: loops.refused) text += fmt::format(" [{}]", why);
-	std::fprintf(stderr, "%s\n", text.c_str());
 }
 
 // Runs `emit`, which makes `spirv` with loops over the halves of waves, and says what is wrong with it. Only
@@ -771,12 +776,20 @@ CompileResult CompileProgram(TranslateResult translated, const CompileOptions& o
 	}
 
 	// Last, since the passes above match the selects this removes.
-	IR::ForwardActiveValues(ir);
-	IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
-	IR::RemoveIdentities(ir);
-	IR::EliminateDeadCode(ir.blocks);
+	// Run 2 iterations so forwarded values unlock new constant folds and further forwarding.
+	for (int round = 0; round < 2; ++round) {
+		IR::ForwardActiveValues(ir);
+		IR::ConstantPropagationPass(ir.blocks, ir.wave_size);
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 	DropListedHalves(ir);
 	SplitListedLoops(ir);
+	IR::HoistUniformLoopInvariants(ir);
+	if (IR::VectorizeMemoryOps(ir) != 0u) {
+		IR::RemoveIdentities(ir);
+		IR::EliminateDeadCode(ir.blocks);
+	}
 
 	IR::CollectShaderInfo(ir, options.input_info);
 	std::string ir_dump;

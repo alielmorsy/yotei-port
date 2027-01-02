@@ -56,6 +56,7 @@
 #include <span>
 #include <string_view>
 #include <spirv-tools/libspirv.hpp>
+#include <spirv-tools/optimizer.hpp>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -321,6 +322,66 @@ void DumpShader(std::span<const uint32_t> words, const std::string& name) {
 	file.Write(words.data(), words.size_bytes());
 }
 
+bool SpirvOptEnabled() {
+	static const bool enabled = [] {
+		const char* env = std::getenv("KYTY_SPIRV_OPT");
+		return env == nullptr || (env[0] != '\0' && env[0] != '0');
+	}();
+	return enabled;
+}
+
+bool EnvFlagEnabled(const char* name) {
+	const char* env = std::getenv(name);
+	return env != nullptr && env[0] != '\0' && env[0] != '0';
+}
+
+std::array<uint32_t, 3> ExtractComputeLocalSize(std::span<const uint32_t> spirv) {
+	if (spirv.size() < 5u || spirv[0] != 0x07230203u) {
+		return {0, 0, 0};
+	}
+	constexpr uint32_t OpExecutionMode = 16u;
+	constexpr uint32_t LocalSize       = 17u;
+	for (size_t i = 5u; i < spirv.size();) {
+		const uint32_t word_count = spirv[i] >> 16u;
+		const uint32_t opcode     = spirv[i] & 0xFFFFu;
+		if (word_count == 0u || i + word_count > spirv.size()) {
+			break;
+		}
+		if (opcode == OpExecutionMode && word_count >= 6u && spirv[i + 2u] == LocalSize) {
+			return {spirv[i + 3u], spirv[i + 4u], spirv[i + 5u]};
+		}
+		i += word_count;
+	}
+	return {0, 0, 0};
+}
+
+void OptimizeShaderSpirv(std::vector<uint32_t>& spirv, bool strip_debug) {
+	if (!SpirvOptEnabled() || spirv.size() < 5u) {
+		return;
+	}
+	spvtools::Optimizer optimizer(SPV_ENV_VULKAN_1_3);
+	optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+	if (strip_debug) {
+		optimizer.RegisterPass(spvtools::CreateStripDebugInfoPass());
+	} else {
+		optimizer.RegisterPass(spvtools::CreateRedundantLineInfoElimPass());
+	}
+	optimizer.RegisterPass(spvtools::CreateEliminateDeadConstantPass());
+	optimizer.RegisterPass(spvtools::CreateDeadBranchElimPass());
+	optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
+	optimizer.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
+	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+	optimizer.RegisterPass(spvtools::CreateSimplificationPass());
+	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+	optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
+	spvtools::OptimizerOptions opt_options;
+	opt_options.set_run_validator(false);
+	std::vector<uint32_t> optimized;
+	if (optimizer.Run(spirv.data(), spirv.size(), &optimized, opt_options) && !optimized.empty()) {
+		spirv = std::move(optimized);
+	}
+}
+
 void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {
 	if (!Config::ShaderValidationEnabled()) {
@@ -568,17 +629,32 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// signed-zero results; GLSL.std.450 alone does not order -0 below +0. NVIDIA (0x10de) does the
 	// same in hardware, and flushes f32 denormals by default (--host-float-only tests both).
 	const auto vendor = graphics.physical_device_properties.vendorID;
-	return {.maintenance8           = graphics.maintenance8_enabled,
-	        .native_float_min_max   = vendor == 0x1002u || vendor == 0x10deu,
-	        .device_clock_period_ps = graphics.device_clock_period_ps,
-	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
-	        .r8_srgb_views          = graphics.r8_srgb_views,
-	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
-	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
-	        .flushes_f32_denorms    = vendor == 0x10deu,
-	        .native_f16             = graphics.native_f16_enabled,
-	        .ray_query              = graphics.ray_query_enabled,
-	        .vulkan_memory_model    = graphics.vulkan_memory_model_enabled};
+	static const bool trust_ssbo_no_wrap = EnvFlagEnabled("KYTY_TRUST_SSBO_NO_WRAP");
+	static const bool trust_aligned_bda  = EnvFlagEnabled("KYTY_TRUST_ALIGNED_BDA");
+	static const bool trust_finite_rays  = EnvFlagEnabled("KYTY_TRUST_FINITE_RAYS");
+	static const bool trust_valid_vs_pos = EnvFlagEnabled("KYTY_TRUST_VALID_VS_POS");
+	return {.maintenance8                    = graphics.maintenance8_enabled,
+	        .native_float_min_max            = vendor == 0x1002u || vendor == 0x10deu,
+	        .device_clock_period_ps          = graphics.device_clock_period_ps,
+	        .robust_buffer_access            = graphics.robust_buffer_access_enabled,
+	        .r8_srgb_views                   = graphics.r8_srgb_views,
+	        .r8g8_srgb_views                 = graphics.r8g8_srgb_views,
+	        .relaxed_float                   = Config::RelaxedShaderFloatEnabled(),
+	        .flushes_f32_denorms             = vendor == 0x10deu || graphics.denorm_flush_f32_enabled,
+	        .native_f16                      = graphics.native_f16_enabled,
+	        .ray_query                       = graphics.ray_query_enabled,
+	        .vulkan_memory_model             = graphics.vulkan_memory_model_enabled,
+	        .native_i16                      = graphics.shader_int16_enabled,
+	        .robust_image_access             = graphics.robust_image_access2_enabled,
+	        .denorm_flush_f32                = graphics.denorm_flush_f32_enabled,
+	        .float_controls2                 = graphics.float_controls2_enabled,
+	        .demote_to_helper                = graphics.demote_to_helper_enabled,
+	        .workgroup_explicit_layout       = graphics.workgroup_explicit_layout_enabled,
+	        .require_full_subgroups          = graphics.compute_full_subgroups_enabled,
+	        .trust_non_wrapping_ssbo_offsets = trust_ssbo_no_wrap,
+	        .trust_aligned_bda32             = trust_aligned_bda,
+	        .trust_finite_rays               = trust_finite_rays,
+	        .trust_valid_vs_position         = trust_valid_vs_pos};
 }
 
 std::filesystem::path ShaderStorePath() {
@@ -924,10 +1000,15 @@ PipelineCache::CompiledModule PipelineCache::CompileInputs(
 	if (key.plan != 0) [[unlikely]] ShaderRecompiler::IR::IoAll(inputs, key.plan);
 	module.id = XXH3_64bits(inputs.bytes.data(), inputs.bytes.size());
 
+	const bool strip_debug = (KYTY_BUILD == KYTY_BUILD_RELEASE) && !Config::GraphicsDebugDumpEnabled();
+	OptimizeShaderSpirv(result.spirv, strip_debug);
 	DumpShader(result.spirv, fmt::format("{}_{:016x}_{:016x}.spv", stage_name, key.hash, module.id));
 	ValidateShaderSpirv(stage_name, key.hash, result.spirv, options.profile->maintenance8);
-	module.module      = CompileSPV(result.spirv, m_graphics.device);
-	module.spirv_words = result.spirv.size();
+	module.module             = CompileSPV(result.spirv, m_graphics.device);
+	module.spirv_words        = result.spirv.size();
+	if (key.stage == ShaderType::Compute) {
+		module.compute_local_size = ExtractComputeLocalSize(result.spirv);
+	}
 	// The inputs of these come from the stage's static key.
 	if (key.stage == ShaderType::Pixel &&
 	    options.input_info.pixel->parameter_mode == ShaderPixelParameterMode::Rectangle) {

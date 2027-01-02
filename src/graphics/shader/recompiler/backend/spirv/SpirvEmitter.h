@@ -32,6 +32,25 @@ struct Profile {
 	bool ray_query = false;
 	// Vulkan memory model with device scope: loads can name who must see a store.
 	bool vulkan_memory_model = false;
+	// Packed 16-bit integer ALU (shaderInt16).
+	bool native_i16 = false;
+	// Robust image access (robustImageAccess2): direct OpImageFetch can run branchlessly.
+	bool robust_image_access = false;
+	// Emit ExecutionModeDenormFlushToZero 32 (SPV_KHR_float_controls) for AMD/NVIDIA portability.
+	bool denorm_flush_f32 = false;
+	// SPV_KHR_float_controls2 (ExecutionModeFPFastMathDefault / FPFastMathMode).
+	bool float_controls2 = false;
+	// Emit OpDemoteToHelperInvocation (SPIR-V 1.6 / SPV_EXT_demote_to_helper_invocation) instead of OpKill.
+	bool demote_to_helper = false;
+	// SPV_KHR_workgroup_memory_explicit_layout for vectorized Workgroup LDS loads/stores.
+	bool workgroup_explicit_layout = false;
+	// Pipeline created with VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT.
+	bool require_full_subgroups = false;
+	// Opt-in safety-check trust flags (all false by default).
+	bool trust_non_wrapping_ssbo_offsets = false;
+	bool trust_aligned_bda32             = false;
+	bool trust_finite_rays               = false;
+	bool trust_valid_vs_position         = false;
 
 	bool operator==(const Profile& other) const = default;
 };

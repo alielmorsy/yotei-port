@@ -230,6 +230,15 @@ BufferTable GroupBufferTable(const EmitterState& state, uint32_t resource) {
 }
 
 uint32_t LoadConstantWord(EmitterState& state, std::span<const uint32_t> words, uint32_t index) {
+	if (words.size() <= 4u) {
+		uint32_t result = ConstantU32(state, words.back());
+		for (size_t i = words.size() - 1u; i-- > 0;) {
+			const auto eq = Binary(state, spv::OpIEqual, TypeBool(state), index,
+			                       ConstantU32(state, static_cast<uint32_t>(i)));
+			result = Select(state, TypeU32(state), eq, ConstantU32(state, words[i]), result);
+		}
+		return result;
+	}
 	std::vector<uint32_t> ids(words.size());
 	std::ranges::transform(words, ids.begin(), [&](uint32_t word) { return ConstantU32(state, word); });
 	const auto type  = state.builder.Type(spv::OpTypeArray, TypeU32(state),

@@ -14,7 +14,7 @@ namespace {
 using Facts = std::vector<uint32_t>;
 
 // shortcut: a use keeps this many facts, the innermost predicates; raise it if nesting gets deeper.
-constexpr size_t MaxFacts = 24;
+constexpr size_t MaxFacts = 64;
 
 Facts Union(const Facts& lhs, const Facts& rhs) {
 	Facts result;
@@ -53,7 +53,21 @@ bool IsLaneLocal(const Program& program, const Inst& inst) {
 		case ValueOpcode::DppUpdateU32:
 		case ValueOpcode::WqmU64: return false;
 		case ValueOpcode::SelectU32:
-		case ValueOpcode::MakeImageAddress: return true;
+		case ValueOpcode::MakeImageAddress:
+		case ValueOpcode::UnpackHalf2x16:
+		case ValueOpcode::CompositeExtractF32x2:
+		case ValueOpcode::FPFrexpMant32:
+		case ValueOpcode::FPFrexpExp32:
+		case ValueOpcode::Int16PkAdd:
+		case ValueOpcode::Int16PkSub:
+		case ValueOpcode::Int16PkMul:
+		case ValueOpcode::Int16PkSMin:
+		case ValueOpcode::Int16PkSMax:
+		case ValueOpcode::Int16PkUMin:
+		case ValueOpcode::Int16PkUMax:
+		case ValueOpcode::Int16PkShl:
+		case ValueOpcode::Int16PkLShr:
+		case ValueOpcode::Int16PkAShr: return true;
 		case ValueOpcode::ImageGatherRaw: return true;
 		case ValueOpcode::ImageSampleRaw:
 			// An implicit LOD differentiates the coordinates of the whole quad.
@@ -331,18 +345,56 @@ void ForwardActiveValues(Program& program) {
 }
 
 uint32_t DropOverwrittenHalves(Program& program) {
-	const auto writes = [](const Inst* inst, uint32_t offset) {
+	const auto field_mask = [](const Inst* inst, uint32_t& mask) {
+		if (inst == nullptr || inst->GetOpcode() != ValueOpcode::BitFieldInsert) return false;
+		const auto offset = inst->Arg(2).Resolve();
+		const auto count  = inst->Arg(3).Resolve();
+		if (!offset.IsImmediate() || !count.IsImmediate() || offset.GetType() != Type::U32 ||
+		    count.GetType() != Type::U32 || offset.U32() > 32u || count.U32() > 32u - offset.U32()) {
+			return false;
+		}
+		mask = count.U32() == 0u  ? 0u
+		     : count.U32() == 32u ? UINT32_MAX
+		                          : ((uint32_t {1} << count.U32()) - 1u) << offset.U32();
+		return true;
+	};
+	const auto writes_half = [](const Inst* inst, uint32_t offset) {
 		return inst != nullptr && inst->GetOpcode() == ValueOpcode::BitFieldInsert &&
 		       inst->Arg(2).Resolve() == Value(offset) && inst->Arg(3).Resolve() == Value(16u);
 	};
 	uint32_t dropped = 0;
 	for (auto* block: program.blocks) {
-		for (auto& high: *block) {
-			if (!writes(&high, 16u)) continue;
-			const auto* low = high.Arg(0).Resolve().TryInstruction();
-			if (!writes(low, 0u)) continue;
-			high.SetArg(0, low->Arg(1)); // Its upper half is overwritten, too.
-			dropped++;
+		for (auto& inst: *block) {
+			if (writes_half(&inst, 16u)) {
+				const auto* low = inst.Arg(0).Resolve().TryInstruction();
+				if (writes_half(low, 0u)) {
+					inst.SetArg(0, low->Arg(1)); // Its upper half is overwritten, too.
+					dropped++;
+					continue;
+				}
+			}
+			uint32_t covered = 0;
+			if (!field_mask(&inst, covered)) continue;
+			if (covered == UINT32_MAX) {
+				if (inst.Arg(0).Resolve() != Value(0u)) {
+					inst.SetArg(0, Value(0u));
+					dropped++;
+				}
+				continue;
+			}
+			// Walk a single-use BitFieldInsert chain (e.g. 16->0 or 4x8-bit writes).
+			Inst* earliest = &inst;
+			for (uint32_t depth = 0; depth < 8u && covered != UINT32_MAX; ++depth) {
+				auto* prev = earliest->Arg(0).Resolve().TryInstruction();
+				uint32_t prev_mask = 0;
+				if (!field_mask(prev, prev_mask) || prev->Uses().size() != 1u) break;
+				covered |= prev_mask;
+				earliest = prev;
+			}
+			if (covered == UINT32_MAX && earliest->Arg(0).Resolve() != Value(0u)) {
+				earliest->SetArg(0, Value(0u));
+				dropped++;
+			}
 		}
 	}
 	return dropped;

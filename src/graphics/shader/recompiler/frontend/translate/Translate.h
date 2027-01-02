@@ -29,7 +29,10 @@ struct TranslateOptions {
 	uint32_t                      user_data_count     = 64;
 	ShaderStageInputInfo          input_info;
 	const EmbeddedFetchPlan*      embedded_fetch = nullptr;
-	bool                          native_f16     = false; // HalfPk opcodes for f16 maths.
+	bool                          native_f16             = false; // HalfPk opcodes for f16 maths.
+	bool                          native_i16             = false; // Int16Pk opcodes for i16/u16 maths.
+	bool                          relaxed_float          = false; // Elide sNaN/cardinal/fract/frexp guards.
+	bool                          require_full_subgroups = false;
 };
 
 // The passes of the game's radix sorts that move the keys. Each byte of their DS_ADD_RTN_U32 counters

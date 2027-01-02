@@ -88,6 +88,7 @@ static_assert(std::is_trivially_copyable_v<ExportFlags>);
 [[nodiscard]] SharedAccess      SharedAccessOf(ValueOpcode opcode);
 [[nodiscard]] uint32_t          SharedComponentCount(ValueOpcode opcode);
 [[nodiscard]] AddressOpcodeInfo AddressOpcodeInfoOf(ValueOpcode opcode);
+[[nodiscard]] uint32_t          AddressComponentCount(ValueOpcode opcode);
 [[nodiscard]] ImageOpcodeInfo   ImageOpcodeInfoOf(ValueOpcode opcode);
 [[nodiscard]] std::string_view  ValueOpcodeName(ValueOpcode opcode);
 

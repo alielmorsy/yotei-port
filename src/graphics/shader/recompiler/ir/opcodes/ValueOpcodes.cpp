@@ -220,11 +220,29 @@ AddressOpcodeInfo AddressOpcodeInfoOf(ValueOpcode opcode) {
 	switch (opcode) {
 		case ValueOpcode::LoadAddressU8: return {AddressAccess::Read, 8u};
 		case ValueOpcode::LoadAddressU16: return {AddressAccess::Read, 16u};
-		case ValueOpcode::LoadAddressU32: return {AddressAccess::Read, 32u};
+		case ValueOpcode::LoadAddressU32:
+		case ValueOpcode::LoadAddressU32x2:
+		case ValueOpcode::LoadAddressU32x3:
+		case ValueOpcode::LoadAddressU32x4: return {AddressAccess::Read, 32u};
 		case ValueOpcode::StoreAddressU8: return {AddressAccess::Write, 8u};
 		case ValueOpcode::StoreAddressU16: return {AddressAccess::Write, 16u};
-		case ValueOpcode::StoreAddressU32: return {AddressAccess::Write, 32u};
+		case ValueOpcode::StoreAddressU32:
+		case ValueOpcode::StoreAddressU32x2:
+		case ValueOpcode::StoreAddressU32x3:
+		case ValueOpcode::StoreAddressU32x4: return {AddressAccess::Write, 32u};
 		default: return {};
+	}
+}
+
+uint32_t AddressComponentCount(ValueOpcode opcode) {
+	switch (opcode) {
+		case ValueOpcode::LoadAddressU32x2:
+		case ValueOpcode::StoreAddressU32x2: return 2u;
+		case ValueOpcode::LoadAddressU32x3:
+		case ValueOpcode::StoreAddressU32x3: return 3u;
+		case ValueOpcode::LoadAddressU32x4:
+		case ValueOpcode::StoreAddressU32x4: return 4u;
+		default: return AddressOpcodeInfoOf(opcode).access == AddressAccess::None ? 0u : 1u;
 	}
 }
 

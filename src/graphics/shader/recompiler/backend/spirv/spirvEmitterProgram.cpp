@@ -21,7 +21,14 @@ void EmitKillIfBoolFalse(EmitterState& state, uint32_t active) {
 	state.builder.AddFunction(spv::OpSelectionMerge, merge_label, spv::SelectionControlMaskNone);
 	state.builder.AddFunction(spv::OpBranchConditional, active, merge_label, kill_label);
 	EmitLabel(state, kill_label);
-	state.builder.AddFunction(spv::OpKill);
+	if (state.profile.demote_to_helper) {
+		state.builder.RequireVersion(0x00010600u);
+		state.builder.RequireCapability(spv::CapabilityDemoteToHelperInvocation);
+		state.builder.AddFunction(spv::OpDemoteToHelperInvocation);
+		state.builder.AddFunction(spv::OpBranch, merge_label);
+	} else {
+		state.builder.AddFunction(spv::OpKill);
+	}
 	EmitLabel(state, merge_label);
 }
 
@@ -245,6 +252,14 @@ bool ShouldShareUniformHalf(const ValueEmitContext& ctx, const IR::Inst& inst) {
 	if (!ctx.state.share_uniform_half) {
 		return false;
 	}
+	if (ctx.state.uniform_insts.contains(&inst) && !ctx.state.thread_values.contains(&inst) &&
+	    ((op >= Op::BitCastU16F16 && op <= Op::FPFract64 && op != Op::DppMoveU32 &&
+	      op != Op::DppUpdateU32 && op != Op::WqmU64) ||
+	     op == Op::SelectU32 ||
+	     (op >= Op::UnpackHalf2x16 && op <= Op::FPFrexpExp32) ||
+	     (op >= Op::Int16PkAdd && op <= Op::Int16PkAShr))) {
+		return true;
+	}
 	switch (op) {
 		case Op::ReadConst:
 			return ctx.state.flattened_srt_uniform_variable != 0 ||
@@ -334,8 +349,11 @@ bool RunsInTurns(const EmitterState& state, const IR::Inst& inst) {
 	    state.page_bases_at[0].contains(&inst) || state.page_bases_at[1].contains(&inst)) {
 		return false;
 	}
-	if (op >= Op::BitCastU16F16 && op <= Op::FPFract64) {
-		return op != Op::DppMoveU32 && op != Op::DppUpdateU32 && op != Op::WqmU64;
+	if ((op >= Op::BitCastU16F16 && op <= Op::FPFract64 && op != Op::DppMoveU32 &&
+	     op != Op::DppUpdateU32 && op != Op::WqmU64) ||
+	    (op >= Op::UnpackHalf2x16 && op <= Op::FPFrexpExp32) ||
+	    (op >= Op::Int16PkAdd && op <= Op::Int16PkAShr)) {
+		return true;
 	}
 	switch (op) {
 		case Op::SelectU32:

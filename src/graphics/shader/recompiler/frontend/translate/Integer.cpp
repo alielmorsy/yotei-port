@@ -40,6 +40,30 @@ void Translator::Integer16Ternary(const Decoder::Instruction& inst, IR::ValueOpc
 
 void Translator::PackedInteger16Shift(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                       bool arithmetic) {
+	if (native_i16 && !inst.dst.clamp) {
+		auto pk_op = IR::ValueOpcode::Count;
+		switch (opcode) {
+			case IR::ValueOpcode::ShiftLeftLogical32: pk_op = IR::ValueOpcode::Int16PkShl; break;
+			case IR::ValueOpcode::ShiftRightLogical32: pk_op = IR::ValueOpcode::Int16PkLShr; break;
+			case IR::ValueOpcode::ShiftRightArithmetic32: pk_op = IR::ValueOpcode::Int16PkAShr; break;
+			default: break;
+		}
+		if (pk_op != IR::ValueOpcode::Count) {
+			const auto read_pk = [&](const Decoder::Operand& op) {
+				if (op.sdwa_sel == 6u && !op.op_sel && op.op_sel_hi && !op.negate &&
+				    !op.negate_hi && !op.absolute) {
+					auto raw      = op;
+					raw.sdwa_sext = false;
+					return ApplyBitSourceModifiers(raw, ReadRawU32(raw));
+				}
+				return PackU16Lanes(Read16LaneBits(op, false), Read16LaneBits(op, true));
+			};
+			const auto count = ir.BitwiseAnd(read_pk(inst.src0), IR::U32(IR::Value(0x000f000fu)));
+			const auto value = read_pk(inst.src1);
+			WriteOperand(DestinationOperand(inst), ir.Emit(pk_op, {value, count}));
+			return;
+		}
+	}
 	const auto translate_lane = [&](bool high) {
 		const auto count =
 		    ir.BitwiseAnd(ReadU16LaneAsU32(inst.src0, high, false), IR::U32(IR::Value(15u)));
@@ -52,6 +76,33 @@ void Translator::PackedInteger16Shift(const Decoder::Instruction& inst, IR::Valu
 
 void Translator::PackedInteger16Binary(const Decoder::Instruction& inst, IR::ValueOpcode opcode,
                                        bool sign) {
+	if (native_i16 && !inst.dst.clamp) {
+		auto pk_op = IR::ValueOpcode::Count;
+		switch (opcode) {
+			case IR::ValueOpcode::IAdd32: pk_op = IR::ValueOpcode::Int16PkAdd; break;
+			case IR::ValueOpcode::ISub32: pk_op = IR::ValueOpcode::Int16PkSub; break;
+			case IR::ValueOpcode::IMul32: pk_op = IR::ValueOpcode::Int16PkMul; break;
+			case IR::ValueOpcode::SMin32: pk_op = IR::ValueOpcode::Int16PkSMin; break;
+			case IR::ValueOpcode::SMax32: pk_op = IR::ValueOpcode::Int16PkSMax; break;
+			case IR::ValueOpcode::UMin32: pk_op = IR::ValueOpcode::Int16PkUMin; break;
+			case IR::ValueOpcode::UMax32: pk_op = IR::ValueOpcode::Int16PkUMax; break;
+			default: break;
+		}
+		if (pk_op != IR::ValueOpcode::Count) {
+			const auto read_pk = [&](const Decoder::Operand& op) {
+				if (op.sdwa_sel == 6u && !op.op_sel && op.op_sel_hi && !op.negate &&
+				    !op.negate_hi && !op.absolute) {
+					auto raw      = op;
+					raw.sdwa_sext = false;
+					return ApplyBitSourceModifiers(raw, ReadRawU32(raw));
+				}
+				return PackU16Lanes(Read16LaneBits(op, false), Read16LaneBits(op, true));
+			};
+			WriteOperand(DestinationOperand(inst),
+			             ir.Emit(pk_op, {read_pk(inst.src0), read_pk(inst.src1)}));
+			return;
+		}
+	}
 	const auto translate_lane = [&](bool high) {
 		const auto lhs = ReadU16LaneAsU32(inst.src0, high, sign);
 		const auto rhs = ReadU16LaneAsU32(inst.src1, high, sign);
@@ -539,13 +590,37 @@ void Translator::V_ALIGN_B32(const Decoder::Instruction& inst, bool byte_offset)
 }
 
 void Translator::V_PERM_B32(const Decoder::Instruction& inst) {
-	const auto high      = ReadU32(inst.src0);
-	const auto low       = ReadU32(inst.src1);
-	const auto selectors = ReadU32(inst.src2);
-	const auto imm       = [](uint32_t value) { return IR::U32(IR::Value(value)); };
-	const auto extract   = [&](IR::ValueOpcode op, IR::U32 value, IR::U32 offset, uint32_t count) {
+	const auto high = ReadU32(inst.src0);
+	const auto low  = ReadU32(inst.src1);
+	const auto imm  = [](uint32_t value) { return IR::U32(IR::Value(value)); };
+	const auto extract = [&](IR::ValueOpcode op, IR::U32 value, IR::U32 offset, uint32_t count) {
 		return IR::U32(ir.Emit(op, {value, offset, imm(count)}));
 	};
+	// Specialize constant byte selectors directly (eliminates ~30 selects/extracts).
+	if ((inst.src2.kind == Decoder::OperandKind::LiteralConstant ||
+	     inst.src2.kind == Decoder::OperandKind::IntegerInlineConstant) &&
+	    inst.src2.sdwa_sel == 6u && !inst.src2.negate && !inst.src2.absolute && !inst.src2.dpp) {
+		const uint32_t sel_word = inst.src2.value;
+		const auto const_byte = [&](uint32_t i) -> IR::U32 {
+			const uint32_t sel = (sel_word >> (i * 8u)) & 0xffu;
+			if (sel < 4u) return extract(IR::ValueOpcode::BitFieldUExtract, low, imm(sel * 8u), 8u);
+			if (sel < 8u) return extract(IR::ValueOpcode::BitFieldUExtract, high, imm((sel - 4u) * 8u), 8u);
+			if (sel < 12u) {
+				const auto src = sel < 10u ? low : high;
+				const uint32_t bit = ((sel & 1u) << 4u) + 15u;
+				return extract(IR::ValueOpcode::BitFieldSExtract, src, imm(bit), 1u);
+			}
+			return imm(sel == 12u ? 0u : 0xffu);
+		};
+		auto result = const_byte(0);
+		for (uint32_t i = 1; i < 4; i++) {
+			result = IR::U32(ir.Emit(IR::ValueOpcode::BitFieldInsert,
+			                         {result, const_byte(i), imm(i * 8u), imm(8u)}));
+		}
+		WriteOperand(DestinationOperand(inst), result);
+		return;
+	}
+	const auto selectors = ReadU32(inst.src2);
 	// {high, low} holds bytes 7..0. Selectors 0-7 copy a byte, 8-11 replicate the top bit of
 	// byte 1, 3, 5 or 7, 12 writes 0x00 and larger selectors write 0xff.
 	const auto byte_at = [&](uint32_t i) {

@@ -117,9 +117,20 @@ uint32_t EmitBuiltinU32(EmitterState& state, IR::StageInputKind kind, uint32_t c
 
 // Whether EXEC enables a source lane within the caller's 32-lane half.
 uint32_t EmitSourceLaneActive(ValueEmitContext& ctx, uint32_t exec, uint32_t lane) {
-	auto&      state  = ctx.state;
-	const auto scope  = ConstantU32(state, spv::ScopeSubgroup);
-	const auto ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(state, scope, exec);
+	auto&      state = ctx.state;
+	const auto scope = ConstantU32(state, spv::ScopeSubgroup);
+	if (state.current_label != state.ballot_cache_label) {
+		state.ballot_cache.clear();
+		state.ballot_cache_label = state.current_label;
+	}
+	const uint64_t key = (uint64_t {state.lane_half} << 32u) | exec;
+	uint32_t       ballot = 0;
+	if (const auto it = state.ballot_cache.find(key); it != state.ballot_cache.end()) {
+		ballot = it->second;
+	} else {
+		ballot = EmitNative<spv::OpGroupNonUniformBallot, IR::Type::U32x4>(state, scope, exec);
+		state.ballot_cache.emplace(key, ballot);
+	}
 	if (ctx.half != 0) {
 		lane = EmitAndConstant(state, lane, 31);
 	}
@@ -863,6 +874,9 @@ bool AllSubgroupLanesExist(const EmitterState& state) {
 	if (state.lane_count == 2u) {
 		return true;
 	}
+	if (state.profile.require_full_subgroups && state.program.stage == ShaderType::Compute) {
+		return true;
+	}
 	if (state.program.stage != ShaderType::Compute || state.input_info.compute == nullptr ||
 	    state.program.wave_size == 0u) {
 		return false;
@@ -933,15 +947,20 @@ uint32_t EmitConditionRef(ValueEmitContext& ctx, const IR::Inst& inst) {
 	// Scalar branches include lanes disabled by EXEC, which the branch body may restore.
 	if (ctx.other_half != nullptr && ctx.half != 0) return ctx.other_half->Result(inst);
 	const auto kind = inst.Flags<CFG::BranchCondition>();
-	if (kind == CFG::BranchCondition::ScalarInstruction) return ctx.Arg(inst, 0);
+	if (kind == CFG::BranchCondition::ScalarInstruction || kind == CFG::BranchCondition::SccZero ||
+	    kind == CFG::BranchCondition::SccNonZero) {
+		return ctx.Arg(inst, 0);
+	}
 	const bool zero = kind == CFG::BranchCondition::ExecZero ||
-	                  kind == CFG::BranchCondition::VccZero || kind == CFG::BranchCondition::SccZero;
+	                  kind == CFG::BranchCondition::VccZero;
 	// Zero-kind predicates are already inverted by translation.
 	auto predicate = ctx.Arg(inst, 0);
 	if (ctx.other_half != nullptr) {
 		predicate = Binary(ctx.state, zero ? spv::OpLogicalAnd : spv::OpLogicalOr,
 		                   TypeBool(ctx.state), predicate, ctx.HalfArg(inst, 0, 1));
 	}
+	ctx.state.builder.RequireCapability(spv::CapabilityGroupNonUniform);
+	ctx.state.builder.RequireCapability(spv::CapabilityGroupNonUniformVote);
 	const auto result = ctx.state.builder.AllocateId();
 	ctx.state.builder.AddFunction(zero ? spv::OpGroupNonUniformAll : spv::OpGroupNonUniformAny,
 	                              TypeBool(ctx.state), result,
@@ -966,6 +985,14 @@ uint32_t EmitLiveMask(EmitterState& state) {
 }
 
 uint32_t EmitReadFirstLane(ValueEmitContext& ctx, const IR::Inst& inst) {
+	if (ctx.other_half == nullptr && inst.Arg(1).Resolve() == IR::Value(true)) {
+		auto&      state  = ctx.state;
+		const auto type   = TypeId(state, inst.Arg(0).GetType());
+		const auto result = state.builder.AllocateId();
+		state.builder.AddFunction(spv::OpGroupNonUniformBroadcastFirst, type, result,
+		                          ConstantU32(state, spv::ScopeSubgroup), ctx.Arg(inst, 0));
+		return result;
+	}
 	const auto ballot = ctx.Ballot(inst.Arg(1));
 	const auto lane   = ctx.FirstLane(ballot);
 	return ctx.Shuffle(inst, 0, lane);

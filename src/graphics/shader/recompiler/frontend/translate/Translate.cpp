@@ -501,6 +501,24 @@ IR::U64 Translator::ReadU64(const Decoder::Operand& operand) {
 
 IR::F32 Translator::ReadF16LaneAsF32(const Decoder::Operand& operand, bool high_lane,
                                      bool flush_denorms) {
+	if (!flush_denorms && operand.kind != Decoder::OperandKind::FloatInlineConstant &&
+	    operand.sdwa_sel == 6u && !operand.sdwa_sext) {
+		auto raw_operand      = operand;
+		raw_operand.sdwa_sel  = 6;
+		raw_operand.sdwa_sext = false;
+		const auto bits       = ApplyBitSourceModifiers(raw_operand, ReadRawU32(operand));
+		const auto unpacked   = ir.Emit(IR::ValueOpcode::UnpackHalf2x16, {bits});
+		const uint32_t lane   = (high_lane ? operand.op_sel_hi : operand.op_sel) ? 1u : 0u;
+		auto value = IR::F32(ir.Emit(IR::ValueOpcode::CompositeExtractF32x2,
+		                             {unpacked, IR::Value(lane)}));
+		if (operand.absolute) {
+			value = IR::F32(ir.Emit(IR::ValueOpcode::FPAbs32, {value}));
+		}
+		if (high_lane ? operand.negate_hi : operand.negate) {
+			value = IR::F32(ir.Emit(IR::ValueOpcode::FPNeg32, {value}));
+		}
+		return value;
+	}
 	auto bits = Read16LaneBits(operand, high_lane);
 	if (flush_denorms) {
 		const auto exponent = ir.BitwiseAnd(bits, IR::U32(IR::Value(0x7c00u)));
@@ -1452,7 +1470,8 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 		auto*      block = blocks_by_id.at(cfg_block.id);
 		Translator translator(result, block, vector_limit, lane_spills, float_mode,
 		                      options.stage == ShaderType::Pixel ? options.input_info.pixel : nullptr,
-		                      options.native_f16, lane_lds);
+		                      options.native_f16, lane_lds, options.native_i16,
+		                      options.relaxed_float);
 		for (uint32_t index = cfg_block.inst_begin; index < cfg_block.inst_end; index++) {
 			const auto& instruction = decoded.instructions[index];
 			if (IsCodeTableLoad(cfg, instruction.pc)) {
