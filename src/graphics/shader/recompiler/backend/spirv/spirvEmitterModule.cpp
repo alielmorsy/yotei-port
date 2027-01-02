@@ -963,6 +963,9 @@ void DefineModule(EmitterState& state) {
 	}
 	if (state.program.info.buffer_u16) {
 		state.builder.RequireCapability(spv::CapabilityStorageBuffer16BitAccess);
+		if (state.profile.native_i16) { // For the constants that OptimizeShaderSpirv folds.
+			state.builder.RequireCapability(spv::CapabilityInt16);
+		}
 	}
 	const bool physical_addresses =
 	    state.program.info.uses_dma || state.program.info.uses_image_heap ||

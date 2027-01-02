@@ -1351,6 +1351,8 @@ private:
 // The shader store of the running title; empty unless --shader-cache is on in a Release build
 // without debug dumps, which change the SPIR-V.
 std::filesystem::path ShaderStorePath();
+// Shortens a module before it is stored. KYTY_SPIRV_OPT=0 leaves it as it is.
+void OptimizeShaderSpirv(std::vector<uint32_t>& spirv, bool strip_debug);
 // Shader list format, part of the file name so that a new format leaves old lists alone. Bump it
 // whenever a listed struct changes layout or meaning: ModuleInputs and the input infos, push-data
 // window and ResourceSpecialization in it, GraphicsPipelineKey, or the reflected

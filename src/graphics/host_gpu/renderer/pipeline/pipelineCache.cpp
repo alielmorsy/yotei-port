@@ -355,6 +355,21 @@ std::array<uint32_t, 3> ExtractComputeLocalSize(std::span<const uint32_t> spirv)
 	return {0, 0, 0};
 }
 
+// Whether a module may load and store 16- or 8-bit values but not hold constants of them.
+bool OnlyStoresSmallTypes(std::span<const uint32_t> spirv) {
+	constexpr uint32_t OpCapability = 17u, Int16 = 22u, Int8 = 39u, Storage16 = 4433u, Storage8 = 4448u;
+	bool int16 = false, int8 = false, storage16 = false, storage8 = false;
+	for (size_t i = 5u; i + 1u < spirv.size() && (spirv[i] & 0xFFFFu) == OpCapability; i += 2u) {
+		int16 |= spirv[i + 1u] == Int16;
+		int8 |= spirv[i + 1u] == Int8;
+		storage16 |= spirv[i + 1u] == Storage16;
+		storage8 |= spirv[i + 1u] == Storage8;
+	}
+	return (storage16 && !int16) || (storage8 && !int8);
+}
+
+} // namespace
+
 void OptimizeShaderSpirv(std::vector<uint32_t>& spirv, bool strip_debug) {
 	if (!SpirvOptEnabled() || spirv.size() < 5u) {
 		return;
@@ -371,8 +386,10 @@ void OptimizeShaderSpirv(std::vector<uint32_t>& spirv, bool strip_debug) {
 	optimizer.RegisterPass(spvtools::CreateLocalSingleBlockLoadStoreElimPass());
 	optimizer.RegisterPass(spvtools::CreateLocalSingleStoreElimPass());
 	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
-	optimizer.RegisterPass(spvtools::CreateSimplificationPass());
-	optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+	if (!OnlyStoresSmallTypes(spirv)) { // It folds conversions into constants.
+		optimizer.RegisterPass(spvtools::CreateSimplificationPass());
+		optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass());
+	}
 	optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
 	spvtools::OptimizerOptions opt_options;
 	opt_options.set_run_validator(false);
@@ -381,6 +398,8 @@ void OptimizeShaderSpirv(std::vector<uint32_t>& spirv, bool strip_debug) {
 		spirv = std::move(optimized);
 	}
 }
+
+namespace {
 
 void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
                          const std::vector<uint32_t>& spirv, bool maintenance8_enabled) {

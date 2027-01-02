@@ -295,10 +295,10 @@ bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, con
   static constexpr ShaderProfile Base{.maintenance8 = true, .native_float_min_max = true,
                                       .device_clock_period_ps = 1000000u, .robust_buffer_access = true,
                                       .flushes_f32_denorms = true, .native_f16 = true, .ray_query = true,
-                                      .vulkan_memory_model = true};
+                                      .vulkan_memory_model = true, .native_i16 = true};
   auto profile = Base;
   if (amd) { // What vulkanWindow.cpp finds on RDNA cards, as far as it changes the SPIR-V.
-    profile.denorm_flush_f32 = profile.native_i16 = profile.robust_image_access = profile.float_controls2 = true;
+    profile.denorm_flush_f32 = profile.robust_image_access = profile.float_controls2 = true;
     profile.demote_to_helper = profile.workgroup_explicit_layout = profile.require_full_subgroups = true;
   }
   std::set<uint64_t> written;
@@ -337,8 +337,9 @@ bool WriteListedSpirv(const char *path, const std::filesystem::path &folder, con
         lines[i] = name + " calls code of the game";
         return;
       }
-      const auto spirv = ShaderRecompiler::CompileProgram(ShaderRecompiler::TranslateProgram(source.decoded, *options),
-                                                          *options, inputs.specialization, inputs.push_data).spirv;
+      auto spirv = ShaderRecompiler::CompileProgram(ShaderRecompiler::TranslateProgram(source.decoded, *options),
+                                                    *options, inputs.specialization, inputs.push_data).spirv;
+      OptimizeShaderSpirv(spirv, true); // As the driver gets it.
       size_t instructions = 0, blocks = 0;
       for (size_t at = 5; at < spirv.size(); at += spirv[at] >> spv::WordCountShift) {
         instructions++;
