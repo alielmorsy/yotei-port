@@ -371,6 +371,7 @@ bool FreeGuestMemory(uint64_t vaddr, uint64_t size);
 void     TestSetJoinMaps(int mode);
 void     TestSetGpuRangeCallback(void (*callback)(bool mapped, uint64_t addr, size_t size));
 void     TestBeforeNextBackingMap(callback_func_t callback);
+void     TestFailBackingMap(uint32_t nth); // The nth view from now on is refused, as if by the OS.
 void     TestSetBackingReadCallback(callback_func_t callback);
 bool     TestPlaceholderRangeIsFree(uint64_t vaddr, uint64_t size);
 bool     TestGuestAddressRangeIsOwned(uint64_t vaddr, uint64_t size);

@@ -2717,6 +2717,67 @@ void TestViewBoundsAndMixedProtections() {
 	std::printf("[host]    %-48s ok\n", test);
 }
 
+// The backing is many sections of 32 MiB, and a mapping over the border of two is two views. If either is
+// refused, the whole range is free again, also for Windows, so that the same mapping can be tried once more.
+void TestMapAcrossBackingSections() {
+	using namespace Libs::LibKernel::Memory;
+	const char*        test    = "MapAcrossBackingSections";
+	constexpr uint64_t section = 32ull * 1024ull * 1024ull;
+	constexpr uint64_t page    = SceKernelPageSize;
+	constexpr uint64_t size    = 4 * page;
+	int64_t            block   = -1;
+	CheckOk(test, KernelAllocateDirectMemory(0, KernelGetDirectMemorySize(), section + size, section,
+	                                         SceKernelMtypeC, &block),
+	        "KernelAllocateDirectMemory");
+	const auto map = [&](uint64_t address, uint64_t bytes, uint64_t offset) {
+		void* at = reinterpret_cast<void*>(address);
+		return KernelMapDirectMemory(&at, bytes, SceKernelProtCpuRw, SceKernelMapFixed,
+		                             block + static_cast<int64_t>(offset), page);
+	};
+	// Between two mappings that stay, so that no free range beside it can hide a wrong one.
+	void* reservation = nullptr;
+	CheckOk(test, KernelReserveVirtualRange(&reservation, size + 2 * page, 0, page),
+	        "KernelReserveVirtualRange");
+	const auto base = reinterpret_cast<uint64_t>(reservation) + page;
+	CheckOk(test, map(base - page, page, 0), "KernelMapDirectMemory(left neighbour)");
+	CheckOk(test, map(base + size, page, page), "KernelMapDirectMemory(right neighbour)");
+
+	constexpr uint64_t    offset = section - 2 * page;
+	std::vector<uint64_t> expected(size / sizeof(uint64_t));
+	const auto            same = [&](uint64_t address, uint64_t bytes) {
+		const auto at = address - base;
+		return std::memcmp(reinterpret_cast<const void*>(address), expected.data() + at / sizeof(uint64_t),
+		                   bytes) == 0 &&
+		       std::memcmp(GuestBacking().data() + static_cast<uint64_t>(block) + offset + at,
+		                   expected.data() + at / sizeof(uint64_t), bytes) == 0;
+	};
+	for (const uint32_t refused: {1u, 2u}) {
+		TestFailBackingMap(refused);
+		CheckFailed(test, map(base, size, offset), "KernelMapDirectMemory(a view refused)");
+		Check(test, TestPlaceholderRangeIsFree(base, size), "a refused view left the range in pieces");
+		CheckOk(test, map(base, size, offset), "KernelMapDirectMemory(after a refused view)");
+		std::iota(expected.begin(), expected.end(), uint64_t {refused} << 32u);
+		std::memcpy(reinterpret_cast<void*>(base), expected.data(), size);
+		Check(test, same(base, size), "the two sections do not follow each other in the backing");
+
+		// One page of each view goes. What stays keeps its bytes and its protection.
+		CheckOk(test, KernelMprotect(reinterpret_cast<void*>(base + 3 * page), page, SceKernelProtCpuRead),
+		        "KernelMprotect");
+		CheckOk(test, KernelMunmap(base + page, 2 * page), "KernelMunmap(middle)");
+		ExpectUnmapped(test, base + page);
+		ExpectUnmapped(test, base + 2 * page);
+		Check(test, same(base, page) && same(base + 3 * page, page), "a page that was kept has other bytes");
+		Check(test, TestKnowsView(base) && TestKnowsView(base + 3 * page),
+		      "a view has other bounds than Windows says");
+		ExpectHostReadOnly(test, base + 3 * page);
+		*reinterpret_cast<uint64_t*>(base) = 0;
+		CheckOk(test, KernelMunmap(base, page), "KernelMunmap(left)");
+		CheckOk(test, KernelMunmap(base + 3 * page, page), "KernelMunmap(right)");
+	}
+	CheckOk(test, KernelReleaseDirectMemory(block, section + size), "KernelReleaseDirectMemory");
+	std::printf("[host]    %-48s ok\n", test);
+}
+
 size_t PagesInWorkingSet(const char* test, uint64_t address, uint64_t size) {
 	std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(size / 0x1000);
 	for (size_t i = 0; i < pages.size(); ++i) {
@@ -8290,6 +8351,7 @@ int main(int argc, char** argv) {
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
 	RunTest(TestWindowsBackingViewPermissions);
 	RunTest(TestViewBoundsAndMixedProtections);
+	RunTest(TestMapAcrossBackingSections);
 	RunTest(TestTrimmedPagesKeepTheirBytes);
 #endif
 	RunTest(TestCheckedCopies);
