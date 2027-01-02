@@ -31,6 +31,7 @@
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/particleCountHook.h"
+#include "loader/mouseCamera.h"
 #include "loader/skinMatrixWrites.h"
 #include "loader/storeSites.h"
 #include "loader/symbolDatabase.h"
@@ -1780,6 +1781,26 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			(void)Common::VirtualMemory::FlushInstructionCache(
 			    reinterpret_cast<uint64_t>(function), SkinMatrixWrites::Start.size());
 			Log::WriteToConsoleAndLog("Game: writes its bone matrices at once.\n");
+		}
+	}
+	if (std::string title_id, version;
+	    std::ranges::find(Config::GetKeymap(), "MouseLook=On") != Config::GetKeymap().end() &&
+	    !m_programs.empty() && SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    SystemContentParamSfoGetString("APP_VER", &version)) {
+		const auto* game   = m_programs.front();
+		auto*       memory = reinterpret_cast<uint8_t*>(game->base_vaddr);
+		if (MouseCamera::Matches(title_id, version, memory, game->mapped_size)) {
+			const auto thunk = Libs::LibKernel::Memory::AllocateRuntimeMemory(
+			    0, UNRESOLVED_STUB_PAGE_SIZE, Common::VirtualMemory::Mode::ExecuteReadWrite,
+			    "mouse_camera_thunk");
+			EXIT_NOT_IMPLEMENTED(thunk == 0);
+			MouseCamera::Install(memory, reinterpret_cast<uint8_t*>(thunk));
+			(void)Common::VirtualMemory::FlushInstructionCache(thunk, MouseCamera::Thunk.size());
+			(void)Common::VirtualMemory::FlushInstructionCache(
+			    game->base_vaddr + MouseCamera::Offset, MouseCamera::Code.size());
+			Log::WriteToConsoleAndLog("Game: its camera follows the mouse.\n");
+		} else {
+			Log::WriteToConsoleAndLog("Mouse: turns the right stick, as the game's camera is unknown.\n");
 		}
 	}
 	// One line for every version of the game, so that nothing is off without notice.

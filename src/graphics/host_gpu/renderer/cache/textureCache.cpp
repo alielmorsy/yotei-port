@@ -18,6 +18,7 @@
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/host_gpu/renderer/cache/keyIcons.h"
 #include "graphics/host_gpu/renderer/oldResults.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/chunkTrace.h"
@@ -2446,6 +2447,7 @@ void TextureCache::RefreshImage(ImageId id) {
 	if (!cpu_dirty) {
 		return;
 	}
+	KeyIcons::Apply(image.info.data.address, image.info.data.size);
 	InitializeImage(id);
 }
 

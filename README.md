@@ -149,6 +149,7 @@ Thank you to everyone who made this port better:
 
 - [Erlou93/KytyPS5-Yotei](https://github.com/Erlou93/KytyPS5-Yotei) (Erlou): the command recorder and the resolution and performance patches.
 - [KytyPS5-GTA](https://github.com/simnJS/KytyPS5-GTA) (TheCruZ and contributors): `rangeSet.h`.
+- andrew-bc: the pictures of keys in `assets/keycaps` and where the game keeps its button icons.
 - Ideas and findings from AnyKyty (Jan Slegl, Simon), AnyPS5 (TheBlenDed, Simon), Jetsku/KytyPS5 and others. The commit messages and source comments name them in each place.
 
 ## Display and in-game overlay contributions

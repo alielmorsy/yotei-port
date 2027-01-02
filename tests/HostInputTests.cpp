@@ -623,6 +623,23 @@ void TestDisabledMappingTabs() {
 	Check(!defaults.MouseLook() && mouse_look.MouseLook() && !mouse_look.Custom() &&
 	          mouse_look.PadControl(south) == ControlFromName("Cross"),
 	      "looking with the mouse from the start changed other mappings, or is on by default");
+	options.keymap = {"Circle=Left Alt", "Circle.2=Backspace", "Square=Mouse:Left", "MouseAimFire=On"};
+	Config::Load(options);
+	const InputMap two_keys;
+	Check(two_keys.FindKey(SDLK_LALT) == ControlFromName("Circle") &&
+	          two_keys.FindKey(SDLK_BACKSPACE) == ControlFromName("Circle") &&
+	          two_keys.FindMouseButton(SDL_BUTTON_LEFT) == ControlFromName("Square") &&
+	          two_keys.MouseAimFire() && !defaults.MouseAimFire(),
+	      "a control lost one of its two keys");
+	float x = 40.0f, y = 0.0f, turned = 0.0f;
+	for (int poll = 0; poll < 100; poll++) {
+		const auto stick = MouseStick(x, y, 8.0f, 1.0f);
+		Check(stick[0] >= 128 && stick[1] == 128, "looking to the right turned elsewhere");
+		turned += static_cast<float>(stick[0] - 128);
+	}
+	Check(turned > 100.0f && x == 0.0f, "the camera did not turn, or never stopped");
+	x = -100000.0f;
+	Check(MouseStick(x, y, 8.0f, 1.0f)[0] == 1 && x > -400.0f, "a flick turns for too long");
 	for (const auto& keymap: {Config::Keymap {"Pad=Disabled"},
 	                          Config::Keymap {"Keyboard=Disabled", "Pad=Disabled"}}) {
 		options.keymap = keymap;
