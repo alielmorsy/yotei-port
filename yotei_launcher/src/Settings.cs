@@ -22,7 +22,7 @@ public sealed class Settings : INotifyPropertyChanged
     }
 
     string emulatorExe = "", gameDir = "", updateDir = "", dlssDir = "", fsrDir = "", streamlineDir = "", output = "2560x1440", scale = "quality", upscaler = "dlss", dlssPreset = "", fsrModel = "int8-lite", frameGenMethod = "fsr",
-        detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "auto", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "", uiLanguage = "";
+        detail = "full", presentMode = "Mailbox", reflex = "off", mouseLook = "always", lightMode = "game", lightColor = "#F0AE14", audio = "TV", compile = "auto", extra = "", uiLanguage = "";
     bool frameGen = true, rayTracing = true, fullscreen = true, hdr, stretch, flipsWhenReady, backup = true, minimize = true, audio3d, skipIntro = true, overlay = true, logs,
         trophyNotice = true, above, amdCpu, checkUpdates = true, suggested, leaveOutDraws = true, skipNonPausing = true, cheatMenu,
         asyncCompute, tessellation = true, lastParticleCount, occlusionQueries = true, asyncEarlyLabels = true, fastImageClears = true, narrowImageStages = true, skipEmptySubmits = true, loadInPlace = true, rayTracingEarly = true, uniformDescriptors = true, vectorLoads = true, amdNativeFloats, backgroundShaders = true;
@@ -32,7 +32,8 @@ public sealed class Settings : INotifyPropertyChanged
     double gpuDeviceBlockMb = 16, gpuVramBudgetMb = 0, gpuPipeCapacityMb = 16, gpuPipeSpinUs = 100, gpuImageHeapSlots = 1024, gpuVmemProtectMaxGapPages = 64, gpuCpuSampleStride = 64;
     string gpuPushDescriptorMode = "off";
     string[] patches = [];
-    Dictionary<string, string> keys = Logic.Preset("mouse"), padKeys = Logic.Preset("pad");
+    bool pcKeys = true;
+    Dictionary<string, string> keys = Logic.Preset("tsushima"), padKeys = Logic.Preset("pad");
 
     public int Version { get; set; } = 1;
     /// One of Info.Exes by name, or "" for the newest.
@@ -74,9 +75,10 @@ public sealed class Settings : INotifyPropertyChanged
     public int Gpu { get => gpu; set => Set(ref gpu, value); }
     /// Control id -> key or controller button. Replace the whole table to change it, so that everybody hears of it.
     public Dictionary<string, string> Keys { get => keys; set => Set(ref keys, value); }
+    public bool PcKeys { get => pcKeys && Logic.IsTsushimaMap(Keys); set => Set(ref pcKeys, value); }
     public Dictionary<string, string> PadKeys { get => padKeys; set => Set(ref padKeys, value); }
     public string MouseLook { get => mouseLook; set => Set(ref mouseLook, value ?? mouseLook); }
-    public double MouseSpeed { get => mouseSpeed; set => Set(ref mouseSpeed, Math.Round(value, 1)); }
+    public double MouseSpeed { get => mouseSpeed; set => Set(ref mouseSpeed, Math.Round(value, 2)); }
     public string LightMode { get => lightMode; set => Set(ref lightMode, value ?? lightMode); }
     public string LightColor { get => lightColor; set => Set(ref lightColor, value); }
     public double Vibration { get => vibration; set => Set(ref vibration, Math.Round(value)); }
@@ -180,7 +182,7 @@ public sealed class Settings : INotifyPropertyChanged
     static readonly Dictionary<string, string[]> Allowed = new()
     {
         ["output"] = Logic.Outputs.Select(o => o.Id).ToArray(), ["scale"] = Logic.Scales.Select(o => o.Id).ToArray(), ["detail"] = Logic.Details.Select(o => o.Id).ToArray(),
-        ["upscaler"] = ["dlss", "fsr4", "game"], ["frameGenMethod"] = ["fsr", "dlss"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["reflex"] = ["off", "on", "boost"], ["mouseLook"] = ["auto", "always", "never"],
+        ["upscaler"] = ["dlss", "fsr4", "game"], ["frameGenMethod"] = ["fsr", "dlss"], ["presentMode"] = ["Fifo", "Mailbox", "Immediate"], ["reflex"] = ["off", "on", "boost"], ["mouseLook"] = ["always", "never"],
         ["lightMode"] = ["game", "mine"], ["compile"] = ["auto", "always", "never"], ["audio"] = ["TV", "Headphones", "SoundBar", "AVReceiver"],
         ["gpuPushDescriptorMode"] = ["off", "incremental", "verify"],
     };

@@ -5,6 +5,7 @@
 
 #include <cstdlib>
 #include <fmt/format.h>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <string_view>
 
@@ -14,6 +15,8 @@ namespace {
 
 // Keeps the order of the file, which decides between key bindings that exclude each other.
 using Json = nlohmann::ordered_json;
+
+std::filesystem::path g_file; // That LoadFile read last, if it is usable, or the one of SetNewFile.
 
 enum class Kind { Text, Number, Flag };
 
@@ -157,6 +160,7 @@ constexpr Key KEYS[] = {
     {"controller.vibration", Kind::Number, "--controller-vibration"},
     {"controller.speakerVolume", Kind::Number, "--controller-volume"},
     {"controller.keyboardPlayer", Kind::Number, "--keyboard-player"},
+    {"controller.pcKeys", Kind::Flag, "KYTY_PC_KEYS"},
     {"trophies.notifications", Kind::Flag, "--trophy-notifications"},
     {"trophies.seconds", Kind::Number, "--trophy-duration"},
     {"cpu.amd", Kind::Flag, "--amd-cpu"},
@@ -365,7 +369,57 @@ File LoadFile(const std::filesystem::path& path) {
 	for (const auto& [name, value]: file.variables) {
 		SetVariable(name, value);
 	}
+	g_file = file.path;
 	return file;
+}
+
+void SetNewFile(const std::filesystem::path& path) {
+	std::error_code error;
+	g_file = std::filesystem::absolute(path, error);
+}
+
+bool SaveFileText(std::string_view key, const std::string& value) {
+	if (g_file.empty()) {
+		return false;
+	}
+	auto json = Json::object();
+	if (std::ifstream input(g_file, std::ios::binary); input) {
+		json = Json::parse(input, nullptr, false);
+	}
+	if (!json.is_object()) {
+		return false;
+	}
+	auto* at = &json;
+	for (size_t begin = 0;;) {
+		const auto end = key.find('.', begin);
+		at             = &(*at)[std::string(key.substr(begin, end - begin))];
+		if (end == std::string_view::npos) {
+			break;
+		}
+		if (at->is_null()) {
+			*at = Json::object();
+		} else if (!at->is_object()) {
+			return false;
+		}
+		begin = end + 1;
+	}
+	*at = value;
+	// The launcher reads the file too, so there is always a whole one.
+	auto next = g_file;
+	next += ".new";
+	std::ofstream output(next, std::ios::binary);
+	output << json.dump(2) << '\n';
+	output.close();
+	std::error_code error;
+	if (output) {
+		std::filesystem::rename(next, g_file, error);
+	}
+	if (!output || error) {
+		std::error_code ignored;
+		std::filesystem::remove(next, ignored);
+		return false;
+	}
+	return true;
 }
 
 } // namespace Config

@@ -3,6 +3,7 @@
 
 #include <filesystem>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,13 @@ struct File {
 
 // Reads the file and sets the KYTY_* variables it names, except those the environment has already.
 File LoadFile(const std::filesystem::path& path);
+
+// Where SaveFileText makes a file if LoadFile has not read one.
+void SetNewFile(const std::filesystem::path& path);
+
+// Changes one text in the file that LoadFile read last, by its full name, and leaves the rest as it is then.
+// Returns false if it cannot be changed.
+bool SaveFileText(std::string_view key, const std::string& value);
 
 } // namespace Config
 

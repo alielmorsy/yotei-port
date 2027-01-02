@@ -21,6 +21,7 @@
 #include "graphics/host_gpu/renderer/faultSites.h"
 #include "graphics/host_gpu/renderer/perfDiag.h"
 #include "graphics/host_gpu/renderer/waitLog.h"
+#include "graphics/presentation/window/hostInput.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -29,8 +30,10 @@
 #include "loader/cpuOnlyLoads.h"
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
+#include "loader/mouseLookHook.h"
 #include "loader/guestInstructionPatcher.h"
 #include "loader/particleCountHook.h"
+#include "loader/pcInputHook.h"
 #include "loader/skinMatrixWrites.h"
 #include "loader/storeSites.h"
 #include "loader/symbolDatabase.h"
@@ -1781,6 +1784,45 @@ void RuntimeLinker::Execute(const std::vector<std::filesystem::path>& game_patch
 			    reinterpret_cast<uint64_t>(function), SkinMatrixWrites::Start.size());
 			Log::WriteToConsoleAndLog("Game: writes its bone matrices at once.\n");
 		}
+	}
+	if (std::string title_id, version;
+	    !m_programs.empty() && SystemContentParamSfoGetString("TITLE_ID", &title_id) &&
+	    title_id == "PPSA26344" && SystemContentParamSfoGetString("APP_VER", &version)) {
+		const auto* game   = m_programs.front();
+		auto*       memory = reinterpret_cast<uint8_t*>(game->base_vaddr);
+		const bool  known  = MouseLookHook::Matches(title_id, version, memory, game->mapped_size);
+		if (known) {
+			MouseLookHook::Install(memory);
+		}
+		// Off: the player has set own keys.
+		const char* chosen = std::getenv("KYTY_PC_KEYS");
+		const bool  wanted = chosen != nullptr ? std::string_view(chosen) != "0"
+		                                      : !Libs::Graphics::HostInputHasCustomKeyboard();
+		const bool  keys =
+		    wanted && PcInputHook::Matches(title_id, version, memory, game->mapped_size);
+		if (keys) {
+			PcInputHook::Install(memory);
+			const auto flush = [memory](uint64_t offset, size_t size) {
+				(void)Common::VirtualMemory::FlushInstructionCache(
+				    reinterpret_cast<uint64_t>(memory) + offset, size);
+			};
+			flush(PcInputHook::UpdateStub, PcInputHook::StubSize);
+			flush(PcInputHook::LayoutStub, PcInputHook::StubSize);
+			flush(PcInputHook::UpdateOffset, PcInputHook::UpdateCode.size());
+			for (const auto call: PcInputHook::LayoutCalls) {
+				flush(call, 5);
+			}
+			if (MenuTextHook::Matches(title_id, version, memory, game->mapped_size)) {
+				MenuTextHook::Install(memory);
+				flush(MenuTextHook::Stub, MenuTextHook::StubSize);
+				flush(MenuTextHook::Call, 5);
+			}
+		}
+		Log::WriteToConsoleAndLog(known ? "Game: the mouse turns the camera directly.\n"
+		                                : "Game: the mouse moves the right stick, unknown code.\n");
+		Log::WriteToConsoleAndLog(keys     ? "Game: PC keys, key names and a menu cursor are on.\n"
+		                          : wanted ? "Game: no PC keys, unknown code.\n"
+		                                   : "Game: PC keys are off. Using the configured bindings.\n");
 	}
 	// One line for every version of the game, so that nothing is off without notice.
 	if (std::string title_id, version;

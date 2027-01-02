@@ -28,6 +28,20 @@ ImVec2 TextSize(float size, const std::string& text) {
 	                                       text.c_str());
 }
 
+// A key with its right edge at x. Returns the left edge.
+float DrawKey(ImDrawList* draw, float x, float center_y, float scale, const std::string& key,
+              float alpha) {
+	const float  size   = 20.0f * scale;
+	const ImVec2 extent = TextSize(size, key);
+	const float  half   = 15.0f * scale;
+	const float  width  = extent.x + 18.0f * scale;
+	draw->AddRectFilled({x - width, center_y - half}, {x, center_y + half}, Fade(PAPER, alpha),
+	                    5.0f * scale);
+	draw->AddText(nullptr, size, {x - width + 9.0f * scale, center_y - extent.y * 0.5f},
+	              Fade(INK, alpha), key.c_str());
+	return x - width;
+}
+
 // Draws a button's symbol and name with their right edge at x. Returns the left edge.
 float DrawPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
                  bool confirm, const std::string& text, float alpha) {
@@ -39,16 +53,7 @@ float DrawPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptB
 	const ImU32 paper = Fade(PAPER, alpha);
 	const ImU32 ink   = Fade(INK, alpha);
 	if (buttons == PromptButtons::Keyboard) {
-		const std::string key      = confirm ? "Enter" : "Esc";
-		const float       key_size = 20.0f * scale;
-		const ImVec2      extent   = TextSize(key_size, key);
-		const float       half     = 15.0f * scale;
-		const float       width    = extent.x + 18.0f * scale;
-		draw->AddRectFilled({x - width, center_y - half}, {x, center_y + half}, paper,
-		                    5.0f * scale);
-		draw->AddText(nullptr, key_size,
-		              {x - width + 9.0f * scale, center_y - extent.y * 0.5f}, ink, key.c_str());
-		return x - width;
+		return DrawKey(draw, x, center_y, scale, confirm ? "Enter" : "Esc", alpha);
 	}
 	const float  radius = 16.0f * scale;
 	const ImVec2 center {x - radius, center_y};
@@ -189,6 +194,69 @@ float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, P
 	return DrawPrompt(draw, x, center_y, scale, buttons, confirm, text, alpha);
 }
 
+void DrawKeyHints(ImVec2 display, std::initializer_list<KeyHint> hints) {
+	auto*       draw   = ImGui::GetForegroundDrawList();
+	const float scale  = Scale(display);
+	const float size   = 26.0f * scale;
+	const float gap    = 12.0f * scale;
+	const float right  = display.x - 60.0f * scale;
+	const float height = 44.0f * scale;
+	// Above the place of the quit menu's buttons.
+	float y     = display.y - 110.0f * scale - height * static_cast<float>(hints.size() - 1);
+	float width = 0.0f;
+	for (const auto& hint: hints) {
+		width = std::max(width, HeadingSize(size, hint.text).x);
+	}
+	DrawBrushStroke(draw, {right - width - 130.0f * scale, y - 34.0f * scale},
+	                {right + width * 0.9f, y + height * static_cast<float>(hints.size() - 1) + 34.0f * scale},
+	                Fade(INK, 0.72f));
+	for (const auto& hint: hints) {
+		const float left = right - width;
+		DrawHeading(draw, size, {left, y - HeadingSize(size, hint.text).y * 0.5f}, PAPER, hint.text);
+		DrawKey(draw, left - gap, y, scale, hint.key, 1.0f);
+		y += height;
+	}
+}
+
+void DrawSetting(ImVec2 display, const std::string& title, const std::string& value, float fraction,
+                 const std::string& less, const std::string& more, float alpha) {
+	auto*        draw   = ImGui::GetForegroundDrawList();
+	const float  scale  = Scale(display);
+	const float  size   = 28.0f * scale;
+	const ImVec2 number = HeadingSize(size, value);
+	// The value does not move the rest while it changes.
+	const float  width  = std::max(420.0f * scale, HeadingSize(size, title).x + 130.0f * scale);
+	const float  left   = (display.x - width) * 0.5f;
+	const float  right  = left + width;
+	const float  text_y = 84.0f * scale;
+	const float  bar_y  = 122.0f * scale;
+	DrawBrushStroke(draw, {left - 110.0f * scale, 46.0f * scale}, {right + 420.0f * scale, 156.0f * scale},
+	                Fade(INK, 0.78f * alpha));
+	DrawHeading(draw, size, {left, text_y - number.y * 0.5f}, Fade(PAPER, alpha), title);
+	DrawHeading(draw, size, {right - number.x, text_y - number.y * 0.5f}, Fade(GOLD, alpha), value);
+	const float thick = 3.0f * scale;
+	const float knob  = left + width * std::clamp(fraction, 0.0f, 1.0f);
+	draw->AddRectFilled({left, bar_y - thick * 0.5f}, {right, bar_y + thick * 0.5f}, Fade(PAPER, 0.25f * alpha));
+	draw->AddRectFilled({left, bar_y - thick * 0.5f}, {knob, bar_y + thick * 0.5f}, Fade(GOLD, alpha));
+	draw->AddCircleFilled({knob, bar_y}, 8.0f * scale, Fade(GOLD, alpha));
+	DrawKey(draw, left - 24.0f * scale, bar_y, scale, less, alpha);
+	DrawKey(draw, right + 24.0f * scale + TextSize(20.0f * scale, more).x + 18.0f * scale, bar_y, scale, more, alpha);
+}
+
+// Below the middle of the picture, before scaling.
+constexpr float QUIT_ENTRY_Y[]    = {20.0f, 98.0f};
+constexpr float QUIT_ENTRY_HEIGHT = 31.0f; // To each side.
+
+int QuitMenuEntryAt(ImVec2 display, float y) {
+	const float from_middle = (y - display.y * 0.5f) / Scale(display);
+	for (int entry = 0; entry < 2; entry++) {
+		if (std::abs(from_middle - QUIT_ENTRY_Y[entry]) <= QUIT_ENTRY_HEIGHT) {
+			return entry;
+		}
+	}
+	return -1;
+}
+
 void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
                   PromptButtons buttons, float alpha) {
 	auto*       draw  = ImGui::GetForegroundDrawList();
@@ -218,7 +286,7 @@ void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
 	draw->AddText(nullptr, note_size, {left, mid_y - 70.0f * scale - note.y * 0.5f},
 	              Fade(MUTED, alpha), text.note.c_str());
 	const auto option = [&](float y, const std::string& line, bool selected) {
-		const float half = 31.0f * scale;
+		const float half = QUIT_ENTRY_HEIGHT * scale;
 		if (selected) {
 			DrawBrushStroke(draw, {left - 36.0f * scale, y - half}, {left + 560.0f * scale, y + half},
 			                Fade(PAPER, alpha));
@@ -226,8 +294,8 @@ void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
 		DrawHeading(draw, option_size, {left, y - HeadingSize(option_size, line).y * 0.5f},
 		            selected ? Fade(INK, alpha) : Fade(PAPER, 0.8f * alpha), line);
 	};
-	option(mid_y + 20.0f * scale, text.keep, !quit_selected);
-	option(mid_y + 98.0f * scale, text.quit, quit_selected);
+	option(mid_y + QUIT_ENTRY_Y[0] * scale, text.keep, !quit_selected);
+	option(mid_y + QUIT_ENTRY_Y[1] * scale, text.quit, quit_selected);
 
 	const float y    = display.y - 54.0f * scale;
 	const float back = DrawPrompt(draw, display.x - 60.0f * scale, y, scale, buttons, false,

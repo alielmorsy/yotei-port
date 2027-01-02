@@ -113,3 +113,50 @@ These are the launcher's settings, not the built-in defaults.
 | `launcher` | Only for the launcher; the emulator skips it. |
 
 If DLSS, FSR 4 or frame generation is on but its DLL is missing, the emulator prints a warning and runs without it.
+
+## Default keyboard and mouse controls
+
+**Tsushima PC** is the default in the launcher’s Controls page for Ghost of Yōtei `02.002.000`. It uses the shipped Ghost of Tsushima PC defaults where the games share an action. The handful of Yōtei-specific mappings are marked in the table. [Input research and Tsushima’s full default table](https://github.com/alielmorsy/yotei-port/discussions/108#discussioncomment-21021217)
+
+Edit a binding or select another layout in the launcher to use your own controls. In `config.json`, `controller.pcKeys` selects the Tsushima layout when `true`, and `controller.keymap` supplies the custom bindings when it is `false`. A standalone emulator with no keyboard mappings defaults to Tsushima PC on the supported game version. Keyboard, mouse and controller all work at the same time, and the game shows the keys or buttons of whichever you used last. `"MouseLook": "Off"` keeps the mouse off the camera, but only with your own bindings.
+
+Press `Page Up` for a faster mouse camera or `Page Down` for a slower one while you play. Hold the key to keep going. The speed appears on screen, and is written to `controller.keymap.MouseSensitivity` (`0.1` to `5`) for the next start, in a new `config.json` if there is none. A binding of your own on either key goes first.
+
+Keys below are physical positions on a US keyboard. The game shows the local key name or keycap. On a keyboard without Latin letters, such as a Russian one, it shows the US letter of the key, because the game’s font and the keycaps have no others. The game’s choice of controller scheme and stick settings do not change the PC layout.
+
+| Input | In play | In menus |
+|---|---|---|
+| `W` `A` `S` `D`, arrows | Move with WASD | Navigate; on the map, WASD moves freely and the arrows go from one place to the next |
+| Mouse movement | Turn the game camera | Move the cursor |
+| Wheel | | Navigate up or down |
+| Left click | Light attack, fire while aiming | Confirm the item under the cursor |
+| Right click | Heavy attack, next ammo type while aiming | Hold and drag to pan the map or rotate the model |
+| Middle click | Target lock or spyglass (Yōtei’s use of the Focused Hearing slot) | |
+| `Space`, `Enter` | `Space` jumps | Confirm |
+| `Left Alt` | Dodge | |
+| `Esc`, `Backspace` | `Esc` opens the game’s menu, or closes what the game shows, as a note or a camp | Back |
+| `Shift` | Sprint | |
+| `Ctrl` | Aim | L2 |
+| `Q` | Block or parry, change aiming side while aiming | L1 |
+| `E` | Interact | R1 |
+| `T`, mouse side button 1 | Hold for the weapon or stance wheel | |
+| `F` | Use quickfire weapon | Square, R1 in Settings |
+| `R`, mouse side button 2 | Hold to select quickfire weapon | `R` is Triangle |
+| `1`–`4` | Choose Stone, Water, Wind, Moon on the stance wheel, or a quick answer when the game asks | `3` is Circle, `4` is Cross |
+| `1`–`5` | Choose a weapon or quickfire slot while its wheel is open (Yōtei adds slot five) | |
+| `C` | Crouch or concentrate | R2 |
+| `V` | Special ability | R3 |
+| `X` | Standoff | Touchpad click |
+| `Z` | Heal | L3 |
+| `H`, `P` | Call horse, photo mode | |
+| `G`, `Y`, `5`, `6` | Guiding Wind, shamisen, draw or stow weapon, bow | |
+| `Tab`, `M` | Open the map, or view what the game has just shown | `M` opens the map |
+| `B` | Toggle mouse drawing for Yōtei’s continuous touch gestures | |
+
+Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when an interaction, such as painting, has waited for a finger for half a second. It stays with the camera while you fight, aim, ride or dodge. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
+
+Game menus show the pointer, and a click confirms the item under it. The game’s menus know no pointer, so the emulator reads from the game where the texts of a menu are and which one is lit, moves the highlight to the one under the pointer with the direction buttons, and then confirms. That takes a moment for each step. A click on a page name at the top opens that page, and a click on a hint such as “Esc Exit” presses its button. On the map a click confirms at the map’s own cursor. A click where there is nothing does nothing. Where the texts do not tell, it watches the picture instead. If the highlight does not get there, nothing is confirmed; a second click within two seconds confirms what is highlighted. A double click counts as one click. Hold the button for items that want to be held. The wheel and the navigation keys move the highlight as well, and any key ends the search. The environment variable `KYTY_MENU_CLICK=0` makes every click confirm the highlighted item at once.
+
+The emulator’s close-game menu also supports selecting an item by pointing at it.
+
+The keycap art comes from [mertokert’s PR #86](https://github.com/alielmorsy/yotei-port/pull/86), with assets by andrew-bc. Known game prompt textures switch with the input device. The pictures in Settings show the keys used in play, because its Controls page lists the play actions. Prompts whose keycap is unavailable use a key name or keep the game’s original symbol.

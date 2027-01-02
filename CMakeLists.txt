@@ -795,6 +795,14 @@ add_executable(host_input_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/HostInputTes
 target_link_libraries(host_input_tests common fmt::fmt SDL3::SDL3-static)
 target_include_directories(host_input_tests PRIVATE ${inc_headers})
 
+add_executable(menu_click_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuClickTests.cpp")
+target_link_libraries(menu_click_tests common fmt::fmt)
+target_include_directories(menu_click_tests PRIVATE ${inc_headers})
+
+add_executable(menu_text_click_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/MenuTextClickTests.cpp")
+target_link_libraries(menu_text_click_tests common fmt::fmt)
+target_include_directories(menu_text_click_tests PRIVATE ${inc_headers})
+
 add_executable(save_data_memory_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/SaveDataMemoryTests.cpp"
 )
@@ -1114,6 +1122,8 @@ if(BUILD_TESTING)
 	add_test(NAME pad_haptics COMMAND $<TARGET_FILE:pad_haptics_tests>)
 	add_test(NAME controller_settings COMMAND $<TARGET_FILE:controller_settings_tests>)
 	add_test(NAME host_input COMMAND $<TARGET_FILE:host_input_tests>)
+	add_test(NAME menu_click COMMAND $<TARGET_FILE:menu_click_tests>)
+	add_test(NAME menu_text_click COMMAND $<TARGET_FILE:menu_text_click_tests>)
 	add_test(NAME save_data_memory COMMAND $<TARGET_FILE:save_data_memory_tests>)
 	add_test(NAME png_enc COMMAND $<TARGET_FILE:png_enc_tests>)
 	add_test(NAME jpeg_dec COMMAND $<TARGET_FILE:jpeg_dec_tests>)
@@ -1254,6 +1264,8 @@ if(BUILD_TESTING)
 		pad_haptics_tests
 		controller_settings_tests
 		host_input_tests
+		menu_click_tests
+		menu_text_click_tests
 		save_data_memory_tests
 		png_enc_tests
 		jpeg_dec_tests
@@ -1328,6 +1340,14 @@ add_custom_target(kyty_touch_cursors
 	VERBATIM)
 add_dependencies(kyty_emulator kyty_touch_cursors)
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/cursors" DESTINATION assets)
+
+add_custom_target(kyty_keycaps
+	COMMAND ${CMAKE_COMMAND} -E copy_directory
+		"${CMAKE_CURRENT_SOURCE_DIR}/assets/keycaps"
+		"$<TARGET_FILE_DIR:kyty_emulator>/assets/keycaps"
+	VERBATIM)
+add_dependencies(kyty_emulator kyty_keycaps)
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/assets/keycaps" DESTINATION assets)
 # Under another name than the player's own, beside which it is read, see StoreSites::Open.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/store_sites/PPSA26344_02.002.000.stores" DESTINATION assets/store_sites
 	RENAME PPSA26344_02.002.000.shipped.stores)

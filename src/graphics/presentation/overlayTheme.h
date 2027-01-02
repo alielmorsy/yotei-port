@@ -4,6 +4,7 @@
 #include "imgui.h"
 
 #include <cstdint>
+#include <initializer_list>
 #include <string>
 
 // The look of the game's own menus for everything the emulator draws over it. Needs only ImGui.
@@ -43,6 +44,16 @@ enum class PromptButtons : uint8_t { Keyboard, Xbox, PlayStation };
 float DrawButtonPrompt(ImDrawList* draw, float x, float center_y, float scale, PromptButtons buttons,
                        bool confirm, const std::string& text, float alpha);
 
+// Keys and what they do, in the lower right corner.
+struct KeyHint {
+	std::string key;
+	std::string text;
+};
+void DrawKeyHints(ImVec2 display, std::initializer_list<KeyHint> hints);
+// A setting that two keys change while the game runs, at the top where the game shows nothing.
+void DrawSetting(ImVec2 display, const std::string& title, const std::string& value, float fraction,
+                 const std::string& less, const std::string& more, float alpha);
+
 struct QuitMenuText {
 	std::string title;
 	std::string note;
@@ -54,6 +65,8 @@ struct QuitMenuText {
 
 void DrawQuitMenu(ImVec2 display, const QuitMenuText& text, bool quit_selected,
                   PromptButtons buttons, float alpha);
+// The entry at this height of the picture: 0 keeps playing, 1 quits, -1 is none.
+[[nodiscard]] int QuitMenuEntryAt(ImVec2 display, float y);
 // Fills while the button that opens the quit menu is held.
 void DrawQuitHold(ImVec2 display, const std::string& text, float fraction, float alpha);
 

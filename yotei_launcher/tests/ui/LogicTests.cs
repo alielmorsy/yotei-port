@@ -32,7 +32,7 @@ static class LogicTests
         File.WriteAllText(Path.Combine(folder, "..", "eboot.bin"), "");
         File.WriteAllText(Path.Combine(folder, "param.json"), """{"titleId":"PPSA26344","contentVersion":"01.512.000"}""");
     }
-    static JsonObject Written(Settings s, JsonObject? over = null, string game = "", bool pad = true) { var to = over ?? []; Config.Write(to, s, game, pad); return Config.Parse(Config.Text(to))!; }
+    static JsonObject Written(Settings s, JsonObject? over = null, string game = "") { var to = over ?? []; Config.Write(to, s, game); return Config.Parse(Config.Text(to))!; }
 
     static void ConfigFile()
     {
@@ -44,7 +44,7 @@ static class LogicTests
             ("game.folder", "\"game\""), ("game.patch", "\"game_patch.json\""), ("display.width", "2560"), ("display.height", "1440"), ("display.hideCursor", "true"), ("display.presentMode", "\"Mailbox\""), ("display.reflex", "\"off\""),
             ("upscaling.dlss.enabled", "true"), ("upscaling.dlss.folder", "\"\""), ("upscaling.frameGeneration.maxPercent", "100"), ("upscaling.frameGeneration.method", "\"fsr\""), ("upscaling.frameGeneration.multiplier", "2"), ("upscaling.streamline.folder", "\"\""), ("graphics.skipTextureLevels", "1"), ("shaders.threads", Logic.UsualShaderThreads(Environment.ProcessorCount).ToString()),
             ("shaders.pauseOnCompile.mode", "\"auto\""), ("shaders.pauseOnCompile.auto.waitWords", "90000"), ("shaders.pauseOnCompile.auto.sumWords", "270000"), ("shaders.pauseOnCompile.auto.skipNonPausing", "true"),
-            ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "none"), ("log.output", "\"Silent\""), ("arguments", "[]"),
+            ("audio.3d", "false"), ("controller.lightColor", "\"\""), ("controller.keymap.Square", "\"Mouse:Left\""), ("controller.keymap.MouseLook", "\"On\""), ("controller.pcKeys", "true"), ("log.output", "\"Silent\""), ("arguments", "[]"),
             ("graphics.asyncCompute", "false"), ("graphics.tessellation", "true"), ("graphics.occlusionQueries", "true"), ("shaders.background", "true"), ("advanced.asyncEarlyLabels", "true"), ("advanced.upscaleGuard", "1"), ("advanced.emitterLoads", "3"),
             ("advanced.drawSpin", "100"), ("advanced.protectGapPages", "64"), ("advanced.uploadGapPages", "32"), ("advanced.chunks", "0"),
             ("gpuBackend.deviceBlockMb", "16"), ("gpuBackend.strictBudgetGc", "true"),
@@ -56,7 +56,16 @@ static class LogicTests
             ("gpuBackend.vmemStoreInPlace", "true"), ("gpuBackend.vmemFastWrites", "true"), ("gpuBackend.gpuProfileGroups", "false"),
             ("gpuBackend.gpuDebugLabels", "false"), ("gpuBackend.cpuSampleStride", "64"),
         }) Same(At(plain, path), value, path);
-        Same(At(Written(new Settings(), pad: false), "controller.keymap.MouseLook"), "\"On\"", "mouse look without a controller");
+
+        Yes(Logic.TsushimaKeys(Config.Read(plain)), "Tsushima is the default after a round trip");
+        var legacy = Written(With(s => s.Keys = Logic.Preset("mouse")));
+        legacy["controller"]!.AsObject().Remove("pcKeys");
+        Yes(Logic.TsushimaKeys(Config.Read(legacy)), "the old stock launcher preset migrates");
+        var custom = Config.Read(plain);
+        custom.Keys = new(custom.Keys) { ["Cross"] = "J" };
+        var customConfig = Written(custom);
+        Same(At(customConfig, "controller.pcKeys"), "false", "editing a key disables the PC layout");
+        Same(Config.Read(customConfig).Keys["Cross"], "J", "a custom key survives a round trip");
 
         // Everything comes back as it was.
         var full = new Settings
@@ -86,8 +95,9 @@ static class LogicTests
         var high = Config.Read(Config.Parse("""{"gpuBackend":{"deviceBlockMb":999,"pipeCapacityMb":17,"pipeSpinUs":99999,"imageHeapSlots":999999,"vmemProtectMaxGapPages":9999,"pushDescriptorMode":"sometimes"}}""")!);
         Yes(high is { GpuDeviceBlockMb: 64, GpuPipeCapacityMb: 32, GpuPipeSpinUs: 10000, GpuImageHeapSlots: 65536, GpuVmemProtectMaxGapPages: 1024, GpuPushDescriptorMode: "off" }, "too high: " + high.ToJson());
         foreach (var key in Settings.Advanced) Yes(!JsonNode.DeepEquals(full.ToNode()[key], standard[key]), "the round trip changes " + key);
-        foreach (var look in new[] { "auto", "always", "never" }) foreach (var pad in new[] { false, true })
-            Same(Config.Read(Written(With(x => x.MouseLook = look), pad: pad)).MouseLook, look, "mouse look with a controller: " + pad);
+        foreach (var look in new[] { "always", "never" }) Same(Config.Read(Written(With(x => x.MouseLook = look))).MouseLook, look, "mouse look");
+        Same(Config.Read(Config.Parse("""{"launcher":{"mouseLook":"auto"},"controller":{"keymap":{"MouseLook":"Off"}}}""")!).MouseLook, "always", "an older launcher met a controller");
+        Same(Config.Read(Config.Parse("""{"controller":{"keymap":{"MouseSensitivity":"1.35"}}}""")!).MouseSpeed.ToString(System.Globalization.CultureInfo.InvariantCulture), "1.35", "the speed set in the game");
         var none = With(x => { x.Keys = x.Keys.ToDictionary(p => p.Key, _ => ""); x.PadKeys = x.PadKeys.ToDictionary(p => p.Key, _ => ""); });
         Yes(Config.Read(Written(none)) is var back && Logic.SameKeys(back.Keys, none.Keys) && Logic.SameKeys(back.PadKeys, none.PadKeys), "no keys at all");
 
@@ -145,7 +155,7 @@ static class LogicTests
         var old = e.LoadSettings(out _)!;
         Yes(old is { Hdr: true, GameDir: "F:\\g", Compile: "never", Suggested: true }, "settings of an older launcher");
         old.GameDir = "";
-        e.SaveSettings(old, new Info(), false);
+        e.SaveSettings(old, new Info());
         Yes(!e.Edited && File.Exists(Emulator.PatchFile), "written");
         Make("settings.json", """{"hdr":false}""");
         Yes(new Emulator().LoadSettings(out _)!.Hdr, "taken over only once");
@@ -153,7 +163,7 @@ static class LogicTests
         Yes(e.Edited, "an edit from outside is seen");
         var text = File.ReadAllText(Emulator.ConfigFile);
         Make("config.json", text.Replace("\"version\": 1", "\"version\": 1, \"new\": 7"));
-        e.SaveSettings(old, new Info(), false);
+        e.SaveSettings(old, new Info());
         Yes(File.ReadAllText(Emulator.ConfigFile).Contains("\"new\": 7"), "a key added while the launcher is open stays");
         using (new FileStream(Emulator.ConfigFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) Yes(new Emulator().LoadSettings(out _) == null, "locked settings");
         Make("config.json", "{oh");
@@ -173,7 +183,7 @@ static class LogicTests
         void Game(string folder, string id = "PPSA26344") { Make(folder + "/eboot.bin"); Make(folder + "/sce_sys/param.json", $$"""{"titleId":"{{id}}","contentVersion":"01.512.000"}"""); }
         Game("game/A", "PPSA00000"); Game("game/B");
         Yes(e.Look(s) is { GameOk: true, GameVersion: "01.512.000" } found && found.GameDir == Root("game\\B"), "one folder deeper");
-        Same(e.Fill(s, e.Look(s), false)["game"]!["folder"]!.ToString(), "game/B", "the emulator is told where");
+        Same(e.Fill(s, e.Look(s))["game"]!["folder"]!.ToString(), "game/B", "the emulator is told where");
         Same(e.Look(With(x => x.GameDir = "game/gone")).GameDir, Root("game\\B"), "renamed inside game");
         // An update next to the game, that sorts in front of it.
         Game("game/1"); File.WriteAllText(Root("game/1/sce_sys/param.json"), """{"titleId":"PPSA26344","contentVersion":"02.002.000"}""");
@@ -181,7 +191,7 @@ static class LogicTests
         Yes(e.Look(updated) is { GameVersion: "02.002.000" } u && u.GameDir == Root("game\\B") && u.UpdateDir == Root("game\\1"), "the update is not the game, and gives the version");
         Make("game/1/sce_sys/pic0.png"); Make("game/B/sce_sys/pic0.png"); Make("game/B/sce_sys/icon0.png");
         Yes(e.Look(updated) is var v && v.Art == Root("game/1\\sce_sys\\pic0.png").Replace('/', '\\') && v.GameFile("sce_sys", "icon0.png") == Root("game\\B\\sce_sys\\icon0.png"), "a file from the update first");
-        Same(e.Fill(updated, e.Look(updated), false)["game"]!["updateFolder"]!.ToString(), "game/1", "the emulator is told of the update");
+        Same(e.Fill(updated, e.Look(updated))["game"]!["updateFolder"]!.ToString(), "game/1", "the emulator is told of the update");
         File.Delete(Root("game/B/eboot.bin"));
         Yes(e.Look(updated) is { GameOk: true } w && w.GameDir == Root("game\\B"), "eboot.bin only in the update");
         Make("game/B/eboot.bin"); File.Delete(Root("game/1/sce_sys/param.json"));
@@ -192,7 +202,7 @@ static class LogicTests
         Game("other");
         Same(e.Look(With(x => x.GameDir = Root("other"))).GameDir, Root("other"), "chosen elsewhere");
         Yes(!e.Look(With(x => x.GameDir = "gone")).GameOk, "a chosen folder that is gone is not replaced silently");
-        Same(e.Fill(With(x => x.GameDir = "new"), e.Look(s), false)["game"]!["folder"]!.ToString(), "new", "a choice made while the disk is still read");
+        Same(e.Fill(With(x => x.GameDir = "new"), e.Look(s))["game"]!["folder"]!.ToString(), "new", "a choice made while the disk is still read");
         Game("game");
         Same(e.Look(s).GameDir, Root("game"), "the folder itself first");
 
@@ -241,7 +251,7 @@ static class LogicTests
         var small = Bytes(Logic.BuildPatch(With(x => x.Output = "1920x1080"), v)); // entry 15 of the table is its own render size there
         foreach (var (at, value) in Bytes(File_("v2.002-res1080-render-only.json"))) if (at < 0xDE01F1) Yes(small.ContainsKey(at), "the render size is at the player's place");
         var e = new Emulator();
-        string Patch(string version) => e.Fill(new Settings(), new Info { GameVersion = version }, false)["game"]!["patch"]!.ToString();
+        string Patch(string version) => e.Fill(new Settings(), new Info { GameVersion = version })["game"]!["patch"]!.ToString();
         Yes(Patch("") == "game_patch.json" && Patch(v) == "game_patch.json" && Patch("01.700.000") == "", "no patch for an unknown version");
         Yes(Patches.Read("x.json", PatchFile("Fog", "100", "00", v), v) is { Fault: null, Picture: false } && Patches.Read("x.json", PatchFile("Fog", "100", "00"), v).Fault!.Contains(Logic.GameVersion), "extra patches go by the game's version");
     }
@@ -258,7 +268,7 @@ static class LogicTests
             var e = new Emulator();
             var s = e.LoadSettings(out _)!;
             change?.Invoke(s);
-            var to = e.Fill(s, info, false)["upscaling"]!;
+            var to = e.Fill(s, info)["upscaling"]!;
             return $"{Logic.RunningUpscaler(s, info)}: {to["dlss"]!["enabled"]} {to["fsr"]!["enabled"]} {to["fsr"]!["model"]}";
         }
         const string before = """{"dlss":{"enabled":false}}""", fresh = "{}", chosen = """{"dlss":{"enabled":false},"fsr":{"enabled":true,"model":"int8-lite"}}""";
@@ -310,7 +320,7 @@ static class LogicTests
             File.WriteAllText(Emulator.ConfigFile, $$"""{"display":{{display}},"launcher":{"suggested":true,"defaults":1} }""");
             var e = new Emulator();
             var s = e.LoadSettings(out _)!;
-            return $"{e.Fill(s, new() { Pc = new(gpu, "", 12, 32) }, false)["display"]!["reflex"]}";
+            return $"{e.Fill(s, new() { Pc = new(gpu, "", 12, 32) })["display"]!["reflex"]}";
         }
         const string nvidia = "NVIDIA GeForce RTX 3070 Ti", amd = "AMD Radeon RX 7900 XT";
         Same(Goes("{}", nvidia), "off", "off unless chosen");
@@ -333,7 +343,7 @@ static class LogicTests
             File.WriteAllText(Emulator.ConfigFile, $$"""{"upscaling":{"frameGeneration":{{method}} },"launcher":{"suggested":true,"defaults":1} }""");
             var e = new Emulator();
             var s = e.LoadSettings(out _)!;
-            return $"{Logic.RunningGenerator(s, info)}: {e.Fill(s, info, false)["upscaling"]!["frameGeneration"]!["method"]}";
+            return $"{Logic.RunningGenerator(s, info)}: {e.Fill(s, info)["upscaling"]!["frameGeneration"]!["method"]}";
         }
         const string chosen = """{"enabled":true,"method":"dlss","multiplier":4}""", before = """{"enabled":true}""", odd = """{"method":"amd","multiplier":9}""";
         string[] able = ["NVIDIA GeForce RTX 4050 Laptop GPU", "NVIDIA GeForce RTX 4070 Ti SUPER", "NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 5060", "NVIDIA GeForce RTX 5090"];
@@ -391,10 +401,10 @@ static class LogicTests
 
         Yes(Settings.Parse("""{"uiLanguage":"zh-Hans"}""").UiLanguage == "zh-Hans" && Settings.Parse("""{"uiLanguage":"nowhere"}""").UiLanguage == "", "the setting");
         var cheats = new System.Text.Json.Nodes.JsonObject();
-        Config.Write(cheats, With(x => x.CheatMenu = true), "", false);
+        Config.Write(cheats, With(x => x.CheatMenu = true), "");
         Yes(Config.Get(cheats, "cheats.menu")?.ToString() == "true" && Config.Read(cheats).CheatMenu && !new Settings().CheatMenu, "the cheat menu: off unless chosen");
         var file = new JsonObject();
-        Config.Write(file, With(x => x.UiLanguage = "zh-Hans"), "", false);
+        Config.Write(file, With(x => x.UiLanguage = "zh-Hans"), "");
         Yes(file["launcher"]!["language"]!.ToString() == "zh-Hans" && Config.Read(file).UiLanguage == "zh-Hans", "its place in config.json");
     }
     static T InEnglish<T>(Func<T> work)
@@ -411,7 +421,7 @@ static class LogicTests
         Reflexes();
         Languages();
         var s = With(_ => { });
-        var facts = new LaunchFacts("F:\\game\\X", "", "p.json", "C:\\d l", "C:\\f", true, true);
+        var facts = new LaunchFacts("F:\\game\\X", "", "p.json", "C:\\d l", "C:\\f", true);
 
         // The default patch writes the same bytes as the file the owner plays with.
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
@@ -441,11 +451,11 @@ static class LogicTests
         static bool Has(List<string> a, params string[] x) => a.IndexOf(x[0]) is >= 0 and var i && x.Select((v, n) => a[i + n] == v).All(v => v);
         var args = Logic.BuildLaunch(s, facts).Args;
         Yes(Has(args, "--game", "F:\\game\\X") && Has(args, "--dlss-folder", "C:\\d l") && Has(args, "--frame-generation-max", "100") && args.Contains("--native-rt"), "args 1");
-        Yes(args.Contains("Square=Mouse:Left") && !args.Any(a => a.StartsWith("Pad:")) && !args.Contains("MouseLook=On") && !args.Contains("--controller-color"), "args 2");
-        args = Logic.BuildLaunch(With(x => { x.FrameGen = false; x.Upscaler = "game"; x.RayTracing = false; x.LightMode = "mine"; }), facts with { PadConnected = false }).Args;
+        Yes(args.Contains("Square=Mouse:Left") && !args.Any(a => a.StartsWith("Pad:")) && args.Contains("MouseLook=On") && !args.Contains("--controller-color"), "args 2");
+        args = Logic.BuildLaunch(With(x => { x.FrameGen = false; x.Upscaler = "game"; x.RayTracing = false; x.LightMode = "mine"; }), facts).Args;
         Yes(!args.Contains("--frame-generation") && !args.Contains("--fsr3-to-dlss") && !args.Contains("--native-rt"), "args 3");
         Yes(Has(args, "--controller-color", "#F0AE14") && args.Contains("MouseLook=On"), "args 4");
-        Yes(!Logic.BuildLaunch(s, facts with { PadConnected = false, MouseLookOption = false }).Args.Contains("MouseLook=On"), "args 5");
+        Yes(!Logic.BuildLaunch(s, facts with { MouseLookOption = false }).Args.Contains("MouseLook=On"), "args 5");
         Yes(Logic.BuildLaunch(With(x => x.Keys = x.Keys.ToDictionary(p => p.Key, _ => "")), facts).Args.Contains("Keyboard=Disabled"), "no keys");
         Yes(Logic.BuildLaunch(With(x => x.PadKeys = new(x.PadKeys) { ["Cross"] = "East", ["Circle"] = "South" }), facts).Args.Contains("Pad:Cross=East"), "pad keys");
         Yes(Has(Logic.BuildLaunch(With(x => x.MouseSpeed = 1.3), facts).Args, "MouseSensitivity=1.3"), "decimal point");

@@ -22,9 +22,11 @@
 #include "graphics/presentation/presenter.h"
 #include "graphics/presentation/systemOverlay.h"
 #include "graphics/presentation/videoOut.h"
+#include "graphics/presentation/window/menuClick.h"
 #include "graphics/presentation/window/reflex.h"
 #include "graphics/presentation/window/windowInternal.h"
 
+#include <SDL3/SDL_timer.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -328,11 +330,14 @@ struct Presenter::Impl {
 		frames.Initialize(swapchain.ImageCount(), swapchain.Format());
 	}
 	~Impl() {
-		if (GetFrameGenerator() != nullptr) {
+		if (GetFrameGenerator() != nullptr || menu_picture.image != nullptr) {
 			// Only the render scheduler uses a generated picture that is never presented.
 			CommandRecorder::SyncQueue();
 			Common::LockGuard queue_lock(window.graphic_ctx.queue_mutex);
 			RequireVulkanSuccess(window.graphic_ctx.queue.waitIdle(), "wait for generated frames");
+		}
+		if (menu_picture.image != nullptr) {
+			window.graphic_ctx.DeleteImage(menu_picture);
 		}
 	}
 	KYTY_CLASS_NO_COPY(Impl);
@@ -378,6 +383,8 @@ struct Presenter::Impl {
 		return image;
 	}
 	void Present();
+	// Copies a small picture of the frame for a click in a menu of the game.
+	void TakeMenuPicture(CommandBuffer& buffer, Frame& frame);
 	// Records the picture between the last frame and this one, if it is one of those to show.
 	void Generate(FrameGenerator& generator, Frame& frame);
 	void Generate(StreamlineFrames& frames, Frame& frame);
@@ -394,6 +401,7 @@ struct Presenter::Impl {
 
 	RenderContext&        renderer;
 	WindowContext&        window;
+	VulkanImage           menu_picture; // See TakeMenuPicture.
 	Swapchain             swapchain;
 	CommandScheduler      present_scheduler;
 	FramePool             frames;
@@ -1050,8 +1058,85 @@ Presenter::Presenter(WindowContext& window): m_impl(std::make_unique<Impl>(windo
 
 Presenter::~Presenter() = default;
 
+void Presenter::Impl::TakeMenuPicture(CommandBuffer& buffer, Frame& frame) {
+	constexpr int32_t WIDTH  = MenuPicture::WIDTH;
+	constexpr int32_t HEIGHT = MenuPicture::HEIGHT;
+	auto&             graphics = window.graphic_ctx;
+	if (menu_picture.image == nullptr) {
+		vk::ImageCreateInfo create {};
+		create.imageType   = vk::ImageType::e2D;
+		create.format      = vk::Format::eR8G8B8A8Unorm;
+		create.extent      = vk::Extent3D {WIDTH, HEIGHT, 1};
+		create.mipLevels   = 1;
+		create.arrayLayers = 1;
+		create.samples     = vk::SampleCountFlagBits::e1;
+		create.tiling      = vk::ImageTiling::eOptimal;
+		create.usage       = vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+		create.sharingMode = vk::SharingMode::eExclusive;
+		if (!graphics.CreateImage(create, menu_picture)) {
+			LOGF("No memory for a picture of the menu\n");
+			MenuPictures::Add(nullptr);
+			return;
+		}
+	}
+	auto& scheduler = renderer.GetCommandScheduler();
+	auto  result    = std::make_unique<Buffer>(graphics, scheduler, MemoryUsage::Download, 0,
+	                                           vk::BufferUsageFlagBits::eTransferDst, size_t {WIDTH} * HEIGHT * 4);
+	buffer.EndRendering();
+	auto       command = buffer.Handle();
+	const auto transit = [&](vk::ImageLayout from, vk::ImageLayout to, vk::AccessFlags2 before,
+	                         vk::AccessFlags2 after) {
+		const vk::ImageMemoryBarrier2 barrier {
+		    .srcStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+		    .srcAccessMask       = before,
+		    .dstStageMask        = vk::PipelineStageFlagBits2::eTransfer,
+		    .dstAccessMask       = after,
+		    .oldLayout           = from,
+		    .newLayout           = to,
+		    .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+		    .image               = menu_picture.image,
+		    .subresourceRange    = {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}};
+		command.pipelineBarrier2(
+		    vk::DependencyInfo {.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &barrier});
+	};
+	frame.Transit(command, vk::ImageLayout::eTransferSrcOptimal, vk::AccessFlagBits2::eTransferRead);
+	transit(vk::ImageLayout::eUndefined, vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferRead,
+	        vk::AccessFlagBits2::eTransferWrite);
+	const vk::ImageSubresourceLayers color {vk::ImageAspectFlagBits::eColor, 0, 0, 1};
+	vk::ImageBlit                    blit {};
+	blit.srcSubresource = color;
+	blit.srcOffsets[1]  = vk::Offset3D {static_cast<int32_t>(frame.image.extent.width),
+	                                    static_cast<int32_t>(frame.image.extent.height), 1};
+	blit.dstSubresource = color;
+	blit.dstOffsets[1]  = vk::Offset3D {WIDTH, HEIGHT, 1};
+	command.blitImage(frame.image.image, vk::ImageLayout::eTransferSrcOptimal, menu_picture.image,
+	                  vk::ImageLayout::eTransferDstOptimal, blit, vk::Filter::eLinear);
+	transit(vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eTransferSrcOptimal,
+	        vk::AccessFlagBits2::eTransferWrite, vk::AccessFlagBits2::eTransferRead);
+	vk::BufferImageCopy copy {};
+	copy.imageSubresource = color;
+	copy.imageExtent      = vk::Extent3D {WIDTH, HEIGHT, 1};
+	command.copyImageToBuffer(menu_picture.image, vk::ImageLayout::eTransferSrcOptimal, result->Handle(), copy);
+	const vk::MemoryBarrier2 barrier {.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer,
+	                                  .srcAccessMask = vk::AccessFlagBits2::eTransferWrite,
+	                                  .dstStageMask  = vk::PipelineStageFlagBits2::eHost,
+	                                  .dstAccessMask = vk::AccessFlagBits2::eHostRead};
+	command.pipelineBarrier2(vk::DependencyInfo {.memoryBarrierCount = 1, .pMemoryBarriers = &barrier});
+
+	auto picture      = std::make_shared<MenuPicture>();
+	picture->taken_ms = SDL_GetTicks();
+	picture->aspect   = static_cast<float>(frame.image.extent.width) / static_cast<float>(frame.image.extent.height);
+	scheduler.DeferOperation([result = std::move(result), picture = std::move(picture)] {
+		result->Invalidate(0, result->Size());
+		const auto bytes = result->Mapped();
+		picture->pixels.assign(bytes.begin(), bytes.end());
+		MenuPictures::Add(picture);
+	});
+}
+
 Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo& info,
-                                          uint64_t video_out_format, bool headset,
+                                          uint64_t video_out_format, bool headset, bool main,
                                           uint64_t latency_frame) {
 	KYTY_PROFILER_FUNCTION();
 	EXIT_IF(buffer.IsInvalid());
@@ -1073,6 +1158,9 @@ Presenter::Frame& Presenter::PrepareFrame(CommandBuffer& buffer, const ImageInfo
 	frame->Configure(m_impl->window.graphic_ctx,
 	                 {image.backing.extent.width, image.backing.extent.height}, frame_format);
 	frame->CopyFrom(buffer, image);
+	if (main && MenuPictures::Begin()) [[unlikely]] {
+		m_impl->TakeMenuPicture(buffer, *frame);
+	}
 	if (headset) {
 		// The frame holds the raw display-encoded pixels the headset needs.
 		frame->Transit(buffer.Handle(), vk::ImageLayout::eTransferSrcOptimal,

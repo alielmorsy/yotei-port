@@ -71,7 +71,7 @@ Everything stays in that one folder:
 |---|---|
 | `YoteiLauncher.exe` | The launcher. It also finds new versions and can install older ones. |
 | `kyty_emulator.exe` | The emulator. It can be started without the launcher and uses the same settings. |
-| `config.json` | All settings, see [docs/config.md](docs/config.md) |
+| `config.json` | All settings, including the [default Tsushima PC controls](docs/config.md#default-keyboard-and-mouse-controls) |
 | `game` | Your game |
 | `game_patches` | Extra patches, see [game_patches](game_patches/README.md) |
 | `fsr`, `dlss` | AMD's and NVIDIA's libraries |
@@ -82,7 +82,7 @@ On the launcher’s **Saves** tab, choose **Import from PS5** to import a decryp
 
 
 
-Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F7` lets the mouse move the camera, `F8` changes which player the keyboard controls.
+Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F8` changes which player the keyboard controls, `Page Up` and `Page Down` make the mouse camera faster or slower. In Ghost of Yōtei 2.002, [keyboard and mouse](docs/config.md#default-keyboard-and-mouse-controls) always work beside a controller, and the game shows the buttons of whichever you used last.
 
 
 ## Building

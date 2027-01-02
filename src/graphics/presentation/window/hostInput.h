@@ -1,7 +1,10 @@
 #ifndef KYTY_GRAPHICS_PRESENTATION_WINDOW_HOST_INPUT_H_
 #define KYTY_GRAPHICS_PRESENTATION_WINDOW_HOST_INPUT_H_
 
+#include <array>
 #include <cstdint>
+#include <string>
+#include <string_view>
 
 struct SDL_Window;
 union SDL_Event;
@@ -34,16 +37,33 @@ struct HostInputTouchPadVisualState {
 	float    y              = 0.5f;
 	uint64_t revision       = 0;
 	uint64_t gesture        = 0;
+	// The key that gives the mouse back, if the screen has to say how this works.
+	std::array<char, 16> leave_key {};
 
 	HostInputPadVisualState pad;
 };
 
+constexpr float HOST_INPUT_LEAST_MOUSE_SPEED = 0.1f;
+constexpr float HOST_INPUT_MOST_MOUSE_SPEED  = 5.0f;
+
+// Shown for a moment after a change.
+struct HostInputMouseSpeed {
+	float value   = 0.0f;
+	float opacity = 0.0f; // Zero: not shown.
+};
+
 void               HostInputInit(SDL_Window* window);
 void               HostInputShutdown();
-void               HostInputKey(int key_code, bool down);
-void               HostInputMouseButton(uint8_t mouse_button, bool down);
+// The scan code is an SDL_Scancode, 0 if not known.
+void               HostInputKey(int key_code, bool down, int scan_code = 0);
+// With where the cursor is in the window, if that is known.
+void               HostInputMouseButton(uint8_t mouse_button, bool down, float x = -1.0f, float y = -1.0f);
 void               HostInputMouseTouchPad(bool down, float x, float y);
 void               HostInputMouseMotion(float x, float y);
+// Steps through a menu of the game.
+void               HostInputMouseWheel(float up);
+// Shows the cursor for a menu of the emulator.
+void               HostInputShowCursor(bool show);
 void               HostInputPadButton(int id, int sdl_button, bool down);
 void               HostInputPadTrigger(int id, bool left, int value);
 // Returns true when the right stick does not go to the game as it is.
@@ -55,9 +75,13 @@ void               HostInputReleaseGamepads();
 void               HostInputSetTouchPadMode(bool enabled);
 void               HostInputToggleTouchPadMode();
 [[nodiscard]] HostInputTouchPadVisualState GetHostInputTouchPadVisualState();
-void               HostInputToggleMouseToJoystick();
+// Returns false if the mouse moves no camera, or if the player has that key for something else.
+[[nodiscard]] bool HostInputChangeMouseSpeed(int steps, int key_code);
+[[nodiscard]] HostInputMouseSpeed GetHostInputMouseSpeed();
 // While the cheat menu is open: nothing stays pressed, and the mouse is a pointer again.
 void               HostInputSetMenuOpen(bool open);
+[[nodiscard]] bool HostInputHasCustomKeyboard();
+[[nodiscard]] std::string HostInputIconKey(std::string_view control, bool wheel, bool in_text = false);
 [[nodiscard]] bool HostInputWaitEvent(SDL_Event* event, int max_wait_ms);
 
 } // namespace Libs::Graphics

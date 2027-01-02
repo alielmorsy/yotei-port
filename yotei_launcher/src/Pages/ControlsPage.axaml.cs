@@ -15,7 +15,7 @@ namespace Yotei;
 public partial class ControlsPage : Page
 {
     public static Choice[] Devices => [new("keyboard", Tr("controls.keyboard")), new("pad", Tr("pad.other"))];
-    public static Choice[] Looks => [new("auto", Tr("controls.lookAuto")), new("always", Tr("controls.lookAlways")), new("never", Tr("controls.lookNever"))];
+    public static Choice[] Looks => [new("always", Tr("controls.lookAlways")), new("never", Tr("controls.lookNever"))];
     public static Choice[] Lights => [new("game", Tr("controls.lightGame")), new("mine", Tr("controls.lightMine"))];
     static readonly (string Colour, string Id)[] Colours = [("#F0AE14", "ginkgo"), ("#C8102E", "maple"), ("#1F5BFF", "blue"), ("#00A86B", "pine"), ("#8A3FFC", "wisteria"), ("#FFFFFF", "snow")];
     static readonly Dictionary<string, string> Buttons = Logic.Preset("pad");
@@ -138,7 +138,7 @@ public partial class ControlsPage : Page
         var s = M.S;
         Hint.Text = waiting switch
         {
-            null => keyboard ? Tr("controls.hintKeys") : Tr("controls.hintPad"),
+            null => keyboard ? Tr(Logic.TsushimaKeys(s) ? "controls.hintTsushima" : "controls.hintKeys") : Tr("controls.hintPad"),
             _ when !keyboard && M.Pad == null => Tr("controls.hintConnect"),
             _ when !keyboard && !M.Pad!.CanRead => Tr("controls.hintUnreadable"),
             _ => Tr(keyboard ? "controls.waitKey" : "controls.waitButton", chips.First(c => c.Control.Id == waiting).Control.Action)
@@ -162,8 +162,9 @@ public partial class ControlsPage : Page
 
         MouseStrip.IsVisible = keyboard;
         PadStrip.IsVisible = !keyboard;
+        Look.IsEnabled = !Logic.TsushimaKeys(s);
         LookWarn.IsVisible = M.Exe?.MouseLook != true;
-        LookHelp.Text = M.Exe?.MouseLook != true ? Tr("controls.mouseF7") : Logic.MouseLookOn(s, M.Pad != null) ? Tr("controls.mouseOn") : Tr("controls.mouseOff");
+        LookHelp.Text = M.Exe?.MouseLook != true ? Tr("controls.mouseF7") : Logic.MouseLookOn(s) || Logic.TsushimaKeys(s) ? Tr("controls.mouseOn") : Tr("controls.mouseOff");
 
         PadName.Text = M.Pad?.Title ?? Tr("pad.none");
         PadPower.Text = M.Pad is not { } p ? Tr("controls.connect")
@@ -175,7 +176,7 @@ public partial class ControlsPage : Page
 
     void DrawLayouts()
     {
-        var ready = (keyboard ? new[] { "mouse", "kyty" } : ["pad"]).Select(id => (Id: id, Name: Tr("controls.layout." + id))).ToArray();
+        var ready = (keyboard ? new[] { "tsushima", "mouse", "kyty" } : ["pad"]).Select(id => (Id: id, Name: Tr("controls.layout." + id))).ToArray();
         if (Layouts.Children.Count == 0 || (string)Layouts.Children[0].Tag! != ready[0].Id)
         {
             Layouts.Children.Clear();
@@ -184,13 +185,14 @@ public partial class ControlsPage : Page
                 var tick = new Avalonia.Controls.Shapes.Path { Data = Geometry.Parse("M1 6l4 4 8-9"), StrokeThickness = 2, Width = 14, Height = 12, VerticalAlignment = VerticalAlignment.Center };
                 var b = new Button { Classes = { "preset" }, Content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { tick, new TextBlock { Text = name } } }, Tag = id };
                 tick.Stroke = Brush.Parse("#F2B01E");
-                b.Click += (_, _) => Change(Logic.Preset(id), Tr("controls.layoutSet", name));
+                b.Click += (_, _) => Change(Logic.Preset(id), Tr("controls.layoutSet", name), id == "tsushima");
                 Layouts.Children.Add(b);
             }
         }
         foreach (Button b in Layouts.Children)
         {
-            var active = Logic.SameKeys(Logic.Preset((string)b.Tag!), Map);
+            var id = (string)b.Tag!;
+            var active = id == "tsushima" ? Logic.TsushimaKeys(M.S) : Logic.SameKeys(Logic.Preset(id), Map);
             b.Classes.Set("active", active);
             var parts = ((StackPanel)b.Content!).Children;
             parts[0].Opacity = active ? 1 : 0;
@@ -246,16 +248,21 @@ public partial class ControlsPage : Page
     }
 
     /// Puts a whole new table in, with a way back.
-    void Change(Dictionary<string, string> next, string? say)
+    void Change(Dictionary<string, string> next, string? say, bool pcKeys = false)
     {
         var model = M;
         var (s, forKeys, before) = (model.S, keyboard, Map);
-        void Put(Dictionary<string, string> map) { if (forKeys) s.Keys = map; else s.PadKeys = map; }
-        if (Logic.SameKeys(before, next)) return;
-        Put(next);
+        var beforePcKeys = s.PcKeys;
+        void Put(Dictionary<string, string> map, bool usePcKeys)
+        {
+            if (forKeys) { s.Keys = map; s.PcKeys = usePcKeys; }
+            else s.PadKeys = map;
+        }
+        if (Logic.SameKeys(before, next) && (!forKeys || beforePcKeys == pcKeys)) return;
+        Put(next, pcKeys);
         if (say != null) M.Toast(say, Tr("message.undo"), () =>
         {
-            if (ReferenceEquals(model.S, s) && ReferenceEquals(forKeys ? s.Keys : s.PadKeys, next)) Put(before);
+            if (ReferenceEquals(model.S, s) && ReferenceEquals(forKeys ? s.Keys : s.PadKeys, next)) Put(before, beforePcKeys);
             else model.Toast(Tr("controls.changedSince"));
         });
     }
