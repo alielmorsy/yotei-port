@@ -92,8 +92,8 @@ public:
 	void                   ReleaseAll() { TakeReleases(NoteRelease()); }
 	// GPU thread: another number asks for another PrepareBda.
 	[[nodiscard]] uint64_t TakenRelease() const noexcept { return m_taken_release; }
-	// GPU thread: a wait for the value at the address is over.
-	void                   NoteWait(uint64_t vaddr, const void* value, uint64_t size);
+	// GPU thread: a failed wait forgets the old label before the guest can signal the same value again.
+	void                   NoteWait(uint64_t vaddr, const void* value, uint64_t size, bool passed = true);
 	// After a store of the GPU thread or a deferred operation, as it makes no fault on an open page. label: its bytes, if
 	// the card can wait for them, with LastRelease from before the store.
 	void                   NoteStored(uint64_t vaddr, uint64_t size, const void* label = nullptr, uint64_t release = 0);

@@ -714,6 +714,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 				return;
 			}
 		}
+		m_renderer.GetBufferCache().NoteWait(reinterpret_cast<uint64_t>(addr), &value, sizeof(value), false);
 		g_current_execution->m_wait = {reinterpret_cast<uint64_t>(addr), ref, mask, func, sizeof(value)};
 		SuspendPm4();
 		return;

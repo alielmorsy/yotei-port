@@ -4006,7 +4006,7 @@ void BufferCache::TakeReleases(uint64_t release) {
 	}
 }
 
-void BufferCache::NoteWait(uint64_t vaddr, const void* value, uint64_t size) {
+void BufferCache::NoteWait(uint64_t vaddr, const void* value, uint64_t size, bool passed) {
 	if (!g_released_uploads) {
 		return;
 	}
@@ -4014,13 +4014,17 @@ void BufferCache::NoteWait(uint64_t vaddr, const void* value, uint64_t size) {
 	{
 		std::lock_guard lock(m_bda_sync_mutex);
 		for (uint64_t at = 0; at < size; at += sizeof(uint32_t)) {
-			const auto& word = m_own_words[(vaddr + at) / sizeof(uint32_t) % m_own_words.size()];
-			// With a release taken since, the guest may have changed the label and stored the same value again.
-			own = own && word.address == vaddr + at && word.release >= m_taken_release &&
-			      std::memcmp(&word.value, static_cast<const uint8_t*>(value) + at, sizeof(uint32_t)) == 0;
+			auto& word = m_own_words[(vaddr + at) / sizeof(uint32_t) % m_own_words.size()];
+			if (word.address != vaddr + at) {
+				own = false;
+			} else if (!passed || word.release < m_taken_release ||
+			           std::memcmp(&word.value, static_cast<const uint8_t*>(value) + at, sizeof(uint32_t)) != 0) {
+				word = {};
+				own  = false;
+			}
 		}
 	}
-	if (!own) {
+	if (passed && !own) {
 		ReleaseAll();
 	}
 }

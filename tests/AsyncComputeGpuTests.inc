@@ -1153,6 +1153,37 @@
       finish();
     }
     {
+      // Resume the same wait after the guest has reused the GPU's label, without handing over another list.
+      constexpr u32 page = 44;
+      u32 label = 1;
+      List list;
+      wait(list, &label, 1);
+      Pm4Execution execution;
+      std::unique_ptr<CommandProcessor> processor;
+      finish();
+      gpu.SendCommandSync([&] {
+        processor = std::make_unique<CommandProcessor>(context, 0);
+        processor->BufferInit();
+        (void)cache.FindBuffer(slot(page), sizeof(u32));
+        (void)cache.ReleaseAll();
+        context.PrepareBda();
+        cache.NoteStored(reinterpret_cast<uint64_t>(&label), sizeof(label), &label, cache.LastRelease());
+        label = 0;
+        Require(name, "reset label", processor->Process(execution, list) == Pm4ProcessResult::Blocked,
+                "the reset did not suspend the wait");
+      });
+      store(page, 9);
+      label = 1;
+      gpu.SendCommandSync([&] {
+        Require(name, "before retry", !cache.HasQueuedBdaSync(), "the store was due before the wait resumed");
+        Require(name, "reused label", processor->Process(execution, list) == Pm4ProcessResult::Complete &&
+                    cache.HasQueuedBdaSync(), "the retry mistook the guest signal for the old GPU label");
+        context.PrepareBda();
+        processor.reset();
+      });
+      finish();
+    }
+    {
       // Memory goes away, and the renderer with it, while dispatches still use it.
       store(1, 7);
       List list;
