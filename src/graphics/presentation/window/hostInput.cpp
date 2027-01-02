@@ -1165,9 +1165,9 @@ int PollMenuClick(uint64_t now_ms) {
 		}
 		if (step.kind != MenuTextClick::Kind::Wait && step.kind != MenuTextClick::Kind::Press) {
 			constexpr std::array ENDS {"", "", "press ", "done", "not reached", "no texts to go by"};
-			Log::WriteToConsoleAndLog(fmt::format("Menu click at {:.3f}, {:.3f}: {}{} after {} steps\n", g_click.point.x,
+			Log::WriteToConsoleAndLog(fmt::format("Menu click at {:.3f}, {:.3f}: {}{} after {} steps, {} texts\n", g_click.point.x,
 			                                      g_click.point.y, ENDS[static_cast<size_t>(step.kind)], step.control,
-			                                      g_click.texts.Presses()));
+			                                      g_click.texts.Presses(), g_click.texts.Texts()));
 		}
 		switch (step.kind) {
 			case MenuTextClick::Kind::Wait: return LOOK_MS;

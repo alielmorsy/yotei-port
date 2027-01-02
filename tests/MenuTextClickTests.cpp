@@ -342,6 +342,9 @@ void TestHook() {
 	const std::array<uint8_t, 20> colors {1, 2, 3, 200};
 	const auto add = [&](const auto& clip) { MenuTextHook::Add(game.data(), text.data(), matrix.data(), clip.data(), colors.data()); };
 
+	// The game makes 4 of the usual 0 for everything that is not drawn in the world.
+	Check(!MenuTextHook::InWorld(4) && !MenuTextHook::InWorld(0), "the texts of menus are left out");
+	Check(MenuTextHook::InWorld(1) && MenuTextHook::InWorld(7), "a text in the world can be clicked");
 	MenuTextHook::SetSymbol(text.data() + MenuTextHook::Layout, CROSS, true);
 	MenuTextHook::NextFrame();
 	Check(MenuTextHook::Newest() == nullptr, "texts are kept while no click wants them");

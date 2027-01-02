@@ -72,9 +72,8 @@ public:
 	static constexpr size_t TextHeight = 0x17c;
 	static constexpr size_t Number     = 0x1a8; // -1 if the words are its own.
 	static constexpr size_t Words      = 0x1b0;
-	// Ways to draw a text that are not flat on the screen.
-	static constexpr uint64_t InWorld = 4;
-	static constexpr uint64_t AtOnce  = 7;
+	// Ways to draw a text. The usual one is 4, flat on the screen. These have a place in the world.
+	[[nodiscard]] static constexpr bool InWorld(uint32_t way) { return (way >= 1 && way <= 3) || way == 7; }
 
 	[[nodiscard]] static bool Matches(std::string_view title_id, std::string_view version, const uint8_t* game,
 	                                  uint64_t size) {
@@ -213,8 +212,7 @@ private:
 		using Function = void(KYTY_SYSV_ABI*)(uint8_t*, uint8_t*, uint8_t*, const float*, const float*, const uint8_t*,
 		                                      const void*, uint64_t, uint64_t, uint64_t, uint64_t);
 		const auto* game = s_game.load(std::memory_order_relaxed);
-		const auto  flat = static_cast<uint32_t>(way);
-		if (s_wanted.load(std::memory_order_relaxed) && flat != InWorld && flat != AtOnce) {
+		if (s_wanted.load(std::memory_order_relaxed) && !InWorld(static_cast<uint32_t>(way))) {
 			Add(game, text, matrix, clip, colors);
 		}
 		reinterpret_cast<Function>(const_cast<uint8_t*>(game) + DrawOffset)(renderer, context, text, matrix, clip, colors,

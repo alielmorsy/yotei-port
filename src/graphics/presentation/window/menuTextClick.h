@@ -60,6 +60,7 @@ public:
 
 	[[nodiscard]] bool Reacted() const { return m_reacted; }
 	[[nodiscard]] int  Presses() const { return m_total; }
+	[[nodiscard]] size_t Texts() const { return m_last != nullptr ? m_last->texts.size() : 0; }
 
 	// The next thing to do. After a button was pressed and let go, call it again.
 	[[nodiscard]] Step Update(uint64_t now_ms, const Frame& frame) {
