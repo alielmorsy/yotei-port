@@ -2043,6 +2043,14 @@ void TestPixelLaneLds() {
   Check(uses_lane({0xdc300000u, 0x027d0000u}), "add-tid LDS and FLAT disagree about the address");
 }
 
+void SetTestEnv(const char *name, const char *value) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+  _putenv_s(name, value);
+#else
+  setenv(name, value, 1);
+#endif
+}
+
 void TestNativeDataCacheInvalidation() {
   using namespace ShaderRecompiler;
   // Captured f5edf70dbb1f6057:0x194 and 0x1a4, each followed by S_WAITCNT. The S_DCACHE_INV
@@ -2100,17 +2108,19 @@ void TestNativeDataCacheInvalidation() {
           "a load after a cache invalidation must stay coherent");
   }
 
-  // Every access to a buffer the shader writes keeps Coherent; the plain load of another does not,
-  // unless the shader can learn what other invocations stored.
+  // Every access to a buffer the shader writes keeps Coherent; the plain load of another does not, unless it
+  // comes after a store, which can go to the same memory, or after the shader can learn what others stored.
   compute.threads_num[0] = compute.wave_size = options.wave_size = 32;
   const std::array mixed = {
+      EncodeMubuf0(0x0c, 0, false), EncodeMubuf1(3, 1, 0),
+      EncodeMubuf0(0x1c, 20, false), EncodeMubuf1(3, 0, 0),
       EncodeMubuf0(0x1c, 0, false, true), EncodeMubuf1(0, 0, 0),
       EncodeMubuf0(0x0c, 4, false), EncodeMubuf1(1, 0, 0),
       EncodeMubuf0(0x0c, 8, false), EncodeMubuf1(2, 0, 0),
       EncodeMubuf0(0x1c, 12, false), EncodeMubuf1(1, 0, 0),
       EncodeMubuf0(0x1c, 16, false), EncodeMubuf1(2, 0, 0),
-      EncodeMubuf0(0x0c, 0, false), EncodeMubuf1(3, 1, 0),
-      EncodeMubuf0(0x1c, 20, false), EncodeMubuf1(3, 0, 0), EncodeSopp(0x01),
+      EncodeMubuf0(0x0c, 4, false), EncodeMubuf1(3, 1, 0),
+      EncodeMubuf0(0x1c, 28, false), EncodeMubuf1(3, 0, 0), EncodeSopp(0x01),
   };
   std::array<uint32_t, 64> two_buffers{};
   two_buffers[3] = two_buffers[7] = 3u << 28u; // Raw offset bounds.
@@ -2127,8 +2137,10 @@ void TestNativeDataCacheInvalidation() {
   }
   Check(text.find("OpDecorate %buffers Coherent") != std::string::npos &&
             text.find("OpDecorate %buffers_plain Coherent") == std::string::npos &&
-            plain == 1 && coherent == 6,
-        "only plain loads of buffers the shader does not write may leave the coherent view");
+            plain == 1 && coherent == 8,
+        "only plain loads before the first store may leave the coherent view");
+  Check(text.find("%buffers_plain = OpVariable") < text.find("%buffers = OpVariable"),
+        "a variable behind a coherent one loses the first cache of NVIDIA cards");
   for (const auto &synchronizing :
        {std::vector<uint32_t>{EncodeMubuf0(0x0c, 8, false, true), EncodeMubuf1(4, 0, 0),
                               EncodeMubuf0(0x1c, 24, false), EncodeMubuf1(4, 0, 0)},
@@ -2148,14 +2160,27 @@ void TestNativeDataCacheInvalidation() {
   CheckSpirvBinaryValidates(appended.spirv);
   Check(DisassembleSpirvBinary(appended.spirv).find("buffers_plain") != std::string::npos,
         "an atomic after the last load must not make the loads coherent");
-}
-
-void SetTestEnv(const char *name, const char *value) {
-#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
-  _putenv_s(name, value);
-#else
-  setenv(name, value, 1);
-#endif
+  // The store comes after the load, but also before the one of the next round.
+  const std::array loop = {
+      EncodeSMovB32(16, 128),
+      EncodeMubuf0(0x0c, 0, false), EncodeMubuf1(3, 1, 0),
+      EncodeMubuf0(0x1c, 0, false), EncodeMubuf1(3, 0, 0),
+      EncodeSop2(0x00, 16, 16, 129), // s_add_u32 s16, s16, 1
+      EncodeSopc(0x0a, 16, 131),     // s_cmp_lt_u32 s16, 3
+      EncodeSopp(0x05, 0xfff9u),     // s_cbranch_scc1 to the load
+      EncodeMubuf0(0x1c, 4, false, true), EncodeMubuf1(3, 0, 0), EncodeSopp(0x01),
+  };
+  const auto looped = RecompileForTest(loop, options);
+  CheckSpirvBinaryValidates(looped.spirv);
+  const auto looped_text = DisassembleSpirvBinary(looped.spirv);
+  Check(looped_text.find("OpLoopMerge") != std::string::npos &&
+            looped_text.find("buffers_plain") == std::string::npos,
+        "a load must stay coherent when a store of an earlier round can come before it");
+  SetTestEnv("KYTY_PLAIN_LOADS", "0");
+  Check(DisassembleSpirvBinary(RecompileForTest(mixed, options).spirv).find("buffers_plain") ==
+            std::string::npos,
+        "KYTY_PLAIN_LOADS=0 must leave all loads coherent");
+  SetTestEnv("KYTY_PLAIN_LOADS", "1");
 }
 
 size_t CountText(const std::string &text, const std::string &part) {

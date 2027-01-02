@@ -148,6 +148,7 @@ struct EmitterState {
 	const bool aligned_bda     = EnvEnabledByDefault("KYTY_ALIGNED_BDA");
 	const bool linear_indirect = EnvEnabledByDefault("KYTY_LINEAR_INDIRECT");
 	const bool vector_loads    = EnvEnabledByDefault("KYTY_VECTOR_LOADS");
+	const bool plain_loads     = EnvEnabledByDefault("KYTY_PLAIN_LOADS");
 	uint32_t   glsl_std_450_id = 0;
 	bool       fuse_mad        = false;
 	bool       surgical_fma    = false;
@@ -159,6 +160,10 @@ struct EmitterState {
 	std::unordered_map<uint64_t, uint32_t> heap_entry_cache;
 	bool       helper_polls    = false; // LoadPolls for the helper function being emitted.
 	std::unordered_map<const IR::Block*, bool> unsynced_loops; // LoopsWithoutSync by block.
+	// Whether an instruction of EndsPlainLoads can come before the one being emitted, and the blocks that one
+	// can precede.
+	bool                                 synchronized = true;
+	std::unordered_set<const IR::Block*> synchronized_blocks;
 	IR::PushData::Window                            push_data;
 	uint32_t                                        debug_source = 0;
 	uint32_t                                        void_type = 0;
@@ -569,6 +574,9 @@ bool LoopsWithoutSync(EmitterState& state, const IR::Block* block);
 // Whether a coherent load emitted now may wait for a store of another invocation. It stays Volatile:
 // Coherent alone lets the driver take it out of the loop.
 bool LoadPolls(EmitterState& state);
+// Whether loads behind the instruction stay Coherent, also those without GLC. Two buffers can share memory, and
+// dispatches overlap: an invocation has to see what it stored itself, and what it can know that others stored.
+bool EndsPlainLoads(const IR::Program& program, const IR::Inst& inst);
 // Whether a coherent access needs to see the stores of its own workgroup only.
 bool SeesWorkgroupStoresOnly(const EmitterState& state, const IR::MemoryInfo& mem);
 

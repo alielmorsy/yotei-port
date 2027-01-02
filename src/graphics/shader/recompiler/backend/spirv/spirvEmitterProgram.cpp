@@ -484,8 +484,13 @@ size_t FindHalfTurns(const EmitterState& state, std::span<const IR::Inst* const>
 }
 
 template <typename EmitInstruction>
-void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_instruction) {
+void EmitBlock(ValueEmitContext& ctx, const IR::Block* block, EmitInstruction&& emit_in_lane) {
 	ctx.state.current_block = block;
+	ctx.state.synchronized  = ctx.state.synchronized_blocks.contains(block);
+	const auto emit_instruction = [&](ValueEmitContext& lane, const IR::Inst& inst) {
+		emit_in_lane(lane, inst);
+		ctx.state.synchronized |= EndsPlainLoads(ctx.state.program, inst);
+	};
 	EmitLabel(ctx.state, block->Definition());
 	bool emitted_non_phi = false;
 	std::vector<const IR::Inst*> in_turns; // The instructions from here on, if halves may take turns.
