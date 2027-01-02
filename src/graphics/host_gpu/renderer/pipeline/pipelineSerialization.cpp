@@ -108,6 +108,10 @@ ShaderBuild g_shader_build {
         [](const ShaderModule& module) {
             return ShaderRecompiler::Spirv::MeshWalkCount(module.info.shader_hash) != 0u;
         }, // Not broken, but slow with meshes larger than their tables.
+        [](const ShaderModule& module) {
+            return module.info.stage != ShaderType::Pixel && module.info.stage != ShaderType::Compute &&
+                   std::ranges::any_of(module.info.info.buffers, [](const auto& buffer) { return buffer.formatted; });
+        }, // Vertices were off by the last bit from those the card reads itself, see EmitDivideByMax.
     }};
 
 namespace {
