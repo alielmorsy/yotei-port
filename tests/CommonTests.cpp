@@ -545,6 +545,35 @@ TEST(CompileLimit, HandlesNonMonotonicProcessCommitWithoutUnderflow) {
 	limit.Finish(Giant);
 }
 
+TEST(CompileLimit, OthersDriverCacheLimitCountsOwnShareAndSystemRam) {
+	constexpr uint64_t MB    = 1ull << 20u;
+	constexpr uint64_t GB    = 1ull << 30u;
+	constexpr uint64_t Added = 900 * MB;
+	constexpr uint64_t Max   = 2 * GB;
+
+	// Fresh cache: other lists still get their full budget, regardless of RAM.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(0, 0, 0, Added, 16 * GB, Max), Added);
+	EXPECT_EQ(Common::OthersDriverCacheLimit(0, 0, 0, Added, 48 * GB, Max), Added);
+
+	// Player's own cache already exceeds 900 MiB with nothing from other lists:
+	// room is granted beyond the own cache up to the RAM-bounded ceiling.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(920 * MB, 10'000, 0, Added, 48 * GB, Max), 920 * MB + Added);
+	EXPECT_EQ(Common::OthersDriverCacheLimit(920 * MB, 10'000, 0, Added, 16 * GB, Max), (16 * GB) / 10u);
+	// On an 8 GiB system the ceiling stays at the 900 MiB floor.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(920 * MB, 10'000, 0, Added, 8 * GB, Max), Added);
+	// An already-bloated cache does not grow further even on high-RAM systems.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(2200 * MB, 10'000, 0, Added, 48 * GB, Max), Max);
+	// Unknown total RAM falls back to max_total.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(1200 * MB, 10'000, 0, Added, 0, Max), Max);
+
+	// Restarting after other lists filled their budget does not reset it.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(Added, 0, 8'000, Added, 48 * GB, Max), Added);
+	// Once the player uses half of those pipelines, half the budget opens up again.
+	EXPECT_EQ(Common::OthersDriverCacheLimit(Added, 4'000, 4'000, Added, 48 * GB, Max), 450 * MB + Added);
+
+	EXPECT_GT(Common::TotalMemoryBytes(), 0u);
+}
+
 using Common::LongFrames::Part;
 using Common::LongFrames::Who;
 

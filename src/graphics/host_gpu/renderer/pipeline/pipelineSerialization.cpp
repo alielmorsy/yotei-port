@@ -1616,6 +1616,15 @@ std::vector<std::filesystem::path> PipelineCache::OtherShaderLists() const {
 	return lists;
 }
 
+uint64_t PipelineCache::OthersCacheLimit(uint64_t own_pipelines, uint64_t other_pipelines) const {
+	if (m_others_cache_limit != 0) {
+		return m_others_cache_limit;
+	}
+	return Common::OthersDriverCacheLimit(DriverCacheBytes(), own_pipelines, other_pipelines,
+	                                      OtherWork::DriverCacheBytes, Common::TotalMemoryBytes(),
+	                                      OtherWork::MaxDriverCacheBytes);
+}
+
 void PipelineCache::LoadOtherLists(std::stop_token stop) {
 	using Clock      = std::chrono::steady_clock;
 	const auto start = Clock::now();
@@ -1629,7 +1638,30 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 	if (paths.empty()) {
 		return;
 	}
-	if (IsDriverCacheFull() || HoldsDriverCache(m_others_cache_limit)) {
+	uint64_t own_pipelines = 0;
+	uint64_t saved_others  = 0;
+	if (m_others_cache_limit == 0 && !m_others_file.saved.empty()) {
+		const auto stored_modules = MapModules();
+		for (const auto* module: stored_modules | std::views::values) {
+			if (module == nullptr || module->info.stage != ShaderType::Compute) continue;
+			if (!IsOthers(module->id)) {
+				own_pipelines++;
+			} else if (m_others_file.saved.contains(module->id)) {
+				saved_others++;
+			}
+		}
+		for (const auto& key: m_known_graphics) {
+			if (!FindStages(key, stored_modules)) continue;
+			const auto id = GraphicsPipelineKeyHash {}(key);
+			if (!IsOthers(id)) {
+				own_pipelines++;
+			} else if (m_others_file.saved.contains(id)) {
+				saved_others++;
+			}
+		}
+	}
+	const uint64_t cache_limit = OthersCacheLimit(own_pipelines, saved_others);
+	if (IsDriverCacheFull() || HoldsDriverCache(cache_limit)) {
 		LogOthersFull();
 		return;
 	}
@@ -1638,6 +1670,8 @@ void PipelineCache::LoadOtherLists(std::stop_token stop) {
 	SetShaderWarmUpPhase(ShaderWarmUpPhase::BuildingOthers);
 	m_others             = std::make_unique<OtherWork>();
 	auto& work           = *m_others;
+	work.cache_limit     = cache_limit;
+	work.saved_others    = saved_others;
 	work.deadline        = start + limit;
 	work.next_size_check = start + std::chrono::seconds {10};
 
@@ -1859,9 +1893,34 @@ void PipelineCache::StartOthers() {
 	if (m_others == nullptr) {
 		return;
 	}
-	auto&                  work = *m_others;
+	auto&    work            = *m_others;
+	uint64_t other_pipelines = work.saved_others;
+	{
+		const std::scoped_lock lock {work.mutex};
+		if (!Config::BackgroundShadersEnabled() || !Config::OtherShaderListsBackground()) {
+			work.jobs.clear();
+		}
+		if (work.jobs.empty()) {
+			if (work.running == 0) work.lists.clear();
+			return;
+		}
+		other_pipelines += work.built;
+	}
+	uint64_t own_pipelines = 0;
+	if (m_others_cache_limit == 0 && other_pipelines != 0) {
+		for (const auto& key: m_known_graphics) {
+			if (!IsOthers(GraphicsPipelineKeyHash {}(key))) own_pipelines++;
+		}
+		for (const auto id: m_known_compute) {
+			if (!IsOthers(id)) own_pipelines++;
+		}
+	}
+	const uint64_t cache_limit = OthersCacheLimit(own_pipelines, other_pipelines);
+	const bool     full        = IsDriverCacheFull() || HoldsDriverCache(cache_limit);
 	const std::scoped_lock lock {work.mutex};
-	if (!Config::BackgroundShadersEnabled() || !Config::OtherShaderListsBackground()) {
+	work.cache_limit = cache_limit;
+	if (full && !work.jobs.empty()) {
+		LogOthersFull();
 		work.jobs.clear();
 	}
 	if (work.jobs.empty()) {
@@ -1893,9 +1952,10 @@ void PipelineCache::BuildOthers(OtherWork& work, bool background) {
 	std::unique_lock lock(work.mutex);
 	while (!stop.stop_requested() && !work.jobs.empty() && (background || Clock::now() < work.deadline)) {
 		if (const auto now = Clock::now(); now >= work.next_size_check) {
-			work.next_size_check = now + std::chrono::seconds {10};
+			work.next_size_check   = now + std::chrono::seconds {10};
+			const auto cache_limit = work.cache_limit;
 			lock.unlock();
-			const bool full = IsDriverCacheFull() || HoldsDriverCache(m_others_cache_limit);
+			const bool full = IsDriverCacheFull() || HoldsDriverCache(cache_limit);
 			lock.lock();
 			if (full && !work.jobs.empty()) [[unlikely]] {
 				LogOthersFull();

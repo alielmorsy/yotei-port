@@ -825,8 +825,10 @@ private:
 		// More take the driver too long before the start: 300,000 words took it 6 s to 20 s.
 		static constexpr uint64_t WordsAtStart   = 300'000;
 		static constexpr uint64_t WordsPerSecond = 15'000; // Of one compile beside others.
-		// From 1 GiB on a start may discard the driver cache, see HasLeftovers, and all of this with it.
-		static constexpr uint64_t DriverCacheBytes = uint64_t {900} << 20u;
+		// How much lists of others may add beyond the player's own share of the driver cache,
+		// and the most the driver cache may hold while they still build, so saves and RAM stay bounded.
+		static constexpr uint64_t DriverCacheBytes    = uint64_t {900} << 20u;
+		static constexpr uint64_t MaxDriverCacheBytes = uint64_t {2} << 30u;
 		// A save in play writes all of the driver cache, which costs frames.
 		static constexpr auto     SaveInterval     = std::chrono::minutes {30};
 		[[nodiscard]] static bool IsGiant(uint64_t words) {
@@ -846,9 +848,11 @@ private:
 		Common::CompileLimit                  limit {true};
 		uint32_t                              running    = 0; // Jobs.
 		uint32_t                              background = 0; // Threads, and as many jobs may run then.
-		uint32_t                              most       = 0; // Jobs that ran together in the background.
-		uint32_t                              built      = 0;
-		bool                                  giant      = false; // One runs in the background.
+		uint32_t                              most        = 0; // Jobs that ran together in the background.
+		uint32_t                              built       = 0;
+		bool                                  giant       = false; // One runs in the background.
+		uint64_t                              cache_limit = DriverCacheBytes; // Total driver cache bytes where work stops.
+		uint64_t                              saved_others = 0; // Unused other-list pipelines already in the cache at start.
 		std::chrono::steady_clock::time_point next_giant; // After one that found no memory.
 		std::chrono::steady_clock::time_point next_size_check;
 
@@ -979,7 +983,7 @@ private:
 	};
 	OthersFile                                                                 m_others_file; // Of the store thread once the warm-up is done.
 	std::chrono::steady_clock::time_point                                      m_next_others_save;
-	uint64_t                                                                   m_others_cache_limit = OtherWork::DriverCacheBytes;
+	uint64_t                                                                   m_others_cache_limit = 0; // 0: automatic; non-zero overrides the total limit (tests).
 	RecentPrograms                                                             m_recent_programs;
 	// The program with needs_readbacks that was last dispatched without being noted. Its words could be read
 	// then, which holds on while nothing but its own dispatches follows.
@@ -1231,6 +1235,7 @@ private:
 	void CountPipelines(); // All that the driver cache should have, for its note.
 	// Whether the next start might discard the driver cache for its size alone if more were added.
 	[[nodiscard]] bool IsDriverCacheFull() const;
+	[[nodiscard]] uint64_t DriverCacheBytes() const;
 	[[nodiscard]] bool HoldsDriverCache(uint64_t bytes) const; // At least so many.
 	// Whether a worker of a pool builds something for the running game, or is about to.
 	[[nodiscard]] static bool IsCompilingLive();
@@ -1258,6 +1263,8 @@ private:
 	// stop for them later: into the driver cache and the store. The own list gets one when the game uses it.
 	// Returns when the time is over, whatever the driver still does.
 	void LoadOtherLists(std::stop_token stop);
+	// Total driver cache bytes up to which lists of others may still build.
+	[[nodiscard]] uint64_t OthersCacheLimit(uint64_t own_pipelines, uint64_t other_pipelines) const;
 	// After the warm-up: has what is left of it built in the background.
 	void StartOthers();
 	void BuildOthers(OtherWork& work, bool background);
