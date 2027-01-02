@@ -54,6 +54,9 @@
     <TextBlock Classes="h2" Text="{ui:Tr system.loading}"/>
     <Border Classes="group">
       <StackPanel>
+        <ui:Row x:Name="PrewarmPipelines" Title="{ui:Tr system.prewarm}" Help="{ui:Tr system.prewarm.help}" Usable="{Binding CanPrewarm}">
+          <CheckBox IsChecked="{Binding S.PrewarmPipelines}"/>
+        </ui:Row>
         <ui:Row x:Name="Compile" Title="{ui:Tr system.compile}" Help="{ui:Tr system.compile.help}">
           <ComboBox ItemsSource="{x:Static ui:SystemPage.Holds}" ui:Pick.Value="{Binding S.Compile}"/>
         </ui:Row>
@@ -170,7 +173,7 @@
             <ui:Row x:Name="UpscaleGuard" Title="{ui:Tr system.upscaleGuard}" Help="{ui:Tr system.upscaleGuard.help}">
               <ComboBox ItemsSource="{x:Static ui:SystemPage.Guards}" ui:Pick.Value="{Binding S.UpscaleGuard}"/>
             </ui:Row>
-            <ui:Row x:Name="BackgroundShaders" Title="{ui:Tr system.backgroundShaders}" Help="{ui:Tr system.backgroundShaders.help}">
+            <ui:Row x:Name="BackgroundShaders" Usable="{Binding !Prewarming}" Title="{ui:Tr system.backgroundShaders}" Help="{ui:Tr system.backgroundShaders.help}">
               <CheckBox IsChecked="{Binding S.BackgroundShaders}"/>
             </ui:Row>
             <ui:Row x:Name="LoadInPlace" Title="{ui:Tr system.loadInPlace}" Help="{ui:Tr system.loadInPlace.help}">

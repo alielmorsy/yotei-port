@@ -261,7 +261,14 @@ public sealed partial class Model : INotifyPropertyChanged
 
     /// An emulator with a version reads everything from config.json.
     public bool Modern => Exe is { Version: not "" };
-    (List<string> Args, Dictionary<string, string> Env) Launch => Modern ? ([], []) : Logic.BuildLaunch(S, Facts);
+    public bool CanPrewarm => Version.TryParse(Exe?.Version, out var version) && version >= new Version(0, 6, 1);
+    public bool Prewarming => CanPrewarm && S.PrewarmPipelines;
+
+    // Override only the child process. Turning this off restores even hand-edited cache settings.
+    internal (List<string> Args, Dictionary<string, string> Env) Launch => !Modern ? Logic.BuildLaunch(S, Facts)
+        : Prewarming ? (["--shader-cache", "--shader-list", "--no-pipelines-on-demand", "--no-background-shaders",
+                         "--no-other-shader-lists-background"], new() { ["KYTY_REBUILD_ON_START"] = "1" })
+        : ([], []);
 
     /// What Play runs, for reading: the command, or config.json.
     public string CommandText

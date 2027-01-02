@@ -61,6 +61,17 @@ static class ClickTests
         w.Show("system", null);
         Tests.Settle(w, 200);
 
+        var prepare = RowOf(w, "PrewarmPipelines");
+        Yes(prepare.Usable && !m.Prewarming, "the current emulator offers a normal start");
+        ClickIn(w, prepare, c => c is CheckBox);
+        var (args, env) = m.Launch;
+        Yes(m.Prewarming && args.Contains("--shader-cache") && args.Contains("--shader-list")
+            && args.Contains("--no-pipelines-on-demand") && args.Contains("--no-background-shaders")
+            && args.Contains("--no-other-shader-lists-background") && env["KYTY_REBUILD_ON_START"] == "1",
+            "Play keeps the known pipelines and rebuilds before the game");
+        ClickIn(w, prepare, c => c is CheckBox);
+        Yes(!m.Prewarming && m.Launch.Args.Count == 0 && m.Launch.Env.Count == 0, "ordinary Play has no overrides");
+
         Yes(RowOf(w, "WaitWords").IsEffectivelyVisible, "auto shows its values");
         m.S.Compile = "always"; Tests.Settle(w, 60);
         Yes(!RowOf(w, "WaitWords").IsEffectivelyVisible, "always hides them");

@@ -38,6 +38,12 @@ static class LogicTests
     {
         // The start values are those of the contract.
         var plain = Written(new Settings());
+        Yes(!Config.Read(plain).PrewarmPipelines, "preparing every pipeline is opt-in");
+        var warm = Written(new Settings { PrewarmPipelines = true },
+            Config.Parse("""{"shaders":{"onDemand":true,"cache":false,"list":false}}"""));
+        Yes(Config.Read(warm).PrewarmPipelines && warm["shaders"]!["onDemand"]!.GetValue<bool>()
+            && !warm["shaders"]!["cache"]!.GetValue<bool>() && !warm["shaders"]!["list"]!.GetValue<bool>(),
+            "preparing pipelines preserves the player's cache settings");
         string At(JsonObject from, string path) => path.Split('.').Aggregate((JsonNode?)from, (at, part) => at?[part])?.ToJsonString() ?? "none";
         foreach (var (path, value) in new[]
         {

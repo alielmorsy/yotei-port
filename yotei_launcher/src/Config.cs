@@ -40,7 +40,7 @@ public static class Config
         ("cheatMenu", "cheats.menu"),
         ("uiLanguage", "launcher.language"), ("emulatorExe", "launcher.emulator"), ("checkUpdates", "launcher.checkUpdates"), ("suggested", "launcher.suggested"), ("scale", "launcher.scale"), ("detail", "launcher.detail"),
         ("fps", "launcher.fps"), ("patches", "launcher.patches"), ("mouseLook", "launcher.mouseLook"), ("lightColor", "launcher.lightColor"),
-        ("backup", "launcher.backup"), ("minimize", "launcher.minimize"), ("above", "launcher.morePriority"),
+        ("prewarmPipelines", "launcher.prewarmPipelines"), ("backup", "launcher.backup"), ("minimize", "launcher.minimize"), ("above", "launcher.morePriority"),
     ];
     // What the launcher has no switch for: only written when missing, so an edit by hand stays.
     static readonly (string Path, bool On)[] Usual =

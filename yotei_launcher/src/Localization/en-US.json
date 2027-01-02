@@ -525,6 +525,8 @@
   "system.streamlineBelongs": "NVIDIA's Streamline files, only for frames made by DLSS. The Picture page downloads them. They belong into {0}, or choose their folder.",
   "system.fileMissing": "{0} is missing.",
   "system.loading": "Loading",
+  "system.prewarm": "Prepare known pipelines before play",
+  "system.prewarm.help": "Requires 0.6.1 or later. Keeps your known pipelines in memory and pauses background builds. Starts take longer and can use several extra GB of RAM. New effects may still pause the game.",
   "system.compile": "While new effects are prepared",
   "system.compile.help": "New places need work from your processor. Holding the game avoids missing objects.",
   "system.waitWords": "Hold for one effect from this size",

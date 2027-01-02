@@ -525,6 +525,8 @@
   "system.streamlineBelongs": "NVIDIA 的 Streamline 文件，仅用于 DLSS 生成帧。可在“画面”页下载。它们应放在 {0}，或选择它们所在的文件夹。",
   "system.fileMissing": "缺少 {0}。",
   "system.loading": "加载",
+  "system.prewarm": "在游戏开始前准备已知管线",
+  "system.prewarm.help": "需要 0.6.1 或更高版本。将已知管线保留在内存中，并暂停后台编译。启动耗时更长，可能额外占用数 GB 内存。首次遇到新特效时仍可能卡顿。",
   "system.compile": "准备新着色器时",
   "system.compile.help": "进入新区域时处理器需要编译着色器。暂停游戏可避免物体缺失。",
   "system.waitWords": "单个着色器达到此大小时暂停",
