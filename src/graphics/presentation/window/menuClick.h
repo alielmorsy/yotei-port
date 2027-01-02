@@ -28,6 +28,28 @@ struct MenuPicture {
 
 using MenuPicturePtr = std::shared_ptr<const MenuPicture>;
 
+// Whether there is nothing at a place of the picture but background, which has no clear edges.
+[[nodiscard]] inline bool IsEmptyPlace(const MenuPicture& picture, float at_x, float at_y) {
+	constexpr int MOST = 60; // Of 255, between the darkest and the brightest pixel.
+	if (picture.pixels.size() != size_t {MenuPicture::WIDTH} * MenuPicture::HEIGHT * 4) {
+		return false;
+	}
+	const int              middle_x = static_cast<int>(at_x * MenuPicture::WIDTH);
+	const int              middle_y = static_cast<int>(at_y * MenuPicture::HEIGHT);
+	std::array<uint8_t, 3> least {255, 255, 255};
+	std::array<uint8_t, 3> most {};
+	for (int y = std::max(middle_y - 10, 0); y < std::min(middle_y + 10, MenuPicture::HEIGHT); y++) {
+		for (int x = std::max(middle_x - 12, 0); x < std::min(middle_x + 12, MenuPicture::WIDTH); x++) {
+			for (size_t i = 0; i < least.size(); i++) {
+				const auto value = picture.pixels[static_cast<size_t>(y * MenuPicture::WIDTH + x) * 4 + i];
+				least[i]         = std::min(least[i], value);
+				most[i]          = std::max(most[i], value);
+			}
+		}
+	}
+	return most[0] - least[0] < MOST && most[1] - least[1] < MOST && most[2] - least[2] < MOST;
+}
+
 // From the presenter, which takes pictures only while the input wants some.
 class MenuPictures {
 public:

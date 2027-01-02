@@ -8,11 +8,14 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace Loader {
 
@@ -67,6 +70,7 @@ public:
 	static constexpr uint64_t TextCount   = 0x7154ad8;
 	static constexpr uint64_t FrameTime   = 0x462c188; // 0 while the game is paused.
 	static constexpr uint64_t ImageSize   = InputMap + 0x16950;
+	static constexpr uint64_t SymbolFont  = 0x4ec3808; // Points to the font with the button symbols.
 	// The button of each action in the four control schemes of the options, the default one first.
 	static constexpr uint64_t Schemes     = 0x1ba3890;
 	static constexpr size_t   SchemesSize = 16;
@@ -109,6 +113,29 @@ public:
 	// Of a text and its layout.
 	static constexpr size_t TextChanged   = 0x259;
 	static constexpr size_t LayoutButtons = 0x55; // Has button symbols.
+
+	// Of a font: its kind, the size of a pixel of its texture, and its symbols in the order of their codes.
+	static constexpr size_t   FontKind    = 0x20;
+	static constexpr uint32_t SymbolKind  = 2;
+	static constexpr size_t   FontPixel   = 0x2c;
+	static constexpr size_t   FontSymbols = 0x40;
+	static constexpr size_t   FontCount   = 0x48;
+	struct Symbol {
+		uint16_t code;
+		uint16_t x, y, w, h; // In the texture, from its upper left corner.
+		int16_t  left, below;
+		uint16_t advance;
+		uint64_t pairs; // The distance to single other symbols, or null.
+	};
+	static_assert(sizeof(Symbol) == 24);
+	// Symbols that are added for keys that no button shows at the time, such as R and the numbers in play.
+	// The codes from here on are free, and the game gives them no meaning.
+	static constexpr uint32_t FIRST_EXTRA = 0xf360;
+	static constexpr size_t   MAX_EXTRAS  = 16;
+	static constexpr uint16_t EXTRA_SIZE  = 66; // As Square and the others.
+	struct Place {
+		uint16_t x, y;
+	};
 
 	static constexpr size_t InterfaceCount = 125;
 	static constexpr int    ActionCount    = 146;
@@ -202,8 +229,6 @@ public:
 	// Whether the left stick does something else in the open menu than the direction buttons, as on the
 	// map, where it moves freely and the buttons go from one place to the next.
 	[[nodiscard]] static bool MenuStickFree() { return s_stick_free.load(std::memory_order_relaxed); }
-	// Whether Options opens the game's menu right now.
-	[[nodiscard]] static bool CanPause() { return s_can_pause.load(std::memory_order_relaxed); }
 
 	[[nodiscard]] static uint64_t IconRevision() { return s_icon_revision.load(std::memory_order_acquire); }
 	using KeyArt = bool (*)(std::string_view);
@@ -227,6 +252,66 @@ public:
 		std::scoped_lock lock(s_names_mutex);
 		const auto named = Named(button, menu);
 		return (menu ? s_names.menu : s_names.play)[std::countr_zero(named)];
+	}
+
+	// Free places in the texture with the symbols, each EXTRA_SIZE wide and high. The game gets its symbols
+	// there with the next update.
+	static void SetExtraPlaces(const std::vector<Place>& places) {
+		std::scoped_lock lock(s_names_mutex);
+		if (s_places.empty()) {
+			s_places = places;
+			s_places.resize(std::min(places.size(), MAX_EXTRAS));
+		}
+	}
+	// The keys at these places, in the same order.
+	[[nodiscard]] static std::vector<Name> ExtraKeys() {
+		std::scoped_lock lock(s_names_mutex);
+		return s_extras != 0 ? FindExtraKeys() : std::vector<Name> {};
+	}
+	// On the game's thread. Returns whether the font has changed.
+	static bool AddExtraSymbols(uint8_t* game) {
+		std::scoped_lock lock(s_names_mutex);
+		auto*            font = Load<uint8_t*>(game + SymbolFont);
+		if (s_places.empty() || font == nullptr) {
+			return false;
+		}
+		const auto* symbols = Load<const Symbol*>(font + FontSymbols);
+		const auto  count   = Load<int32_t>(font + FontCount);
+		if (symbols == s_symbols.data() || (font == s_wrong_font && symbols == s_wrong_symbols)) {
+			return false;
+		}
+		const auto* end    = symbols + std::max(count, 0);
+		const auto  square = std::find_if(symbols, end, [](const Symbol& symbol) { return symbol.code == 0xf081; });
+		const auto  behind = std::find_if(symbols, end, [](const Symbol& symbol) { return symbol.code >= FIRST_EXTRA; });
+		if (Load<uint32_t>(font + FontKind) != SymbolKind || count > 4096 || std::abs(Load<float>(font + FontPixel) * 1024.0f - 1.0f) > 0.01f ||
+		    square == end || square->w != EXTRA_SIZE || square->h != EXTRA_SIZE ||
+		    (behind != end && behind->code < FIRST_EXTRA + MAX_EXTRAS) ||
+		    !std::is_sorted(symbols, end, [](const Symbol& a, const Symbol& b) { return a.code < b.code; })) {
+			s_wrong_font    = font;
+			s_wrong_symbols = symbols;
+			s_extras        = 0;
+			return false;
+		}
+		// The game can still draw with the old ones, which stay as they are.
+		std::vector<Symbol> all(symbols, behind);
+		for (size_t i = 0; i < s_places.size(); i++) {
+			auto extra  = *square;
+			extra.code  = static_cast<uint16_t>(FIRST_EXTRA + i);
+			extra.x     = s_places[i].x;
+			extra.y     = s_places[i].y;
+			extra.pairs = 0;
+			all.push_back(extra);
+		}
+		all.insert(all.end(), behind, end);
+		s_old_symbols.push_back(std::move(s_symbols));
+		s_symbols            = std::move(all);
+		const auto* first    = s_symbols.data();
+		const auto  new_size = static_cast<int32_t>(s_symbols.size());
+		std::memcpy(font + FontSymbols, &first, sizeof(first));
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		std::memcpy(font + FontCount, &new_size, sizeof(new_size));
+		s_extras = s_places.size();
+		return true;
 	}
 
 	[[nodiscard]] static Name IconDirection(size_t index, bool swipe) {
@@ -256,7 +341,6 @@ public:
 		const auto* states      = Load<const uint8_t*>(controller + States);
 		const auto  state_count = Load<int32_t>(controller + StateCount);
 		uint32_t    play        = 0;
-		bool        can_pause   = false;
 		bool        usual       = true;
 		std::array<uint64_t, 2> live {};
 		for (int action = 0; action <= LAST_MENU_ACTION; action++) {
@@ -282,7 +366,6 @@ public:
 			live[number / 64] |= uint64_t {1} << (number % 64);
 			if (kind == Kind::Play && std::has_single_bit(binding.buttons)) {
 				play |= binding.buttons;
-				can_pause = can_pause || action == ACTION_GAME_MENU;
 			}
 		}
 		uint32_t menu = 0;
@@ -310,7 +393,6 @@ public:
 		const auto sticks = ReadSticks(game, menu_open);
 		s_sticks.store(sticks, std::memory_order_relaxed);
 		s_menu_buttons.store(menu, std::memory_order_relaxed);
-		s_can_pause.store(can_pause, std::memory_order_relaxed);
 		s_popup.store(Shows(game, POPUP), std::memory_order_relaxed);
 		s_menu_open.store(menu_open, std::memory_order_relaxed);
 		s_settings.store(settings, std::memory_order_relaxed);
@@ -502,8 +584,8 @@ private:
 	static constexpr uint32_t MAX_HANDLERS     = 64;
 	static constexpr int      LAST_MENU_ACTION = 103;
 	static constexpr int      MENU_UP          = 84;
-	static constexpr int      ACTION_GAME_MENU = 5;
 	static constexpr int      ACTION_FIRE      = 29;
+	static constexpr int      ACTION_TOUCH_CLICK = 103;
 	static constexpr int      ACTION_WEAPONS   = 39;
 
 	enum class Kind : uint8_t { Play, Menu, Other };
@@ -752,20 +834,18 @@ private:
 	[[nodiscard]] static uint32_t FontKey(const uint8_t* game, uint32_t symbol, const Label& label) {
 		const auto has_key = s_key_art.load(std::memory_order_acquire);
 		const std::string_view key {label.text.data(), label.size};
+		if (has_key != nullptr && StickOf(symbol) >= 0) { // The pictures of these have all four keys, or the mouse.
+			return StickOf(symbol) == 0 ? 0xf08a : 0xf08c;
+		}
 		if (has_key == nullptr || !has_key(AssetName(key))) {
 			return 0;
 		}
-		const bool menu  = MenuOpen();
-		const auto shows = [&](uint32_t button) {
-			const auto named = Named(button, menu);
-			return key == (menu ? s_names.menu : s_names.play)[std::countr_zero(named)].data();
-		};
 		const int  action   = ActionOf(symbol);
 		const auto physical = action < 0 ? ButtonOf(symbol) : Binding(game, action).buttons;
 		uint32_t   other    = 0;
 		for (uint32_t glyph = 0xf080; glyph <= 0xf097; glyph++) {
 			const auto button = ButtonOf(glyph);
-			if (button == 0 || !shows(button)) {
+			if (button == 0 || !IsShownBy(key, button)) {
 				continue;
 			}
 			if (button == physical) {
@@ -773,7 +853,47 @@ private:
 			}
 			other = other == 0 ? glyph : other;
 		}
+		if (other == 0 && s_extras != 0) {
+			const auto extras = FindExtraKeys();
+			const auto found  = std::ranges::find(extras, key, [](const Name& name) { return std::string_view(name.data()); });
+			if (found != extras.end()) {
+				return FIRST_EXTRA + static_cast<uint32_t>(found - extras.begin());
+			}
+		}
 		return other;
+	}
+	// Whether the picture of a button is this key right now.
+	[[nodiscard]] static bool IsShownBy(std::string_view key, uint32_t button) {
+		const bool menu  = MenuOpen();
+		const auto named = Named(button, menu);
+		return key == (menu ? s_names.menu : s_names.play)[std::countr_zero(named)].data();
+	}
+	// The keys that texts can name while no button shows them, as many as there is place for.
+	[[nodiscard]] static std::vector<Name> FindExtraKeys() {
+		std::vector<Name> keys;
+		const auto        has_key = s_key_art.load(std::memory_order_acquire);
+		const auto        add     = [&](const Name& name) {
+            const std::string_view key {name.data()};
+            if (key.empty() || keys.size() >= s_extras || has_key == nullptr || !has_key(AssetName(key)) ||
+                std::ranges::find(keys, name) != keys.end()) {
+                return;
+            }
+            for (uint32_t glyph = 0xf080; glyph <= 0xf097; glyph++) {
+                if (const auto button = ButtonOf(glyph); button != 0 && IsShownBy(key, button)) {
+                    return;
+                }
+            }
+            keys.push_back(name);
+		};
+		for (const auto button: {Triangle, Square, TouchClick, R1, R2, R3, L3}) {
+			add(s_names.menu[static_cast<size_t>(std::countr_zero(static_cast<uint32_t>(button)))]);
+		}
+		std::ranges::for_each(s_names.numbers, add);
+		add(s_names.weapon_wheel);
+		add(s_names.fire);
+		std::ranges::for_each(s_names.play, add);
+		std::ranges::for_each(s_names.menu, add);
+		return keys;
 	}
 
 	[[nodiscard]] static Label LabelOf(const uint8_t* game, uint32_t symbol) {
@@ -793,6 +913,11 @@ private:
 		}
 		if (action == 93 || action == 95) {
 			label.Add(s_names.numbers[action == 93 ? 3 : 2]); // Menu Cross and Circle, distinct from Confirm and Back.
+			return label;
+		}
+		// In play the pad click has a key of its own. X is for menus, where that one is taken.
+		if (action == ACTION_TOUCH_CLICK && !MenuOpen()) {
+			label.Add(s_names.play[std::countr_zero(static_cast<uint32_t>(TouchClick))]);
 			return label;
 		}
 		if (action == 25) {
@@ -843,6 +968,9 @@ private:
 		if (Load<int32_t>(controller + Handle) >= 0 && (controller[Connected] & 1u) != 0) {
 			Read(s_game, controller);
 			MenuTextHook::NextFrame();
+			if (AddExtraSymbols(s_game)) {
+				RefreshPrompts();
+			}
 		}
 		if (s_texts_changed.exchange(false, std::memory_order_acq_rel)) {
 			auto* const* texts = Load<uint8_t* const*>(s_game + Texts);
@@ -892,7 +1020,6 @@ private:
 	inline static std::atomic<Sticks>   s_sticks {Sticks {}};
 	inline static std::atomic<bool>     s_menu_open {false};
 	inline static std::atomic<bool>     s_popup {false};
-	inline static std::atomic<bool>     s_can_pause {false};
 	inline static std::atomic<bool>     s_touch {false};
 	inline static std::atomic<bool>     s_settings {false};
 	inline static std::atomic<bool>     s_stick_free {false};
@@ -904,6 +1031,13 @@ private:
 	inline static std::atomic<bool>     s_texts_changed {false};
 	inline static std::mutex            s_names_mutex;
 	inline static KeyNames              s_names {};
+	// With s_names_mutex, too.
+	inline static std::vector<Place>               s_places;
+	inline static std::vector<Symbol>              s_symbols;
+	inline static std::vector<std::vector<Symbol>> s_old_symbols;
+	inline static size_t                           s_extras        = 0; // That the font has.
+	inline static const uint8_t*                   s_wrong_font    = nullptr;
+	inline static const Symbol*                    s_wrong_symbols = nullptr;
 };
 
 } // namespace Loader

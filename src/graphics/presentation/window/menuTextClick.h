@@ -31,6 +31,7 @@ public:
 		Hold,   // `control` as long as the mouse button is down: the entry is found, or a hint was clicked.
 		Done,   // Nothing is left to do.
 		Stop,   // The entry cannot be reached, so nothing must be confirmed.
+		Nothing, // No entry is under the cursor.
 		Unknown // No text tells enough here.
 	};
 	struct Step {
@@ -58,9 +59,15 @@ public:
 		m_button_of      = std::move(button_of);
 	}
 
+	// Where the cursor is in the picture of the game.
+	[[nodiscard]] float X() const { return m_x; }
+	[[nodiscard]] float Y() const { return m_y; }
 	[[nodiscard]] bool Reacted() const { return m_reacted; }
 	[[nodiscard]] int  Presses() const { return m_total; }
 	[[nodiscard]] size_t Texts() const { return m_last != nullptr ? m_last->texts.size() : 0; }
+	[[nodiscard]] size_t TextsInWorld() const {
+		return m_last != nullptr ? static_cast<size_t>(std::ranges::count_if(m_last->texts, &Text::in_world)) : 0;
+	}
 
 	// The next thing to do. After a button was pressed and let go, call it again.
 	[[nodiscard]] Step Update(uint64_t now_ms, const Frame& frame) {
@@ -156,10 +163,13 @@ private:
 		}
 		const auto* target = Pick();
 		if (target == nullptr) {
-			return m_place.free ? Step {Kind::Hold, "Cross"} : Step {Kind::Unknown};
+			return m_place.free ? Step {Kind::Hold, "Cross"} : Step {m_last->texts.empty() ? Kind::Unknown : Kind::Nothing};
 		}
 		m_target = *target;
 		m_before = m_last;
+		if (IsExplanation()) {
+			return {Kind::Nothing};
+		}
 		if (const auto hint = Hint()) {
 			return *hint;
 		}
@@ -204,6 +214,15 @@ private:
 			}
 		}
 		return best;
+	}
+
+	// The settings show more beside their list, as what each key does. That is nothing to choose, and the
+	// keys there are no hints. Those are below, and the pages above.
+	[[nodiscard]] bool IsExplanation() const {
+		const auto* entry = m_place.sideways || m_target.Y() < 0.1f || m_target.Y() > 0.9f ? nullptr : EntryWithButton();
+		return entry != nullptr && std::ranges::none_of(m_last->texts, [&](const Text& text) {
+			return SameColumn(text, *entry) && SameRow(text, m_target);
+		});
 	}
 
 	// A text that names a button, as "Esc Exit": the click presses it.
@@ -291,6 +310,14 @@ private:
 		m_turned = false;
 		m_flips  = 0;
 		m_pitch  = 0.0f;
+		if (axis == Axis::Y && !m_focus) {
+			if (const auto* entry = EntryWithButton()) {
+				if (SameColumn(*entry, m_target)) {
+					m_focus = *entry;
+					return Next();
+				}
+			}
+		}
 		// The color of the highlight is known from the last click, and one entry has it.
 		if (m_lit && !m_focus) {
 			const Text* lit = nullptr;
@@ -385,10 +412,47 @@ private:
 		} else {
 			return {Kind::Stop};
 		}
+		if (const auto* entry = m_axis == Axis::Y ? EntryWithButton() : nullptr; entry != nullptr && SameColumn(*entry, m_target)) {
+			return MoveFocus(*entry) ? Next() : Unmoved();
+		}
 		if (!FindFocus()) {
 			return m_focus ? Step {Kind::Stop} : Unmoved();
 		}
 		return Next();
+	}
+
+	// The entry of a list beside which the symbol of the button that confirms stands alone.
+	[[nodiscard]] const Text* EntryWithButton() const {
+		const Text* found = nullptr;
+		for (const auto& button: m_last->texts) {
+			if (!button.alone || button.color[3] < 20.0f || !m_button_of || m_button_of(button.symbol) != "Cross") {
+				continue;
+			}
+			for (const auto& text: m_last->texts) {
+				const float gap = text.x0 - button.x1;
+				if (text.alone || !SameRow(text, button) || gap < -0.005f || gap > 0.05f ||
+				    std::ranges::count_if(m_last->texts, [&](const Text& other) {
+					    return !other.alone && !SameRow(other, text) && SameColumn(other, text);
+				    }) == 0) {
+					continue;
+				}
+				if (found != nullptr && found->id != text.id) {
+					return nullptr;
+				}
+				found = &text;
+			}
+		}
+		return found;
+	}
+	// Returns false if the highlight was there before.
+	bool MoveFocus(const Text& entry) {
+		if (m_focus && m_focus->id == entry.id && m_focus->words == entry.words) {
+			return false;
+		}
+		m_focus  = entry;
+		m_unsure = false;
+		m_row.clear();
+		return true;
 	}
 
 	// The press did nothing that tells where the highlight is.

@@ -471,6 +471,37 @@ void Put(std::vector<uint8_t>& bytes, uint32_t width, const Cell& cell, const Pi
 	}
 }
 
+// Places without anything in the texture of the font, for keys that no button shows.
+std::vector<Loader::PcInputHook::Place> FindFree(const std::vector<uint8_t>& bytes, uint32_t width) {
+	constexpr uint32_t Margin = 3; // The smaller levels mix what is near.
+	constexpr uint32_t Blocks = (Loader::PcInputHook::EXTRA_SIZE + 2 * Margin) / 4;
+	const uint32_t     across = width / 4;
+	std::vector<uint8_t> used(size_t {across} * across);
+	for (uint32_t y = 0; y < across; y++) {
+		for (uint32_t x = 0; x < across; x++) {
+			const auto pixels = Decode(bytes.data() + OffsetOf(width, x, across - 1 - y));
+			used[size_t {y} * across + x] = std::ranges::any_of(pixels, [](const Color& c) { return c.a > 0.0f; });
+		}
+	}
+	std::vector<Loader::PcInputHook::Place> places;
+	for (uint32_t y = 0; y + Blocks <= across; y++) {
+		for (uint32_t x = 0; x + Blocks <= across && places.size() < Loader::PcInputHook::MAX_EXTRAS; x++) {
+			const auto row = [&](uint32_t i) { return used.begin() + static_cast<std::ptrdiff_t>(size_t {y + i} * across + x); };
+			bool       empty = true;
+			for (uint32_t i = 0; i < Blocks && empty; i++) {
+				empty = std::all_of(row(i), row(i) + Blocks, [](uint8_t block) { return block == 0; });
+			}
+			if (empty) {
+				places.push_back({static_cast<uint16_t>(x * 4 + Margin), static_cast<uint16_t>(y * 4 + Margin)});
+				for (uint32_t i = 0; i < Blocks; i++) {
+					std::fill_n(row(i), Blocks, uint8_t {1});
+				}
+			}
+		}
+	}
+	return places;
+}
+
 uint64_t Hash(std::span<const uint8_t> bytes) {
 	uint64_t hash = 0xcbf29ce484222325;
 	for (size_t i = 0; i + 8 <= bytes.size(); i += 8) {
@@ -518,8 +549,27 @@ std::vector<uint8_t> Replacement(State& state, uint64_t address, uint64_t size) 
 	const auto hash = Hash(bytes);
 	const auto texture = std::ranges::find(Textures, hash, &Texture::hash);
 	state.recognized = texture != Textures.end();
-	if (state.recognized && texture->cells.data() == FontCells.data()) {
+	const bool font  = state.recognized && texture->cells.data() == FontCells.data();
+	if (font) {
+		static const auto places = [&] {
+			auto found = FindFree(bytes, texture->width);
+			Log::WriteToConsoleAndLog("Key icons: place for " + std::to_string(found.size()) + " more keys\n");
+			Loader::PcInputHook::SetExtraPlaces(found);
+			return found;
+		}();
 		Loader::PcInputHook::SetKeyArt(&HasArt);
+		if (Loader::PcInputHook::KeysShown()) {
+			const auto extras = Loader::PcInputHook::ExtraKeys();
+			for (size_t i = 0; i < std::min(extras.size(), places.size()); i++) {
+				const std::string control = "Key:" + std::string(extras[i].data());
+				constexpr auto    Size    = Loader::PcInputHook::EXTRA_SIZE;
+				// Texts in play are white, and the game draws these in the color of the text.
+				const auto cell = Glyph(control, places[i].x, places[i].y, Size, Size, Loader::PcInputHook::MenuOpen());
+				if (const auto picture = Draw(keys, cell, true)) {
+					Put(bytes, texture->width, cell, *picture);
+				}
+			}
+		}
 	}
 	if (!state.recognized || !Loader::PcInputHook::KeysShown()) {
 		return {};
@@ -528,7 +578,7 @@ std::vector<uint8_t> Replacement(State& state, uint64_t address, uint64_t size) 
 		return keys.Read(texture->style, texture->control);
 	}
 	for (const auto& cell: texture->cells) {
-		if (const auto picture = Draw(keys, cell, texture->cells.data() == FontCells.data())) {
+		if (const auto picture = Draw(keys, cell, font)) {
 			Put(bytes, texture->width, cell, *picture);
 		}
 	}

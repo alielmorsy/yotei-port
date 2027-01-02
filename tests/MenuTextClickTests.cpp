@@ -302,9 +302,20 @@ void TestMap() {
 
 void TestNothingThere() {
 	TextMenu menu = Settings();
-	Check(menu.Click(0.6f, 0.8f) == MenuTextClick::Kind::Unknown && menu.presses == 0, "a click on nothing does something");
+	Check(menu.Click(0.6f, 0.8f) == MenuTextClick::Kind::Nothing && menu.presses == 0, "a click on nothing does something");
 	menu.others = {TextMenu::At(400, 0.17f, 0.95f, 0.1f, GRAY)}; // No entry.
 	Check(menu.Click(0.2f, 0.95f) == MenuTextClick::Kind::Stop, "a click on a text that is no entry confirms one");
+	// What the settings show beside their list, with the picture of a button.
+	auto jump     = TextMenu::At(401, 0.66f, 0.131f, 0.05f, BLACK);
+	auto button   = TextMenu::At(402, 0.64f, 0.131f, 0.015f, WHITE);
+	button.symbol = CIRCLE;
+	button.alone  = true;
+	menu.others   = {jump, button};
+	menu.symbol   = true;
+	Check(menu.Click(0.677f, 0.131f, false) == MenuTextClick::Kind::Nothing && menu.presses == 0,
+	      "a click on an explanation does something");
+	menu.symbol = false;
+	menu.others.clear();
 	menu.lit = BLACK; // The texts do not change with the highlight.
 	for (auto& entry: menu.entries) {
 		entry.plain = BLACK;
@@ -316,6 +327,20 @@ void TestNothingThere() {
 	menu.entries.clear();
 	menu.others.clear();
 	Check(menu.Click(0.5f, 0.5f) == MenuTextClick::Kind::Unknown, "a menu without texts is not left to the pictures");
+	// Nothing but the symbol of the button tells where the highlight is.
+	for (int from = 0; from < 10; from++) {
+		for (int to = 0; to < 10; to++) {
+			menu        = Settings();
+			menu.symbol = true;
+			menu.lit    = BLACK;
+			for (auto& entry: menu.entries) {
+				entry.plain = BLACK;
+			}
+			menu.focus = menu.faded = from;
+			Check(menu.Confirms(to, false), "a menu whose texts stay the same does not get from " + std::to_string(from) +
+			                                    " to " + std::to_string(to));
+		}
+	}
 	// Black bars beside the picture.
 	menu = Settings();
 	Check(menu.Click((0.18f - 0.5f) * (16.0f / 9.0f) / (21.0f / 9.0f) + 0.5f, 0.22f + 0.057f * 2, false, 21.0f / 9.0f) ==
@@ -344,7 +369,7 @@ void TestHook() {
 
 	// The game makes 4 of the usual 0 for everything that is not drawn in the world.
 	Check(!MenuTextHook::InWorld(4) && !MenuTextHook::InWorld(0), "the texts of menus are left out");
-	Check(MenuTextHook::InWorld(1) && MenuTextHook::InWorld(7), "a text in the world can be clicked");
+	Check(MenuTextHook::InWorld(1) && MenuTextHook::InWorld(7), "a text in the world is taken for a flat one");
 	MenuTextHook::SetSymbol(text.data() + MenuTextHook::Layout, CROSS, true);
 	MenuTextHook::NextFrame();
 	Check(MenuTextHook::Newest() == nullptr, "texts are kept while no click wants them");
@@ -368,6 +393,30 @@ void TestHook() {
 	add(below);
 	MenuTextHook::NextFrame();
 	Check(MenuTextHook::Newest()->texts.empty(), "a text that scrolled away can be clicked");
+	// A text in the world, 10 in front of a camera that sees 45 degrees to each side. It is 2.5 wide.
+	const std::array<float, 16> view {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0};
+	std::array<float, 16>       place {0.01f, 0, 0, 0, 0, 0.01f, 0, 0, 0, 0, 1, 0, -5, 2, 10, 1};
+	const auto                  drawn = [&] {
+        MenuTextHook::Add(game.data(), text.data(), place.data(), below.data(), colors.data(), view.data());
+        MenuTextHook::NextFrame();
+        return MenuTextHook::Newest();
+	};
+	frame = drawn();
+	Check(frame->texts.size() == 1, "a text of a menu in the world is missing");
+	if (frame->texts.size() == 1) {
+		const auto& found = frame->texts[0];
+		const auto  near  = [](float a, float b) { return std::abs(a - b) < 0.001f; };
+		Check(found.in_world && near(found.x0, 0.25f) && near(found.x1, 0.375f) && near(found.y0, 0.4f) && near(found.y1, 0.427f),
+		      "a text in the world is at the wrong place");
+	}
+	for (int i = 0; i < 3; i++) {
+		MenuTextHook::NextFrame();
+	}
+	place[14] = -10;
+	Check(drawn()->texts.empty(), "a text behind the camera can be clicked");
+	place[14] = 10;
+	place[0]  = -0.01f;
+	Check(drawn()->texts.empty(), "a text can be clicked from behind");
 	MenuTextHook::Want(false);
 }
 

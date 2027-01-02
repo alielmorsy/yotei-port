@@ -133,7 +133,7 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 | Middle click | Target lock or spyglass (Yōtei’s use of the Focused Hearing slot) | |
 | `Space`, `Enter` | `Space` jumps | Confirm |
 | `Left Alt` | Dodge | |
-| `Esc`, `Backspace` | `Esc` opens Settings; hold it where the game asks for it, as to leave a camp | Back |
+| `Esc`, `Backspace` | `Esc` opens the game’s menu, or closes what the game shows, as a note or a camp | Back |
 | `Shift` | Sprint | |
 | `Ctrl` | Aim | L2 |
 | `Q` | Block or parry, change aiming side while aiming | L1 |
@@ -141,7 +141,7 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 | `T`, mouse side button 1 | Hold for the weapon or stance wheel | |
 | `F` | Use quickfire weapon | Square, R1 in Settings |
 | `R`, mouse side button 2 | Hold to select quickfire weapon | `R` is Triangle |
-| `1`–`4` | Choose Stone, Water, Wind, Moon on the stance wheel | `3` is Circle, `4` is Cross |
+| `1`–`4` | Choose Stone, Water, Wind, Moon on the stance wheel, or a quick answer when the game asks | `3` is Circle, `4` is Cross |
 | `1`–`5` | Choose a weapon or quickfire slot while its wheel is open (Yōtei adds slot five) | |
 | `C` | Crouch or concentrate | R2 |
 | `V` | Special ability | R3 |
@@ -149,12 +149,12 @@ Keys below are physical positions on a US keyboard. The game shows the local key
 | `Z` | Heal | L3 |
 | `H`, `P` | Call horse, photo mode | |
 | `G`, `Y`, `5`, `6` | Guiding Wind, shamisen, draw or stow weapon, bow | |
-| `Tab`, `M` | Open the map | `M` opens the map |
+| `Tab`, `M` | Open the map, or view what the game has just shown | `M` opens the map |
 | `B` | Toggle mouse drawing for Yōtei’s continuous touch gestures | |
 
 Guiding Wind, shamisen, draw or stow, and bow have dedicated keys. Each key supplies the corresponding gesture to the game. For continuous touch, the mouse takes over when an interaction, such as painting, has waited for a finger for half a second. It stays with the camera while you fight, aim, ride or dodge. Hold the left mouse button to draw and press the on-screen `B` shortcut to return to the camera. The game can request drawing again on the next interaction.
 
-Game menus show the pointer, and a click confirms the item under it. The game’s menus know no pointer, so the emulator reads from the game where the texts of a menu are and which one is lit, moves the highlight to the one under the pointer with the direction buttons, and then confirms. That takes a moment for each step. A click on a page name at the top opens that page, and a click on a hint such as “Esc Exit” presses its button. On the map a click confirms at the map’s own cursor. Where the texts do not tell, it watches the picture instead. If the highlight does not get there, nothing is confirmed; a second click within two seconds confirms what is highlighted. Hold the button for items that want to be held. The wheel and the navigation keys move the highlight as well, and any key ends the search. The environment variable `KYTY_MENU_CLICK=0` makes every click confirm the highlighted item at once.
+Game menus show the pointer, and a click confirms the item under it. The game’s menus know no pointer, so the emulator reads from the game where the texts of a menu are and which one is lit, moves the highlight to the one under the pointer with the direction buttons, and then confirms. That takes a moment for each step. A click on a page name at the top opens that page, and a click on a hint such as “Esc Exit” presses its button. On the map a click confirms at the map’s own cursor. A click where there is nothing does nothing. Where the texts do not tell, it watches the picture instead. If the highlight does not get there, nothing is confirmed; a second click within two seconds confirms what is highlighted. A double click counts as one click. Hold the button for items that want to be held. The wheel and the navigation keys move the highlight as well, and any key ends the search. The environment variable `KYTY_MENU_CLICK=0` makes every click confirm the highlighted item at once.
 
 The emulator’s close-game menu also supports selecting an item by pointing at it.
 

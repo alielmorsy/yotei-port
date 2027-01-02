@@ -871,11 +871,17 @@ struct FakeGame {
 	    Action {72, {Hook::L1 | Hook::R1, Hook::L1 | Hook::R1, Hook::Square | Hook::L1, Hook::Right | Hook::R1}}, // Ultimate
 	    Action {73, {Hook::Cross, Hook::Cross, Hook::Cross, Hook::Cross}}, // Yes
 	    Action {74, {Hook::Circle, Hook::Circle, Hook::Circle, Hook::Circle}}, // No
+	    Action {80, {Hook::Triangle, Hook::Triangle, Hook::Triangle, Hook::Triangle}}, // HudFaceUp
+	    Action {81, {Hook::Cross, Hook::Cross, Hook::Cross, Hook::Cross}}, // HudFaceDown
+	    Action {82, {Hook::Square, Hook::Square, Hook::Square, Hook::Square}}, // HudFaceLeft
+	    Action {83, {Hook::Circle, Hook::Circle, Hook::Circle, Hook::Circle}}, // HudFaceRight
 	    Action {84, {Hook::Up, Hook::Up, Hook::Up, Hook::Up}}, // MenuUp
 	    Action {85, {Hook::Down, Hook::Down, Hook::Down, Hook::Down}}, // MenuDown
 	    Action {93, {Hook::Cross, Hook::Cross, Hook::Cross, Hook::Cross}}, // MenuX
 	    Action {95, {Hook::Circle, Hook::Circle, Hook::Circle, Hook::Circle}}, // MenuCircle
 	    Action {98, {Hook::R1, Hook::R1, Hook::R1, Hook::R1}}, // MenuR1
+	    Action {92, {Hook::Triangle, Hook::Triangle, Hook::Triangle, Hook::Triangle}}, // MenuTriangle
+	    Action {103, {Hook::TouchClick, Hook::TouchClick, Hook::TouchClick, Hook::TouchClick}}, // MenuTouchClick
 	};
 
 	FakeGame() : game(Hook::ImageSize), controller(0x6000), table(0x400), states(0x1000) {
@@ -1178,20 +1184,17 @@ void TestPcKeys() {
 	game.Handle({{73}, character});
 	Check(Press(-SDL_BUTTON_LEFT) == PAD_BUTTON_CROSS && Press(-SDL_BUTTON_RIGHT) == PAD_BUTTON_TRIANGLE,
 	      "a click does not answer a question");
-	// Something to skip with Circle.
+	// A note or a camp, which Circle leaves while the character can still pause.
 	game.Handle({{74}, character});
-	const auto start = now;
-	Check(Press(SDL_SCANCODE_ESCAPE) == 0 && host_buttons == PAD_BUTTON_OPTIONS, "Escape does not open the menu");
-	WaitAt(start + 100);
-	Check(host_buttons == 0, "a tap on Escape never ends");
-	HostInputKey(SDLK_UNKNOWN, true, SDL_SCANCODE_ESCAPE);
-	WaitAt(start + 200);
-	Check(host_buttons == 0, "Escape does something before it is clear what");
-	WaitAt(start + 360);
-	Check(host_buttons == PAD_BUTTON_CIRCLE, "holding Escape does not leave a camp");
-	HostInputKey(SDLK_UNKNOWN, false, SDL_SCANCODE_ESCAPE);
-	WaitAt(start + 500);
-	Check(host_buttons == 0, "Circle stays held");
+	Check(Press(SDL_SCANCODE_ESCAPE) == PAD_BUTTON_CIRCLE && host_buttons == 0, "Escape does not close a note");
+	WaitAt(now + 500);
+	Check(host_buttons == 0, "Escape opens the menu behind a note");
+	// Quick answers, one for each of these buttons.
+	Check(Press(SDL_SCANCODE_1) == 0, "the numbers do something while nobody asks");
+	game.Handle({{80, 81, 82, 83}, character});
+	Check(Press(SDL_SCANCODE_1) == PAD_BUTTON_SQUARE && Press(SDL_SCANCODE_2) == PAD_BUTTON_CROSS &&
+	          Press(SDL_SCANCODE_3) == PAD_BUTTON_TRIANGLE && Press(SDL_SCANCODE_4) == PAD_BUTTON_CIRCLE && host_buttons == 0,
+	      "the numbers do not choose an answer");
 	// The character goes first, or takes both itself.
 	game.Handle({character, {73, 74, 84, 85, 93, 95, 98}});
 	Check(plays(), "a menu behind the character takes its keys");
@@ -1612,34 +1615,63 @@ void TestMenuClick() {
 	advance(2600);
 	Check(host_buttons == 0 && !g_click.active && !MenuPictures::Begin(), "a click in a menu never ends");
 
+	// The second half of a double click does not reach what the first one opened, or the character.
+	for (const bool closes: {false, true}) {
+		focus = 1;
+		advance(time + 2000);
+		click(true, 145.0f);
+		click(false, 145.0f);
+		advance(time + 100);
+		click(true, 145.0f); // While the highlight moves.
+		click(false, 145.0f);
+		Check(advance(time + 200) == 2 || focus == 2, "a double click goes elsewhere");
+		for (const Uint64 end = time + 2000; g_click.active && time < end;) {
+			advance(time + 5);
+		}
+		Check(!g_click.active && focus == 2, "a double click does not choose the entry under the cursor");
+		if (closes) {
+			game.Close();
+		}
+		click(true, 146.0f); // After it was confirmed.
+		Check(host_buttons == 0 && !g_click.active, "a double click confirms twice");
+		click(false, 146.0f);
+		Check(host_buttons == 0 && !g_click.down, "a double click leaves something behind");
+	}
+	advance(time + 600);
+	click(true, 145.0f);
+	Check(host_buttons == PAD_BUTTON_SQUARE, "a later click in play does nothing");
+	click(false, 145.0f);
+	game.Show(66, 0);
+	advance(time + 2000);
+
 	// Below the last entry there is nothing. Another click confirms what has the highlight.
 	click(true, 250.0f);
 	click(false, 250.0f);
-	Check(advance(5000) == -1 && !g_click.active && focus != 2, "a click beside the entries confirms one");
+	Check(advance(time + 2400) == -1 && !g_click.active && focus != 2, "a click beside the entries confirms one");
 	click(true, 250.0f);
 	Check(host_buttons == PAD_BUTTON_CROSS, "the next click does not confirm the entry with the highlight");
 	click(false, 250.0f);
 	Check(host_buttons == 0, "the next click stays pressed");
 
 	// A key takes over.
-	advance(8000);
+	advance(time + 3000);
 	click(true, 105.0f);
 	click(false, 105.0f);
-	advance(8100);
+	advance(time + 100);
 	HostInputKey(SDLK_RETURN, true, SDL_SCANCODE_RETURN);
-	advance(8200);
+	advance(time + 100);
 	Check(!g_click.active && host_buttons == PAD_BUTTON_CROSS, "a click goes on after a key");
 	HostInputKey(SDLK_RETURN, false, SDL_SCANCODE_RETURN);
 
 	// Without any picture a click is what it was.
-	advance(10'000);
+	advance(time + 2000);
 	click(true, 145.0f);
 	for (const Uint64 end = time + 600; time < end; time += 5) {
 		WaitAt(time);
 	}
 	Check(host_buttons == PAD_BUTTON_CROSS, "a click needs a picture");
 	click(false, 145.0f);
-	WaitAt(time + 100);
+	WaitAt(time + 600);
 	game.Close();
 	click(true, 145.0f);
 	Check(host_buttons == PAD_BUTTON_SQUARE, "a click in play goes to a menu");
@@ -1676,6 +1708,40 @@ void TestKeyNames() {
 	PcInputHook::SetKeyArt([](std::string_view key) { return key == "Escape" || key == "E"; });
 	Check(named("\xef\x8c\xbb \xef\x82\x8f", "\xef\x82\x87 \xef\x82\x89"),
 	      "a button of a menu has no picture in play");
+	// U+F340 MenuTouchClick, U+F32F HudFaceLeft, U+F32E HudFaceDown and U+F335 MenuTriangle.
+	PcInputHook::SetKeyArt(nullptr);
+	Check(named("\xef\x8d\x80 View", "[Tab] View"), "the map's key is not named in play");
+	Check(named("\xef\x8c\xaf", "1") && named("\xef\x8c\xae", "2"), "the quick answers have other numbers");
+	// Keys that no button shows get symbols of their own, in the free places of the texture.
+	PcInputHook::SetKeyArt([](std::string_view key) { return key == "R" || key == "1"; });
+	std::vector<PcInputHook::Symbol> symbol_table {{0xf080, 1, 2, 66, 66, 3, 4, 70, 0}, {0xf081, 5, 6, 66, 66, 3, 4, 70, 0},
+	                                               {0xf350, 7, 8, 9, 10, 11, 12, 13, 0}};
+	std::vector<uint8_t> font(0x50);
+	FakeGame::Put(font.data() + PcInputHook::FontKind, PcInputHook::SymbolKind);
+	FakeGame::Put(font.data() + PcInputHook::FontPixel, 1.0f / 1024.0f);
+	FakeGame::Put(font.data() + PcInputHook::FontSymbols, symbol_table.data());
+	FakeGame::Put(font.data() + PcInputHook::FontCount, static_cast<int32_t>(symbol_table.size()));
+	FakeGame::Put(game.game.data() + PcInputHook::SymbolFont, font.data());
+	Check(!PcInputHook::AddExtraSymbols(game.game.data()) && named("\xef\x8c\xb5 Leaving", "[R] Leaving") &&
+	          PcInputHook::ExtraKeys().empty(),
+	      "symbols are added without a place for them");
+	PcInputHook::SetExtraPlaces({{100, 200}, {300, 400}, {500, 600}});
+	Check(PcInputHook::AddExtraSymbols(game.game.data()) && !PcInputHook::AddExtraSymbols(game.game.data()),
+	      "the symbols are not added once");
+	const PcInputHook::Symbol* added = nullptr;
+	int32_t                    count = 0;
+	std::memcpy(&added, font.data() + PcInputHook::FontSymbols, sizeof(added));
+	std::memcpy(&count, font.data() + PcInputHook::FontCount, sizeof(count));
+	Check(count == 6 && added[2].code == 0xf350 &&
+	          added[3].code == 0xf360 && added[4].code == 0xf361 && added[4].x == 300 && added[4].y == 400 &&
+	          added[4].w == 66 && added[4].advance == 70 && symbol_table[2].code == 0xf350,
+	      "the added symbols are wrong");
+	const auto keys = PcInputHook::ExtraKeys();
+	Check(keys.size() == 2 && keys[0].data() == std::string_view("R") && keys[1].data() == std::string_view("1") &&
+	          named("\xef\x8c\xb5 Leaving", "\xef\x8d\xa0 Leaving") && named("\xef\x8c\xaf", "\xef\x8d\xa1"),
+	      "a key without a button has no picture");
+	Check(named("\xef\x8d\x83", "\xef\x82\x8a"), "a stick has no picture");
+	Check(HostInputIconKey("Key:R", false) == "R", "the picture of an added key is another one");
 	PcInputHook::SetKeyArt(nullptr);
 	Check(KeyName(SDL_SCANCODE_Z).data() == std::string_view("Y"), "the keys have names of another keyboard");
 	Fake::russian = true;

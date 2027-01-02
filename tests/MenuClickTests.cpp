@@ -258,6 +258,15 @@ void TestOthers() {
 	Expect(menu, menu.Click(320 + (60 + 20 - 320) * 16 / 21, box.y + 4, true, false, 21.0f / 9.0f), 3, "a wide window");
 	menu = List(5, 20);
 	Expect(menu, menu.Click(20, 144, true, false, 21.0f / 9.0f), -1, "a black bar");
+	MenuPicture picture;
+	menu         = List(5, 20);
+	menu.scenery = 20;
+	menu.Draw(10'000, picture);
+	const auto empty = [&](int x, int y) {
+		return Libs::Graphics::IsEmptyPlace(picture, static_cast<float>(x) / MenuPicture::WIDTH, static_cast<float>(y) / MenuPicture::HEIGHT);
+	};
+	Expect(menu, empty(500, 300) && empty(639, 359) && empty(0, 0), true, "a place with background only");
+	Expect(menu, empty(box.x + 20, box.y + 4), false, "a place with an entry");
 }
 
 } // namespace
