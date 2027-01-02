@@ -6,10 +6,12 @@
 #include "kernel/memory.h"
 #include "loader/elf.h"
 #include "loader/runtimeLinker.h"
+#include "loader/simplifiedControls.h"
 #include "loader/systemContent.h"
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -273,6 +275,58 @@ bool Apply(const std::vector<std::filesystem::path>& plan_paths, Program* main_p
 		         plan.file.c_str());
 	}
 	return true;
+}
+
+void ApplySimplifiedControls(const Program& game) {
+	if (const auto* option = std::getenv("KYTY_SIMPLIFIED_CONTROLS");
+	    option != nullptr && std::strcmp(option, "0") == 0) {
+		return;
+	}
+
+	Plan plan;
+	plan.title_id = "PPSA26344";
+	plan.version  = "02.002.000";
+	plan.process  = "eboot.bin";
+	std::string error;
+	if (!ValidateGame(plan, &game, &error)) {
+		::printf("Simplified controls: skipped, expected PPSA26344 02.002.000 eboot.bin\n");
+		return;
+	}
+
+	// WindowInit has initialized SDL. Include devices still waiting for a player slot.
+	int count = 0;
+	auto* ids = SDL_GetGamepads(&count);
+	if (ids == nullptr) {
+		::printf("Simplified controls: cannot enumerate gamepads, skipped\n");
+		return;
+	}
+	std::vector<SimplifiedControls::Pad> pads;
+	for (int i = 0; i < count; ++i) {
+		pads.push_back({SDL_GetGamepadTypeForID(ids[i]), SDL_GetGamepadVendorForID(ids[i]),
+		                SDL_GetGamepadProductForID(ids[i])});
+	}
+	SDL_free(ids);
+	if (!SimplifiedControls::ShouldApply(pads)) {
+		return;
+	}
+
+	if (!SimplifiedControls::Matches({reinterpret_cast<const uint8_t*>(game.base_vaddr),
+	                                  game.mapped_size})) {
+		::printf("Simplified controls: unexpected initializer bytes, skipped\n");
+		return;
+	}
+	for (const auto& site: SimplifiedControls::Sites) {
+		const auto code = SimplifiedControls::Replacement(site);
+		plan.writes.push_back({0, game.base_vaddr + site.offset,
+		                       {site.original.begin(), site.original.end()}, {code.begin(), code.end()}});
+	}
+	if (!ApplyWrites(&plan, game, &error)) {
+		EXIT("Simplified controls: %s\n", error.c_str());
+	}
+	for (const auto& write: plan.writes) {
+		g_written.emplace_back(write.target_address, write.on.size());
+	}
+	::printf("Simplified controls: applied game defaults\n");
 }
 
 bool ApplyPending(Program* program) {

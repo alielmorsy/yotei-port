@@ -17,6 +17,7 @@ namespace GamePatch {
 bool Apply(const std::vector<std::filesystem::path>& plan_paths, Program* main_program,
            const std::vector<Program*>& programs);
 bool ApplyPending(Program* program);
+void ApplySimplifiedControls(const Program& game);
 // Where the applied patches have code: their caves, and what they changed in a module, with a few bytes around it.
 [[nodiscard]] const std::vector<std::pair<uint64_t, uint64_t>>& Written(); // Address and size.
 void Clear();
