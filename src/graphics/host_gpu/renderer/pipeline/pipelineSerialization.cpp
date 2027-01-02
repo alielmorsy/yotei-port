@@ -3169,43 +3169,35 @@ std::vector<const GraphicsPipelineKey*> PipelineCache::LoadShaderManifest(
 		return {};
 	}
 
-	std::unordered_map<std::string, std::optional<std::vector<uint8_t>>> file_cache;
-	const auto load_game_file = [&](const std::string& rel_path) -> const std::vector<uint8_t>* {
-		if (const auto it = file_cache.find(rel_path); it != file_cache.end()) {
-			return it->second ? &*it->second : nullptr;
+	// A manifest can reference hundreds of XPPS files. Keep only the resolved
+	// paths, not their complete contents: a shader uses just one bounded slice.
+	std::unordered_map<std::string, std::filesystem::path> file_paths;
+	const auto resolve_game_file = [&](const std::string& rel_path) -> const std::filesystem::path& {
+		const auto [it, inserted] = file_paths.try_emplace(rel_path);
+		if (inserted && IsSafeRelPath(rel_path)) {
+			it->second = Loader::SystemContentResolveGameFile(rel_path);
 		}
-		if (!IsSafeRelPath(rel_path)) {
-			file_cache.emplace(rel_path, std::nullopt);
-			return nullptr;
-		}
-		const auto resolved = Loader::SystemContentResolveGameFile(rel_path);
-		if (resolved.empty() || !Common::File::IsFileExisting(resolved)) {
-			file_cache.emplace(rel_path, std::nullopt);
-			return nullptr;
-		}
-		std::vector<uint8_t> data;
-		if (!ReadBytes(resolved, data) || data.empty()) {
-			file_cache.emplace(rel_path, std::nullopt);
-			return nullptr;
-		}
-		auto [inserted, _] = file_cache.emplace(rel_path, std::move(data));
-		return &*inserted->second;
+		return it->second;
 	};
 	const auto resolve_slice = [&](const std::string& rel_path, uint64_t offset, uint32_t byte_len,
 	                               uint64_t expected_hash, std::vector<uint32_t>& out) -> bool {
-		if (byte_len == 0 || (byte_len % sizeof(uint32_t)) != 0) {
+		constexpr uint32_t LargestShader = 32u << 20u; // Far above the game's shaders.
+		if (byte_len == 0 || byte_len > LargestShader || (byte_len % sizeof(uint32_t)) != 0) {
 			return false;
 		}
-		const auto* file = load_game_file(rel_path);
-		if (file == nullptr || offset > file->size() || byte_len > file->size() - offset) {
-			return false;
-		}
-		const uint8_t* ptr = file->data() + offset;
-		if (XXH3_64bits(ptr, byte_len) != expected_hash) {
-			return false;
-		}
+		const auto& resolved = resolve_game_file(rel_path);
+		if (resolved.empty() || !Common::File::IsFileExisting(resolved)) return false;
+		Common::File file;
+		if (!file.Open(resolved, Common::File::Mode::Read)) return false;
+		const auto size = file.Size();
+		if (offset > size || byte_len > size - offset) return false;
 		out.resize(byte_len / sizeof(uint32_t));
-		std::memcpy(out.data(), ptr, byte_len);
+		uint32_t read = 0;
+		file.ReadAt(offset, out.data(), byte_len, &read);
+		if (read != byte_len || XXH3_64bits(out.data(), byte_len) != expected_hash) {
+			out.clear();
+			return false;
+		}
 		return true;
 	};
 
