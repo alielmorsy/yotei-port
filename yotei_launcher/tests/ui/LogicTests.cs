@@ -462,7 +462,7 @@ static class LogicTests
         // AMD: what was played on an RX 7900 XT.
         static Settings Amd(string gpu, int vram, int w, int h, int hz) { var x = new Settings(); Logic.Suggest(x, new Info { Pc = new(gpu, "", vram, 32), Screen = new(w, h), Hz = hz, Threads = 16, FsrDir = "x", FsrUpscales = true }); return x; }
         var played = Amd("AMD Radeon RX 7900 XT", 20, 3840, 2160, 240);
-        Yes(played is { Output: "3840x2160", Scale: "twothirds", Detail: "full", Upscaler: "fsr4", FsrModel: "int8-lite", FrameGen: false, RayTracing: true, TextureSkip: 0, AsyncCompute: true, OcclusionQueries: false, GpuImageFills: true, FlipsWhenReady: true, MaxFps: 34, Fps: 60, ShaderThreads: 4 } && Logic.IsTested(played), "the tested setup");
+        Yes(played is { Output: "3840x2160", Scale: "twothirds", Detail: "full", Upscaler: "fsr4", FsrModel: "int8-lite", FrameGen: false, RayTracing: true, TextureSkip: 0, AsyncCompute: true, OcclusionQueries: false, GpuImageFills: true, Tessellation: true, FlipsWhenReady: true, MaxFps: 34, Fps: 60, ShaderThreads: 4 } && Logic.IsTested(played), "the tested setup");
         Yes(Amd("AMD Radeon RX 6800", 16, 3840, 2160, 60) is { Output: "3840x2160", Scale: "performance", MaxFps: 30, FrameGen: false }, "a slower AMD card");
         Yes(Amd("AMD Radeon RX 7900 XT", 20, 2560, 1440, 144) is { Output: "2560x1440", Scale: "quality", MaxFps: 30 }, "a 1440p screen");
         // Other cards: every value as it was before there was a setup for AMD.

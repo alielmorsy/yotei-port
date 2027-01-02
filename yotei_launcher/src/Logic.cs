@@ -137,7 +137,7 @@ public static class Logic
         s.Upscaler = "fsr4";
         // What was played on an RX 7900 XT: at least 30 frames, evenly spaced, and a good picture before more frames. Slower cards draw less for a 4K picture.
         if (s.Output == "3840x2160") s.Scale = Regex.IsMatch(gpu, @"RX\s?(79\d\d|90[78]\d)", RegexOptions.IgnoreCase) ? "twothirds" : "performance";
-        (s.FrameGen, s.AsyncCompute, s.OcclusionQueries, s.GpuImageFills, s.Tessellation) = (false, true, false, true, false);
+        (s.FrameGen, s.AsyncCompute, s.OcclusionQueries, s.GpuImageFills, s.Tessellation) = (false, true, false, true, true);
         KeepEven(s, info.Hz);
     }
 
