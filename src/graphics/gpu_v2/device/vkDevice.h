@@ -218,6 +218,8 @@ public:
 	bool RunOneShot(QueueKind queue, const std::function<void(VkCommandBuffer)>& record);
 
 private:
+	friend struct SlabAllocatorTestAccess;
+
 	struct QueueInfo {
 		VkQueue     queue          = VK_NULL_HANDLE;
 		uint32_t    family         = 0;

@@ -23,6 +23,8 @@ constexpr VkDeviceSize LargeSlab    = TlsfHeap::MAX_SIZE; // For what takes up t
 // Kept blocks that a frame uses again and again must not go, or every frame would wait for the driver.
 constexpr std::chrono::milliseconds KeptIdle {5000};
 constexpr std::chrono::milliseconds KeptIdleFull {250};
+// Warmed slabs stay across startup and loading, not forever once unused in play.
+constexpr std::chrono::seconds WarmKeptIdle {60};
 
 // Of powers of two, as all of Vulkan's alignments are.
 constexpr VkDeviceSize AlignUp(VkDeviceSize value, VkDeviceSize alignment) {
@@ -50,6 +52,65 @@ static_assert(ListFrom(64 * 64) == 64 && ListFrom(65 * 64) == 65);
 static_assert(ListFrom(2 * TlsfHeap::MAX_SIZE) < 18 * 32); // As many as there are.
 
 } // namespace
+
+size_t PickEmptySlabToTrim(std::span<const EmptySlabInfo> slabs, uint32_t device_type, VkDeviceSize small_slab_size,
+                           bool over_budget) noexcept {
+	struct Bucket {
+		uint32_t count      = 0;
+		size_t   best_index = SIZE_MAX; // Largest eligible slab in this bucket.
+	};
+	// Slot VK_MAX_MEMORY_TYPES separates empty 64 MiB device slabs from smaller device slabs when not over budget.
+	std::array<Bucket, VK_MAX_MEMORY_TYPES + 1> buckets {};
+	const bool split_device = !over_budget && small_slab_size > 0 && small_slab_size < LargeSlab;
+	for (size_t i = 0; i < slabs.size(); ++i) {
+		const auto& slab = slabs[i];
+		if (slab.type >= VK_MAX_MEMORY_TYPES) {
+			continue;
+		}
+		const size_t slot =
+		    split_device && slab.type == device_type && slab.size == LargeSlab ? VK_MAX_MEMORY_TYPES : slab.type;
+		auto& bucket = buckets[slot];
+		bucket.count++;
+		bool may_go = false;
+		if (!slab.warm_protected) {
+			may_go = slab.idle >= KeptIdle;
+		} else if (slab.host) {
+			// Keep freshly preallocated host-texture blocks for 60 s from warming, even over budget.
+			may_go = false;
+		} else {
+			may_go = over_budget && slab.idle >= KeptIdle;
+		}
+		if (may_go && (bucket.best_index == SIZE_MAX || slab.size > slabs[bucket.best_index].size ||
+		               (slab.size == slabs[bucket.best_index].size && slab.idle > slabs[bucket.best_index].idle))) {
+			bucket.best_index = i;
+		}
+	}
+	const uint32_t keep_small_device =
+	    split_device ? std::min<uint32_t>(4u, static_cast<uint32_t>(std::max<VkDeviceSize>(1, LargeSlab / small_slab_size)))
+	                 : 2u;
+	size_t found = SIZE_MAX;
+	for (size_t slot = 0; slot < buckets.size(); ++slot) {
+		const auto& bucket = buckets[slot];
+		if (bucket.best_index == SIZE_MAX) {
+			continue;
+		}
+		const uint32_t keep = over_budget                   ? 1u
+		                      : slot == VK_MAX_MEMORY_TYPES ? 2u
+		                      : slot == device_type         ? keep_small_device
+		                                                    : static_cast<uint32_t>(MaxEmptySlabs);
+		if (bucket.count <= keep) {
+			continue;
+		}
+		const auto& candidate = slabs[bucket.best_index];
+		const bool  better =
+		    found == SIZE_MAX || candidate.size > slabs[found].size ||
+		    (candidate.size == slabs[found].size && !candidate.host && slabs[found].host);
+		if (better) {
+			found = bucket.best_index;
+		}
+	}
+	return found;
+}
 
 void TlsfHeap::Reset(uint32_t size, uint32_t granularity) {
 	*this         = {};
@@ -601,7 +662,8 @@ bool SlabAllocator::Warmup(uint32_t type, uint32_t count, VkDeviceSize slab_byte
 		if (m_vk == nullptr || !MakeMemory(slab_bytes, type, nullptr, slab)) {
 			return false;
 		}
-		slab.warm = true;
+		slab.warm       = true;
+		slab.warm_until = slab.idle_since + WarmKeptIdle;
 		slab.heap.Reset(static_cast<uint32_t>(slab_bytes), static_cast<uint32_t>(m_granularity));
 		std::scoped_lock lock(m_mutex);
 		(void)AddSlab(std::move(slab));
@@ -884,35 +946,34 @@ void SlabAllocator::TrimOne(bool over_budget) {
 	Slab       unused;
 	{
 		std::scoped_lock lock(m_mutex);
-		if (now - m_last_trim < std::chrono::milliseconds(over_budget && m_strict ? 50 : 250)) {
+		// The card stands still for each free, and a full one may stay full for a whole scene.
+		const bool hurry = over_budget && !FramesCome();
+		if (now - m_last_trim < std::chrono::milliseconds(hurry && m_strict ? 50 : 250)) {
 			return;
 		}
 		Slab* found = nullptr;
-		if (!m_kept.empty() && now - m_slabs[m_kept.front()].idle_since >= (over_budget ? KeptIdleFull : KeptIdle)) {
+		if (!m_kept.empty() && now - m_slabs[m_kept.front()].idle_since >= (hurry ? KeptIdleFull : KeptIdle)) {
 			found = &m_slabs[m_kept.front()];
 			m_kept.erase(m_kept.begin());
 		} else {
-			struct Empty {
-				uint32_t count   = 0;
-				Slab*    largest = nullptr; // Of those that may go.
-			};
-			std::array<Empty, VK_MAX_MEMORY_TYPES> empty {};
-			for (auto& slab: m_slabs) {
+			std::vector<EmptySlabInfo> infos;
+			std::vector<size_t>        indices;
+			for (size_t i = 0; i < m_slabs.size(); ++i) {
+				const auto& slab = m_slabs[i];
 				if (slab.memory == VK_NULL_HANDLE || slab.large || slab.UsedBytes() != 0) {
 					continue;
 				}
-				auto& of_type = empty[slab.type];
-				of_type.count++;
-				if ((over_budget || !slab.warm) && now - slab.idle_since >= KeptIdle &&
-				    (of_type.largest == nullptr || slab.size > of_type.largest->size)) {
-					of_type.largest = &slab;
-				}
+				infos.push_back({.type           = slab.type,
+				                 .size           = slab.size,
+				                 .host           = slab.host,
+				                 .warm_protected = slab.warm && now < slab.warm_until,
+				                 .idle = std::chrono::duration_cast<std::chrono::milliseconds>(now - slab.idle_since)});
+				indices.push_back(i);
 			}
-			for (const auto& [count, largest]: empty) {
-				if (count > (over_budget ? 1u : MaxEmptySlabs) && largest != nullptr &&
-				    (found == nullptr || largest->size > found->size)) {
-					found = largest;
-				}
+			if (const size_t pick =
+			        PickEmptySlabToTrim(infos, m_vk->DeviceLocalMemType(), m_slab_size, over_budget);
+			    pick != SIZE_MAX) {
+				found = &m_slabs[indices[pick]];
 			}
 		}
 		if (found == nullptr) {
@@ -1013,10 +1074,12 @@ bool SlabAllocator::HasRoom(VkDeviceSize size, VkDeviceSize alignment) {
 	                   SlabContent::Linear, false, place)) {
 		return false;
 	}
+	const auto from = m_draining != VK_NULL_HANDLE
+	                      ? std::ranges::find(m_slabs, m_draining, &Slab::memory)
+	                      : m_slabs.end();
 	auto&      slab = m_slabs[place.slab_index];
-	// An empty large one is no room, or one would run empty for another. An empty one of the configured size is, as
-	// Allocate takes it before any large one.
-	const bool good = slab.memory != m_draining && (slab.count > 1 || slab.size != LargeSlab);
+	const bool good = CanReuseSlabForDrain(slab.memory == m_draining, slab.count, slab.size,
+	                                       from != m_slabs.end() ? from->size : 0);
 	(void)slab.heap.Free(place.node, place.serial);
 	slab.count--;
 	return good;

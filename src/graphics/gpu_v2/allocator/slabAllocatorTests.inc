@@ -1,4 +1,5 @@
-// Included by tests/GpuV2Tests.cpp. All but the TlsfHeap tests need a Vulkan device, and are skipped without one.
+// Included by tests/GpuV2Tests.cpp. TlsfHeap and trim/drain policy tests run without a Vulkan device; the rest are
+// skipped without one.
 #include "graphics/gpu_v2/allocator/slabAllocator.h"
 #include "graphics/gpu_v2/device/vkDevice.h"
 
@@ -12,6 +13,45 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace Kyty::GpuV2 {
+
+struct SlabAllocatorTestAccess {
+	static void InitFakeDevice(VkDeviceContext& vk) {
+		vk.m_owns_device                              = false;
+		vk.m_device                                   = reinterpret_cast<VkDevice>(static_cast<uintptr_t>(1));
+		vk.m_properties.limits.bufferImageGranularity = 1;
+		vk.m_properties.limits.nonCoherentAtomSize    = 64;
+		vk.m_memory.memoryHeapCount                   = 2;
+		vk.m_memory.memoryHeaps[0].size               = 16ull << 30u;
+		vk.m_memory.memoryHeaps[1].size               = 8ull << 30u;
+		vk.m_memory.memoryHeaps[1].flags              = VK_MEMORY_HEAP_DEVICE_LOCAL_BIT;
+		vk.m_memory.memoryTypeCount                   = 2;
+		vk.m_memory.memoryTypes[0]                    = {0, 0}; // HostTexture (non-local, non-visible).
+		vk.m_memory.memoryTypes[1]                    = {VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 1};
+		vk.m_device_local_type                        = 1;
+		vk.m_host_cached_type                         = UINT32_MAX;
+		vk.m_memory_priority                          = false;
+	}
+
+	static void AdvanceClock(SlabAllocator& slabs, std::chrono::steady_clock::duration delta) {
+		std::scoped_lock lock(slabs.m_mutex);
+		for (auto& slab: slabs.m_slabs) {
+			if (slab.memory == VK_NULL_HANDLE) {
+				continue;
+			}
+			slab.idle_since -= delta;
+			if (slab.warm_until != std::chrono::steady_clock::time_point {}) {
+				slab.warm_until -= delta;
+			}
+		}
+		if (slabs.m_last_trim != std::chrono::steady_clock::time_point {}) {
+			slabs.m_last_trim -= delta;
+		}
+	}
+};
+
+} // namespace Kyty::GpuV2
 
 namespace Kyty::GpuV2::SlabAllocatorTests {
 
@@ -136,6 +176,152 @@ TEST(GpuV2TlsfHeap, ThoroughSearchFindsTheLastHole) {
 	EXPECT_EQ(heap.Allocate(size, 64, SlabContent::Linear, 101, false, offset), TlsfHeap::NONE);
 	EXPECT_NE(heap.Allocate(size, 64, SlabContent::Linear, 101, true, offset), TlsfHeap::NONE);
 	EXPECT_EQ(offset, 0u);
+}
+
+TEST(GpuV2SlabTrim, KeepsPerSizeReserveAndTrimsWarmedSlabsAfterLoad) {
+	constexpr uint32_t     DEV   = 1;
+	constexpr uint32_t     HOST  = 0;
+	constexpr VkDeviceSize SMALL = 16 * MIB;
+	constexpr VkDeviceSize LARGE = 64 * MIB;
+	using ms                     = std::chrono::milliseconds;
+
+	// Normal play keeps up to 2 large and 4 small device slabs separately.
+	const std::vector<EmptySlabInfo> at_reserve {
+	    {DEV, LARGE, false, false, ms {10000}}, {DEV, LARGE, false, false, ms {10000}},
+	    {DEV, SMALL, false, false, ms {10000}}, {DEV, SMALL, false, false, ms {10000}},
+	    {DEV, SMALL, false, false, ms {10000}}, {DEV, SMALL, false, false, ms {10000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(at_reserve, DEV, SMALL, false), SIZE_MAX);
+
+	// A third large device slab goes, even while only two small ones exist; oldest first.
+	const std::vector<EmptySlabInfo> extra_large {
+	    {DEV, LARGE, false, false, ms {6000}},
+	    {DEV, LARGE, false, false, ms {12000}},
+	    {DEV, LARGE, false, false, ms {9000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(extra_large, DEV, SMALL, false), 1u);
+
+	// Warmed device slabs stay during the 60 s warmup window, then trim down to reserve.
+	std::vector<EmptySlabInfo> warm_dev {
+	    {DEV, LARGE, false, true, ms {30000}},
+	    {DEV, LARGE, false, true, ms {30000}},
+	    {DEV, LARGE, false, true, ms {30000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(warm_dev, DEV, SMALL, false), SIZE_MAX);
+	warm_dev[2].warm_protected = false;
+	EXPECT_EQ(PickEmptySlabToTrim(warm_dev, DEV, SMALL, false), 2u);
+
+	// Freshly warmed host-texture slabs stay across loading even over budget, while warmed device slabs yield.
+	const std::vector<EmptySlabInfo> warm_host_over {
+	    {HOST, LARGE, true, true, ms {10000}},
+	    {HOST, LARGE, true, true, ms {10000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(warm_host_over, DEV, SMALL, true), SIZE_MAX);
+	const std::vector<EmptySlabInfo> warm_both_over {
+	    {HOST, LARGE, true, true, ms {10000}},
+	    {HOST, LARGE, true, true, ms {10000}},
+	    {DEV, LARGE, false, true, ms {6000}},
+	    {DEV, LARGE, false, true, ms {8000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(warm_both_over, DEV, SMALL, true), 3u);
+
+	// On equal size, excess device slabs go before host slabs.
+	const std::vector<EmptySlabInfo> device_before_host {
+	    {HOST, LARGE, true, false, ms {10000}}, {HOST, LARGE, true, false, ms {10000}},
+	    {HOST, LARGE, true, false, ms {10000}}, {HOST, LARGE, true, false, ms {10000}},
+	    {DEV, LARGE, false, false, ms {6000}},  {DEV, LARGE, false, false, ms {7000}},
+	    {DEV, LARGE, false, false, ms {8000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(device_before_host, DEV, SMALL, false), 6u);
+
+	// Over budget keeps at most one empty slab per memory type, largest going first.
+	const std::vector<EmptySlabInfo> over_mixed {
+	    {DEV, SMALL, false, false, ms {10000}},
+	    {DEV, LARGE, false, false, ms {10000}},
+	};
+	EXPECT_EQ(PickEmptySlabToTrim(over_mixed, DEV, SMALL, true), 1u);
+}
+
+namespace {
+
+uintptr_t g_fake_slab_handle = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL FakeAllocateSlab(VkDevice, const VkMemoryAllocateInfo*, const VkAllocationCallbacks*,
+                                                VkDeviceMemory* out) {
+	*out = reinterpret_cast<VkDeviceMemory>(++g_fake_slab_handle);
+	return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL FakeFreeSlab(VkDevice, VkDeviceMemory, const VkAllocationCallbacks*) {}
+
+} // namespace
+
+TEST(GpuV2SlabTrim, WarmedSlabsKeepProtectionAcrossFramesAndReuse) {
+	constexpr uint32_t     HOST  = 0;
+	constexpr uint32_t     DEV   = 1;
+	constexpr VkDeviceSize LARGE = 64 * MIB;
+	g_fake_slab_handle           = 100;
+
+	VkDeviceContext vk;
+	SlabAllocatorTestAccess::InitFakeDevice(vk);
+	SlabAllocator slabs;
+	GpuV2Config   cfg;
+	std::string   err;
+	ASSERT_TRUE(slabs.Initialize(vk, cfg, &err, false, {.allocate = FakeAllocateSlab, .free = FakeFreeSlab})) << err;
+	slabs.EndWarmup();
+
+	// Warm two host slabs, simulate a loading-screen flip, allocate, free, and trim at 6 s under pressure.
+	ASSERT_TRUE(slabs.Warmup(HOST, 2, LARGE));
+	slabs.NoteFrame();
+	SlabAllocation host_alloc;
+	ASSERT_TRUE(slabs.AllocateRequirements({.size = 1 * MIB, .alignment = 1024, .memoryTypeBits = 1u << HOST},
+	                                       SlabMemoryClass::HostTexture, SlabContent::Optimal, nullptr, host_alloc));
+	slabs.FreeDevice(host_alloc);
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(6));
+	slabs.TrimOne(true);
+	slabs.TrimOne(false);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 0u);
+	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 2u);
+
+	// Once 60 s from warming has elapsed, the warmed host slab trims down to one empty slab over budget.
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(55));
+	slabs.TrimOne(true);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 1u);
+	EXPECT_EQ(slabs.QuerySharedStats(HOST).block_count, 1u);
+
+	// Warmed device slabs also keep 60 s protection below budget across frames and reuse, but yield over budget.
+	ASSERT_TRUE(slabs.Warmup(DEV, 3, LARGE));
+	slabs.NoteFrame();
+	SlabAllocation dev_alloc;
+	ASSERT_TRUE(slabs.AllocateRequirements({.size = 16 * MIB, .alignment = 1024, .memoryTypeBits = 1u << DEV},
+	                                       SlabMemoryClass::DeviceLocal, SlabContent::Optimal, nullptr, dev_alloc));
+	slabs.FreeDevice(dev_alloc);
+	SlabAllocatorTestAccess::AdvanceClock(slabs, std::chrono::seconds(6));
+	slabs.TrimOne(false);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 1u);
+	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 3u);
+	slabs.TrimOne(true);
+	EXPECT_EQ(slabs.GetStats().trimmed_slabs, 2u);
+	EXPECT_EQ(slabs.QuerySharedStats(DEV).block_count, 2u);
+
+	slabs.Shutdown();
+}
+
+TEST(GpuV2DrainRoom, RefusesSameSizeEmptySlabToPreventPingPong) {
+	constexpr VkDeviceSize SMALL = 16 * MIB;
+	constexpr VkDeviceSize LARGE = 64 * MIB;
+	// Never move back into the draining slab itself.
+	EXPECT_FALSE(CanReuseSlabForDrain(true, 2, SMALL, SMALL));
+	// Non-empty slabs of either size are valid destinations.
+	EXPECT_TRUE(CanReuseSlabForDrain(false, 2, SMALL, SMALL));
+	EXPECT_TRUE(CanReuseSlabForDrain(false, 2, LARGE, SMALL));
+	// Empty 64 MiB slabs never count.
+	EXPECT_FALSE(CanReuseSlabForDrain(false, 1, LARGE, LARGE));
+	EXPECT_FALSE(CanReuseSlabForDrain(false, 1, LARGE, SMALL));
+	// Draining a small slab refuses an empty small slab (no ping-pong), while draining a large slab accepts one.
+	EXPECT_FALSE(CanReuseSlabForDrain(false, 1, SMALL, SMALL));
+	EXPECT_TRUE(CanReuseSlabForDrain(false, 1, SMALL, LARGE));
+	EXPECT_TRUE(CanReuseSlabForDrain(false, 1, SMALL, 0));
 }
 
 // ---------------------------------------------------------------------------------------------------------
