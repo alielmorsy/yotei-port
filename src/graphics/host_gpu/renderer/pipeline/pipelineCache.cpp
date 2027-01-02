@@ -78,6 +78,15 @@ bool MapsDriverCache() {
 	return maps;
 }
 
+// KYTY_PACED_CACHE_SAVE=0 brings it to the disk at once while the game runs, not in pieces.
+bool PacesDriverCache() {
+	static const bool paces = [] {
+		const char* env = std::getenv("KYTY_PACED_CACHE_SAVE");
+		return env == nullptr || std::strcmp(env, "0") != 0;
+	}();
+	return paces;
+}
+
 // Cached once at first use (never per-draw).
 // KYTY_ASYNC_SHADERS=1 enables the compile thread pool (and implies progress reporting).
 // KYTY_SHADER_PROGRESS=1 enables only the throttled progress counter (keeps inline compile).
@@ -1726,6 +1735,7 @@ void PipelineCache::LoadStats::Note(const Load& load) {
 }
 
 void PipelineCache::Save() {
+	m_hurry = true;
 	FinishBuilds();
 	if (m_others != nullptr) {
 		m_others->stop.request_stop(); // Nobody waits for the driver here either.
@@ -1831,7 +1841,7 @@ bool PipelineCache::WriteMappedDriverCache() {
 		std::memcpy(output.Bytes().data(), signature.data(), signature.size());
 		std::memcpy(output.Bytes().data() + signature.size(), &payload_hash, sizeof(payload_hash));
 	}
-	const bool complete = output.Finish(usable ? prefix + size : 0) && usable &&
+	const bool complete = output.Finish(usable ? prefix + size : 0, PacesDriverCache() ? &m_hurry : nullptr) && usable &&
 	                      std::filesystem::file_size(temp_path, error) == prefix + size && !error;
 	if (complete) {
 		std::filesystem::rename(temp_path, m_driver_cache_path, error);

@@ -136,6 +136,7 @@ constexpr Key KEYS[] = {
     {"gpuBackend.sampleGameThread", Kind::Flag, "--gpu-sample-game-thread"},
     {"shaders.cache", Kind::Flag, "--shader-cache"},
     {"shaders.list", Kind::Flag, "--shader-list"},
+    {"shaders.pacedCacheSave", Kind::Flag, "KYTY_PACED_CACHE_SAVE"},
     {"shaders.otherLists.seconds", Kind::Number, "--other-shader-lists-seconds"},
     {"shaders.otherLists.background", Kind::Flag, "--other-shader-lists-background"},
     {"shaders.background", Kind::Flag, "KYTY_BACKGROUND_SHADERS"},
