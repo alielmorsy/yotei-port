@@ -227,7 +227,7 @@
   "controls.notSet": "未设置",
   "controls.spoken": "{0}：{1}",
   "controls.mouseF7": "进入游戏后按一次 F7。",
-  "controls.mouseOn": "始终开启，可与手柄同时使用。游戏中按 F9 和 F10 调整速度。",
+  "controls.mouseOn": "始终开启，可与手柄同时使用。游戏中按 Page Up 和 Page Down 调整速度。",
   "controls.mouseOff": "关闭。鼠标按键仍可作为按键使用。",
   "controls.connect": "用数据线或蓝牙连接后会自动显示。",
   "controls.noBattery": "此手柄不提供电量信息。",

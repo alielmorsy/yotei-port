@@ -565,7 +565,7 @@ QWidget* InputMappingDialog::BuildTab(bool pad) {
 		m_sensitivity->setValue(DEFAULT_MOUSE_SENSITIVITY);
 		sensitivity_layout->addWidget(m_sensitivity);
 		sensitivity_layout->addWidget(
-		    new QLabel(tr("F9 and F10 change it while you play."), page));
+		    new QLabel(tr("Page Up and Page Down change it while you play."), page));
 		sensitivity_layout->addStretch();
 		layout->addLayout(sensitivity_layout);
 

@@ -227,7 +227,7 @@
   "controls.notSet": "Not set",
   "controls.spoken": "{0}: {1}",
   "controls.mouseF7": "Press F7 once in the game.",
-  "controls.mouseOn": "Always on beside a controller. F9 and F10 change the speed while you play.",
+  "controls.mouseOn": "Always on beside a controller. Page Up and Page Down change the speed while you play.",
   "controls.mouseOff": "Off. The mouse buttons still work as keys.",
   "controls.connect": "Connect one by cable or Bluetooth. It shows up by itself.",
   "controls.noBattery": "It does not report its battery.",

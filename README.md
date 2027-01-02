@@ -82,7 +82,7 @@ On the launcher’s **Saves** tab, choose **Import from PS5** to import a decryp
 
 
 
-Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F8` changes which player the keyboard controls, `F9` and `F10` make the mouse camera slower or faster. In Ghost of Yōtei 2.002, [keyboard and mouse](docs/config.md#default-keyboard-and-mouse-controls) always work beside a controller, and the game shows the buttons of whichever you used last.
+Keys: `F2` shows or hides the overlay, `Shift+F2` its details. `F8` changes which player the keyboard controls, `Page Up` and `Page Down` make the mouse camera faster or slower. In Ghost of Yōtei 2.002, [keyboard and mouse](docs/config.md#default-keyboard-and-mouse-controls) always work beside a controller, and the game shows the buttons of whichever you used last.
 
 
 ## Building

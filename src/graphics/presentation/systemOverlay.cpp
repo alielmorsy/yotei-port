@@ -2603,7 +2603,7 @@ struct SystemOverlay::Impl {
 			const float least = std::log(HOST_INPUT_LEAST_MOUSE_SPEED);
 			const float part  = (std::log(speed.value) - least) / (std::log(HOST_INPUT_MOST_MOUSE_SPEED) - least);
 			OverlayTheme::DrawSetting(io.DisplaySize, Translate("mouse.speed"), fmt::format("{:.2f}×", speed.value),
-			                          part, "F9", "F10", speed.opacity);
+			                          part, "PgDn", "PgUp", speed.opacity);
 		}
 		DrawCheatMenu(frame_extent.width, frame_extent.height);
 		DrawQuit(frame_extent, quit_menu, quit_hold);
